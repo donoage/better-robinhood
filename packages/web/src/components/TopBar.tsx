@@ -8,8 +8,10 @@ import {
 } from '@better-robinhood/shared';
 import {
   AlertTriangle,
+  BookOpen,
   ChevronDown,
   ChevronRight,
+  ClipboardCopy,
   ExternalLink,
   Eye,
   EyeOff,
@@ -245,6 +247,15 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
       privacyMode ? PRIVACY_MASK_ACCOUNT : maskAccountNumber(acctNum);
 
     const [openMenu, setOpenMenu] = useState<'mode' | 'tools' | 'settings' | 'armed' | null>(null);
+    const [copiedDiag, setCopiedDiag] = useState(false);
+    const copiedDiagTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    useEffect(() => {
+      return () => {
+        if (copiedDiagTimerRef.current !== null) {
+          clearTimeout(copiedDiagTimerRef.current);
+        }
+      };
+    }, []);
     const [confirmLiveStep, setConfirmLiveStep] = useState(false);
     const [confirmCancelReadOnly, setConfirmCancelReadOnly] = useState(false);
     const [localCancelling, setLocalCancelling] = useState(false);
@@ -1311,6 +1322,22 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                     type="button"
                     onClick={() => {
                       setOpenMenu(null);
+                      onOpenAuthModal();
+                    }}
+                    aria-label="Setup guide and connection"
+                    className="w-full px-2.5 py-2 rounded-lg hover:bg-white/[0.06] text-[#F4F5F7] flex items-center justify-between transition-colors"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <BookOpen className="w-3.5 h-3.5 text-[#26A69A]" />
+                      <span>Setup Guide &amp; Connection</span>
+                    </span>
+                    <ChevronRight className="w-3.5 h-3.5 text-[#7A8190]" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenMenu(null);
                       onOpenHelpModal();
                     }}
                     aria-label="Keyboard shortcuts"
@@ -1321,6 +1348,59 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                       <span>Keyboard Shortcuts</span>
                     </span>
                     <kbd className="kbd-cap">?</kbd>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const diag = {
+                        app: 'Better Robinhood',
+                        capturedAtIso: new Date().toISOString(),
+                        workspaceView,
+                        themeMode,
+                        privacyMode: Boolean(privacyMode),
+                        isSimServer: isSim,
+                        transportState,
+                        wsStatus,
+                        marketSession: snapshot?.marketSessionLabel ?? null,
+                        policyMode: policy?.mode ?? null,
+                        safetyMode,
+                        accountCount: accounts.length,
+                        hasAgenticAccount: Boolean(agenticAccount),
+                        activeAccountTradable: activeAccount
+                          ? Boolean(activeAccount.agenticAllowed)
+                          : null,
+                        workingOrderCount,
+                        armedTriggerCount,
+                        viewport:
+                          typeof window !== 'undefined'
+                            ? `${window.innerWidth}x${window.innerHeight}`
+                            : null,
+                      };
+                      void navigator.clipboard
+                        ?.writeText(JSON.stringify(diag, null, 2))
+                        .then(() => {
+                          setCopiedDiag(true);
+                          if (copiedDiagTimerRef.current !== null) {
+                            clearTimeout(copiedDiagTimerRef.current);
+                          }
+                          copiedDiagTimerRef.current = setTimeout(() => {
+                            copiedDiagTimerRef.current = null;
+                            setCopiedDiag(false);
+                          }, 2_000);
+                        })
+                        .catch(() => {});
+                    }}
+                    aria-label="Copy redacted diagnostics"
+                    className="w-full px-2.5 py-2 rounded-lg hover:bg-white/[0.06] text-[#F4F5F7] flex items-center justify-between transition-colors"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <ClipboardCopy className="w-3.5 h-3.5 text-[#9BA1AE]" />
+                      <span>Copy Redacted Diagnostics</span>
+                    </span>
+                    <span className="font-mono-num text-compact text-[#26A69A]">
+                      {copiedDiag ? 'Copied!' : 'JSON'}
+                    </span>
                   </button>
                 </div>
               </div>

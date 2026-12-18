@@ -1477,7 +1477,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                   onChange={(e) => {
                     if (e.target.value) onSelectOptionId?.(e.target.value);
                   }}
-                  className="flex-1 min-w-0 h-[20px] pl-1.5 pr-5 rounded-[4px] bg-[#1E2025] border border-white/[0.09] font-mono-num text-compact font-semibold text-[#E8EAEE] focus:outline-none focus:border-[#26A69A]/55"
+                  className="flex-1 min-w-[104px] h-[20px] pl-1.5 pr-4 rounded-[4px] bg-[#1E2025] border border-white/[0.09] font-mono-num text-compact font-semibold text-[#E8EAEE] focus:outline-none focus:border-[#26A69A]/55"
                 >
                   {selectorOptions.length === 0 ? (
                     <option value="">No contract</option>
@@ -1719,7 +1719,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
 
           {/* Mode, Template & Auto-Send Row */}
           <div className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1 min-w-0 text-compact">
-            <div className="flex items-center gap-1.5 min-w-0">
+            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 min-w-0">
               {onChangeMode && (
                 <div
                   role="group"
@@ -1798,7 +1798,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                     onChange={(e) => setAckWideSpread(e.target.checked)}
                     className="w-3 h-3 shrink-0"
                   />
-                  <span>{quote?.overnightMarkOnly ? 'Allow GTH' : 'Allow Spread'}</span>
+                  <span>{quote?.overnightMarkOnly ? 'GTH' : 'Wide'}</span>
                 </label>
               )}
             </div>

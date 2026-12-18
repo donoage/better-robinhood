@@ -2081,6 +2081,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
           onToggleMaximize={podToggleMaximizeHandlers[idx]!}
           onChangeTimeframe={podChangeTimeframeHandlers[idx]!}
           onChangeSymbol={handleSelectSymbolLocal}
+          onRefresh={handleManualRefresh}
         />
       );
     };

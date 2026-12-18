@@ -69,6 +69,7 @@ import {
   PrivacyModeProvider,
   redactSensitiveMessage,
 } from './state/privacyMode';
+import { formatActionableError } from './utils/errorCopy';
 import { formatStrikeCompact, generateUuidV4 } from './utils/format';
 import { soundEngine } from './utils/soundEngine';
 
@@ -2389,7 +2390,9 @@ export const App: React.FC = () => {
         );
         triggerRowFlash(intent.optionId, 'reject');
         soundEngine.playReject();
-        const rawErr = err instanceof Error ? err.message : 'Unable to submit order.';
+        const rawErr = formatActionableError(
+          err instanceof Error ? err.message : 'Unable to submit order.',
+        );
         pushToast(
           'error',
           'Order Rejected',
@@ -4064,6 +4067,7 @@ export const App: React.FC = () => {
             onToggleSound={handleToggleSound}
             onTogglePrivacyMode={handleTogglePrivacyMode}
             onOpenAuditDrawer={handleOpenAuditDrawer}
+            onOpenAuthModal={handleOpenAuthModal}
             onOpenHelpModal={handleOpenHelpModal}
           />
         </Suspense>
@@ -4077,6 +4081,12 @@ export const App: React.FC = () => {
             transportState={snapshot?.transportState ?? 'DISCONNECTED'}
             transportMessage={snapshot?.transportMessage ?? null}
             isSimServer={isSim}
+            accounts={snapshot?.accounts}
+            activeAccountNumber={snapshot?.activeAccountNumber}
+            policyMode={snapshot?.policy.mode}
+            optBpCents={snapshot?.portfolio?.optionsBuyingPowerCents ?? null}
+            onSelectAccount={handleSelectAccount}
+            onToggleTradingMode={handleToggleTradingMode}
             onClose={() => {
               setOauthModalOpen(false);
               setOauthDismissedOnce(true);

@@ -433,6 +433,9 @@ export function createControlPlaneApp(opts: ControlPlaneAppOptions): ControlPlan
       `h1{margin:0 0 8px;font-size:22px}.brand h1{margin:0}.brand-accent{color:#26a69a}p{color:#a8b0be;margin:0 0 18px}` +
       `.btn{display:inline-block;padding:10px 18px;border-radius:8px;background:#5865f2;color:#fff;font-weight:600;text-decoration:none;border:0;cursor:pointer}` +
       `.btn-dl{background:#10b981;color:#052e16;margin-right:10px;margin-bottom:10px}` +
+      `.guide{margin:16px 0 18px;padding:14px 16px;border-radius:10px;background:#121419;border:1px solid #262b36;font-size:13px;color:#b8c0ce}` +
+      `.guide h2{margin:0 0 8px;font-size:13px;letter-spacing:.04em;text-transform:uppercase;color:#6ee7b7}` +
+      `.guide ol,.guide ul{margin:0 0 10px;padding-left:18px}.guide li{margin:4px 0}.guide strong{color:#e8eaee}` +
       `.meta{font-size:13px;color:#8c95a6;margin-top:16px}code{background:#232730;padding:2px 6px;border-radius:4px}</style>` +
       `</head><body><main class="card">${bodyHtml}</main></body></html>`
     );
@@ -882,9 +885,17 @@ export function createControlPlaneApp(opts: ControlPlaneAppOptions): ControlPlan
       200,
       'Downloads — Better Robinhood',
       `<div class="brand">${brandMarkSvg}<h1><span class="brand-accent">Better</span> Robinhood Downloads</h1></div>` +
-        `<p>Welcome, <strong>${escapeHtml(checked.user.discordUsername)}</strong>. Download the desktop app for macOS or Windows:</p>` +
+        `<p>Welcome, <strong>${escapeHtml(checked.user.discordUsername)}</strong>. Download the standalone desktop app for macOS or Windows:</p>` +
         `<div>${buttonsHtml}</div>` +
-        `<p class="meta">After installing, sign in with Discord and connect your own Robinhood MCP account locally.</p>` +
+        `<section class="guide">` +
+        `<h2>First-Run Quickstart (Standalone Local App)</h2>` +
+        `<ol>` +
+        `<li><strong>Install &amp; open:</strong> On macOS, if Gatekeeper warns on first launch, <strong>Right-click &rarr; Open</strong>. On Windows SmartScreen, click <strong>More info &rarr; Run anyway</strong>.</li>` +
+        `<li><strong>Sign in with Discord:</strong> Confirms your member role once on launch.</li>` +
+        `<li><strong>Connect Robinhood MCP locally:</strong> Your Robinhood OAuth tokens stay 100% on <code>127.0.0.1</code> and never touch any external server.</li>` +
+        `</ol>` +
+        `<p class="meta" style="margin:0">Before going LIVE: fund your <strong>Robinhood Agentic Account</strong> and turn <strong>Trade Approvals OFF</strong> in Robinhood &rarr; Agentic Settings for instant exits.</p>` +
+        `</section>` +
         `<form method="POST" action="/logout"><button class="btn" type="submit">Sign out</button></form>`,
     );
   });

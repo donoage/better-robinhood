@@ -74,6 +74,7 @@ export interface TosChartTileProps {
   onToggleMaximize: (tf: TosTimeframeId) => void;
   onChangeSymbol?: (nextSymbol: string) => void;
   onChangeTimeframe?: (nextTf: TosTimeframeId) => void;
+  onRefresh?: () => void;
   testId?: string;
 }
 
@@ -153,6 +154,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
   onToggleMaximize,
   onChangeSymbol,
   onChangeTimeframe,
+  onRefresh,
   testId,
 }) => {
   const [editingSymbol, setEditingSymbol] = useState(false);
@@ -1498,6 +1500,36 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
                   ? `Loading ${symbol} ${timeframeLabel}…`
                   : `No bars for ${symbol} (${timeframeLabel})`}
               </span>
+              {!isLoading && (onRefresh || (onChangeTimeframe && timeframeId !== '5m')) && (
+                <div className="pointer-events-auto flex items-center gap-1.5 mt-1">
+                  {onRefresh && (
+                    <button
+                      type="button"
+                      onClick={onRefresh}
+                      className={`h-[22px] px-2 rounded-[4px] border text-2xs font-semibold transition-colors ${
+                        isPaper
+                          ? 'bg-[#EFECE4] hover:bg-[#E5E1D7] border-[#181A1E]/15 text-[#181A1E]'
+                          : 'bg-[#1E2025] hover:bg-[#262930] border-white/[0.12] text-[#E8EAEE]'
+                      }`}
+                    >
+                      Retry
+                    </button>
+                  )}
+                  {onChangeTimeframe && timeframeId !== '5m' && (
+                    <button
+                      type="button"
+                      onClick={() => onChangeTimeframe('5m')}
+                      className={`h-[22px] px-2 rounded-[4px] border text-2xs font-semibold transition-colors ${
+                        isPaper
+                          ? 'bg-[#1E8A7E]/14 hover:bg-[#1E8A7E]/22 border-[#1E8A7E]/35 text-[#1E8A7E]'
+                          : 'bg-[#26A69A]/14 hover:bg-[#26A69A]/22 border-[#26A69A]/35 text-[#64CFC4]'
+                      }`}
+                    >
+                      Switch to 5m
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -1528,6 +1560,7 @@ export const TosChartTile: React.FC<TosChartTileProps> = React.memo(
       prev.onToggleMaximize === next.onToggleMaximize &&
       prev.onChangeSymbol === next.onChangeSymbol &&
       prev.onChangeTimeframe === next.onChangeTimeframe &&
+      prev.onRefresh === next.onRefresh &&
       prev.testId === next.testId
     );
   },

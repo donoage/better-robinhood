@@ -2,10 +2,12 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   SUBCENTS_PER_DOLLAR,
   type AuditEvent,
+  type CockpitSnapshot,
   type ExecutionScorecard,
   type TransportState,
 } from '@better-robinhood/shared';
 import {
+  CheckCircle2,
   ExternalLink,
   Keyboard,
   RefreshCw,
@@ -16,7 +18,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { cockpitApi } from '../api/client';
-import { usePrivacyMode } from '../state/privacyMode';
+import { redactSensitiveMessage, usePrivacyMode } from '../state/privacyMode';
 export { ToastStack, type ToastItem } from './ToastStack';
 
 /* ==================== Shared Modal Escape & Focus Hygiene Hook ==================== */
@@ -61,6 +63,12 @@ interface OAuthModalProps {
   transportState: TransportState;
   transportMessage: string | null;
   isSimServer: boolean;
+  accounts?: CockpitSnapshot['accounts'];
+  activeAccountNumber?: string | null;
+  policyMode?: 'READ_ONLY' | 'LIVE';
+  optBpCents?: number | null;
+  onSelectAccount?: (accountNumber: string) => Promise<void>;
+  onToggleTradingMode?: (mode: 'READ_ONLY' | 'LIVE') => Promise<void>;
   onClose: () => void;
   onStartOAuth: () => Promise<void>;
 }
@@ -70,10 +78,19 @@ export const OAuthModal: React.FC<OAuthModalProps> = ({
   transportState,
   transportMessage,
   isSimServer,
+  accounts = [],
+  activeAccountNumber = null,
+  policyMode = 'READ_ONLY',
+  optBpCents = null,
+  onSelectAccount,
+  onToggleTradingMode,
   onClose,
   onStartOAuth,
 }) => {
+  const privacyMode = usePrivacyMode();
   const [starting, setStarting] = useState(false);
+  const [switchingAcct, setSwitchingAcct] = useState(false);
+  const [enablingLive, setEnablingLive] = useState(false);
   const dialogRef = useRef<HTMLDivElement | null>(null);
 
   useModalDialogBehavior(open, onClose, dialogRef);
@@ -81,6 +98,12 @@ export const OAuthModal: React.FC<OAuthModalProps> = ({
   if (!open) return null;
 
   const isConnected = transportState === 'READY';
+  const activeAccount =
+    accounts.find((a) => a.accountNumber === activeAccountNumber) ?? accounts[0] ?? null;
+  const agenticAccount = accounts.find((a) => a.agenticAllowed) ?? null;
+  const isAgenticActive = Boolean(activeAccount?.agenticAllowed);
+  const hasFunding = optBpCents === null ? true : optBpCents > 0;
+  const isLive = policyMode === 'LIVE';
 
   const handleConnect = async () => {
     setStarting(true);
@@ -90,6 +113,30 @@ export const OAuthModal: React.FC<OAuthModalProps> = ({
       // Caller displays toast on failure
     } finally {
       setStarting(false);
+    }
+  };
+
+  const handleSwitchAgentic = async () => {
+    if (!agenticAccount || !onSelectAccount) return;
+    setSwitchingAcct(true);
+    try {
+      await onSelectAccount(agenticAccount.accountNumber);
+    } catch {
+      // Caller handles toast
+    } finally {
+      setSwitchingAcct(false);
+    }
+  };
+
+  const handleEnableLive = async () => {
+    if (!onToggleTradingMode) return;
+    setEnablingLive(true);
+    try {
+      await onToggleTradingMode('LIVE');
+    } catch {
+      // Caller handles toast
+    } finally {
+      setEnablingLive(false);
     }
   };
 
@@ -104,20 +151,20 @@ export const OAuthModal: React.FC<OAuthModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-label="Robinhood MCP Connection"
-        className="animate-mode-pop w-full max-w-[490px] rounded-[6px] cockpit-elevated border border-white/[0.11] overflow-hidden focus:outline-none"
+        className="animate-mode-pop w-full max-w-[540px] max-h-[90vh] flex flex-col rounded-[6px] cockpit-elevated border border-white/[0.11] overflow-hidden focus:outline-none"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="px-5 py-4 border-b border-white/[0.075] flex items-center justify-between bg-[#181A1E]">
+        <div className="shrink-0 px-5 py-4 border-b border-white/[0.075] flex items-center justify-between bg-[#181A1E]">
           <div className="flex items-center gap-3">
             <div className="w-8 h-8 rounded-[4px] bg-[#26A69A]/14 border border-[#26A69A]/35 flex items-center justify-center">
               <ShieldCheck className="w-4 h-4 text-[#26A69A]" />
             </div>
             <div>
               <h2 className="font-display font-bold text-base text-[#E8EAEE]">
-                Robinhood MCP Connection
+                Better Robinhood Setup Guide
               </h2>
               <div className="text-data font-mono-num text-[#8F95A0]">
-                Status:{' '}
+                Robinhood MCP:{' '}
                 <strong className={isConnected ? 'text-[#26A69A]' : 'text-[#D4A14B]'}>
                   {transportState}
                 </strong>
@@ -135,51 +182,153 @@ export const OAuthModal: React.FC<OAuthModalProps> = ({
           </button>
         </div>
 
-        <div className="p-5 space-y-4 text-xs leading-relaxed bg-[#141517]">
+        <div className="flex-1 min-h-0 overflow-y-auto cockpit-scroll p-5 space-y-3.5 text-xs leading-relaxed bg-[#141517]">
           {transportMessage && (
-            <div className="p-3 rounded-[4px] bg-[#181A1E] border border-white/[0.075] text-[#8F95A0] font-mono-num text-data">
-              {transportMessage}
+            <div className="p-2.5 rounded-[4px] bg-[#181A1E] border border-white/[0.075] text-[#9BA1AE] font-mono-num text-data">
+              {privacyMode ? redactSensitiveMessage(transportMessage) : transportMessage}
             </div>
           )}
 
-          {/* Crisp Agentic Account + Trade Approvals OFF Checklist */}
-          <div className="rounded-[6px] bg-[#D4A14B]/[0.10] border border-[#D4A14B]/35 p-3.5 space-y-2.5">
-            <div className="flex items-center gap-1.5 font-display font-semibold text-[#E8C684] text-xs">
-              <Zap className="w-4 h-4 text-[#D4A14B]" />
-              Pre-Flight Checklist for Sub-Second Fills
+          {/* Live 4-Step Standalone Setup Checklist */}
+          <div className="rounded-[6px] bg-[#181A1E] border border-white/[0.08] p-3.5 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-display font-semibold text-[#E8EAEE] text-xs">
+                <Zap className="w-3.5 h-3.5 text-[#26A69A]" />
+                Standalone Setup Checklist
+              </div>
+              <span className="font-mono-num text-2xs px-1.5 py-0.5 rounded bg-white/[0.05] text-[#9BA1AE]">
+                100% Local · Zero Cloud Brokerage Data
+              </span>
             </div>
-            <ul className="space-y-2 text-[#8F95A0] text-xs">
-              <li className="flex items-start gap-2">
-                <span className="mt-0.5 w-4 h-4 rounded-full bg-[#D4A14B]/18 text-[#D4A14B] font-mono-num text-compact font-bold flex items-center justify-center shrink-0">
-                  1
-                </span>
-                <span>
-                  <strong className="text-[#E8EAEE]">Fund your Robinhood Agentic Account:</strong>{' '}
-                  Orders placed via Robinhood MCP execute strictly on your dedicated Agentic
-                  Brokerage account (Primary account holdings appear read-only).
-                </span>
+
+            <ol className="space-y-2.5 text-[#9BA1AE] text-xs">
+              {/* Step 1: Robinhood MCP OAuth */}
+              <li className="flex items-start gap-2.5">
+                {isConnected ? (
+                  <CheckCircle2 className="mt-0.5 w-4 h-4 text-[#26A69A] shrink-0" />
+                ) : (
+                  <span className="mt-0.5 w-4 h-4 rounded-full bg-[#D4A14B]/18 text-[#D4A14B] font-mono-num text-compact font-bold flex items-center justify-center shrink-0">
+                    1
+                  </span>
+                )}
+                <div className="min-w-0 flex-1">
+                  <strong className="text-[#E8EAEE]">Connect Robinhood MCP Locally:</strong>{' '}
+                  {isConnected
+                    ? 'Connected over local OAuth PKCE on 127.0.0.1.'
+                    : 'Sign in via Robinhood OAuth PKCE. Your tokens stay strictly on your own computer.'}
+                </div>
               </li>
-              <li className="flex items-start gap-2">
+
+              {/* Step 2: Agentic Account */}
+              <li className="flex items-start gap-2.5">
+                {isConnected && isAgenticActive && (privacyMode || hasFunding) ? (
+                  <CheckCircle2 className="mt-0.5 w-4 h-4 text-[#26A69A] shrink-0" />
+                ) : (
+                  <span className="mt-0.5 w-4 h-4 rounded-full bg-[#D4A14B]/18 text-[#D4A14B] font-mono-num text-compact font-bold flex items-center justify-center shrink-0">
+                    2
+                  </span>
+                )}
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div>
+                    <strong className="text-[#E8EAEE]">Select &amp; Fund your Agentic Account:</strong>{' '}
+                    Robinhood MCP only routes orders on your dedicated Agentic Brokerage account
+                    (Primary accounts appear read-only).
+                  </div>
+                  {isConnected && !isAgenticActive && agenticAccount && onSelectAccount && (
+                    <button
+                      type="button"
+                      disabled={switchingAcct}
+                      onClick={() => void handleSwitchAgentic()}
+                      className="px-2.5 py-1 rounded-[4px] bg-[#26A69A]/16 border border-[#26A69A]/40 text-[#64CFC4] hover:bg-[#26A69A]/24 font-display font-semibold text-compact transition-colors disabled:opacity-50"
+                    >
+                      {switchingAcct ? 'Switching…' : 'Switch to Agentic Account'}
+                    </button>
+                  )}
+                  {isConnected && isAgenticActive && !hasFunding && !privacyMode && (
+                    <div className="text-compact text-[#E8C684]">
+                      Options buying power is currently unfunded — transfer funds into your
+                      Robinhood Agentic account to route opening orders.
+                    </div>
+                  )}
+                </div>
+              </li>
+
+              {/* Step 3: Disable Trade Approvals */}
+              <li className="flex items-start gap-2.5">
                 <span className="mt-0.5 w-4 h-4 rounded-full bg-[#D4A14B]/18 text-[#D4A14B] font-mono-num text-compact font-bold flex items-center justify-center shrink-0">
-                  2
+                  3
                 </span>
-                <span>
+                <div className="min-w-0 flex-1">
                   <strong className="text-[#E8EAEE]">
-                    Toggle Trade Approvals OFF in Robinhood:
+                    Turn Trade Approvals OFF in Robinhood:
                   </strong>{' '}
-                  In Robinhood → Agentic Settings, disable per-order Trade Approvals so ARMED exits
-                  and order walks route immediately without waiting on mobile push approval.
-                </span>
+                  In the Robinhood app → <em>Agentic Settings</em>, disable per-order Trade
+                  Approvals so SMART walks and ARMED exits execute immediately without waiting on
+                  mobile push confirmation.
+                </div>
               </li>
-            </ul>
+
+              {/* Step 4: Safety & Quickstart */}
+              <li className="flex items-start gap-2.5">
+                {isLive ? (
+                  <CheckCircle2 className="mt-0.5 w-4 h-4 text-[#26A69A] shrink-0" />
+                ) : (
+                  <span className="mt-0.5 w-4 h-4 rounded-full bg-white/[0.10] text-[#E8EAEE] font-mono-num text-compact font-bold flex items-center justify-center shrink-0">
+                    4
+                  </span>
+                )}
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div>
+                    <strong className="text-[#E8EAEE]">Safety Modes &amp; Essentials:</strong>{' '}
+                    Starts in <strong className="text-[#E8EAEE]">READ-ONLY</strong>. Enable{' '}
+                    <strong className="text-[#E8EAEE]">LIVE (SAFE 2-Step)</strong> when ready, use{' '}
+                    <strong className="text-[#E8EAEE]">CANCEL ALL</strong> anytime, and press{' '}
+                    <kbd className="kbd-cap">⇧P</kbd> for Privacy Mode before screen sharing.
+                  </div>
+                  {isConnected && isAgenticActive && !isLive && onToggleTradingMode && (
+                    <button
+                      type="button"
+                      disabled={enablingLive}
+                      onClick={() => void handleEnableLive()}
+                      className="px-2.5 py-1 rounded-[4px] bg-[#26A69A]/16 border border-[#26A69A]/40 text-[#64CFC4] hover:bg-[#26A69A]/24 font-display font-semibold text-compact transition-colors disabled:opacity-50"
+                    >
+                      {enablingLive ? 'Enabling…' : 'Enable LIVE (SAFE 2-Step)'}
+                    </button>
+                  )}
+                </div>
+              </li>
+            </ol>
           </div>
 
-          <div className="flex items-center justify-between pt-1">
+          {/* Collapsible Day-1 Troubleshooting */}
+          <details className="rounded-[6px] bg-[#181A1E]/70 border border-white/[0.075] px-3.5 py-2.5 text-data text-[#9BA1AE]">
+            <summary className="cursor-pointer font-display font-semibold text-[#C4C9D4] hover:text-[#E8EAEE] select-none">
+              Troubleshooting common setup issues
+            </summary>
+            <ul className="mt-2 space-y-1.5 list-disc pl-4">
+              <li>
+                <strong className="text-[#E8EAEE]">Browser didn&apos;t return after sign-in:</strong>{' '}
+                Ensure no firewall/VPN blocks loopback <code>127.0.0.1</code>, then click{' '}
+                <em>Sign In with Robinhood</em> again.
+              </li>
+              <li>
+                <strong className="text-[#E8EAEE]">Only seeing a Read-Only account:</strong> Enable
+                Robinhood&apos;s Agentic Brokerage account in the Robinhood mobile app, then press{' '}
+                <kbd className="kbd-cap">R</kbd> to sync accounts.
+              </li>
+              <li>
+                <strong className="text-[#E8EAEE]">Orders hang instead of filling:</strong> Check
+                Robinhood → Agentic Settings and confirm <em>Trade Approvals</em> is toggled OFF.
+              </li>
+            </ul>
+          </details>
+
+          <div className="flex items-center justify-between gap-2 pt-1">
             <div className="text-data text-[#646A75] flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 text-[#8F95A0]" />
-              OAuth PKCE tokens stay local on 127.0.0.1
+              <Sparkles className="w-3.5 h-3.5 text-[#8F95A0] shrink-0" />
+              <span>OAuth PKCE tokens stay local on 127.0.0.1</span>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
                 onClick={onClose}

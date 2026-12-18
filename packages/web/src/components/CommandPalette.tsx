@@ -7,6 +7,7 @@ import {
 } from '@better-robinhood/shared';
 import {
   ArrowRight,
+  BookOpen,
   CornerDownLeft,
   Eye,
   EyeOff,
@@ -43,6 +44,7 @@ export interface CommandPaletteProps {
   onToggleSound: () => void;
   onTogglePrivacyMode?: () => void;
   onOpenAuditDrawer: () => void;
+  onOpenAuthModal?: () => void;
   onOpenHelpModal: () => void;
 }
 
@@ -63,6 +65,9 @@ const COMMAND_WORDS = new Set([
   'DISARM',
   'PRIVACY',
   'HIDE',
+  'SETUP',
+  'GUIDE',
+  'OAUTH',
   'MASK',
   'STREAMER',
 ]);
@@ -134,6 +139,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onToggleSound,
   onTogglePrivacyMode,
   onOpenAuditDrawer,
+  onOpenAuthModal,
   onOpenHelpModal,
 }) => {
   const [query, setQuery] = useState('');
@@ -464,6 +470,22 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           onOpenAuditDrawer();
         },
       },
+      ...(onOpenAuthModal
+        ? [
+            {
+              id: 'act-setup-guide',
+              section: 'Actions' as const,
+              label: 'Open Setup Guide & Robinhood Connection',
+              sublabel: 'Check local OAuth PKCE status, Agentic account & Day-1 troubleshooting',
+              icon: <BookOpen className="w-4 h-4 text-[#26A69A]" />,
+              keywords: 'setup guide onboarding connect robinhood oauth mcp agentic troubleshoot',
+              run: () => {
+                onClose();
+                onOpenAuthModal();
+              },
+            },
+          ]
+        : []),
       {
         id: 'act-help',
         section: 'Actions',
@@ -554,6 +576,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onToggleSound,
     onTogglePrivacyMode,
     onOpenAuditDrawer,
+    onOpenAuthModal,
     onOpenHelpModal,
     onClose,
   ]);

@@ -458,6 +458,7 @@ describe('Better Robinhood Control Plane', () => {
       publicOrigin: 'https://rh.example.com',
       discordClient: discord,
       allowedRoleIds: ['200000000000000001'],
+      publicReleasesUrl: 'https://github.com/donoage/better-robinhood/releases/latest',
       authRateLimitMax: 3,
       authRateLimitWindowMs: 60_000,
       pruneIntervalMs: 0,
@@ -512,6 +513,8 @@ describe('Better Robinhood Control Plane', () => {
       expect(resA.statusCode).toBe(200);
       expect(resB.statusCode).toBe(200);
       expect(String(resA.headers['content-security-policy'])).toContain("default-src 'none'");
+      expect(resA.body).toContain('https://github.com/donoage/better-robinhood/releases/latest');
+      expect(resA.body).toContain('First-Run Quickstart');
       expect(discord.roleLookupCalls).toBe(1);
       discord.onRoleLookupStart = null;
       discord.roleLookupDelay = null;

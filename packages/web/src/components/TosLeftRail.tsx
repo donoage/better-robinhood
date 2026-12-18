@@ -6,6 +6,8 @@ import {
   type OrderState,
 } from '@better-robinhood/shared';
 import { PanelLeftClose, Plus } from 'lucide-react';
+import { redactSensitiveMessage, usePrivacyMode } from '../state/privacyMode';
+import { formatActionableError } from '../utils/errorCopy';
 import { formatClockTime, formatPct, formatSubCentsPlain } from '../utils/format';
 import { formatCompactSize } from './tradeLadderLogic';
 import { TickerLogo } from './TickerLogo';
@@ -350,7 +352,9 @@ export const TosLeftRail: React.FC<TosLeftRailProps> = React.memo(
     onChangeTapeSymbols,
     onCollapse,
   }) => {
+    const privacyMode = usePrivacyMode();
     const [symbolDraft, setSymbolDraft] = useState<string>('');
+    const [expandedFeedOrderId, setExpandedFeedOrderId] = useState<string | null>(null);
     const [addingTape, setAddingTape] = useState<boolean>(false);
     const [tapeDraft, setTapeDraft] = useState<string>('');
     const [collapsedTapeMap, setCollapsedTapeMap] = useState<Readonly<Record<string, boolean>>>({});
@@ -697,27 +701,60 @@ export const TosLeftRail: React.FC<TosLeftRailProps> = React.memo(
               {recentLocalOrders.map((ord) => {
                 const st = getOrderStateTone(ord.state);
                 const orderSym = extractSymbolFromLabel(ord.contractLabel);
+                const displayReason = ord.rejectReason
+                  ? (() => {
+                      const friendly = formatActionableError(ord.rejectReason);
+                      return privacyMode ? redactSensitiveMessage(friendly) : friendly;
+                    })()
+                  : null;
+                const isExpanded = Boolean(displayReason) && expandedFeedOrderId === ord.id;
                 return (
-                  <div
-                    key={ord.id}
-                    className="px-2.5 py-1 flex items-center justify-between gap-1.5 min-w-0 font-mono-num text-2xs hover:bg-white/[0.025]"
-                  >
-                    <div className="flex items-center gap-1 min-w-0">
-                      <span className="text-2xs text-[#686F7B] shrink-0 whitespace-nowrap tabular-nums">
-                        {formatClockTime(ord.updatedAtMs || ord.createdAtMs)}
-                      </span>
-                      <span className={`font-semibold shrink-0 whitespace-nowrap ${getActionToneCls(ord.action)}`}>
-                        {ord.action}
-                      </span>
-                      {orderSym && <TickerLogo symbol={orderSym} size={12} />}
-                      <span className="text-[#C6CCD5] truncate">{ord.contractLabel}</span>
-                    </div>
-                    <span
-                      title={st.title}
-                      className={`px-1 py-px rounded-[4px] border text-2xs font-semibold shrink-0 whitespace-nowrap ${st.cls}`}
+                  <div key={ord.id} className="min-w-0 font-mono-num text-2xs">
+                    <div
+                      role={displayReason ? 'button' : undefined}
+                      tabIndex={displayReason ? 0 : undefined}
+                      aria-expanded={displayReason ? isExpanded : undefined}
+                      title={displayReason ? `${st.title}: ${displayReason} (click to inspect)` : st.title}
+                      onClick={
+                        displayReason
+                          ? () => setExpandedFeedOrderId((cur) => (cur === ord.id ? null : ord.id))
+                          : undefined
+                      }
+                      onKeyDown={
+                        displayReason
+                          ? (e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                setExpandedFeedOrderId((cur) => (cur === ord.id ? null : ord.id));
+                              }
+                            }
+                          : undefined
+                      }
+                      className={`px-2.5 py-1 flex items-center justify-between gap-1.5 min-w-0 hover:bg-white/[0.025] ${
+                        displayReason ? 'cursor-pointer' : ''
+                      }`}
                     >
-                      {st.label}
-                    </span>
+                      <div className="flex items-center gap-1 min-w-0">
+                        <span className="text-2xs text-[#686F7B] shrink-0 whitespace-nowrap tabular-nums">
+                          {formatClockTime(ord.updatedAtMs || ord.createdAtMs)}
+                        </span>
+                        <span className={`font-semibold shrink-0 whitespace-nowrap ${getActionToneCls(ord.action)}`}>
+                          {ord.action}
+                        </span>
+                        {orderSym && <TickerLogo symbol={orderSym} size={12} />}
+                        <span className="text-[#C6CCD5] truncate">{ord.contractLabel}</span>
+                      </div>
+                      <span
+                        className={`px-1 py-px rounded-[4px] border text-2xs font-semibold shrink-0 whitespace-nowrap ${st.cls}`}
+                      >
+                        {st.label}
+                      </span>
+                    </div>
+                    {isExpanded && displayReason && (
+                      <div className="px-2.5 pb-1.5 pt-0.5 text-2xs text-[#EDA199] bg-[#3B1E1C]/35 border-t border-[#D1594D]/20 leading-snug break-words">
+                        {displayReason}
+                      </div>
+                    )}
                   </div>
                 );
               })}

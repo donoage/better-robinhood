@@ -35,6 +35,12 @@ const DESKTOP_CODE_TTL_MS = 2 * 60_000;
 const WEB_SESSION_TTL_MS = 7 * 24 * 60 * 60_000;
 const DEFAULT_ROLE_CACHE_TTL_MS = 5 * 60_000;
 const DEFAULT_DISCORD_OUTAGE_GRACE_MS = 15 * 60_000;
+const DEFAULT_AUTH_RATE_LIMIT_MAX = 30;
+const DEFAULT_AUTH_RATE_LIMIT_WINDOW_MS = 60_000;
+const DEFAULT_PRUNE_INTERVAL_MS = 15 * 60_000;
+const MAX_RATE_LIMIT_BUCKETS = 10_000;
+const HTML_CONTENT_SECURITY_POLICY =
+  "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 const MAX_PREFS_BYTES = 32_768;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -56,6 +62,9 @@ export interface ControlPlaneAppOptions {
   refreshTtlDays?: number;
   roleCacheTtlMs?: number;
   discordOutageGraceMs?: number;
+  authRateLimitMax?: number;
+  authRateLimitWindowMs?: number;
+  pruneIntervalMs?: number;
   trustProxy?: boolean | string | string[];
   clock?: ControlPlaneClock;
   logLevel?: string;
@@ -169,6 +178,9 @@ export function createControlPlaneApp(opts: ControlPlaneAppOptions): ControlPlan
   const refreshTtlMs = Math.max(1, Math.min(90, opts.refreshTtlDays ?? 30)) * 24 * 60 * 60_000;
   const roleCacheTtlMs = opts.roleCacheTtlMs ?? DEFAULT_ROLE_CACHE_TTL_MS;
   const discordOutageGraceMs = opts.discordOutageGraceMs ?? DEFAULT_DISCORD_OUTAGE_GRACE_MS;
+  const authRateLimitMax = opts.authRateLimitMax ?? DEFAULT_AUTH_RATE_LIMIT_MAX;
+  const authRateLimitWindowMs = opts.authRateLimitWindowMs ?? DEFAULT_AUTH_RATE_LIMIT_WINDOW_MS;
+  const pruneIntervalMs = opts.pruneIntervalMs ?? DEFAULT_PRUNE_INTERVAL_MS;
   const discordRedirectUri = `${publicOrigin}/auth/discord/callback`;
   let publicReleasesUrl: string | null = null;
   if (opts.publicReleasesUrl && opts.publicReleasesUrl.trim().length > 0) {
@@ -242,13 +254,14 @@ export function createControlPlaneApp(opts: ControlPlaneAppOptions): ControlPlan
   ): Promise<{ session: { tokenHash: string; csrfTokenHash: string }; user: ControlPlaneUser } | null> {
     const rawCookie = req.cookies?.[sessionCookieName];
     if (!rawCookie || typeof rawCookie !== 'string') return null;
-    const session = await store.getWebSession(sha256Hex(rawCookie), clock.now());
-    if (!session) return null;
-    const user = await store.getUserById(session.userId);
-    if (!user) return null;
+    const found = await store.getWebSessionWithUser(sha256Hex(rawCookie), clock.now());
+    if (!found) return null;
     return {
-      session: { tokenHash: session.tokenHash, csrfTokenHash: session.csrfTokenHash },
-      user,
+      session: {
+        tokenHash: found.session.tokenHash,
+        csrfTokenHash: found.session.csrfTokenHash,
+      },
+      user: found.user,
     };
   }
 
@@ -276,6 +289,47 @@ export function createControlPlaneApp(opts: ControlPlaneAppOptions): ControlPlan
     return verified.ok ? verified.claims : null;
   }
 
+  const rateBuckets = new Map<string, { count: number; resetAtMs: number }>();
+
+  function enforceAuthRateLimit(req: FastifyRequest, reply: FastifyReply, scope: string): boolean {
+    if (authRateLimitMax <= 0) return true;
+    const nowMs = clock.now();
+    const key = `${scope}:${req.ip || 'unknown'}`;
+    const existing = rateBuckets.get(key);
+    if (!existing || nowMs >= existing.resetAtMs) {
+      if (rateBuckets.size >= MAX_RATE_LIMIT_BUCKETS) {
+        for (const [k, v] of rateBuckets.entries()) {
+          if (nowMs >= v.resetAtMs) rateBuckets.delete(k);
+        }
+        while (rateBuckets.size >= MAX_RATE_LIMIT_BUCKETS) {
+          const oldest = rateBuckets.keys().next().value;
+          if (oldest === undefined) break;
+          rateBuckets.delete(oldest);
+        }
+      }
+      // Delete first so renewed active keys move to the tail of Map insertion order
+      rateBuckets.delete(key);
+      rateBuckets.set(key, { count: 1, resetAtMs: nowMs + authRateLimitWindowMs });
+      return true;
+    }
+    if (existing.count >= authRateLimitMax) {
+      const retryAfterSec = Math.max(1, Math.ceil((existing.resetAtMs - nowMs) / 1000));
+      reply.header('Retry-After', String(retryAfterSec));
+      void reply.code(429).send({
+        error: 'Too many authentication requests; please retry shortly',
+        code: 'RATE_LIMITED',
+      });
+      return false;
+    }
+    existing.count += 1;
+    return true;
+  }
+
+  const inFlightRoleRefresh = new Map<
+    string,
+    Promise<{ user: ControlPlaneUser; degraded: boolean; reason: string | null }>
+  >();
+
   async function refreshUserEntitlementIfStale(
     user: ControlPlaneUser,
     optsRefresh?: { force?: boolean },
@@ -290,42 +344,58 @@ export function createControlPlaneApp(opts: ControlPlaneAppOptions): ControlPlan
       };
     }
 
-    const lookup = await opts.discordClient.getGuildMemberRoles(user.discordUserId);
-    if (lookup.status === 'transient_error') {
-      const withinGrace =
-        user.entitlementActive && lastChecked > 0 && nowMs - lastChecked <= discordOutageGraceMs;
-      if (withinGrace) {
-        return { user, degraded: true, reason: lookup.reason };
-      }
-      return {
-        user: { ...user, entitlementActive: false },
-        degraded: true,
-        reason: lookup.reason,
-      };
+    const existing = inFlightRoleRefresh.get(user.id);
+    if (existing) {
+      return existing;
     }
 
-    const evalRes = evaluateDiscordEntitlement({
-      discordUserId: user.discordUserId,
-      roles: lookup.roles,
-      allowedRoleIds: allowedRoleSet,
-      adminDiscordUserIds: adminDiscordSet,
-    });
-    const updated =
-      (await store.updateUserEntitlement(user.id, evalRes.active, evalRes.matchedRoles, nowMs)) ?? {
-        ...user,
-        entitlementActive: evalRes.active,
-        entitlementRoles: evalRes.matchedRoles,
-        entitlementCheckedAtMs: nowMs,
+    const run = (async (): Promise<{
+      user: ControlPlaneUser;
+      degraded: boolean;
+      reason: string | null;
+    }> => {
+      const lookup = await opts.discordClient.getGuildMemberRoles(user.discordUserId);
+      if (lookup.status === 'transient_error') {
+        const withinGrace =
+          user.entitlementActive && lastChecked > 0 && nowMs - lastChecked <= discordOutageGraceMs;
+        if (withinGrace) {
+          return { user, degraded: true, reason: lookup.reason };
+        }
+        return {
+          user: { ...user, entitlementActive: false },
+          degraded: true,
+          reason: lookup.reason,
+        };
+      }
+
+      const evalRes = evaluateDiscordEntitlement({
+        discordUserId: user.discordUserId,
+        roles: lookup.roles,
+        allowedRoleIds: allowedRoleSet,
+        adminDiscordUserIds: adminDiscordSet,
+      });
+      const updated =
+        (await store.updateUserEntitlement(user.id, evalRes.active, evalRes.matchedRoles, nowMs)) ?? {
+          ...user,
+          entitlementActive: evalRes.active,
+          entitlementRoles: evalRes.matchedRoles,
+          entitlementCheckedAtMs: nowMs,
+        };
+      return {
+        user: updated,
+        degraded: false,
+        reason: updated.entitlementActive
+          ? null
+          : lookup.status === 'not_in_guild'
+            ? 'not_in_guild'
+            : 'membership_required',
       };
-    return {
-      user: updated,
-      degraded: false,
-      reason: updated.entitlementActive
-        ? null
-        : lookup.status === 'not_in_guild'
-          ? 'not_in_guild'
-          : 'membership_required',
-    };
+    })().finally(() => {
+      inFlightRoleRefresh.delete(user.id);
+    });
+
+    inFlightRoleRefresh.set(user.id, run);
+    return run;
   }
 
   function buildDownloadUrl(release: StoredReleaseRecord): string | null {
@@ -368,6 +438,24 @@ export function createControlPlaneApp(opts: ControlPlaneAppOptions): ControlPlan
     );
   }
 
+  function sendHtml(reply: FastifyReply, statusCode: number, title: string, bodyHtml: string) {
+    reply.header('Content-Security-Policy', HTML_CONTENT_SECURITY_POLICY);
+    return reply
+      .code(statusCode)
+      .type('text/html; charset=utf-8')
+      .send(renderHtmlPage(title, bodyHtml));
+  }
+
+  let pruneTimer: ReturnType<typeof setInterval> | null = null;
+  if (pruneIntervalMs > 0) {
+    pruneTimer = setInterval(() => {
+      void store.pruneExpiredAuthArtifacts(clock.now()).catch((err) => {
+        app.log.warn({ err }, 'Failed to prune expired control-plane auth artifacts');
+      });
+    }, pruneIntervalMs);
+    pruneTimer.unref();
+  }
+
   // -------------------------------------------------------------------------
   // Health & Public JWKS
   // -------------------------------------------------------------------------
@@ -404,22 +492,20 @@ export function createControlPlaneApp(opts: ControlPlaneAppOptions): ControlPlan
     const errorHtml = errCode
       ? `<p style="color:#f87171">Sign-in notice: <code>${escapeHtml(errCode)}</code></p>`
       : '';
-    return reply
-      .code(200)
-      .type('text/html; charset=utf-8')
-      .send(
-        renderHtmlPage(
-          'Better Robinhood — Member Portal',
-          `<div class="brand">${brandMarkSvg}<h1><span class="brand-accent">Better</span> Robinhood</h1></div>` +
-            `<p>Open-source desktop options workstation for Robinhood MCP. Sign in with Discord to download signed macOS &amp; Windows installers.</p>` +
-            errorHtml +
-            `<a class="btn" href="/auth/discord">Continue with Discord</a>` +
-            `<p class="meta">Your Robinhood credentials stay strictly on your own computer. This server only verifies Discord membership and serves signed installers.</p>`,
-        ),
-      );
+    return sendHtml(
+      reply,
+      200,
+      'Better Robinhood — Member Portal',
+      `<div class="brand">${brandMarkSvg}<h1><span class="brand-accent">Better</span> Robinhood</h1></div>` +
+        `<p>Open-source desktop options workstation for Robinhood MCP. Sign in with Discord to download signed macOS &amp; Windows installers.</p>` +
+        errorHtml +
+        `<a class="btn" href="/auth/discord">Continue with Discord</a>` +
+        `<p class="meta">Your Robinhood credentials stay strictly on your own computer. This server only verifies Discord membership and serves signed installers.</p>`,
+    );
   });
 
   app.get('/auth/discord', async (req, reply) => {
+    if (!enforceAuthRateLimit(req, reply, 'auth_start')) return;
     const query = req.query as Record<string, unknown>;
     const mode = query['mode'] === 'desktop' ? 'desktop' : 'web';
     let desktopPort: number | null = null;
@@ -471,6 +557,7 @@ export function createControlPlaneApp(opts: ControlPlaneAppOptions): ControlPlan
   });
 
   app.get('/auth/discord/callback', async (req, reply) => {
+    if (!enforceAuthRateLimit(req, reply, 'auth_cb')) return;
     const query = req.query as Record<string, unknown>;
     const discordErr = typeof query['error'] === 'string' ? query['error'] : null;
     const code = typeof query['code'] === 'string' ? query['code'].trim() : '';
@@ -532,17 +619,14 @@ export function createControlPlaneApp(opts: ControlPlaneAppOptions): ControlPlan
         return reply.code(400).send({ error: 'Malformed desktop OAuth state', code: 'INVALID_STATE' });
       }
       if (!user.entitlementActive) {
-        return reply
-          .code(403)
-          .type('text/html; charset=utf-8')
-          .send(
-            renderHtmlPage(
-              'Membership Required — Better Robinhood',
-              `<h1>Active Discord Membership Required</h1>` +
-                `<p>Signed in as <strong>${escapeHtml(user.discordUsername)}</strong>, but no eligible member role was found in the Discord server.</p>` +
-                `<p class="meta">You can still build Better Robinhood from source anytime on GitHub, or verify your Discord role and retry.</p>`,
-            ),
-          );
+        return sendHtml(
+          reply,
+          403,
+          'Membership Required — Better Robinhood',
+          `<h1>Active Discord Membership Required</h1>` +
+            `<p>Signed in as <strong>${escapeHtml(user.discordUsername)}</strong>, but no eligible member role was found in the Discord server.</p>` +
+            `<p class="meta">You can still build Better Robinhood from source anytime on GitHub, or verify your Discord role and retry.</p>`,
+        );
       }
 
       const desktopCode = randomBytes(32).toString('base64url');
@@ -601,6 +685,7 @@ export function createControlPlaneApp(opts: ControlPlaneAppOptions): ControlPlan
   // -------------------------------------------------------------------------
 
   app.post('/api/v1/entitlement/exchange', async (req, reply) => {
+    if (!enforceAuthRateLimit(req, reply, 'entitlement_exchange')) return;
     const parsed = ExchangeBodySchema.safeParse(req.body);
     if (!parsed.success) {
       return reply.code(400).send({ error: 'Invalid exchange payload', code: 'VALIDATION_ERROR' });
@@ -658,6 +743,7 @@ export function createControlPlaneApp(opts: ControlPlaneAppOptions): ControlPlan
   });
 
   app.post('/api/v1/entitlement/refresh', async (req, reply) => {
+    if (!enforceAuthRateLimit(req, reply, 'entitlement_refresh')) return;
     const parsed = RefreshBodySchema.safeParse(req.body);
     if (!parsed.success) {
       return reply.code(400).send({ error: 'Invalid refresh payload', code: 'VALIDATION_ERROR' });
@@ -706,6 +792,7 @@ export function createControlPlaneApp(opts: ControlPlaneAppOptions): ControlPlan
   });
 
   app.post('/api/v1/entitlement/logout', async (req, reply) => {
+    if (!enforceAuthRateLimit(req, reply, 'entitlement_logout')) return;
     const parsed = LogoutBodySchema.safeParse(req.body);
     if (!parsed.success) {
       return reply.code(400).send({ error: 'Invalid logout payload', code: 'VALIDATION_ERROR' });
@@ -765,17 +852,14 @@ export function createControlPlaneApp(opts: ControlPlaneAppOptions): ControlPlan
     }
     const checked = await refreshUserEntitlementIfStale(webUser);
     if (!checked.user.entitlementActive) {
-      return reply
-        .code(403)
-        .type('text/html; charset=utf-8')
-        .send(
-          renderHtmlPage(
-            'Membership Required — Better Robinhood',
-            `<h1>Active Discord Membership Required</h1>` +
-              `<p>Signed in as <strong>${escapeHtml(checked.user.discordUsername)}</strong>, but your Discord account does not hold an eligible member role.</p>` +
-              `<form method="POST" action="/logout"><button class="btn" type="submit">Sign out</button></form>`,
-          ),
-        );
+      return sendHtml(
+        reply,
+        403,
+        'Membership Required — Better Robinhood',
+        `<h1>Active Discord Membership Required</h1>` +
+          `<p>Signed in as <strong>${escapeHtml(checked.user.discordUsername)}</strong>, but your Discord account does not hold an eligible member role.</p>` +
+          `<form method="POST" action="/logout"><button class="btn" type="submit">Sign out</button></form>`,
+      );
     }
 
     const latest = await store.listLatestReleases();
@@ -793,19 +877,16 @@ export function createControlPlaneApp(opts: ControlPlaneAppOptions): ControlPlan
             `Download Better Robinhood (macOS &amp; Windows)</a>`
           : `<p>No installers have been published yet.</p>`;
 
-    return reply
-      .code(200)
-      .type('text/html; charset=utf-8')
-      .send(
-        renderHtmlPage(
-          'Downloads — Better Robinhood',
-          `<div class="brand">${brandMarkSvg}<h1><span class="brand-accent">Better</span> Robinhood Downloads</h1></div>` +
-            `<p>Welcome, <strong>${escapeHtml(checked.user.discordUsername)}</strong>. Download the desktop app for macOS or Windows:</p>` +
-            `<div>${buttonsHtml}</div>` +
-            `<p class="meta">After installing, sign in with Discord and connect your own Robinhood MCP account locally.</p>` +
-            `<form method="POST" action="/logout"><button class="btn" type="submit">Sign out</button></form>`,
-        ),
-      );
+    return sendHtml(
+      reply,
+      200,
+      'Downloads — Better Robinhood',
+      `<div class="brand">${brandMarkSvg}<h1><span class="brand-accent">Better</span> Robinhood Downloads</h1></div>` +
+        `<p>Welcome, <strong>${escapeHtml(checked.user.discordUsername)}</strong>. Download the desktop app for macOS or Windows:</p>` +
+        `<div>${buttonsHtml}</div>` +
+        `<p class="meta">After installing, sign in with Discord and connect your own Robinhood MCP account locally.</p>` +
+        `<form method="POST" action="/logout"><button class="btn" type="submit">Sign out</button></form>`,
+    );
   });
 
   app.get('/api/v1/releases/latest', async (req, reply) => {
@@ -953,6 +1034,10 @@ export function createControlPlaneApp(opts: ControlPlaneAppOptions): ControlPlan
     store,
     ed25519Key,
     close: async () => {
+      if (pruneTimer) {
+        clearInterval(pruneTimer);
+        pruneTimer = null;
+      }
       await app.close();
       await store.close();
     },

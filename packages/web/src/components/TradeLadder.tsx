@@ -32,6 +32,11 @@ import {
   Zap,
 } from 'lucide-react';
 import { cockpitApi } from '../api/client';
+import {
+  PRIVACY_MASK_AMOUNT,
+  PRIVACY_MASK_QTY,
+  usePrivacyMode,
+} from '../state/privacyMode';
 import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
 import {
   formatDteBadge,
@@ -146,6 +151,8 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     );
     const isAccountTradable = activeAccount ? activeAccount.agenticAllowed : true;
     const isSim = Boolean(snapshot?.isSimServer);
+
+    const privacyMode = usePrivacyMode();
 
     const todayDate = useMemo(
       () => getEasternParts(snapshot?.serverNowMs ?? Date.now()).dateStr,
@@ -769,7 +776,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
               action: 'BTC',
               blockedReason:
                 heldShortQty > 0
-                  ? `Only ${heldShortQty} short available to cover`
+                  ? `Only ${privacyMode ? PRIVACY_MASK_QTY : heldShortQty} short available to cover`
                   : 'All short contracts are locked by working orders',
             };
           }
@@ -784,7 +791,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
             action: 'STC',
             blockedReason:
               heldLongQty > 0
-                ? `Only ${heldLongQty} long available to sell`
+                ? `Only ${privacyMode ? PRIVACY_MASK_QTY : heldLongQty} long available to sell`
                 : 'All long contracts are locked by working orders',
           };
         }
@@ -796,7 +803,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         }
         return { action: 'STO' };
       },
-      [position?.positionType, quantity, heldShortQty, heldLongQty, allowShortOptions],
+      [position?.positionType, quantity, heldShortQty, heldLongQty, allowShortOptions, privacyMode],
     );
 
     // Resolve what clicking (priceSubCents, side) in the ladder means under the active clickMode
@@ -842,7 +849,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                 shortTag: 'TRL',
                 summary: `TRL Sell ${snapQty}× @ ${priceStr}`,
                 tone: 'amber',
-                blockedReason: `Trail qty (${snapQty}) exceeds held long position (${totalLongQty})`,
+                blockedReason: `Trail qty (${snapQty}) exceeds held long position (${privacyMode ? PRIVACY_MASK_QTY : totalLongQty})`,
               };
             }
             if (side !== 'sell') {
@@ -907,7 +914,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
               shortTag: 'TRL',
               summary: `TRL Cover ${snapQty}× @ ${priceStr}`,
               tone: 'amber',
-              blockedReason: `Trail qty (${snapQty}) exceeds held short position (${totalShortQty})`,
+              blockedReason: `Trail qty (${snapQty}) exceeds held short position (${privacyMode ? PRIVACY_MASK_QTY : totalShortQty})`,
             };
           }
           if (side !== 'buy') {
@@ -993,7 +1000,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
               shortTag: 'OCO',
               summary: `OCO ${snapQty}× @ ${priceStr}`,
               tone: 'amber',
-              blockedReason: `OCO qty (${snapQty}) exceeds held long position (${totalLongQty})`,
+              blockedReason: `OCO qty (${snapQty}) exceeds held long position (${privacyMode ? PRIVACY_MASK_QTY : totalLongQty})`,
             };
           }
           if (isExitShort && snapQty > totalShortQty) {
@@ -1008,7 +1015,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
               shortTag: 'OCO',
               summary: `OCO ${snapQty}× @ ${priceStr}`,
               tone: 'amber',
-              blockedReason: `OCO qty (${snapQty}) exceeds held short position (${totalShortQty})`,
+              blockedReason: `OCO qty (${snapQty}) exceeds held short position (${privacyMode ? PRIVACY_MASK_QTY : totalShortQty})`,
             };
           }
 
@@ -1104,7 +1111,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                 tone: 'amber',
                 blockedReason:
                   snapQty > totalShortQty
-                    ? `Cover stop qty (${snapQty}) exceeds held short (${totalShortQty})`
+                    ? `Cover stop qty (${snapQty}) exceeds held short (${privacyMode ? PRIVACY_MASK_QTY : totalShortQty})`
                     : undefined,
               };
             }
@@ -1137,7 +1144,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
               tone: 'amber',
               blockedReason:
                 snapQty > totalLongQty
-                  ? `Stop-loss qty (${snapQty}) exceeds held long (${totalLongQty})`
+                  ? `Stop-loss qty (${snapQty}) exceeds held long (${privacyMode ? PRIVACY_MASK_QTY : totalLongQty})`
                   : undefined,
             };
           }
@@ -1206,6 +1213,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         totalShortQty,
         totalLongQty,
         allowShortOptions,
+        privacyMode,
       ],
     );
 
@@ -1773,7 +1781,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         tone: 'amber',
         blockedReason:
           quantity > position.quantity
-            ? `Trail qty (${quantity}) exceeds held position (${position.quantity})`
+            ? `Trail qty (${quantity}) exceeds held position (${privacyMode ? PRIVACY_MASK_QTY : position.quantity})`
             : undefined,
       });
     }, [
@@ -1789,6 +1797,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       minTickFloor,
       dispatchWithSafety,
       quantity,
+      privacyMode,
     ]);
 
     // Keep latest mutable handlers in refs so TradeLadderRow memo callbacks keep stable identity across quote ticks
@@ -2584,7 +2593,12 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                       : 'bg-[#3B1E1C] text-[#F2BCB6] border border-[#D1594D]/40'
                   }`}
                 >
-                  POS: {isLongPos ? `+${position.quantity} LONG` : `-${position.quantity} SHORT`}
+                  POS:{' '}
+                  {privacyMode
+                    ? `${isLongPos ? `+${PRIVACY_MASK_QTY} LONG` : `-${PRIVACY_MASK_QTY} SHORT`}`
+                    : isLongPos
+                      ? `+${position.quantity} LONG`
+                      : `-${position.quantity} SHORT`}
                 </span>
                 <span className="font-mono-num text-compact text-[#9AA1AC] shrink-0">
                   AVG ${formatSubCentsPlain(position.averageCostPerShareSubCents)}
@@ -2612,8 +2626,10 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                   position.unrealizedPnlCents >= 0 ? 'text-[#33B8AB]' : 'text-[#DE6E62]'
                 }`}
               >
-                {formatCentsDisplay(position.unrealizedPnlCents, true)} (
-                {formatPct(position.unrealizedPnlPct, true, 1)})
+                {privacyMode
+                  ? PRIVACY_MASK_AMOUNT
+                  : formatCentsDisplay(position.unrealizedPnlCents, true)}{' '}
+                ({formatPct(position.unrealizedPnlPct, true, 1)})
               </span>
             ) : isLadderLockedRo ? (
               <span className="font-mono-num text-compact text-[#9AA1AC] font-medium">

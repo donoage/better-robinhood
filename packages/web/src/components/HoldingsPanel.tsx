@@ -35,6 +35,12 @@ import {
   X,
 } from 'lucide-react';
 import { cockpitApi } from '../api/client';
+import {
+  PRIVACY_MASK_AMOUNT,
+  PRIVACY_MASK_QTY,
+  redactSensitiveMessage,
+  usePrivacyMode,
+} from '../state/privacyMode';
 import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
 import { TickerLogo } from './TickerLogo';
 import {
@@ -289,7 +295,11 @@ function formatWalkStepLabel(sign: '-' | '+', deltaDollars: number): string {
   return `${sign}$${deltaDollars.toFixed(2)}`;
 }
 
-function formatExitIdleLabel(isShort: boolean, qty: number, peg: ExitPeg): React.ReactNode {
+function formatExitIdleLabel(
+  isShort: boolean,
+  qty: number | string,
+  peg: ExitPeg,
+): React.ReactNode {
   const verb = isShort ? 'Cover' : 'Sell';
   if (peg === 'MKT') {
     return `MKT ${qty}`;
@@ -738,6 +748,7 @@ const WorkingOrderSubRow = React.memo<WorkingSubRowProps>(
     onInteractionActiveChange,
     indented = true,
   }) => {
+    const privacyMode = usePrivacyMode();
     const primaryLeg = order.legs[0];
     const primaryOptionId = primaryLeg?.optionId;
     const orderSymbol = (order.chainSymbol || parentPos?.symbol || '').trim();
@@ -945,9 +956,13 @@ const WorkingOrderSubRow = React.memo<WorkingSubRowProps>(
                     {compactLegLabel}
                   </strong>
                 )}
-                <span className="text-[#F4F5F7] font-semibold">{order.remainingQuantity}</span>
+                <span className="text-[#F4F5F7] font-semibold">
+                  {privacyMode ? PRIVACY_MASK_QTY : order.remainingQuantity}
+                </span>
                 {order.processedQuantity > 0 && (
-                  <span className="text-[#7D8492]">/{order.quantity}</span>
+                  <span className="text-[#7D8492]">
+                    /{privacyMode ? PRIVACY_MASK_QTY : order.quantity}
+                  </span>
                 )}
                 <span className="text-[#7D8492] mx-0.5">@</span>
                 <strong className="text-[#F4F5F7]">${formatSubCentsPlain(currentLimit)}</strong>
@@ -1303,6 +1318,7 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
     onInteractionActiveChange,
     onToggleTriggerPopover,
   }) => {
+    const privacyMode = usePrivacyMode();
     const [unlockConfirmId, setUnlockConfirmId] = useState<string | null>(null);
 
     const renderLockedLocalStrip = (lockedLocal: LocalOrderRecord, showContractLabel = false) => {
@@ -1328,7 +1344,11 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                 <strong className="mr-1 text-[#E8EAEE]">{lockedLocal.contractLabel} ·</strong>
               )}
               <strong className="text-[#D4A14B]">{lockedLocal.state.replace(/_/g, ' ')}:</strong>{' '}
-              {lockedLocal.rejectReason ?? defaultMsg}
+              {lockedLocal.rejectReason
+                ? privacyMode
+                  ? redactSensitiveMessage(lockedLocal.rejectReason)
+                  : lockedLocal.rejectReason
+                : defaultMsg}
             </span>
           </div>
           {canOfferUnlock ? (
@@ -1611,11 +1631,11 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                           {/* Exact LONG Nx / SHORT -Nx Side Badge */}
                           {isShort ? (
                             <span className="hazard-stripe-short px-1 py-px rounded font-mono-num text-2xs font-bold text-[#FFD1C9] tracking-tight shrink-0 whitespace-nowrap leading-tight">
-                              SHORT -{pos.quantity}x
+                              SHORT {privacyMode ? PRIVACY_MASK_QTY : `-${pos.quantity}x`}
                             </span>
                           ) : (
                             <span className="px-1 py-px rounded bg-[#26A69A]/[0.12] border border-[#26A69A]/28 font-mono-num text-2xs font-semibold text-[#2EB5A8] shrink-0 whitespace-nowrap leading-tight">
-                              LONG {pos.quantity}x
+                              LONG {privacyMode ? PRIVACY_MASK_QTY : `${pos.quantity}x`}
                             </span>
                           )}
 
@@ -1640,10 +1660,14 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
 
                           {allQtyWorking && (
                             <span
-                              title={`${pos.workingCloseQty} contract${pos.workingCloseQty === 1 ? '' : 's'} currently in a working close order`}
+                              title={
+                                privacyMode
+                                  ? 'Working close order active (Privacy Mode)'
+                                  : `${pos.workingCloseQty} contract${pos.workingCloseQty === 1 ? '' : 's'} currently in a working close order`
+                              }
                               className="px-1 py-px rounded bg-[#D4A14B]/[0.14] text-[#D4A14B] font-mono-num text-2xs font-semibold shrink-0 whitespace-nowrap"
                             >
-                              {pos.workingCloseQty} Wkg
+                              {privacyMode ? PRIVACY_MASK_QTY : pos.workingCloseQty} Wkg
                             </span>
                           )}
 
@@ -1661,17 +1685,25 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                         <div className="shrink-0 flex items-baseline gap-1.5 font-mono-num leading-none whitespace-nowrap">
                           <span
                             data-testid={`holdings-row-value-${pos.optionId}`}
-                            title={`Position Value: ${formatCentsDisplay(positionValueCents)} · Cost Basis: ${formatCentsDisplay(costBasisCents)}`}
+                            title={
+                              privacyMode
+                                ? 'Privacy Mode active — position value and cost basis hidden'
+                                : `Position Value: ${formatCentsDisplay(positionValueCents)} · Cost Basis: ${formatCentsDisplay(costBasisCents)}`
+                            }
                             className="text-data font-semibold text-[#D6DAE4] bg-white/[0.045] border border-white/[0.07] rounded px-1.5 py-[2px]"
                           >
-                            {formatCentsDisplay(positionValueCents)}
+                            {privacyMode
+                              ? PRIVACY_MASK_AMOUNT
+                              : formatCentsDisplay(positionValueCents)}
                           </span>
                           <span
                             className={`text-xs font-bold tracking-tight ${
                               pnlPos ? 'text-[#26A69A]' : 'text-[#D1594D]'
                             }`}
                           >
-                            {formatCentsDisplay(pos.unrealizedPnlCents, true)}
+                            {privacyMode
+                              ? PRIVACY_MASK_AMOUNT
+                              : formatCentsDisplay(pos.unrealizedPnlCents, true)}
                           </span>
                           <span
                             className={`text-compact font-semibold ${
@@ -1689,9 +1721,13 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                           className="flex items-center gap-1 text-compact text-[#7D8492] font-mono-num whitespace-nowrap overflow-hidden min-w-0"
                           title={`Avg $${formatSubCentsPlain(pos.averageCostPerShareSubCents)} · Mark $${formatSubCentsPlain(
                             pos.markSubCents,
-                          )} · Val ${formatCentsDisplay(positionValueCents)} · Cost ${formatCentsDisplay(
-                            costBasisCents,
                           )}${
+                            privacyMode
+                              ? ''
+                              : ` · Val ${formatCentsDisplay(positionValueCents)} · Cost ${formatCentsDisplay(
+                                  costBasisCents,
+                                )}`
+                          }${
                             pos.overnightMarkOnly
                               ? ' · GTH 15s Mark (NBBO paused)'
                               : ` · NBBO $${formatSubCentsPlain(pos.bidSubCents)} × $${formatSubCentsPlain(
@@ -1831,11 +1867,15 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                                   className="!h-[20px] !px-1.5 font-mono-num !text-compact font-bold"
                                   disabled={flatDisabled}
                                   disabledTitle={flatDisabledReason}
-                                  idleTitle={`Cancel working orders & armed TP/SL triggers, then close all ${pos.quantity} contracts`}
+                                  idleTitle={
+                                    privacyMode
+                                      ? 'Cancel working orders & armed TP/SL triggers, then close entire position'
+                                      : `Cancel working orders & armed TP/SL triggers, then close all ${pos.quantity} contracts`
+                                  }
                                   holdDurationMs={isShort ? 220 : 160}
                                   requireHoldEvenWhenOneClick={isShort}
                                   label="Flatten"
-                                  confirmLabel={`FLATTEN ${pos.quantity}`}
+                                  confirmLabel={`FLATTEN ${privacyMode ? PRIVACY_MASK_QTY : pos.quantity}`}
                                   executingLabel="Flattening…"
                                   onWarmStart={() =>
                                     void cockpitApi.warmQuote(pos.optionId, { source: 'intent' })
@@ -1850,6 +1890,21 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                                     const isPrimaryExitBtn = idx === 0;
                                     const isFullExitBtn =
                                       exitQty === pos.availableQty && exitQuantities.length > 1;
+                                    const isHalfExitBtn =
+                                      usePartialAsPrimary &&
+                                      exitQty === partialQty &&
+                                      exitQty !== pos.availableQty &&
+                                      exitQty !== 1;
+                                    const privacyExitDisplay = isFullExitBtn
+                                      ? 'All'
+                                      : isHalfExitBtn
+                                        ? '50%'
+                                        : exitQty === 1
+                                          ? '1'
+                                          : PRIVACY_MASK_QTY;
+                                    const confirmQtyLabel = privacyMode
+                                      ? privacyExitDisplay.toUpperCase()
+                                      : String(exitQty);
                                     const exitBtnDisabled =
                                       buttonsDisabled || exitQty <= 0 || exitQty > pos.availableQty;
                                     const btnMktBorderCls =
@@ -1879,17 +1934,29 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                                         disabled={exitBtnDisabled}
                                         disabledTitle={exitBtnDisabledTitle}
                                         idleTitle={
-                                          isFullExitBtn
-                                            ? `${isShort ? 'Buy to close' : 'Sell to close'} all ${exitQty} available contracts using ${exitPeg} exit mode`
-                                            : `${isShort ? 'Buy to close' : 'Sell to close'} ${exitQty} contract${exitQty === 1 ? '' : 's'} using ${exitPeg} exit mode`
+                                          privacyMode
+                                            ? isFullExitBtn
+                                              ? `${isShort ? 'Buy to close' : 'Sell to close'} all available contracts using ${exitPeg} exit mode`
+                                              : isHalfExitBtn
+                                                ? `${isShort ? 'Buy to close' : 'Sell to close'} 50% of available contracts using ${exitPeg} exit mode`
+                                                : exitQty === 1
+                                                  ? `${isShort ? 'Buy to close' : 'Sell to close'} 1 contract using ${exitPeg} exit mode`
+                                                  : `${isShort ? 'Buy to close' : 'Sell to close'} ${PRIVACY_MASK_QTY} contracts using ${exitPeg} exit mode`
+                                            : isFullExitBtn
+                                              ? `${isShort ? 'Buy to close' : 'Sell to close'} all ${exitQty} available contracts using ${exitPeg} exit mode`
+                                              : `${isShort ? 'Buy to close' : 'Sell to close'} ${exitQty} contract${exitQty === 1 ? '' : 's'} using ${exitPeg} exit mode`
                                         }
-                                        label={formatExitIdleLabel(isShort, exitQty, exitPeg)}
+                                        label={formatExitIdleLabel(
+                                          isShort,
+                                          privacyMode ? privacyExitDisplay : exitQty,
+                                          exitPeg,
+                                        )}
                                         confirmLabel={
                                           exitPeg === 'MKT'
-                                            ? `MKT ${closeActionCode} ${exitQty}`
+                                            ? `MKT ${closeActionCode} ${confirmQtyLabel}`
                                             : exitPeg === 'SMART'
-                                              ? `SMART ${closeActionCode} ${exitQty}`
-                                              : `${closeActionCode} ${exitQty} @ $${formatSubCentsPlain(
+                                              ? `SMART ${closeActionCode} ${confirmQtyLabel}`
+                                              : `${closeActionCode} ${confirmQtyLabel} @ $${formatSubCentsPlain(
                                                   exitPriceSubCents,
                                                 )}`
                                         }
@@ -1914,11 +1981,15 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                                     className="!h-[20px] !px-1.5 font-mono-num !text-compact font-bold"
                                     disabled={flatDisabled}
                                     disabledTitle={flatDisabledReason}
-                                    idleTitle={`Cancel working orders & armed TP/SL triggers, then close all ${pos.quantity} contracts (1 tick past touch)`}
+                                    idleTitle={
+                                      privacyMode
+                                        ? 'Cancel working orders & armed TP/SL triggers, then close entire position (1 tick past touch)'
+                                        : `Cancel working orders & armed TP/SL triggers, then close all ${pos.quantity} contracts (1 tick past touch)`
+                                    }
                                     holdDurationMs={isShort ? 220 : 160}
                                     requireHoldEvenWhenOneClick={isShort}
                                     label="Flatten"
-                                    confirmLabel={`FLATTEN ${pos.quantity}`}
+                                    confirmLabel={`FLATTEN ${privacyMode ? PRIVACY_MASK_QTY : pos.quantity}`}
                                     executingLabel="Flattening…"
                                     onWarmStart={() =>
                                       void cockpitApi.warmQuote(pos.optionId, { source: 'intent' })
@@ -2108,7 +2179,9 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                           {eq.symbol}
                         </span>
                         <span className="font-mono-num text-compact text-[#8F95A0]">
-                          {eq.quantity.toLocaleString('en-US', { maximumFractionDigits: 4 })} sh
+                          {privacyMode
+                            ? `${PRIVACY_MASK_QTY} sh`
+                            : `${eq.quantity.toLocaleString('en-US', { maximumFractionDigits: 4 })} sh`}
                         </span>
                         {!eq.tradable && (
                           <span
@@ -2124,7 +2197,9 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                           up ? 'text-[#26A69A]' : 'text-[#D1594D]'
                         }`}
                       >
-                        {formatCentsDisplay(eq.totalPnlCents, true)}{' '}
+                        {privacyMode
+                          ? PRIVACY_MASK_AMOUNT
+                          : formatCentsDisplay(eq.totalPnlCents, true)}{' '}
                         <span className="text-compact">
                           ({formatPct(eq.totalPnlPct, true, 1)})
                         </span>
@@ -2136,7 +2211,9 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                         {' · '}Last <span className="text-[#D1D5DB]">${formatSubCentsPlain(eq.lastPriceSubCents)}</span>
                       </span>
                       <span className="text-[#9BA1AE] shrink-0">
-                        {formatCentsDisplay(eq.marketValueCents)}
+                        {privacyMode
+                          ? PRIVACY_MASK_AMOUNT
+                          : formatCentsDisplay(eq.marketValueCents)}
                       </span>
                     </div>
                   </div>
@@ -2161,7 +2238,9 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                     }`}
                   >
                     {realizedPnlDayCents !== null
-                      ? formatCentsDisplay(realizedPnlDayCents, true)
+                      ? privacyMode
+                        ? PRIVACY_MASK_AMOUNT
+                        : formatCentsDisplay(realizedPnlDayCents, true)
                       : '—'}
                   </div>
                 </div>
@@ -2175,7 +2254,9 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                     }`}
                   >
                     {realizedPnlYtdCents !== null
-                      ? formatCentsDisplay(realizedPnlYtdCents, true)
+                      ? privacyMode
+                        ? PRIVACY_MASK_AMOUNT
+                        : formatCentsDisplay(realizedPnlYtdCents, true)
                       : '—'}
                   </div>
                 </div>
@@ -2225,8 +2306,10 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                     </div>
                     <div className="flex items-center justify-between gap-2 font-mono-num text-compact text-[#7D8492]">
                       <span>
-                        {item.filledQuantity}/{item.quantity} @ $
-                        {formatSubCentsPlain(item.limitPriceSubCents)}
+                        {privacyMode
+                          ? `${PRIVACY_MASK_QTY}/${PRIVACY_MASK_QTY}`
+                          : `${item.filledQuantity}/${item.quantity}`}{' '}
+                        @ ${formatSubCentsPlain(item.limitPriceSubCents)}
                       </span>
                       <span className="shrink-0">
                         {new Date(item.updatedAtMs).toLocaleTimeString([], {
@@ -2239,7 +2322,11 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                     {item.rejectReason && (
                       <div className="text-compact text-[#DE6E62] flex items-start gap-1">
                         <ShieldAlert className="w-3 h-3 shrink-0 mt-0.5" />
-                        <span className="break-words">{item.rejectReason}</span>
+                        <span className="break-words">
+                          {privacyMode
+                            ? redactSensitiveMessage(item.rejectReason)
+                            : item.rejectReason}
+                        </span>
                       </div>
                     )}
                   </div>

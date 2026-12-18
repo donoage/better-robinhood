@@ -8,6 +8,8 @@ import {
 import {
   ArrowRight,
   CornerDownLeft,
+  Eye,
+  EyeOff,
   Keyboard,
   LayoutDashboard,
   LayoutGrid,
@@ -31,6 +33,7 @@ export interface CommandPaletteProps {
   workspaceView: WorkspaceView;
   safetyMode: ExecutionSafetyMode;
   soundEnabled: boolean;
+  privacyMode?: boolean;
   onClose: () => void;
   onSelectSymbol: (symbol: string) => void;
   onChangeWorkspaceView: (view: WorkspaceView) => void;
@@ -38,6 +41,7 @@ export interface CommandPaletteProps {
   onCancelAll: () => Promise<void>;
   onRefresh: () => void;
   onToggleSound: () => void;
+  onTogglePrivacyMode?: () => void;
   onOpenAuditDrawer: () => void;
   onOpenHelpModal: () => void;
 }
@@ -57,6 +61,10 @@ const COMMAND_WORDS = new Set([
   'REFRESH',
   'CANCEL',
   'DISARM',
+  'PRIVACY',
+  'HIDE',
+  'MASK',
+  'STREAMER',
 ]);
 
 const WORKING_ORDER_STATES = WORKING_ORDER_STATE_SET;
@@ -116,6 +124,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   workspaceView,
   safetyMode,
   soundEnabled,
+  privacyMode = false,
   onClose,
   onSelectSymbol,
   onChangeWorkspaceView,
@@ -123,6 +132,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onCancelAll,
   onRefresh,
   onToggleSound,
+  onTogglePrivacyMode,
   onOpenAuditDrawer,
   onOpenHelpModal,
 }) => {
@@ -376,6 +386,33 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     }
 
     actionItems.push(
+      ...(onTogglePrivacyMode
+        ? [
+            {
+              id: 'act-privacy',
+              section: 'Actions' as const,
+              label: 'Toggle Privacy Mode',
+              sublabel: privacyMode
+                ? 'Currently ON — reveal balances, P&L, account IDs & position sizes'
+                : 'Currently OFF — mask balances, P&L, account IDs & position sizes for screen sharing',
+              badge: {
+                text: privacyMode ? 'ON' : 'OFF',
+                tone: (privacyMode ? 'green' : 'neutral') as 'green' | 'neutral',
+              },
+              shortcut: ['Shift', 'P'],
+              icon: privacyMode ? (
+                <EyeOff className="w-4 h-4 text-[#26A69A]" />
+              ) : (
+                <Eye className="w-4 h-4 text-[#9BA1AE]" />
+              ),
+              keywords: 'privacy hide mask streamer incognito blur balances pnl account sizes',
+              run: () => {
+                onTogglePrivacyMode();
+                onClose();
+              },
+            },
+          ]
+        : []),
       {
         id: 'act-cancel-all',
         section: 'Actions',
@@ -508,12 +545,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     isArmed,
     workingOrderCount,
     soundEnabled,
+    privacyMode,
     onSelectSymbol,
     onChangeWorkspaceView,
     onSetArmed,
     onCancelAll,
     onRefresh,
     onToggleSound,
+    onTogglePrivacyMode,
     onOpenAuditDrawer,
     onOpenHelpModal,
     onClose,

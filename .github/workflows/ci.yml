@@ -31,8 +31,8 @@ jobs:
       - name: Build all workspaces
         run: npm run build
 
-      - name: Typecheck all workspaces
-        run: npm run typecheck
+      - name: Typecheck web workspace (Node workspaces already ran tsc in build)
+        run: npm run typecheck -w @better-robinhood/web
 
       - name: Run unit and integration tests
         run: npm test

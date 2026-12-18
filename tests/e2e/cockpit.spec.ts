@@ -1459,4 +1459,63 @@ test.describe('Better Robinhood E2E Suite', () => {
 
     clean.assertClean();
   });
+
+  test('13. Privacy Mode masks balances, P&L, account IDs & position sizes, persists across reload, and toggles via Shift+P', async ({
+    page,
+  }) => {
+    const clean = attachCleanlinessListeners(page);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(baseUrl);
+
+    const header = page.locator('header');
+    const holdings = page.locator('section[aria-label="Live Holdings and Instant Exit Ladder"]');
+    const blade = page.locator('section[aria-label="Order Execution Blade"]');
+    const netLiq = page.getByTestId('topbar-net-liq');
+    const optBp = page.getByTestId('topbar-opt-bp');
+    const bpPct = blade.getByTestId('quickticket-bp-pct');
+    const privacyBtn = page.getByTestId('privacy-toggle-btn');
+
+    await expect(header.getByText('MCP LIVE')).toBeVisible();
+    await expect(privacyBtn).toHaveAttribute('aria-pressed', 'false');
+    await expect(netLiq).toContainText('$');
+    await expect(optBp).toContainText('$');
+    await expect(header.getByText(/••4821/)).toBeVisible();
+    await expect(bpPct).toHaveText(/^\d+\.\d+% BP$/);
+    await expect(blade.getByRole('button', { name: /^Max \d+$/ })).toBeVisible();
+
+    // Verify Equities tab shows unmasked values before enabling Privacy Mode
+    await holdings.getByRole('tab', { name: /Equities/i }).click();
+    await expect(holdings.getByText(/\$[\d,]+\.\d{2}/).first()).toBeVisible();
+
+    // Toggle ON via TopBar button
+    await privacyBtn.click();
+    await expect(privacyBtn).toHaveAttribute('aria-pressed', 'true');
+    await expect(netLiq).toHaveText('•••••');
+    await expect(optBp).toHaveText('•••••');
+    await expect(header.getByText(/••4821/)).toHaveCount(0);
+    await expect(bpPct).toHaveText('••% BP');
+    await expect(blade.getByRole('button', { name: 'Max ••', exact: true })).toBeVisible();
+    await expect(blade.getByText('•••••').first()).toBeVisible();
+
+    // Persists cleanly across reload
+    await page.reload();
+    await expect(header.getByText('MCP LIVE')).toBeVisible();
+    await expect(privacyBtn).toHaveAttribute('aria-pressed', 'true');
+    await expect(netLiq).toHaveText('•••••');
+    await expect(optBp).toHaveText('•••••');
+    await expect(header.getByText(/••4821/)).toHaveCount(0);
+    await expect(bpPct).toHaveText('••% BP');
+    await expect(blade.getByRole('button', { name: 'Max ••', exact: true })).toBeVisible();
+
+    // Toggle OFF via Shift+P hotkey
+    await page.keyboard.press('Shift+P');
+    await expect(privacyBtn).toHaveAttribute('aria-pressed', 'false');
+    await expect(netLiq).toContainText('$');
+    await expect(optBp).toContainText('$');
+    await expect(header.getByText(/••4821/)).toBeVisible();
+    await expect(bpPct).toHaveText(/^\d+\.\d+% BP$/);
+    await expect(blade.getByRole('button', { name: /^Max \d+$/ })).toBeVisible();
+
+    clean.assertClean();
+  });
 });

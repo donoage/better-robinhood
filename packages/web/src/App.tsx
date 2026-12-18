@@ -63,6 +63,12 @@ import {
   type HydrateLoadChainParams,
 } from './hooks/usePreferencesSync';
 import { buildHeldQtyByOptionId, rehydrateChainHeldQty } from './state/quoteDelta';
+import {
+  PRIVACY_MASK_QTY,
+  PRIVACY_MODE_STORAGE_KEY,
+  PrivacyModeProvider,
+  redactSensitiveMessage,
+} from './state/privacyMode';
 import { formatStrikeCompact, generateUuidV4 } from './utils/format';
 import { soundEngine } from './utils/soundEngine';
 
@@ -161,6 +167,7 @@ function formatFlattenToastDetail(
     qtyClosed?: number;
   },
   fallbackClosingText: string,
+  privacyMode = false,
 ): string {
   const cancelledParts: string[] = [];
   const ordCount = res.cancelledOrdersCount ?? 0;
@@ -173,7 +180,7 @@ function formatFlattenToastDetail(
   }
   const closePart =
     typeof res.qtyClosed === 'number' && res.qtyClosed > 0
-      ? `closing ${res.qtyClosed}×.`
+      ? `closing ${privacyMode ? PRIVACY_MASK_QTY : res.qtyClosed}×.`
       : fallbackClosingText;
   if (cancelledParts.length > 0) {
     return `Cancelled ${cancelledParts.join(' & ')} · ${closePart}`;
@@ -329,6 +336,13 @@ export const App: React.FC = () => {
 
   // Audio cue toggle
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => soundEngine.isEnabled());
+
+  // Streamer / screenshot Privacy Mode (masks balances, P&L dollars, account IDs & position sizes)
+  const [privacyMode, setPrivacyMode] = useState<boolean>(() =>
+    readBoolStorage(PRIVACY_MODE_STORAGE_KEY),
+  );
+  const privacyModeRef = useRef<boolean>(privacyMode);
+  privacyModeRef.current = privacyMode;
 
   // OpenMarket theme mode ('dark' charcoal #141517 vs 'paper' warm light #F6F3EB)
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
@@ -590,7 +604,16 @@ export const App: React.FC = () => {
     setSmartFallbackToMarket,
     setStrikeRadius,
     setSoundEnabled,
+    setPrivacyMode,
   });
+
+  const handleTogglePrivacyMode = useCallback(() => {
+    const next = !privacyModeRef.current;
+    privacyModeRef.current = next;
+    setPrivacyMode(next);
+    writeBoolStorage(PRIVACY_MODE_STORAGE_KEY, next);
+    persistPreferences({ privacyMode: next });
+  }, [persistPreferences]);
 
   const pushToast = useCallback(
     (level: ToastItem['level'], title: string, detail?: string) => {
@@ -1081,6 +1104,7 @@ export const App: React.FC = () => {
     setPendingCancels,
     triggerRowFlash,
     pushToast,
+    privacyModeRef,
     onOrderUpdateRefId: handleOrderUpdateRefId,
     onAuthLost: handleWsAuthLost,
   });
@@ -2195,7 +2219,7 @@ export const App: React.FC = () => {
       if (order.limitPriceSubCents > 0) {
         setTicketLimitSubCents(order.limitPriceSubCents);
       }
-      setTicketQty(Math.max(1, order.remainingQuantity));
+      setTicketQty(privacyModeRef.current ? 1 : Math.max(1, order.remainingQuantity));
       setCompactTab('order');
 
       const sym = normalizeIndexSymbol(leg.symbol ?? order.chainSymbol);
@@ -2365,10 +2389,11 @@ export const App: React.FC = () => {
         );
         triggerRowFlash(intent.optionId, 'reject');
         soundEngine.playReject();
+        const rawErr = err instanceof Error ? err.message : 'Unable to submit order.';
         pushToast(
           'error',
           'Order Rejected',
-          err instanceof Error ? err.message : 'Unable to submit order.',
+          privacyModeRef.current ? redactSensitiveMessage(rawErr) : rawErr,
         );
         return false;
       }
@@ -2657,20 +2682,29 @@ export const App: React.FC = () => {
         if (failReason) {
           triggerRowFlash(pos.optionId, 'reject');
           soundEngine.playReject();
-          pushToast('error', `Flatten ${pos.symbol} Failed`, failReason);
+          pushToast(
+            'error',
+            `Flatten ${pos.symbol} Failed`,
+            privacyModeRef.current ? redactSensitiveMessage(failReason) : failReason,
+          );
         } else if (res.alreadyFlat) {
           pushToast('info', `${pos.symbol} Already Flat`, res.reason ?? 'Position is already closed.');
         } else {
           pushToast(
             'warning',
             `Flattening ${pos.symbol}`,
-            formatFlattenToastDetail(res, 'closing remaining qty.'),
+            formatFlattenToastDetail(res, 'closing remaining qty.', privacyModeRef.current),
           );
         }
       } catch (err) {
         triggerRowFlash(pos.optionId, 'reject');
         soundEngine.playReject();
-        pushToast('error', 'Flatten Failed', err instanceof Error ? err.message : undefined);
+        const errMsg = err instanceof Error ? err.message : undefined;
+        pushToast(
+          'error',
+          'Flatten Failed',
+          errMsg && privacyModeRef.current ? redactSensitiveMessage(errMsg) : errMsg,
+        );
       } finally {
         flatteningOptionIdsRef.current.delete(pos.optionId);
         setFlatteningOptionIds(new Set(flatteningOptionIdsRef.current));
@@ -2721,20 +2755,33 @@ export const App: React.FC = () => {
         if (failReason) {
           triggerRowFlash(quote.optionId, 'reject');
           soundEngine.playReject();
-          pushToast('error', `Flatten ${label} Failed`, failReason);
+          pushToast(
+            'error',
+            `Flatten ${label} Failed`,
+            privacyModeRef.current ? redactSensitiveMessage(failReason) : failReason,
+          );
         } else if (res.alreadyFlat) {
           pushToast('info', `${label} Already Flat`, res.reason ?? 'Position is already closed.');
         } else {
           pushToast(
             'warning',
-            `Flattening ${Math.abs(heldQty)}× ${label}`,
-            formatFlattenToastDetail(res, 'closing full contract position.'),
+            `Flattening ${privacyModeRef.current ? PRIVACY_MASK_QTY : Math.abs(heldQty)}× ${label}`,
+            formatFlattenToastDetail(
+              res,
+              'closing full contract position.',
+              privacyModeRef.current,
+            ),
           );
         }
       } catch (err) {
         triggerRowFlash(quote.optionId, 'reject');
         soundEngine.playReject();
-        pushToast('error', `Flatten ${label} Failed`, err instanceof Error ? err.message : undefined);
+        const errMsg = err instanceof Error ? err.message : undefined;
+        pushToast(
+          'error',
+          `Flatten ${label} Failed`,
+          errMsg && privacyModeRef.current ? redactSensitiveMessage(errMsg) : errMsg,
+        );
       } finally {
         flatteningOptionIdsRef.current.delete(quote.optionId);
         setFlatteningOptionIds(new Set(flatteningOptionIdsRef.current));
@@ -2817,7 +2864,11 @@ export const App: React.FC = () => {
         soundEngine.playReject();
         const failedPreview = failedLabels.slice(0, 3).join(', ');
         const more = failedLabels.length > 3 ? ` +${failedLabels.length - 3} more` : '';
-        const detail = `${failedPreview}${more}${firstErrorMsg ? ` — ${firstErrorMsg}` : ''}`;
+        const safeErrMsg =
+          firstErrorMsg && privacyModeRef.current
+            ? redactSensitiveMessage(firstErrorMsg)
+            : firstErrorMsg;
+        const detail = `${failedPreview}${more}${safeErrMsg ? ` — ${safeErrMsg}` : ''}`;
         pushToast(
           'error',
           succeeded === 0
@@ -2862,7 +2913,12 @@ export const App: React.FC = () => {
             triggerRowFlash(optId, 'reject');
           }
           soundEngine.playReject();
-          pushToast('warning', `Walk ${order.chainSymbol} Aborted`, res.reason ?? 'Walk aborted');
+          const rawWalkReason = res.reason ?? 'Walk aborted';
+          pushToast(
+            'warning',
+            `Walk ${order.chainSymbol} Aborted`,
+            privacyModeRef.current ? redactSensitiveMessage(rawWalkReason) : rawWalkReason,
+          );
         } else {
           pushToast(
             'info',
@@ -2876,7 +2932,12 @@ export const App: React.FC = () => {
           triggerRowFlash(optId, 'reject');
         }
         soundEngine.playReject();
-        pushToast('error', 'Walk Failed', err instanceof Error ? err.message : undefined);
+        const walkErr = err instanceof Error ? err.message : undefined;
+        pushToast(
+          'error',
+          'Walk Failed',
+          walkErr && privacyModeRef.current ? redactSensitiveMessage(walkErr) : walkErr,
+        );
       } finally {
         pendingWalkInFlightRef.current.delete(order.brokerOrderId);
         setPendingWalks((prev) => {
@@ -3234,6 +3295,7 @@ export const App: React.FC = () => {
     onCancelAll: () => void handleCancelAll(),
     onRefresh: () => void handleRefresh(),
     onToggleHelpModal: () => setHelpModalOpen((o) => !o),
+    onTogglePrivacyMode: handleTogglePrivacyMode,
     onEscape: () => {
       setCommandPaletteOpen(false);
       setOauthModalOpen(false);
@@ -3456,6 +3518,7 @@ export const App: React.FC = () => {
   }
 
   return (
+    <PrivacyModeProvider value={privacyMode}>
     <div className="relative h-full w-full flex flex-col overflow-hidden bg-[#111214]">
       {/* Compact SIM Telemetry Strip */}
       {isSim && (
@@ -3499,6 +3562,7 @@ export const App: React.FC = () => {
         wsStatus={wsStatus}
         workspaceView={workspaceView}
         themeMode={themeMode}
+        privacyMode={privacyMode}
         safetyMode={safetyMode}
         armedExpiresAtMs={armedExpiresAtMs}
         armedTotalSec={armedTotalSec}
@@ -3510,6 +3574,7 @@ export const App: React.FC = () => {
         isSwitchingAccount={switchingAccountNumber !== null}
         onChangeWorkspaceView={handleChangeWorkspaceView}
         onToggleTheme={handleToggleTheme}
+        onTogglePrivacyMode={handleTogglePrivacyMode}
         onToggleSound={handleToggleSound}
         onRefresh={handleRefreshSync}
         onSelectAccount={handleSelectAccount}
@@ -3989,6 +4054,7 @@ export const App: React.FC = () => {
             workspaceView={workspaceView}
             safetyMode={safetyMode}
             soundEnabled={soundEnabled}
+            privacyMode={privacyMode}
             onClose={() => setCommandPaletteOpen(false)}
             onSelectSymbol={handleSelectSymbol}
             onChangeWorkspaceView={handleChangeWorkspaceView}
@@ -3996,6 +4062,7 @@ export const App: React.FC = () => {
             onCancelAll={handleCancelAll}
             onRefresh={handleRefreshSync}
             onToggleSound={handleToggleSound}
+            onTogglePrivacyMode={handleTogglePrivacyMode}
             onOpenAuditDrawer={handleOpenAuditDrawer}
             onOpenHelpModal={handleOpenHelpModal}
           />
@@ -4034,5 +4101,6 @@ export const App: React.FC = () => {
         </Suspense>
       )}
     </div>
+    </PrivacyModeProvider>
   );
 };

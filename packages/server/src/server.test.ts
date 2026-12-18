@@ -5244,14 +5244,17 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       optionIds: [podId1, podId2, podId3],
     });
 
-    // Refill governor >= 3.5 tokens and verify next 500ms tick fetches all 3 pinned pods in ONE batched call
-    await appClock.advance(2_000);
-    for (let i = 0; i < 4; i += 1) {
-      await new Promise<void>((r) => setImmediate(r));
+    // Refill governor >= 4.0 tokens (draining any delayed startup enrichment callbacks) and verify next 500ms tick fetches all 3 pinned pods in ONE batched call
+    for (let attempt = 0; attempt < 6 && appGov.getAvailableTotalTokens() < 4.0; attempt += 1) {
+      await appClock.advance(1_000);
+      for (let i = 0; i < 4; i += 1) {
+        await new Promise<void>((r) => setImmediate(r));
+      }
     }
+    expect(appGov.getAvailableTotalTokens()).toBeGreaterThanOrEqual(4.0);
     polledOptionBatches.length = 0;
     await appClock.advance(500);
-    for (let i = 0; i < 4; i += 1) {
+    for (let i = 0; i < 6; i += 1) {
       await new Promise<void>((r) => setImmediate(r));
     }
     expect(polledOptionBatches).toHaveLength(1);

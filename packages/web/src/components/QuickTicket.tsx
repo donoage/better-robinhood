@@ -42,6 +42,12 @@ import {
   Zap,
 } from 'lucide-react';
 import { cockpitApi } from '../api/client';
+import {
+  PRIVACY_MASK_AMOUNT,
+  PRIVACY_MASK_QTY,
+  sanitizeGuardrailMessage,
+  usePrivacyMode,
+} from '../state/privacyMode';
 import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
 import { estimateOptionPopPct } from '../lib/chartsAndAnalytics';
 import {
@@ -271,6 +277,7 @@ export const QuickTicket = React.memo(
         }
       }, [smartFallbackToMarket, onChangeSmartFallbackToMarket]);
       const [payoffExpanded, setPayoffExpanded] = useState(true);
+      const privacyMode = usePrivacyMode();
       const [l2Expanded, setL2Expanded] = useState(false);
       const [l2Book, setL2Book] = useState<EquityPriceBookSnapshot | null>(null);
       const [l2Loading, setL2Loading] = useState(false);
@@ -969,20 +976,21 @@ export const QuickTicket = React.memo(
           snapshot?.portfolio &&
           bpImpactCents > optBpCents
         ) {
+          const bpDisp = privacyMode ? PRIVACY_MASK_AMOUNT : formatCentsDisplay(optBpCents);
           return action === 'STO'
-            ? `Estimated collateral ${formatCentsDisplay(collateralCents)} exceeds options buying power ${formatCentsDisplay(optBpCents)}.`
-            : `Order notional ${formatCentsDisplay(sizingNotionalCents)} exceeds options buying power ${formatCentsDisplay(optBpCents)}.`;
+            ? `Estimated collateral ${privacyMode ? PRIVACY_MASK_AMOUNT : formatCentsDisplay(collateralCents)} exceeds options buying power ${bpDisp}.`
+            : `Order notional ${privacyMode ? PRIVACY_MASK_AMOUNT : formatCentsDisplay(sizingNotionalCents)} exceeds options buying power ${bpDisp}.`;
         }
         if (
           (action === 'BTO' || action === 'STO') &&
           effectiveCaps &&
           bpImpactCents > effectiveCaps.maxOrderNotionalCents
         ) {
-          return `Exceeds order cap (${formatCentsDisplay(effectiveCaps.maxOrderNotionalCents)})`;
+          return `Exceeds order cap (${privacyMode ? PRIVACY_MASK_AMOUNT : formatCentsDisplay(effectiveCaps.maxOrderNotionalCents)})`;
         }
         if (preview && !preview.allowed) {
           const blocker = preview.checks.find((c) => c.severity === 'BLOCK' && !c.allowed);
-          if (blocker) return blocker.message;
+          if (blocker) return sanitizeGuardrailMessage(blocker.code, blocker.message, privacyMode);
         }
         return null;
       }, [
@@ -1010,6 +1018,7 @@ export const QuickTicket = React.memo(
         sizingNotionalCents,
         bpImpactCents,
         preview,
+        privacyMode,
       ]);
 
       // Secondary action button block check (⚡ MKT or ⚡ SMART)
@@ -1055,16 +1064,20 @@ export const QuickTicket = React.memo(
           snapshot?.portfolio &&
           secondaryBpImpactCents > optBpCents
         ) {
+          const bpDisp = privacyMode ? PRIVACY_MASK_AMOUNT : formatCentsDisplay(optBpCents);
+          const impactDisp = privacyMode
+            ? PRIVACY_MASK_AMOUNT
+            : formatCentsDisplay(secondaryBpImpactCents);
           return action === 'STO'
-            ? `Estimated collateral ${formatCentsDisplay(secondaryBpImpactCents)} exceeds options buying power ${formatCentsDisplay(optBpCents)}.`
-            : `Order notional ${formatCentsDisplay(secondaryBpImpactCents)} exceeds options buying power ${formatCentsDisplay(optBpCents)}.`;
+            ? `Estimated collateral ${impactDisp} exceeds options buying power ${bpDisp}.`
+            : `Order notional ${impactDisp} exceeds options buying power ${bpDisp}.`;
         }
         if (
           (action === 'BTO' || action === 'STO') &&
           effectiveCaps &&
           secondaryBpImpactCents > effectiveCaps.maxOrderNotionalCents
         ) {
-          return `Exceeds order cap (${formatCentsDisplay(effectiveCaps.maxOrderNotionalCents)})`;
+          return `Exceeds order cap (${privacyMode ? PRIVACY_MASK_AMOUNT : formatCentsDisplay(effectiveCaps.maxOrderNotionalCents)})`;
         }
         if (preview && !preview.allowed) {
           const sharedBlocker = preview.checks.find(
@@ -1073,7 +1086,9 @@ export const QuickTicket = React.memo(
               !c.allowed &&
               SHARED_SECONDARY_PREVIEW_BLOCK_CODES.has(c.code),
           );
-          if (sharedBlocker) return sharedBlocker.message;
+          if (sharedBlocker) {
+            return sanitizeGuardrailMessage(sharedBlocker.code, sharedBlocker.message, privacyMode);
+          }
         }
         return null;
       }, [
@@ -1100,6 +1115,7 @@ export const QuickTicket = React.memo(
         secondaryBpImpactCents,
         isQuoteExtendedOrAllHours,
         preview,
+        privacyMode,
       ]);
 
       const flushManualPrice = useCallback((): number => {
@@ -1747,7 +1763,7 @@ export const QuickTicket = React.memo(
                       onClick={() => selectActionWithClamp('BTC')}
                       title={
                         canBtc
-                          ? `Buy to Cover (${heldShortQty} short avail)`
+                          ? `Buy to Cover (${privacyMode ? PRIVACY_MASK_QTY : heldShortQty} short avail)`
                           : 'No short position to cover'
                       }
                       className={`h-6 px-2 rounded-[3px] font-mono-num text-data font-semibold transition-colors whitespace-nowrap disabled:opacity-30 disabled:cursor-not-allowed ${
@@ -1756,7 +1772,7 @@ export const QuickTicket = React.memo(
                           : 'text-[#858C98] hover:text-[#E8EAEE] hover:bg-white/[0.04]'
                       }`}
                     >
-                      Close (BTC){canBtc ? ` · ${heldShortQty}` : ''}
+                      Close (BTC){canBtc ? ` · ${privacyMode ? PRIVACY_MASK_QTY : heldShortQty}` : ''}
                     </button>
                   </>
                 ) : (
@@ -1769,7 +1785,7 @@ export const QuickTicket = React.memo(
                       onClick={() => selectActionWithClamp('STC')}
                       title={
                         canStc
-                          ? `Sell to Close (${heldLongQty} long avail)`
+                          ? `Sell to Close (${privacyMode ? PRIVACY_MASK_QTY : heldLongQty} long avail)`
                           : 'No long position to close'
                       }
                       className={`h-6 px-2 rounded-[3px] font-mono-num text-data font-semibold transition-colors whitespace-nowrap disabled:opacity-30 disabled:cursor-not-allowed ${
@@ -1778,7 +1794,7 @@ export const QuickTicket = React.memo(
                           : 'text-[#858C98] hover:text-[#E8EAEE] hover:bg-white/[0.04]'
                       }`}
                     >
-                      Close (STC){canStc ? ` · ${heldLongQty}` : ''}
+                      Close (STC){canStc ? ` · ${privacyMode ? PRIVACY_MASK_QTY : heldLongQty}` : ''}
                     </button>
                     <button
                       type="button"
@@ -1877,11 +1893,16 @@ export const QuickTicket = React.memo(
                 </div>
                 <div className="font-mono-num text-[#C6CCD5] flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
                   <span className="whitespace-nowrap">
-                    Credit <strong className="text-[#E8EAEE]">{formatCentsDisplay(notionalCents)}</strong>
+                    Credit{' '}
+                    <strong className="text-[#E8EAEE]">
+                      {privacyMode ? PRIVACY_MASK_AMOUNT : formatCentsDisplay(notionalCents)}
+                    </strong>
                   </span>
                   <span className="whitespace-nowrap">
                     Est. Collateral{' '}
-                    <strong className="text-[#E6C27D]">{formatCentsDisplay(collateralCents)}</strong>
+                    <strong className="text-[#E6C27D]">
+                      {privacyMode ? PRIVACY_MASK_AMOUNT : formatCentsDisplay(collateralCents)}
+                    </strong>
                   </span>
                 </div>
               </div>
@@ -2074,17 +2095,20 @@ export const QuickTicket = React.memo(
                 <div className="flex items-center gap-1.5 font-mono-num text-data">
                   <span className="text-[#9AA1AC]">
                     {action === 'STO' || action === 'STC' ? 'Est. Credit' : 'Est. Cost'}{' '}
-                    <strong className="text-[#E8EAEE]">{formatCentsDisplay(notionalCents)}</strong>
+                    <strong className="text-[#E8EAEE]">
+                      {privacyMode ? PRIVACY_MASK_AMOUNT : formatCentsDisplay(notionalCents)}
+                    </strong>
                   </span>
                   {pctOfOptBp > 0 && (
                     <span
+                      data-testid="quickticket-bp-pct"
                       className={`px-1 py-px rounded-[4px] text-compact font-semibold ${
                         pctOfOptBp > (policy?.maxPctOfOptionsBp ?? 50)
                           ? 'bg-[#D1594D]/16 text-[#EDA199]'
                           : 'bg-white/[0.06] text-[#9AA1AC]'
                       }`}
                     >
-                      {pctOfOptBp.toFixed(1)}% BP
+                      {privacyMode ? `${PRIVACY_MASK_QTY}% BP` : `${pctOfOptBp.toFixed(1)}% BP`}
                     </span>
                   )}
                 </div>
@@ -2146,7 +2170,7 @@ export const QuickTicket = React.memo(
                         : 'bg-[#1E2025] border border-white/[0.08] text-[#E6C27D] hover:bg-[#262930] font-semibold'
                     }`}
                   >
-                    Max {maxOpenContracts}
+                    Max {privacyMode ? PRIVACY_MASK_QTY : maxOpenContracts}
                   </button>
                 )}
               </div>
@@ -2158,7 +2182,10 @@ export const QuickTicket = React.memo(
                     { label: '1', val: 1 },
                     { label: '25%', val: Math.max(1, Math.floor(availableCloseQty * 0.25)) },
                     { label: '50%', val: Math.max(1, Math.floor(availableCloseQty * 0.5)) },
-                    { label: `All ${availableCloseQty}`, val: Math.max(1, availableCloseQty) },
+                    {
+                      label: `All ${privacyMode ? PRIVACY_MASK_QTY : availableCloseQty}`,
+                      val: Math.max(1, availableCloseQty),
+                    },
                   ].map((chip) => (
                     <button
                       key={chip.label}
@@ -2219,9 +2246,10 @@ export const QuickTicket = React.memo(
                               : 'text-[#C6CCD5]'
                         }`}
                       >
-                        {closePnlPreview.pnlDollars >= 0 ? '+' : '-'}$
-                        {Math.abs(closePnlPreview.pnlDollars).toFixed(2)} (
-                        {closePnlPreview.pnlPct >= 0 ? '+' : ''}
+                        {privacyMode
+                          ? PRIVACY_MASK_AMOUNT
+                          : `${closePnlPreview.pnlDollars >= 0 ? '+' : '-'}$${Math.abs(closePnlPreview.pnlDollars).toFixed(2)}`}{' '}
+                        ({closePnlPreview.pnlPct >= 0 ? '+' : ''}
                         {closePnlPreview.pnlPct.toFixed(1)}%)
                       </span>
                       <span className="text-white/20">·</span>
@@ -2287,7 +2315,7 @@ export const QuickTicket = React.memo(
                     >
                       <span className="text-[#9AA1AC] flex flex-wrap items-center gap-x-1">
                         <span className="whitespace-nowrap">
-                          Est. Realized ({closePnlPreview.closeQty}×)
+                          Est. Realized ({privacyMode ? PRIVACY_MASK_QTY : closePnlPreview.closeQty}×)
                         </span>
                         <span className="text-white/20">·</span>
                         <span className="whitespace-nowrap">
@@ -2304,9 +2332,10 @@ export const QuickTicket = React.memo(
                               : 'text-[#C6CCD5]'
                         }`}
                       >
-                        {closePnlPreview.pnlDollars >= 0 ? '+' : '-'}$
-                        {Math.abs(closePnlPreview.pnlDollars).toFixed(2)} (
-                        {closePnlPreview.pnlPct >= 0 ? '+' : ''}
+                        {privacyMode
+                          ? PRIVACY_MASK_AMOUNT
+                          : `${closePnlPreview.pnlDollars >= 0 ? '+' : '-'}$${Math.abs(closePnlPreview.pnlDollars).toFixed(2)}`}{' '}
+                        ({closePnlPreview.pnlPct >= 0 ? '+' : ''}
                         {closePnlPreview.pnlPct.toFixed(1)}%)
                       </span>
                     </div>

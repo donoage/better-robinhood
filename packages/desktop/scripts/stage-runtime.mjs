@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -8,48 +8,64 @@ const desktopDir = resolve(scriptDir, '..');
 const repoRoot = resolve(desktopDir, '..', '..');
 const stageDir = join(desktopDir, 'staged-runtime');
 
+const RUNTIME_ONLY_FILTER = (src) =>
+  !src.endsWith('.map') && !src.endsWith('.d.ts');
+
 rmSync(stageDir, { recursive: true, force: true });
 mkdirSync(join(stageDir, 'packages'), { recursive: true });
 
-// Copy compiled workspace artifacts (zero test files, zero source maps if omitted)
-for (const pkg of ['shared', 'fake-robinhood-mcp', 'server']) {
-  const srcPkg = join(repoRoot, 'packages', pkg);
+// Copy root manifests + lockfile and every workspace package.json so `npm ci --omit=dev`
+// installs the exact locked dependency graph from package-lock.json (zero floating installs).
+cpSync(join(repoRoot, 'package.json'), join(stageDir, 'package.json'));
+cpSync(join(repoRoot, 'package-lock.json'), join(stageDir, 'package-lock.json'));
+for (const pkg of ['shared', 'fake-robinhood-mcp', 'server', 'web', 'control-plane', 'desktop']) {
   const dstPkg = join(stageDir, 'packages', pkg);
   mkdirSync(dstPkg, { recursive: true });
-  cpSync(join(srcPkg, 'package.json'), join(dstPkg, 'package.json'));
-  cpSync(join(srcPkg, 'dist'), join(dstPkg, 'dist'), { recursive: true });
+  cpSync(join(repoRoot, 'packages', pkg, 'package.json'), join(dstPkg, 'package.json'));
 }
 
-// Copy built static web SPA
+const npmArgs = [
+  'ci',
+  '--omit=dev',
+  '--workspace=@better-robinhood/shared',
+  '--workspace=@better-robinhood/fake-mcp',
+  '--workspace=@better-robinhood/server',
+  '--include-workspace-root=false',
+  '--no-audit',
+  '--no-fund',
+];
+if (process.platform === 'win32') {
+  execFileSync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', 'npm.cmd', ...npmArgs], {
+    cwd: stageDir,
+    stdio: 'inherit',
+    shell: false,
+  });
+} else {
+  execFileSync('npm', npmArgs, {
+    cwd: stageDir,
+    stdio: 'inherit',
+    shell: false,
+  });
+}
+
+// Remove lockfile and non-runtime workspace stubs now that locked node_modules are installed
+rmSync(join(stageDir, 'package-lock.json'), { force: true });
+rmSync(join(stageDir, 'packages', 'control-plane'), { recursive: true, force: true });
+rmSync(join(stageDir, 'packages', 'desktop'), { recursive: true, force: true });
+rmSync(join(stageDir, 'packages', 'web', 'package.json'), { force: true });
+
+// Copy compiled server runtime + static web SPA (stripping .map and .d.ts debug artifacts)
+cpSync(join(repoRoot, 'packages', 'server', 'dist'), join(stageDir, 'packages', 'server', 'dist'), {
+  recursive: true,
+  filter: RUNTIME_ONLY_FILTER,
+});
 cpSync(join(repoRoot, 'packages', 'web', 'dist'), join(stageDir, 'packages', 'web', 'dist'), {
   recursive: true,
+  filter: RUNTIME_ONLY_FILTER,
 });
 
-// Minimal workspace manifest containing only runtime workspaces (excludes desktop/control-plane/web devDeps)
-writeFileSync(
-  join(stageDir, 'package.json'),
-  JSON.stringify(
-    {
-      name: 'better-robinhood-runtime',
-      version: '0.1.0',
-      private: true,
-      type: 'module',
-      workspaces: ['packages/shared', 'packages/fake-robinhood-mcp', 'packages/server'],
-    },
-    null,
-    2,
-  ) + '\n',
-);
-
-const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-execFileSync(npmCmd, ['install', '--omit=dev', '--no-audit', '--no-fund'], {
-  cwd: stageDir,
-  stdio: 'inherit',
-  shell: process.platform === 'win32',
-});
-
-// Dereference workspace package links inside staged-runtime/node_modules/@better-robinhood/
-// so electron-builder packaging never bundles broken relative symlinks or Windows runner junctions.
+// Materialize runtime internal workspace packages directly under node_modules/@better-robinhood/
+// (no symlinks/junctions that break electron-builder, and no duplicate copies under packages/).
 const scopeDir = join(stageDir, 'node_modules', '@better-robinhood');
 if (existsSync(scopeDir)) {
   rmSync(scopeDir, { recursive: true, force: true });
@@ -58,9 +74,15 @@ mkdirSync(scopeDir, { recursive: true });
 for (const [pkgDir, pkgName] of [
   ['shared', 'shared'],
   ['fake-robinhood-mcp', 'fake-mcp'],
-  ['server', 'server'],
 ]) {
-  cpSync(join(stageDir, 'packages', pkgDir), join(scopeDir, pkgName), { recursive: true });
+  const targetDir = join(scopeDir, pkgName);
+  mkdirSync(targetDir, { recursive: true });
+  cpSync(join(repoRoot, 'packages', pkgDir, 'package.json'), join(targetDir, 'package.json'));
+  cpSync(join(repoRoot, 'packages', pkgDir, 'dist'), join(targetDir, 'dist'), {
+    recursive: true,
+    filter: RUNTIME_ONLY_FILTER,
+  });
+  rmSync(join(stageDir, 'packages', pkgDir), { recursive: true, force: true });
 }
 
-console.log(`Staged clean production desktop runtime in ${stageDir}`);
+console.log(`Staged clean locked production desktop runtime in ${stageDir}`);

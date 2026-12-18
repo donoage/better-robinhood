@@ -36,6 +36,11 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import { cockpitApi } from '../api/client';
+import {
+  PRIVACY_MASK_COMPACT,
+  PRIVACY_MASK_QTY,
+  usePrivacyMode,
+} from '../state/privacyMode';
 import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
 import { TickerLogo } from './TickerLogo';
 import { buildLadderPriceRows } from './tradeLadderLogic';
@@ -200,6 +205,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
     onLinkSymbol,
   }) => {
     const policy = snapshot?.policy ?? null;
+    const privacyMode = usePrivacyMode();
     const activeAccountNumber =
       snapshot?.activeAccountNumber ??
       position?.accountNumber ??
@@ -866,7 +872,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
               action: 'BTC',
               blockedReason:
                 heldShortQty > 0
-                  ? `Only ${heldShortQty} short avail`
+                  ? `Only ${privacyMode ? PRIVACY_MASK_QTY : heldShortQty} short avail`
                   : 'Short qty locked by working orders',
             };
           }
@@ -878,7 +884,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
             action: 'STC',
             blockedReason:
               heldLongQty > 0
-                ? `Only ${heldLongQty} long avail`
+                ? `Only ${privacyMode ? PRIVACY_MASK_QTY : heldLongQty} long avail`
                 : 'Long qty locked by working orders',
           };
         }
@@ -887,7 +893,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         }
         return { action: 'STO' };
       },
-      [position?.positionType, qty, heldShortQty, heldLongQty, allowShortOptions],
+      [position?.positionType, qty, heldShortQty, heldLongQty, allowShortOptions, privacyMode],
     );
 
     const checkLiveOrderGates = useCallback((): string | null => {
@@ -1194,7 +1200,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         setBusy(true);
         try {
           await onFlattenPosition(pos);
-          flashStatus('ok', `Flatten sent (${pos.quantity}×)`);
+          flashStatus('ok', `Flatten sent (${privacyMode ? PRIVACY_MASK_QTY : pos.quantity}×)`);
         } catch {
           flashStatus('error', 'Flatten failed');
         } finally {
@@ -1202,7 +1208,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           setBusy(false);
         }
       },
-      [onFlattenPosition, flashStatus],
+      [onFlattenPosition, flashStatus, privacyMode],
     );
 
     const handleFlattenClick = useCallback(() => {
@@ -1225,10 +1231,10 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         setPendingConfirm({
           kind: 'FLATTEN',
           position,
-          label: `FLATTEN ${position.positionType.toUpperCase()} ${position.quantity}×`,
+          label: `FLATTEN ${position.positionType.toUpperCase()} ${privacyMode ? PRIVACY_MASK_QTY : position.quantity}×`,
         });
       }
-    }, [checkLiveOrderGates, flashStatus, mode, position, canDirectFire, executeFlattenNow]);
+    }, [checkLiveOrderGates, flashStatus, mode, position, canDirectFire, executeFlattenNow, privacyMode]);
 
     const handleDomCellClick = useCallback(
       (e: React.MouseEvent, rowPriceSubCents: number, side: 'buy' | 'sell') => {
@@ -1589,11 +1595,13 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
               }`}
             >
               Pos:{' '}
-              {mode === 'equity'
-                ? formatEquityQty(netPosValue)
-                : netPosValue > 0
-                  ? `+${netPosValue}`
-                  : String(netPosValue)}
+              {privacyMode
+                ? PRIVACY_MASK_QTY
+                : mode === 'equity'
+                  ? formatEquityQty(netPosValue)
+                  : netPosValue > 0
+                    ? `+${netPosValue}`
+                    : String(netPosValue)}
             </span>
           </div>
         </div>
@@ -1941,7 +1949,13 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
             Avg: <span className="text-[#E8EAEE] font-semibold">{avgPriceText}</span>
           </span>
           <span
-            title={pnlOpenCents != null ? `P/L Open: ${formatCompactDollars(pnlOpenCents, true)}` : 'P/L Open'}
+            title={
+              privacyMode
+                ? 'Privacy Mode active — P/L hidden'
+                : pnlOpenCents != null
+                  ? `P/L Open: ${formatCompactDollars(pnlOpenCents, true)}`
+                  : 'P/L Open'
+            }
             className="text-[#858C98] whitespace-nowrap"
           >
             P/L:{' '}
@@ -1954,14 +1968,20 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                     : 'text-[#DE6E62]'
               }`}
             >
-              {pnlOpenCents != null ? formatCompactTelemetryDollars(pnlOpenCents, true) : '—'}
+              {pnlOpenCents != null
+                ? privacyMode
+                  ? PRIVACY_MASK_COMPACT
+                  : formatCompactTelemetryDollars(pnlOpenCents, true)
+                : '—'}
             </span>
           </span>
           <span
             title={
-              secondaryTelemetryCents != null
-                ? `${secondaryTelemetryLabel}: ${formatCompactDollars(secondaryTelemetryCents, mode === 'equity')}`
-                : secondaryTelemetryLabel
+              privacyMode
+                ? `Privacy Mode active — ${secondaryTelemetryLabel} hidden`
+                : secondaryTelemetryCents != null
+                  ? `${secondaryTelemetryLabel}: ${formatCompactDollars(secondaryTelemetryCents, mode === 'equity')}`
+                  : secondaryTelemetryLabel
             }
             className="hidden @[340px]:inline text-[#858C98] whitespace-nowrap"
           >
@@ -1980,7 +2000,9 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
               }`}
             >
               {secondaryTelemetryCents != null
-                ? formatCompactTelemetryDollars(secondaryTelemetryCents, mode === 'equity')
+                ? privacyMode
+                  ? PRIVACY_MASK_COMPACT
+                  : formatCompactTelemetryDollars(secondaryTelemetryCents, mode === 'equity')
                 : '—'}
             </span>
           </span>
@@ -2206,10 +2228,12 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                                       className="w-[92%] h-[16px] rounded-[3px] bg-[#163834] hover:bg-[#4C2623] border border-[#26A69A]/45 text-[#A7E6DF] text-2xs font-semibold inline-flex items-center justify-center transition-colors whitespace-nowrap"
                                     >
                                       B
-                                      {rowBuyOrders.reduce(
-                                        (acc, o) => acc + (o.remainingQuantity || o.quantity),
-                                        0,
-                                      )}
+                                      {privacyMode
+                                        ? '•'
+                                        : rowBuyOrders.reduce(
+                                            (acc, o) => acc + (o.remainingQuantity || o.quantity),
+                                            0,
+                                          )}
                                     </button>
                                   ) : (
                                     <button
@@ -2296,10 +2320,12 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                                       className="w-[92%] h-[16px] rounded-[3px] bg-[#3B1E1C] hover:bg-[#4C2623] border border-[#D1594D]/45 text-[#F2BCB6] text-2xs font-semibold inline-flex items-center justify-center transition-colors whitespace-nowrap"
                                     >
                                       S
-                                      {rowSellOrders.reduce(
-                                        (acc, o) => acc + (o.remainingQuantity || o.quantity),
-                                        0,
-                                      )}
+                                      {privacyMode
+                                        ? '•'
+                                        : rowSellOrders.reduce(
+                                            (acc, o) => acc + (o.remainingQuantity || o.quantity),
+                                            0,
+                                          )}
                                     </button>
                                   ) : (
                                     <button

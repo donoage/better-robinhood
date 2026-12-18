@@ -76,7 +76,13 @@ export interface ControlPlaneStore {
 
   createWebSession(rec: WebSessionRecord): Promise<void>;
   getWebSession(tokenHash: string, nowMs: number): Promise<WebSessionRecord | null>;
+  getWebSessionWithUser(
+    tokenHash: string,
+    nowMs: number,
+  ): Promise<{ session: WebSessionRecord; user: ControlPlaneUser } | null>;
   deleteWebSession(tokenHash: string): Promise<void>;
+
+  pruneExpiredAuthArtifacts(nowMs: number, refreshRetentionMs?: number): Promise<number>;
 
   saveOAuthState(rec: PendingOAuthState): Promise<void>;
   consumeOAuthState(stateHash: string, nowMs: number): Promise<PendingOAuthState | null>;
@@ -186,8 +192,55 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
     return { ...rec };
   }
 
+  async getWebSessionWithUser(
+    tokenHash: string,
+    nowMs: number,
+  ): Promise<{ session: WebSessionRecord; user: ControlPlaneUser } | null> {
+    const session = await this.getWebSession(tokenHash, nowMs);
+    if (!session) return null;
+    const user = await this.getUserById(session.userId);
+    if (!user) return null;
+    return { session, user };
+  }
+
   async deleteWebSession(tokenHash: string): Promise<void> {
     this.webSessions.delete(tokenHash);
+  }
+
+  async pruneExpiredAuthArtifacts(
+    nowMs: number,
+    refreshRetentionMs = 7 * 24 * 60 * 60_000,
+  ): Promise<number> {
+    let removed = 0;
+    for (const [k, v] of this.oauthStates.entries()) {
+      if (v.expiresAtMs <= nowMs) {
+        this.oauthStates.delete(k);
+        removed++;
+      }
+    }
+    for (const [k, v] of this.desktopCodes.entries()) {
+      if (v.expiresAtMs <= nowMs) {
+        this.desktopCodes.delete(k);
+        removed++;
+      }
+    }
+    for (const [k, v] of this.webSessions.entries()) {
+      if (v.expiresAtMs <= nowMs) {
+        this.webSessions.delete(k);
+        removed++;
+      }
+    }
+    const refreshCutoff = nowMs - refreshRetentionMs;
+    for (const [k, v] of this.refreshTokens.entries()) {
+      if (
+        v.expiresAtMs <= refreshCutoff ||
+        (v.revokedAtMs !== null && v.revokedAtMs <= refreshCutoff)
+      ) {
+        this.refreshTokens.delete(k);
+        removed++;
+      }
+    }
+    return removed;
   }
 
   async saveOAuthState(rec: PendingOAuthState): Promise<void> {
@@ -438,8 +491,73 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
     };
   }
 
+  async getWebSessionWithUser(
+    tokenHash: string,
+    nowMs: number,
+  ): Promise<{ session: WebSessionRecord; user: ControlPlaneUser } | null> {
+    const res = await this.pool.query(
+      `
+      SELECT s.token_hash, s.user_id, s.csrf_token_hash,
+             (EXTRACT(EPOCH FROM s.expires_at) * 1000)::bigint AS expires_at_ms,
+             u.id, u.discord_user_id, u.discord_username, u.discord_avatar,
+             u.entitlement_active, u.entitlement_roles,
+             (EXTRACT(EPOCH FROM u.entitlement_checked_at) * 1000)::bigint AS entitlement_checked_at_ms
+      FROM web_sessions s
+      INNER JOIN users u ON u.id = s.user_id
+      WHERE s.token_hash = $1 AND s.expires_at > to_timestamp($2::double precision / 1000.0)
+      `,
+      [tokenHash, nowMs],
+    );
+    const row = res.rows[0] as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      session: {
+        tokenHash: String(row['token_hash']),
+        userId: String(row['user_id']),
+        csrfTokenHash: String(row['csrf_token_hash']),
+        expiresAtMs: Number(row['expires_at_ms']),
+      },
+      user: this.rowToUser(row),
+    };
+  }
+
   async deleteWebSession(tokenHash: string): Promise<void> {
     await this.pool.query('DELETE FROM web_sessions WHERE token_hash = $1', [tokenHash]);
+  }
+
+  async pruneExpiredAuthArtifacts(
+    nowMs: number,
+    refreshRetentionMs = 7 * 24 * 60 * 60_000,
+  ): Promise<number> {
+    const refreshCutoffMs = nowMs - refreshRetentionMs;
+    const [oauthRes, codesRes, sessionsRes, refreshRes] = await Promise.all([
+      this.pool.query(
+        'DELETE FROM oauth_states WHERE expires_at <= to_timestamp($1::double precision / 1000.0)',
+        [nowMs],
+      ),
+      this.pool.query(
+        'DELETE FROM desktop_auth_codes WHERE expires_at <= to_timestamp($1::double precision / 1000.0)',
+        [nowMs],
+      ),
+      this.pool.query(
+        'DELETE FROM web_sessions WHERE expires_at <= to_timestamp($1::double precision / 1000.0)',
+        [nowMs],
+      ),
+      this.pool.query(
+        `
+        DELETE FROM desktop_refresh_tokens
+        WHERE expires_at <= to_timestamp($1::double precision / 1000.0)
+           OR (revoked_at IS NOT NULL AND revoked_at <= to_timestamp($1::double precision / 1000.0))
+        `,
+        [refreshCutoffMs],
+      ),
+    ]);
+    return (
+      (oauthRes.rowCount ?? 0) +
+      (codesRes.rowCount ?? 0) +
+      (sessionsRes.rowCount ?? 0) +
+      (refreshRes.rowCount ?? 0)
+    );
   }
 
   async saveOAuthState(rec: PendingOAuthState): Promise<void> {

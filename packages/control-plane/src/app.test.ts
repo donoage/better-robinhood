@@ -19,6 +19,10 @@ class FakeDiscordClient implements DiscordClient {
     roles: ['200000000000000001'],
   };
 
+  public roleLookupCalls = 0;
+  public roleLookupDelay: (() => Promise<void>) | null = null;
+  public onRoleLookupStart: (() => void) | null = null;
+
   buildAuthorizeUrl(params: { state: string; redirectUri: string }): string {
     const url = new URL('https://discord.com/oauth2/authorize');
     url.searchParams.set('state', params.state);
@@ -31,6 +35,11 @@ class FakeDiscordClient implements DiscordClient {
   }
 
   async getGuildMemberRoles(_discordUserId: string): Promise<GuildRoleLookupResult> {
+    this.roleLookupCalls += 1;
+    this.onRoleLookupStart?.();
+    if (this.roleLookupDelay) {
+      await this.roleLookupDelay();
+    }
     return this.nextRoleLookup;
   }
 }
@@ -439,6 +448,96 @@ describe('Better Robinhood Control Plane', () => {
     } finally {
       await ctx.close();
       await ctxUnsafe.close();
+    }
+  });
+
+  it('enforces HTML CSP, coalesces concurrent Discord role refreshes, rate-limits auth bursts, and prunes expired artifacts', async () => {
+    let nowMs = 1_800_000_000_000;
+    const discord = new FakeDiscordClient();
+    const ctx = createControlPlaneApp({
+      publicOrigin: 'https://rh.example.com',
+      discordClient: discord,
+      allowedRoleIds: ['200000000000000001'],
+      authRateLimitMax: 3,
+      authRateLimitWindowMs: 60_000,
+      pruneIntervalMs: 0,
+      clock: { now: () => nowMs },
+      logLevel: 'silent',
+    });
+
+    try {
+      // 1. HTML portal pages emit strict Content-Security-Policy
+      const loginRes = await ctx.app.inject({ method: 'GET', url: '/login' });
+      expect(loginRes.statusCode).toBe(200);
+      expect(String(loginRes.headers['content-security-policy'])).toContain("default-src 'none'");
+      expect(String(loginRes.headers['content-security-policy'])).toContain("frame-ancestors 'none'");
+
+      // 2. Establish web session, then force stale role cache & fire 2 concurrent /downloads requests
+      const start = await ctx.app.inject({ method: 'GET', url: '/auth/discord?mode=web' });
+      const stateCookie = String(start.headers['set-cookie']).split(';')[0]!;
+      const state = new URL(String(start.headers['location'])).searchParams.get('state')!;
+      const cb = await ctx.app.inject({
+        method: 'GET',
+        url: `/auth/discord/callback?code=ok&state=${encodeURIComponent(state)}`,
+        headers: { cookie: stateCookie },
+      });
+      const rawCookies = Array.isArray(cb.headers['set-cookie'])
+        ? cb.headers['set-cookie']
+        : [String(cb.headers['set-cookie'])];
+      const sessionCookie = rawCookies
+        .map((c) => c.split(';')[0]!)
+        .find((c) => c.startsWith('__Host-brh_session='))!;
+
+      nowMs += 6 * 60_000; // expire 5m role cache
+      discord.roleLookupCalls = 0;
+      let markLookupStarted!: () => void;
+      const lookupStarted = new Promise<void>((resolve) => {
+        markLookupStarted = resolve;
+      });
+      let releaseLookup!: () => void;
+      const lookupGate = new Promise<void>((resolve) => {
+        releaseLookup = resolve;
+      });
+      discord.onRoleLookupStart = markLookupStarted;
+      discord.roleLookupDelay = () => lookupGate;
+
+      const reqA = ctx.app.inject({ method: 'GET', url: '/downloads', headers: { cookie: sessionCookie } });
+      await lookupStarted; // reqA is deterministically suspended inside Discord role lookup
+      const reqB = ctx.app.inject({ method: 'GET', url: '/downloads', headers: { cookie: sessionCookie } });
+      // Flush I/O + microtasks so reqB enters refreshUserEntitlementIfStale while lookupGate is still held
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(discord.roleLookupCalls).toBe(1);
+      releaseLookup();
+      const [resA, resB] = await Promise.all([reqA, reqB]);
+      expect(resA.statusCode).toBe(200);
+      expect(resB.statusCode).toBe(200);
+      expect(String(resA.headers['content-security-policy'])).toContain("default-src 'none'");
+      expect(discord.roleLookupCalls).toBe(1);
+      discord.onRoleLookupStart = null;
+      discord.roleLookupDelay = null;
+
+      // 3. Per-IP auth rate limiter rejects burst > authRateLimitMax with 429 + Retry-After
+      // (1st /auth/discord call happened above in the same window; window reset after +6m so reset cleanly)
+      for (let i = 0; i < 3; i++) {
+        const ok = await ctx.app.inject({ method: 'GET', url: '/auth/discord?mode=web' });
+        expect(ok.statusCode).toBe(302);
+      }
+      const limited = await ctx.app.inject({ method: 'GET', url: '/auth/discord?mode=web' });
+      expect(limited.statusCode).toBe(429);
+      expect(Number(limited.headers['retry-after'])).toBeGreaterThanOrEqual(1);
+
+      // 4. Expired auth artifacts are pruned cleanly while active sessions remain intact
+      nowMs += 11 * 60_000; // expire the 3 unconsumed OAuth states (10m TTL) while 7d web session remains valid
+      const pruned = await ctx.store.pruneExpiredAuthArtifacts(nowMs);
+      expect(pruned).toBe(3);
+      const stillSignedIn = await ctx.app.inject({
+        method: 'GET',
+        url: '/downloads',
+        headers: { cookie: sessionCookie },
+      });
+      expect(stillSignedIn.statusCode).toBe(200);
+    } finally {
+      await ctx.close();
     }
   });
 });

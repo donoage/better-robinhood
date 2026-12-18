@@ -12,6 +12,7 @@ import {
 } from '@better-robinhood/shared';
 import { Briefcase, Link2, PanelRight, RefreshCw, Unlink2 } from 'lucide-react';
 import { cockpitApi } from '../api/client';
+import { PRIVACY_MASK_QTY, usePrivacyMode } from '../state/privacyMode';
 import type {
   CandleBar,
   ChartBounds,
@@ -325,6 +326,7 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
   }) => {
     const activeUpper = resolveIndexQuoteSymbol(activeChainSymbol) || 'SPY';
     const isPaper = useIsPaperTheme();
+    const privacyMode = usePrivacyMode();
     const initialPrefs = useMemo(loadPersistedPrefs, []);
     const [wallLayout, setWallLayout] = useState<MultiChartLayout>(() => {
       const raw = serverPreferences?.wallLayout;
@@ -1021,7 +1023,9 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
         const avgPx = heldPos.averageCostPerShareSubCents / SUBCENTS_PER_DOLLAR;
         lines.push({
           price: avgPx,
-          title: `${heldPos.positionType === 'short' ? 'SHORT' : 'LONG'} ${heldPos.quantity}× AVG $${formatSubCentsPlain(
+          title: `${heldPos.positionType === 'short' ? 'SHORT' : 'LONG'} ${
+            privacyMode ? PRIVACY_MASK_QTY : heldPos.quantity
+          }× AVG $${formatSubCentsPlain(
             heldPos.averageCostPerShareSubCents,
           )}`,
           color: heldPos.positionType === 'short' ? '#D1594D' : '#26A69A',
@@ -1061,7 +1065,9 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
         const isBuyOrd = ord.legs[0].side === 'buy';
         lines.push({
           price: limPx,
-          title: `${isBuyOrd ? 'BUY' : 'SELL'} ${ord.remainingQuantity}× @ $${limPx.toFixed(2)}`,
+          title: `${isBuyOrd ? 'BUY' : 'SELL'} ${
+            privacyMode ? PRIVACY_MASK_QTY : ord.remainingQuantity
+          }× @ $${limPx.toFixed(2)}`,
           color: isBuyOrd ? '#26A69A' : '#D1594D',
           lineStyle: 'dotted',
           lineWidth: 1,
@@ -1078,7 +1084,7 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
       const next = { sig, lines: lines.length > 0 ? lines : EMPTY_PRICE_LINES };
       contractPriceLinesCacheRef.current = next;
       return next;
-    }, [selectedQuote, optionPositions, priceTriggers, workingOrders]);
+    }, [selectedQuote, optionPositions, priceTriggers, workingOrders, privacyMode]);
 
     const handleToggleContractChart = useCallback(() => {
       const next = !showContractChartRef.current;
@@ -1241,7 +1247,7 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
           const sideLabel = pos.positionType === 'short' ? 'SHORT' : 'LONG';
           lines.push({
             price: be,
-            title: `${sideLabel} ${pos.quantity}× ${formatStrikeCompact(pos.strikeSubCents)}${cp} · BE $${be.toFixed(2)}`,
+            title: `${sideLabel} ${privacyMode ? PRIVACY_MASK_QTY : pos.quantity}× ${formatStrikeCompact(pos.strikeSubCents)}${cp} · BE $${be.toFixed(2)}`,
             color:
               pos.positionType === 'short'
                 ? isPaper
@@ -1310,7 +1316,7 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
       }
 
       return { tradableSymbols: tradable, overlaysBySymbol: overlays };
-    }, [optionPositions, priceTriggers, activeUpper, selectedContractLevels, isPaper]);
+    }, [optionPositions, priceTriggers, activeUpper, selectedContractLevels, isPaper, privacyMode]);
 
     const optionPositionsRef = useRef(optionPositions);
     optionPositionsRef.current = optionPositions;

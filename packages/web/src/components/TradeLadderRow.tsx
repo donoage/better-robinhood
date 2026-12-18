@@ -1,5 +1,10 @@
 import React from 'react';
 import type { BrokerOrder } from '@better-robinhood/shared';
+import {
+  PRIVACY_MASK_COMPACT,
+  PRIVACY_MASK_QTY,
+  usePrivacyMode,
+} from '../state/privacyMode';
 import { formatSubCentsPlain } from '../utils/format';
 import {
   formatCompactSignedDollars,
@@ -99,14 +104,16 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
     onCancelSingleTrigger,
     onIntentWarm,
   }) => {
+    const privacyMode = usePrivacyMode();
     const priceText = formatSubCentsPlain(rowPrice);
     const roundedPnlDollars =
       tickOpenPnlDollars !== null && Number.isFinite(tickOpenPnlDollars)
         ? Math.round(tickOpenPnlDollars)
         : null;
     const showSplitPricePnl = roundedPnlDollars !== null || isAvgRow;
-    const avgTooltip =
-      roundedPnlDollars !== null && roundedPnlDollars !== 0
+    const avgTooltip = privacyMode
+      ? `Position Avg Cost $${formatSubCentsPlain(avgCostSubCents)}`
+      : roundedPnlDollars !== null && roundedPnlDollars !== 0
         ? `Position Avg Cost $${formatSubCentsPlain(avgCostSubCents)} (row P&L ${formatCompactSignedDollars(roundedPnlDollars)})`
         : `Position Avg Cost $${formatSubCentsPlain(avgCostSubCents)} · Breakeven ($0)`;
 
@@ -136,7 +143,7 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
         {/* COL 1: BUY WORKING ORDERS & BUY STOPS */}
         <div className="px-0.5 py-[2px] flex flex-col items-center justify-center gap-0.5 border-r border-white/[0.05]">
           {rowBuyOrders.map((order) => {
-            const label = `LMT ${order.remainingQuantity}`;
+            const label = `LMT ${privacyMode ? PRIVACY_MASK_QTY : order.remainingQuantity}`;
             const item: MovingLadderItem = {
               kind: 'order',
               id: order.brokerOrderId,
@@ -175,7 +182,9 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
 
           {rowBuyTriggers.map((trigger) => {
             const kind = getTriggerChipKind(trigger);
-            const qtyText = getTriggerChipQtyLabel(trigger, positionQty);
+            const qtyText = privacyMode
+              ? PRIVACY_MASK_QTY
+              : getTriggerChipQtyLabel(trigger, positionQty);
             const label = `${kind} ${qtyText}`;
             const item: MovingLadderItem = {
               kind: 'trigger',
@@ -315,7 +324,9 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
                     : 'text-[#686F7B]'
               }`}
             >
-              {formatCompactSignedDollars(roundedPnlDollars)}
+              {privacyMode
+                ? PRIVACY_MASK_COMPACT
+                : formatCompactSignedDollars(roundedPnlDollars)}
             </span>
           ) : null}
         </div>
@@ -370,7 +381,7 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
         {/* COL 5: SELL WORKING ORDERS & SELL STOPS */}
         <div className="px-0.5 py-[2px] flex flex-col items-center justify-center gap-0.5">
           {rowSellOrders.map((order) => {
-            const label = `LMT ${order.remainingQuantity}`;
+            const label = `LMT ${privacyMode ? PRIVACY_MASK_QTY : order.remainingQuantity}`;
             const item: MovingLadderItem = {
               kind: 'order',
               id: order.brokerOrderId,
@@ -409,7 +420,9 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
 
           {rowSellTriggers.map((trigger) => {
             const kind = getTriggerChipKind(trigger);
-            const qtyText = getTriggerChipQtyLabel(trigger, positionQty);
+            const qtyText = privacyMode
+              ? PRIVACY_MASK_QTY
+              : getTriggerChipQtyLabel(trigger, positionQty);
             const label = `${kind} ${qtyText}`;
             const item: MovingLadderItem = {
               kind: 'trigger',

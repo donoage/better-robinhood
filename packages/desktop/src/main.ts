@@ -21,7 +21,7 @@ let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let bffChild: ChildProcess | null = null;
 let bffReady: ReadyIpcMessage | null = null;
-let updateRetryTimer: ReturnType<typeof setInterval> | null = null;
+let updateRetryTimer: ReturnType<typeof setTimeout> | null = null;
 let isQuitting = false;
 
 function resolveServerEntryPath(): string {
@@ -153,7 +153,7 @@ function spawnLocalBff(config: DesktopBuildConfig): Promise<ReadyIpcMessage> {
 
 async function stopLocalBff(): Promise<void> {
   if (updateRetryTimer) {
-    clearInterval(updateRetryTimer);
+    clearTimeout(updateRetryTimer);
     updateRetryTimer = null;
   }
   const child = bffChild;
@@ -227,13 +227,21 @@ async function tryCheckForUpdates(
   }
 }
 
+const UPDATE_RETRY_DELAY_MS = 5 * 60_000;
+const UPDATE_POLL_INTERVAL_MS = 60 * 60_000;
+
 function scheduleAutoUpdater(ready: ReadyIpcMessage, config: DesktopBuildConfig): void {
   if (!app.isPackaged || (!config.githubUpdateRepo && !config.updateFeedUrl)) return;
-  void tryCheckForUpdates(ready, config);
-  updateRetryTimer = setInterval(() => {
-    void tryCheckForUpdates(ready, config);
-  }, 5 * 60_000);
-  updateRetryTimer.unref();
+  const runCheck = () => {
+    if (isQuitting) return;
+    void tryCheckForUpdates(ready, config).then((checked) => {
+      if (isQuitting) return;
+      const nextDelayMs = checked ? UPDATE_POLL_INTERVAL_MS : UPDATE_RETRY_DELAY_MS;
+      updateRetryTimer = setTimeout(runCheck, nextDelayMs);
+      updateRetryTimer.unref();
+    });
+  };
+  runCheck();
 }
 
 function createMainWindow(ready: ReadyIpcMessage, config: DesktopBuildConfig): BrowserWindow {

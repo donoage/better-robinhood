@@ -15,6 +15,7 @@ import {
 } from '@better-robinhood/shared';
 import { AlertTriangle, Crosshair, Minus, Plus, ShieldAlert, Trash2, X, Zap } from 'lucide-react';
 import { formatContractLabel, formatSubCentsPlain } from '../utils/format';
+import { PRIVACY_MASK_QTY, usePrivacyMode } from '../state/privacyMode';
 import { TickerLogo } from './TickerLogo';
 import {
   formatTrailBps,
@@ -87,6 +88,7 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
   onCancelTrigger,
   onClose,
 }) => {
+  const privacyMode = usePrivacyMode();
   // Long Call or Short Put profits when underlying rises (bullish);
   // Long Put or Short Call profits when underlying falls (bearish).
   const bullishExposure =
@@ -494,7 +496,8 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
                     : 'bg-[#163834] border-[#26A69A]/40 text-[#A7E6DF]'
                 }`}
               >
-                {position.positionType === 'short' ? 'SHORT' : 'LONG'} {position.quantity}×
+                {position.positionType === 'short' ? 'SHORT' : 'LONG'}{' '}
+                {privacyMode ? PRIVACY_MASK_QTY : position.quantity}×
               </span>
               {hasPickedTarget && (
                 <span className="text-compact font-mono-num font-semibold px-1.5 py-0.5 rounded-[4px] bg-white/[0.09] border border-white/[0.14] text-[#E8EAEE] shrink-0">
@@ -1015,7 +1018,11 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
               {/* Exit Size */}
               <div>
                 <div className="text-compact uppercase tracking-wider text-[#858C98] font-semibold mb-1">
-                  Exit Size ({exitQtyPreview} of {position.quantity}×)
+                  Exit Size (
+                  {privacyMode
+                    ? `${exitPercent}% of ${PRIVACY_MASK_QTY}`
+                    : `${exitQtyPreview} of ${position.quantity}×`}
+                  )
                 </div>
                 <div className="grid grid-cols-2 gap-1">
                   {([50, 100] as const).map((pct) => (
@@ -1086,9 +1093,13 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
                         ? 'Smart Chase: starts at MID and walks to touch'
                         : opt.value === 'MKT'
                           ? 'Market option exit'
-                          : exitPercent < 100
-                            ? `Cancels working orders first, then flattens ${exitQtyPreview} of ${position.quantity}×`
-                            : `Cancels working orders first, then flattens all ${position.quantity}×`
+                          : privacyMode
+                            ? exitPercent < 100
+                              ? `Cancels working orders first, then flattens ${exitPercent}% of position`
+                              : 'Cancels working orders first, then flattens entire position'
+                            : exitPercent < 100
+                              ? `Cancels working orders first, then flattens ${exitQtyPreview} of ${position.quantity}×`
+                              : `Cancels working orders first, then flattens all ${position.quantity}×`
                     }
                     className={`h-7 px-2 rounded-[4px] font-mono-num text-data font-semibold border transition-colors whitespace-nowrap ${
                       exitStyle === opt.value
@@ -1102,9 +1113,13 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
               </div>
               {exitStyle === 'FLATTEN' && (
                 <div className="mt-1.5 text-data font-mono-num text-[#E8C684] bg-[#352814]/80 border border-[#D4A14B]/30 rounded-[4px] px-2.5 py-1">
-                  {exitPercent < 100
-                    ? `Cancels working orders first, then flattens ${exitQtyPreview} of ${position.quantity}×`
-                    : `Cancels working orders first, then flattens all ${position.quantity}×`}
+                  {privacyMode
+                    ? exitPercent < 100
+                      ? `Cancels working orders first, then flattens ${exitPercent}% of position`
+                      : 'Cancels working orders first, then flattens entire position'
+                    : exitPercent < 100
+                      ? `Cancels working orders first, then flattens ${exitQtyPreview} of ${position.quantity}×`
+                      : `Cancels working orders first, then flattens all ${position.quantity}×`}
                 </div>
               )}
             </div>

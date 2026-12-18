@@ -11,6 +11,8 @@ import {
   ChevronDown,
   ChevronRight,
   ExternalLink,
+  Eye,
+  EyeOff,
   Keyboard,
   LayoutDashboard,
   LayoutGrid,
@@ -35,6 +37,10 @@ import {
   formatPct,
   maskAccountNumber,
 } from '../utils/format';
+import {
+  PRIVACY_MASK_ACCOUNT,
+  PRIVACY_MASK_AMOUNT,
+} from '../state/privacyMode';
 import { RiskSettingsPopover } from './RiskSettingsPopover';
 import { TickerLogo } from './TickerLogo';
 
@@ -46,6 +52,7 @@ export interface TopBarProps {
   wsStatus: 'connecting' | 'open' | 'reconnecting' | 'closed';
   workspaceView: WorkspaceView;
   themeMode?: ThemeMode;
+  privacyMode?: boolean;
   safetyMode: ExecutionSafetyMode;
   armedExpiresAtMs: number;
   armedTotalSec: number;
@@ -57,6 +64,7 @@ export interface TopBarProps {
   isSwitchingAccount?: boolean;
   onChangeWorkspaceView: (view: WorkspaceView) => void;
   onToggleTheme?: () => void;
+  onTogglePrivacyMode?: () => void;
   onToggleSound: () => void;
   onRefresh: () => void;
   onSelectAccount: (accountNumber: string) => Promise<void>;
@@ -208,6 +216,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     wsStatus,
     workspaceView,
     themeMode = 'dark',
+    privacyMode = false,
     safetyMode,
     armedExpiresAtMs,
     armedTotalSec,
@@ -219,6 +228,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     isSwitchingAccount = false,
     onChangeWorkspaceView,
     onToggleTheme,
+    onTogglePrivacyMode,
     onToggleSound,
     onRefresh,
     onSelectAccount,
@@ -231,6 +241,9 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     onOpenHelpModal,
     onOpenCommandPalette,
   }) => {
+    const formatAcct = (acctNum: string | null | undefined) =>
+      privacyMode ? PRIVACY_MASK_ACCOUNT : maskAccountNumber(acctNum);
+
     const [openMenu, setOpenMenu] = useState<'mode' | 'tools' | 'settings' | 'armed' | null>(null);
     const [confirmLiveStep, setConfirmLiveStep] = useState(false);
     const [confirmCancelReadOnly, setConfirmCancelReadOnly] = useState(false);
@@ -510,7 +523,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                     <span className="hidden min-[1380px]:inline">
                       {activeAccount?.agenticAllowed ? 'Agentic ' : 'Primary '}
                     </span>
-                    {maskAccountNumber(activeAccount?.accountNumber)}
+                    {formatAcct(activeAccount?.accountNumber)}
                   </>
                 )}
               </span>
@@ -566,7 +579,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                           <>
                             LIVE mode allows submitting real option orders on{' '}
                             <strong className="text-white">
-                              {maskAccountNumber(activeAccount?.accountNumber)}
+                              {formatAcct(activeAccount?.accountNumber)}
                             </strong>{' '}
                             (SAFE 2-step stays active by default).
                           </>
@@ -574,7 +587,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                           <>
                             Enables LIVE policy (active Primary account{' '}
                             <strong className="text-white">
-                              {maskAccountNumber(activeAccount?.accountNumber)}
+                              {formatAcct(activeAccount?.accountNumber)}
                             </strong>{' '}
                             stays read-only; switch to Agentic to route orders).
                           </>
@@ -637,7 +650,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                                 <span>
                                   {acc.agenticAllowed ? 'Agentic Account' : 'Primary Account'}{' '}
                                   <span className="font-mono-num text-[#9BA1AE]">
-                                    {maskAccountNumber(acc.accountNumber)}
+                                    {formatAcct(acc.accountNumber)}
                                   </span>
                                 </span>
                                 {active && (
@@ -743,35 +756,44 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
           <div
             className="flex items-center gap-1.5 min-[920px]:gap-2 min-[1200px]:gap-2.5 shrink-0"
             title={
-              portfolio
-                ? `Cash: ${formatCentsDisplay(portfolio.cashCents)} | Options Value: ${formatCentsDisplay(
-                    portfolio.optionsValueCents,
-                  )} | Equity: ${formatCentsDisplay(portfolio.equityValueCents)}`
-                : 'Waiting for portfolio telemetry'
+              privacyMode
+                ? 'Privacy Mode active — balances hidden (Shift+P)'
+                : portfolio
+                  ? `Cash: ${formatCentsDisplay(portfolio.cashCents)} | Options Value: ${formatCentsDisplay(
+                      portfolio.optionsValueCents,
+                    )} | Equity: ${formatCentsDisplay(portfolio.equityValueCents)}`
+                  : 'Waiting for portfolio telemetry'
             }
           >
             <div className="leading-none">
               <div className="text-2xs uppercase tracking-[0.08em] text-[#7A8190] font-semibold mb-0.5">
                 NET LIQ
               </div>
-              <div className="font-mono-num text-xs min-[920px]:text-sm min-[1120px]:text-base font-bold tracking-tight text-[#F4F5F7] whitespace-nowrap">
+              <div
+                data-testid="topbar-net-liq"
+                className="font-mono-num text-xs min-[920px]:text-sm min-[1120px]:text-base font-bold tracking-tight text-[#F4F5F7] whitespace-nowrap"
+              >
                 {isSwitchingAccount && !portfolio ? (
                   <span className="text-data text-[#9BA1AE] font-medium animate-pulse">
                     Switching…
                   </span>
                 ) : portfolio ? (
-                  <>
-                    <span className="min-[920px]:hidden">
-                      {Math.abs(portfolio.totalValueCents) >= 10_000_000
-                        ? formatCompactDollars(portfolio.totalValueCents)
-                        : `${portfolio.totalValueCents < 0 ? '-' : ''}$${Math.round(
-                            Math.abs(portfolio.totalValueCents) / 100,
-                          ).toLocaleString('en-US')}`}
-                    </span>
-                    <span className="hidden min-[920px]:inline">
-                      {formatCompactDollars(portfolio.totalValueCents)}
-                    </span>
-                  </>
+                  privacyMode ? (
+                    <span>{PRIVACY_MASK_AMOUNT}</span>
+                  ) : (
+                    <>
+                      <span className="min-[920px]:hidden">
+                        {Math.abs(portfolio.totalValueCents) >= 10_000_000
+                          ? formatCompactDollars(portfolio.totalValueCents)
+                          : `${portfolio.totalValueCents < 0 ? '-' : ''}$${Math.round(
+                              Math.abs(portfolio.totalValueCents) / 100,
+                            ).toLocaleString('en-US')}`}
+                      </span>
+                      <span className="hidden min-[920px]:inline">
+                        {formatCompactDollars(portfolio.totalValueCents)}
+                      </span>
+                    </>
+                  )
                 ) : (
                   '—'
                 )}
@@ -784,7 +806,11 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   dayPnlPositive ? 'text-[#26A69A]' : 'text-[#D1594D]'
                 }`}
               >
-                {portfolio ? formatCompactDollars(portfolio.dayPnlCents, true) : '—'}
+                {portfolio
+                  ? privacyMode
+                    ? PRIVACY_MASK_AMOUNT
+                    : formatCompactDollars(portfolio.dayPnlCents, true)
+                  : '—'}
               </div>
               <div
                 className={`font-mono-num text-compact ${
@@ -802,34 +828,43 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
           <div
             className="leading-none shrink-0 whitespace-nowrap"
             title={
-              portfolio
-                ? `Options Buying Power: ${formatCentsDisplay(
-                    portfolio.optionsBuyingPowerCents,
-                  )} | Cash: ${formatCentsDisplay(portfolio.cashCents)}`
-                : undefined
+              privacyMode
+                ? 'Privacy Mode active — buying power hidden (Shift+P)'
+                : portfolio
+                  ? `Options Buying Power: ${formatCentsDisplay(
+                      portfolio.optionsBuyingPowerCents,
+                    )} | Cash: ${formatCentsDisplay(portfolio.cashCents)}`
+                  : undefined
             }
           >
             <div className="text-2xs uppercase tracking-[0.08em] text-[#7A8190] font-semibold mb-0.5">
               OPT BP
             </div>
-            <div className="font-mono-num text-xs min-[920px]:text-sm min-[1120px]:text-sm font-bold tracking-tight text-[#F4F5F7]">
+            <div
+              data-testid="topbar-opt-bp"
+              className="font-mono-num text-xs min-[920px]:text-sm min-[1120px]:text-sm font-bold tracking-tight text-[#F4F5F7]"
+            >
               {isSwitchingAccount && !portfolio ? (
                 <span className="text-data text-[#9BA1AE] font-medium animate-pulse">
                   Switching…
                 </span>
               ) : portfolio ? (
-                <>
-                  <span className="min-[920px]:hidden">
-                    {Math.abs(portfolio.optionsBuyingPowerCents) >= 10_000_000
-                      ? formatCompactDollars(portfolio.optionsBuyingPowerCents)
-                      : `${portfolio.optionsBuyingPowerCents < 0 ? '-' : ''}$${Math.round(
-                          Math.abs(portfolio.optionsBuyingPowerCents) / 100,
-                        ).toLocaleString('en-US')}`}
-                  </span>
-                  <span className="hidden min-[920px]:inline">
-                    {formatCompactDollars(portfolio.optionsBuyingPowerCents)}
-                  </span>
-                </>
+                privacyMode ? (
+                  <span>{PRIVACY_MASK_AMOUNT}</span>
+                ) : (
+                  <>
+                    <span className="min-[920px]:hidden">
+                      {Math.abs(portfolio.optionsBuyingPowerCents) >= 10_000_000
+                        ? formatCompactDollars(portfolio.optionsBuyingPowerCents)
+                        : `${portfolio.optionsBuyingPowerCents < 0 ? '-' : ''}$${Math.round(
+                            Math.abs(portfolio.optionsBuyingPowerCents) / 100,
+                          ).toLocaleString('en-US')}`}
+                    </span>
+                    <span className="hidden min-[920px]:inline">
+                      {formatCompactDollars(portfolio.optionsBuyingPowerCents)}
+                    </span>
+                  </>
+                )
               ) : (
                 '—'
               )}
@@ -904,7 +939,11 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                 CASH
               </div>
               <div className="font-mono-num text-sm font-semibold text-[#9BA1AE]">
-                {portfolio ? formatCompactDollars(portfolio.cashCents) : '—'}
+                {portfolio
+                  ? privacyMode
+                    ? PRIVACY_MASK_AMOUNT
+                    : formatCompactDollars(portfolio.cashCents)
+                  : '—'}
               </div>
             </div>
           </div>
@@ -912,6 +951,33 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
 
         {/* Group 3 (Right): Flat Matte Action Strip (Theme + Search ⌘K + MCP/Tools + SAFE/ARMED + CANCEL ALL) */}
         <div className="flex items-center gap-1 min-[1180px]:gap-1.5 shrink-0">
+          {/* Streamer / Screenshot Privacy Mode Toggle (Shift+P) */}
+          {onTogglePrivacyMode && (
+            <button
+              type="button"
+              data-testid="privacy-toggle-btn"
+              onClick={onTogglePrivacyMode}
+              aria-pressed={privacyMode}
+              aria-label={privacyMode ? 'Disable Privacy Mode' : 'Enable Privacy Mode'}
+              title={
+                privacyMode
+                  ? 'Privacy Mode ON — click or press Shift+P to reveal balances, P&L & sizes'
+                  : 'Privacy Mode — hide balances, P&L, account IDs & position sizes (Shift+P)'
+              }
+              className={`h-7 w-7 rounded-md border flex items-center justify-center active:scale-[0.98] transition-all duration-150 shrink-0 ${
+                privacyMode
+                  ? 'border-[#26A69A]/45 bg-[#26A69A]/14 text-[#4DC4B8] hover:bg-[#26A69A]/22'
+                  : 'border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7]'
+              }`}
+            >
+              {privacyMode ? (
+                <EyeOff className="w-3.5 h-3.5 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+              ) : (
+                <Eye className="w-3.5 h-3.5 shrink-0" strokeWidth={1.65} aria-hidden="true" />
+              )}
+            </button>
+          )}
+
           {/* Dark / Light Color Theme Toggle */}
           {onToggleTheme && (
             <button
@@ -1152,6 +1218,36 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
 
                 {/* Workspace Utilities List */}
                 <div className="space-y-1 pt-0.5 border-t border-white/[0.075]">
+                  {onTogglePrivacyMode && (
+                    <button
+                      type="button"
+                      onClick={onTogglePrivacyMode}
+                      aria-label="Toggle privacy mode"
+                      className="w-full px-2.5 py-2 rounded-[6px] hover:bg-white/[0.06] text-[#F4F5F7] flex items-center justify-between transition-colors"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        {privacyMode ? (
+                          <EyeOff className="w-3.5 h-3.5 text-[#26A69A]" />
+                        ) : (
+                          <Eye className="w-3.5 h-3.5 text-[#7A8190]" />
+                        )}
+                        <span>Privacy Mode</span>
+                      </span>
+                      <span className="inline-flex items-center gap-1.5">
+                        <kbd className="kbd-cap">⇧P</kbd>
+                        <span
+                          className={`font-mono-num text-compact px-1.5 py-0.5 rounded border ${
+                            privacyMode
+                              ? 'bg-[#26A69A]/14 border-[#26A69A]/35 text-[#4DC4B8]'
+                              : 'bg-white/[0.05] border-white/[0.08] text-[#9BA1AE]'
+                          }`}
+                        >
+                          {privacyMode ? 'On' : 'Off'}
+                        </span>
+                      </span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={onToggleSound}
@@ -1189,7 +1285,8 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                       <span>Risk Policy &amp; Caps</span>
                     </span>
                     <span className="inline-flex items-center gap-1 text-data font-mono-num text-[#9BA1AE]">
-                      {effectiveCapCents > 0 && `≤ ${formatCentsDisplay(effectiveCapCents)}`}
+                      {effectiveCapCents > 0 &&
+                        `≤ ${privacyMode ? PRIVACY_MASK_AMOUNT : formatCentsDisplay(effectiveCapCents)}`}
                       <ChevronRight className="w-3.5 h-3.5 text-[#7A8190]" />
                     </span>
                   </button>
@@ -1261,9 +1358,9 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                     : !isLivePolicy
                       ? 'READ-ONLY active — click to enable LIVE order routing'
                       : isArmed
-                        ? `Armed (${isOneClick ? '1-Click' : 'Hold 160ms'}) · Cap ≤${formatCentsDisplay(
-                            effectiveCapCents,
-                          )} — click to return to SAFE`
+                        ? `Armed (${isOneClick ? '1-Click' : 'Hold 160ms'}) · Cap ≤${
+                            privacyMode ? PRIVACY_MASK_AMOUNT : formatCentsDisplay(effectiveCapCents)
+                          } — click to return to SAFE`
                         : 'SAFE 2-step active — click to arm immediately'
                 }
                 className="px-2 flex items-center gap-1.5 text-data font-semibold whitespace-nowrap hover:bg-white/[0.05] transition-colors"
@@ -1328,7 +1425,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                     <p className="text-data text-[#9BA1AE] leading-relaxed">
                       Account{' '}
                       <strong className="text-white">
-                        {maskAccountNumber(activeAccount?.accountNumber)}
+                        {formatAcct(activeAccount?.accountNumber)}
                       </strong>{' '}
                       is read-only over Robinhood MCP. Switch to an Agentic account to route or arm
                       live orders.
@@ -1354,7 +1451,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                           }}
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[6px] bg-[#26A69A] text-[#141517] font-display font-bold hover:bg-[#33B8AB]"
                         >
-                          Switch to Agentic {maskAccountNumber(agenticAccount.accountNumber)}
+                          Switch to Agentic {formatAcct(agenticAccount.accountNumber)}
                         </button>
                       )}
                     </div>
@@ -1369,7 +1466,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                       Better Robinhood is currently in <strong className="text-[#F4F5F7]">READ-ONLY</strong>{' '}
                       mode. Enable LIVE order routing on{' '}
                       <strong className="text-white">
-                        {maskAccountNumber(activeAccount?.accountNumber)}
+                        {formatAcct(activeAccount?.accountNumber)}
                       </strong>{' '}
                       to unlock Hold 160ms and 1-Click execution.
                     </p>
@@ -1405,7 +1502,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                         Execution Trigger Mode
                       </span>
                       <span className="font-mono-num text-data px-1.5 py-0.5 rounded bg-[#181A1E] text-[#9BA1AE] border border-white/[0.08]">
-                        Cap ≤ {formatCentsDisplay(effectiveCapCents)}
+                        Cap ≤ {privacyMode ? PRIVACY_MASK_AMOUNT : formatCentsDisplay(effectiveCapCents)}
                       </span>
                     </div>
 

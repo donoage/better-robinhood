@@ -7,6 +7,7 @@ import {
 } from '../components/QuickTicket';
 import type { StrikeRadius } from '../components/StrikeLadder';
 import type { WorkspaceView } from '../components/TopBar';
+import { PRIVACY_MODE_STORAGE_KEY } from '../state/privacyMode';
 import { soundEngine } from '../utils/soundEngine';
 import type { ExecutionSafetyMode } from './useHoldAction';
 
@@ -135,6 +136,7 @@ export interface UsePreferencesSyncOptions {
   setSmartFallbackToMarket: React.Dispatch<React.SetStateAction<boolean>>;
   setStrikeRadius: React.Dispatch<React.SetStateAction<StrikeRadius>>;
   setSoundEnabled: React.Dispatch<React.SetStateAction<boolean>>;
+  setPrivacyMode: React.Dispatch<React.SetStateAction<boolean>>;
 }
 
 export interface UsePreferencesSyncResult {
@@ -489,6 +491,11 @@ export function usePreferencesSync(options: UsePreferencesSyncOptions): UsePrefe
         if (!dirty.has('soundEnabled') && typeof prefs.soundEnabled === 'boolean') {
           soundEngine.setEnabled(prefs.soundEnabled);
           opts.setSoundEnabled(prefs.soundEnabled);
+        }
+
+        if (!dirty.has('privacyMode') && typeof prefs.privacyMode === 'boolean') {
+          opts.setPrivacyMode(prefs.privacyMode);
+          writeBoolStorage(PRIVACY_MODE_STORAGE_KEY, prefs.privacyMode);
         }
 
         const savedSymbol = parseActiveSymbolPref(prefs.activeSymbol);

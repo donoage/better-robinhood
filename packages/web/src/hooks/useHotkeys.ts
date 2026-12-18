@@ -19,6 +19,7 @@ export interface CockpitHotkeyActions {
   onCancelAll: () => void;
   onRefresh: () => void;
   onToggleHelpModal: () => void;
+  onTogglePrivacyMode?: () => void;
   onEscape: () => void;
   onMobileTabSwitch: (tab: 'holdings' | 'chain') => void;
   onWorkspaceViewSwitch?: (view: 'desk' | 'tos') => void;
@@ -139,6 +140,13 @@ export function useHotkeys(actions: CockpitHotkeyActions): void {
       if (e.shiftKey && (e.key === 'X' || e.key === 'x')) {
         e.preventDefault();
         a.onCancelAll();
+        return;
+      }
+
+      // Shift+P -> Toggle Privacy Mode (hide balances, P&L, account IDs & position sizes)
+      if (e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && (e.key === 'P' || e.key === 'p')) {
+        e.preventDefault();
+        a.onTogglePrivacyMode?.();
         return;
       }
 

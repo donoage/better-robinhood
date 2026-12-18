@@ -14,6 +14,7 @@ import {
   applyQuoteDeltaToFallback,
   applyQuoteDeltaToSnapshot,
 } from '../state/quoteDelta';
+import { PRIVACY_MASK_QTY, redactSensitiveMessage } from '../state/privacyMode';
 import { soundEngine } from '../utils/soundEngine';
 
 // Exceeds 2x the server's 15s HEARTBEAT cadence (matches HEARTBEAT_STALE_MS = 35_000 in client.ts)
@@ -45,6 +46,7 @@ export interface UseCockpitWebSocketOptions {
   setPendingCancels: React.Dispatch<React.SetStateAction<Set<string>>>;
   triggerRowFlash: (optionId: string, kind: RowFlashKind) => void;
   pushToast: (level: ToastItem['level'], title: string, detail?: string) => void;
+  privacyModeRef?: React.RefObject<boolean>;
   onOrderUpdateRefId?: (refId: string) => void;
   onAuthLost: (reason?: string) => void;
 }
@@ -76,6 +78,7 @@ export function useCockpitWebSocket(
     setPendingCancels,
     triggerRowFlash,
     pushToast,
+    privacyModeRef,
     onOrderUpdateRefId,
     onAuthLost,
   } = options;
@@ -188,6 +191,22 @@ export function useCockpitWebSocket(
     if (authState !== 'authenticated') return;
     lastWsWallMsRef.current = Date.now();
 
+    const recordFillToastKey = (key: string, nowMs: number) => {
+      const map = lastFillToastMsByKeyRef.current;
+      map.delete(key);
+      map.set(key, nowMs);
+      if (map.size > 64) {
+        for (const [k, ts] of map.entries()) {
+          if (nowMs - ts >= 60_000) map.delete(k);
+        }
+        while (map.size > 64) {
+          const oldest = map.keys().next().value;
+          if (oldest === undefined) break;
+          map.delete(oldest);
+        }
+      }
+    };
+
     const prunePendingCancels = (orders: ReadonlyArray<{ brokerOrderId: string; state: string; remainingQuantity: number }>) => {
       const activeIds = new Set(
         orders
@@ -249,7 +268,12 @@ export function useCockpitWebSocket(
           onOrderUpdateRefId?.(rec.refId);
         }
         const prev = prevOrderStateRef.current.get(rec.id);
+        prevOrderStateRef.current.delete(rec.id);
         prevOrderStateRef.current.set(rec.id, rec.state);
+        if (prevOrderStateRef.current.size > 500) {
+          const oldestKey = prevOrderStateRef.current.keys().next().value;
+          if (oldestKey !== undefined) prevOrderStateRef.current.delete(oldestKey);
+        }
 
         if (prev !== rec.state) {
           if (rec.state === 'FILLED' || rec.state === 'PARTIALLY_FILLED') {
@@ -274,7 +298,6 @@ export function useCockpitWebSocket(
               if (!alreadyToastedByServer && wallNow - lastToastMs >= 3_500) {
                 const existingPending = pendingFillToastTimersRef.current.get(rec.id);
                 if (existingPending) clearTimeout(existingPending.timer);
-                const fillTitle = `Filled: ${rec.action} ${rec.quantity}× ${rec.contractLabel}`;
                 const timer = setTimeout(() => {
                   pendingFillToastTimersRef.current.delete(rec.id);
                   const nowMs = Date.now();
@@ -285,8 +308,11 @@ export function useCockpitWebSocket(
                     );
                   const prevToastMs = lastFillToastMsByKeyRef.current.get(contractKey) ?? 0;
                   if (serverMatched || nowMs - prevToastMs < 3_500) return;
-                  lastFillToastMsByKeyRef.current.set(contractKey, nowMs);
-                  pushToast('success', fillTitle);
+                  recordFillToastKey(contractKey, nowMs);
+                  const qtyText = privacyModeRef?.current
+                    ? PRIVACY_MASK_QTY
+                    : String(rec.quantity);
+                  pushToast('success', `Filled: ${rec.action} ${qtyText}× ${rec.contractLabel}`);
                 }, 100);
                 pendingFillToastTimersRef.current.set(rec.id, {
                   timer,
@@ -298,10 +324,11 @@ export function useCockpitWebSocket(
           } else if (rec.state === 'REJECTED' || rec.state === 'GUARD_REJECTED') {
             triggerRowFlash(rec.optionId, 'reject');
             soundEngine.playReject();
+            const rawReason = rec.rejectReason ?? 'Rejected by broker or risk guard.';
             pushToast(
               'error',
               `Order Rejected: ${rec.contractLabel}`,
-              rec.rejectReason ?? 'Rejected by broker or risk guard.',
+              privacyModeRef?.current ? redactSensitiveMessage(rawReason) : rawReason,
             );
           } else if (rec.state === 'CANCELLED') {
             soundEngine.playCancel();
@@ -352,7 +379,7 @@ export function useCockpitWebSocket(
             if (entry.labelNorm && textLower.includes(entry.labelNorm)) {
               clearTimeout(entry.timer);
               pendingFillToastTimersRef.current.delete(orderId);
-              lastFillToastMsByKeyRef.current.set(entry.key, wallNow);
+              recordFillToastKey(entry.key, wallNow);
               const prevSoundMs = lastFillSoundMsByKeyRef.current.get(entry.key) ?? 0;
               if (wallNow - prevSoundMs < 1_500) {
                 soundAlreadyPlayedForContract = true;
@@ -377,7 +404,15 @@ export function useCockpitWebSocket(
         } else if (t.level === 'success') {
           soundEngine.playFill();
         }
-        pushToast(t.level, t.title, t.detail);
+        if (privacyModeRef?.current) {
+          pushToast(
+            t.level,
+            redactSensitiveMessage(t.title),
+            t.detail ? redactSensitiveMessage(t.detail) : undefined,
+          );
+        } else {
+          pushToast(t.level, t.title, t.detail);
+        }
         return;
       }
       if (msg.type === 'HEARTBEAT') {
@@ -432,6 +467,7 @@ export function useCockpitWebSocket(
     snapshotSeqRef,
     selectedOptionIdRef,
     focusedOptionIdsRef,
+    privacyModeRef,
   ]);
 
   // Immediately re-sync live option chain quotes when tab returns from background sleep + detect sleep/stall gaps

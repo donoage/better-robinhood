@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS desktop_refresh_tokens (
   last_used_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_desktop_refresh_user ON desktop_refresh_tokens(user_id);
+CREATE INDEX IF NOT EXISTS idx_desktop_refresh_expires ON desktop_refresh_tokens(expires_at);
+CREATE INDEX IF NOT EXISTS idx_desktop_refresh_revoked ON desktop_refresh_tokens(revoked_at) WHERE revoked_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS releases (
   version TEXT NOT NULL,

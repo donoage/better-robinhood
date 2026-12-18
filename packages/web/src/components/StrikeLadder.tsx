@@ -10,6 +10,7 @@ import {
   type StrikeRow,
 } from '@better-robinhood/shared';
 import { cockpitApi } from '../api/client';
+import { PRIVACY_MASK_QTY, usePrivacyMode } from '../state/privacyMode';
 import { type ExecutionSafetyMode, useHoldAction } from '../hooks/useHoldAction';
 import { computeExpectedMoveSubCents, estimateOptionPopPct } from '../lib/chartsAndAnalytics';
 import {
@@ -158,6 +159,8 @@ const StrikeFlattenButton = React.memo<StrikeFlattenButtonProps>(
     onFlattenContract,
   }) => {
     const absQty = Math.abs(heldQty);
+    const privacyMode = usePrivacyMode();
+    const displayQty = privacyMode ? PRIVACY_MASK_QTY : String(absQty);
     const isShort = heldQty < 0;
     const cp = quote.optionType === 'call' ? 'C' : 'P';
     const contractText = `${quote.symbol} ${formatStrikeCompact(quote.strikeSubCents)}${cp}`;
@@ -178,14 +181,14 @@ const StrikeFlattenButton = React.memo<StrikeFlattenButtonProps>(
         : isStaleTransition
           ? 'Chain switching — wait for fresh quotes'
           : !isTradable
-            ? `${contractText} (${isShort ? 'SHORT' : 'LONG'} ${absQty}×) — position in read-only account`
+            ? `${contractText} (${isShort ? 'SHORT' : 'LONG'} ${displayQty}×) — position in read-only account`
             : !isLiveMode
-              ? `${contractText} (${isShort ? 'SHORT' : 'LONG'} ${absQty}×) — enable LIVE mode to flatten`
+              ? `${contractText} (${isShort ? 'SHORT' : 'LONG'} ${displayQty}×) — enable LIVE mode to flatten`
               : safetyMode === 'SAFE'
-                ? `${contractText} (${isShort ? 'SHORT' : 'LONG'} ${absQty}×) — ARM execution in top bar to flatten`
+                ? `${contractText} (${isShort ? 'SHORT' : 'LONG'} ${displayQty}×) — ARM execution in top bar to flatten`
                 : `${contractText} — quotes FROZEN, refresh before flattening`;
 
-    const holdHint = `Flatten ALL ${absQty}× ${contractText} (${
+    const holdHint = `Flatten ALL ${displayQty}× ${contractText} (${
       isShort ? 'SHORT' : 'LONG'
     }) — cancels resting orders & closes full position (${
       requireHold ? 'Hold 220ms' : '1-Click'
@@ -248,16 +251,16 @@ const StrikeFlattenButton = React.memo<StrikeFlattenButtonProps>(
               <span>…</span>
             ) : compact ? (
               <span title={holdHint} className="whitespace-nowrap">
-                <span className="@[545px]:hidden">✕{absQty}</span>
-                <span className="hidden @[545px]:inline">FLAT {absQty}</span>
+                <span className="@[545px]:hidden">✕{displayQty}</span>
+                <span className="hidden @[545px]:inline">FLAT {displayQty}</span>
               </span>
             ) : (
               <span title={holdHint} className="whitespace-nowrap">
-                FLAT {absQty}
+                FLAT {displayQty}
               </span>
             )
           }
-          confirmLabel={`FLAT ${absQty}`}
+          confirmLabel={`FLAT ${displayQty}`}
           executingLabel="…"
         />
       </div>
@@ -655,6 +658,7 @@ export const StrikeLadder = React.memo<StrikeLadderProps>(
     );
 
     const spotDollars = underlyingPriceSubCents / SUBCENTS_PER_DOLLAR;
+    const privacyMode = usePrivacyMode();
     const chainDte = chain
       ? computeDte(chain.selectedExpiration, chain.asOfMs || Date.now())
       : 0;
@@ -957,14 +961,24 @@ export const StrikeLadder = React.memo<StrikeLadderProps>(
                           />
                         ) : heldCallQty !== 0 ? (
                           <span
-                            title={`Held ${heldCallQty > 0 ? 'LONG' : 'SHORT'} ${Math.abs(heldCallQty)}x Call`}
+                            title={
+                              privacyMode
+                                ? `Held ${heldCallQty > 0 ? 'LONG' : 'SHORT'} Call (Privacy Mode)`
+                                : `Held ${heldCallQty > 0 ? 'LONG' : 'SHORT'} ${Math.abs(heldCallQty)}x Call`
+                            }
                             className={`px-0.5 @[500px]:px-1 py-px rounded font-mono-num tabular-nums text-2xs @[500px]:text-2xs leading-none font-bold whitespace-nowrap ${
                               heldCallQty > 0
                                 ? 'bg-[#26A69A]/18 text-[#2EB5A8]'
                                 : 'hazard-stripe-short text-[#FFD1C9]'
                             }`}
                           >
-                            {heldCallQty > 0 ? `+${heldCallQty}` : `${heldCallQty}`}
+                            {privacyMode
+                              ? heldCallQty > 0
+                                ? `+${PRIVACY_MASK_QTY}`
+                                : `-${PRIVACY_MASK_QTY}`
+                              : heldCallQty > 0
+                                ? `+${heldCallQty}`
+                                : `${heldCallQty}`}
                             <span className="hidden @[500px]:inline">x</span>
                           </span>
                         ) : (
@@ -1147,14 +1161,24 @@ export const StrikeLadder = React.memo<StrikeLadderProps>(
                           />
                         ) : heldPutQty !== 0 ? (
                           <span
-                            title={`Held ${heldPutQty > 0 ? 'LONG' : 'SHORT'} ${Math.abs(heldPutQty)}x Put`}
+                            title={
+                              privacyMode
+                                ? `Held ${heldPutQty > 0 ? 'LONG' : 'SHORT'} Put (Privacy Mode)`
+                                : `Held ${heldPutQty > 0 ? 'LONG' : 'SHORT'} ${Math.abs(heldPutQty)}x Put`
+                            }
                             className={`px-0.5 @[500px]:px-1 py-px rounded font-mono-num tabular-nums text-2xs @[500px]:text-2xs leading-none font-bold whitespace-nowrap ${
                               heldPutQty > 0
                                 ? 'bg-[#26A69A]/18 text-[#2EB5A8]'
                                 : 'hazard-stripe-short text-[#FFD1C9]'
                             }`}
                           >
-                            {heldPutQty > 0 ? `+${heldPutQty}` : `${heldPutQty}`}
+                            {privacyMode
+                              ? heldPutQty > 0
+                                ? `+${PRIVACY_MASK_QTY}`
+                                : `-${PRIVACY_MASK_QTY}`
+                              : heldPutQty > 0
+                                ? `+${heldPutQty}`
+                                : `${heldPutQty}`}
                             <span className="hidden @[500px]:inline">x</span>
                           </span>
                         ) : (
@@ -1317,7 +1341,13 @@ export const StrikeLadder = React.memo<StrikeLadderProps>(
                                   : 'hazard-stripe-short text-[#FFD1C9]'
                               }`}
                             >
-                              {held > 0 ? `+${held}x` : `${held}x`}
+                              {privacyMode
+                                ? held > 0
+                                  ? `+${PRIVACY_MASK_QTY}`
+                                  : `-${PRIVACY_MASK_QTY}`
+                                : held > 0
+                                  ? `+${held}x`
+                                  : `${held}x`}
                             </span>
                           )}
                           {held !== 0 && q && onFlattenContract && (

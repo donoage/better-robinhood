@@ -2,6 +2,11 @@ import React, { useMemo } from 'react';
 import { formatCentsDisplay, type OptionPosition } from '@better-robinhood/shared';
 import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
 import { formatCompactDollars, formatPct } from '../utils/format';
+import {
+  PRIVACY_MASK_AMOUNT,
+  PRIVACY_MASK_COMPACT,
+  usePrivacyMode,
+} from '../state/privacyMode';
 import { HoldConfirmButton } from './HoldConfirmButton';
 
 export interface PortfolioGreeksFooterProps {
@@ -56,6 +61,7 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
     isFlatteningAll = false,
     onFlattenAll,
   }) => {
+    const privacyMode = usePrivacyMode();
     const metrics = useMemo(() => {
       let totalUnrealizedPnlCents = 0;
       let totalCostBasisCents = 0;
@@ -173,10 +179,14 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
             {/* Open P&L */}
             <div
               className="min-w-0"
-              title={`Open P&L: ${formatCentsDisplay(
-                metrics.totalUnrealizedPnlCents,
-                true,
-              )} on ${formatCentsDisplay(metrics.totalCostBasisCents)} cost basis (${metrics.winners}W / ${metrics.losers}L)`}
+              title={
+                privacyMode
+                  ? 'Privacy Mode active — open P&L and cost basis hidden'
+                  : `Open P&L: ${formatCentsDisplay(
+                      metrics.totalUnrealizedPnlCents,
+                      true,
+                    )} on ${formatCentsDisplay(metrics.totalCostBasisCents)} cost basis (${metrics.winners}W / ${metrics.losers}L)`
+              }
             >
               <div className="text-2xs uppercase tracking-wider text-[#646A75] font-semibold whitespace-nowrap">
                 Open P&amp;L
@@ -187,7 +197,9 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
                     pnlPositive ? 'text-[#26A69A]' : 'text-[#D1594D]'
                   }`}
                 >
-                  {formatFooterPnl(metrics.totalUnrealizedPnlCents)}
+                  {privacyMode
+                    ? PRIVACY_MASK_AMOUNT
+                    : formatFooterPnl(metrics.totalUnrealizedPnlCents)}
                 </span>
                 <span
                   className={`font-mono-num text-compact leading-tight font-semibold ${
@@ -202,20 +214,30 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
             {/* Options Value */}
             <div
               className="min-w-0 border-l border-white/[0.075] pl-2.5"
-              title={`Net Options Market Value: ${formatCentsDisplay(metrics.netMarketValueCents)}`}
+              title={
+                privacyMode
+                  ? 'Privacy Mode active — options value hidden'
+                  : `Net Options Market Value: ${formatCentsDisplay(metrics.netMarketValueCents)}`
+              }
             >
               <div className="text-2xs uppercase tracking-wider text-[#646A75] font-semibold whitespace-nowrap">
                 Options Value
               </div>
               <div className="font-mono-num text-xs leading-tight font-semibold text-[#E8EAEE] whitespace-nowrap">
-                {formatCentsDisplay(metrics.netMarketValueCents)}
+                {privacyMode
+                  ? PRIVACY_MASK_AMOUNT
+                  : formatCentsDisplay(metrics.netMarketValueCents)}
               </div>
             </div>
 
             {/* Net Delta */}
             <div
               className="min-w-0 border-l border-white/[0.075] pl-2.5"
-              title={`Net Share-Equivalent Delta: ${metrics.netDelta.toFixed(1)} Δ (${deltaBias}) · Net Gamma: ${metrics.netGamma >= 0 ? '+' : ''}${metrics.netGamma.toFixed(2)} Γ`}
+              title={
+                privacyMode
+                  ? 'Privacy Mode active — portfolio delta exposure hidden'
+                  : `Net Share-Equivalent Delta: ${metrics.netDelta.toFixed(1)} Δ (${deltaBias}) · Net Gamma: ${metrics.netGamma >= 0 ? '+' : ''}${metrics.netGamma.toFixed(2)} Γ`
+              }
             >
               <div className="text-2xs uppercase tracking-wider text-[#646A75] font-semibold whitespace-nowrap">
                 Net Delta
@@ -229,16 +251,20 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
                       : 'text-[#E8EAEE]'
                 }`}
               >
-                {formatSignedDelta(metrics.netDelta)}
+                {privacyMode ? `${PRIVACY_MASK_COMPACT} Δ` : formatSignedDelta(metrics.netDelta)}
               </div>
             </div>
 
             {/* Theta / Day */}
             <div
               className="min-w-0 border-l border-white/[0.075] pl-2.5"
-              title={`Net Daily Time Decay: ${formatThetaDay(metrics.netThetaDay)} (${
-                isThetaCarry ? 'Positive carry from net short options' : 'Daily theta burn on long options'
-              })`}
+              title={
+                privacyMode
+                  ? 'Privacy Mode active — daily theta dollar exposure hidden'
+                  : `Net Daily Time Decay: ${formatThetaDay(metrics.netThetaDay)} (${
+                      isThetaCarry ? 'Positive carry from net short options' : 'Daily theta burn on long options'
+                    })`
+              }
             >
               <div className="text-2xs uppercase tracking-wider text-[#646A75] font-semibold whitespace-nowrap">
                 Theta / Day
@@ -248,7 +274,7 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
                   isThetaCarry ? 'text-[#26A69A]' : 'text-[#D1594D]'
                 }`}
               >
-                {formatThetaDay(metrics.netThetaDay)}
+                {privacyMode ? `${PRIVACY_MASK_COMPACT}/d` : formatThetaDay(metrics.netThetaDay)}
               </div>
             </div>
           </div>

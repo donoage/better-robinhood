@@ -6,6 +6,7 @@ import {
   type RiskPolicy,
 } from '@better-robinhood/shared';
 import { AlertTriangle, Check, ShieldAlert, SlidersHorizontal, X } from 'lucide-react';
+import { PRIVACY_MASK_AMOUNT, usePrivacyMode } from '../state/privacyMode';
 
 interface RiskSettingsPopoverProps {
   policy: RiskPolicy;
@@ -37,6 +38,7 @@ export const RiskSettingsPopover: React.FC<RiskSettingsPopoverProps> = ({
   onSave,
   onClose,
 }) => {
+  const privacyMode = usePrivacyMode();
   // Initialize draft ONCE on mount so 1.5s WebSocket snapshots never wipe in-progress edits
   const [draft, setDraft] = useState<RiskPolicy>(() => ({ ...policy }));
   const [netLiqPctStr, setNetLiqPctStr] = useState<string>(() =>
@@ -217,7 +219,7 @@ export const RiskSettingsPopover: React.FC<RiskSettingsPopoverProps> = ({
             Effective Order Cap
           </div>
           <div className="font-mono-num text-sm font-bold text-[#E8EAEE] mt-0.5">
-            ≤ {formatCentsDisplay(previewCaps.maxOrderNotionalCents)}
+            ≤ {privacyMode ? PRIVACY_MASK_AMOUNT : formatCentsDisplay(previewCaps.maxOrderNotionalCents)}
           </div>
         </div>
         <div className="text-right">

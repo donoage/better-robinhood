@@ -13,6 +13,11 @@ import {
   type HeatmapCell,
 } from '../lib/chartsAndAnalytics';
 import { useIsPaperTheme } from '../hooks/useIsPaperTheme';
+import {
+  PRIVACY_MASK_AMOUNT,
+  PRIVACY_MASK_COMPACT,
+  usePrivacyMode,
+} from '../state/privacyMode';
 
 interface PayoffChartProps {
   optionType: OptionType;
@@ -60,6 +65,7 @@ export const PayoffChart: React.FC<PayoffChartProps> = React.memo(
   }) => {
     const uid = useId();
     const isPaper = useIsPaperTheme();
+    const privacyMode = usePrivacyMode();
     const [viewMode, setViewMode] = useState<'curve' | 'heat'>('curve');
     const [hoverIdx, setHoverIdx] = useState<number | null>(null);
     const [hoveredHeatCell, setHoveredHeatCell] = useState<HeatmapCell | null>(null);
@@ -298,6 +304,7 @@ export const PayoffChart: React.FC<PayoffChartProps> = React.memo(
 
     const formatDollar = (v: number | null, unlimitedLabel = '∞') => {
       if (v === null || !Number.isFinite(v)) return unlimitedLabel;
+      if (privacyMode) return PRIVACY_MASK_AMOUNT;
       const sign = v > 0 ? '+' : v < 0 ? '-' : '';
       return `${sign}$${Math.abs(v).toLocaleString('en-US', {
         minimumFractionDigits: 0,
@@ -334,7 +341,7 @@ export const PayoffChart: React.FC<PayoffChartProps> = React.memo(
       }
       pillY = clamp(pillY, 2, H - pillH - 2);
       return { priceStr, pnlStr, pillW, pillH, pillX, pillY };
-    }, [hoveredPoint]);
+    }, [hoveredPoint, privacyMode]);
 
     return (
       <div
@@ -366,7 +373,7 @@ export const PayoffChart: React.FC<PayoffChartProps> = React.memo(
                   <>
                     Collateral{' '}
                     <strong className={isPaper ? 'text-[#C44E43]' : 'text-[#DE6E62]'}>
-                      {formatCentsDisplay(collateralCents)}
+                      {privacyMode ? PRIVACY_MASK_AMOUNT : formatCentsDisplay(collateralCents)}
                     </strong>
                   </>
                 ) : (
@@ -444,7 +451,7 @@ export const PayoffChart: React.FC<PayoffChartProps> = React.memo(
                     <>
                       Collateral{' '}
                       <strong className={isPaper ? 'text-[#C44E43]' : 'text-[#DE6E62]'}>
-                        {formatCentsDisplay(collateralCents)}
+                        {privacyMode ? PRIVACY_MASK_AMOUNT : formatCentsDisplay(collateralCents)}
                       </strong>
                     </>
                   ) : (
@@ -641,7 +648,9 @@ export const PayoffChart: React.FC<PayoffChartProps> = React.memo(
                               : ''
                         }`}
                       >
-                        {formatCompactCellPnl(cell.pnlDollars)}
+                        {privacyMode
+                          ? PRIVACY_MASK_COMPACT
+                          : formatCompactCellPnl(cell.pnlDollars)}
                       </div>
                     );
                   })}

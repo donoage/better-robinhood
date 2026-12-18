@@ -16,6 +16,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { cockpitApi } from '../api/client';
+import { usePrivacyMode } from '../state/privacyMode';
 export { ToastStack, type ToastItem } from './ToastStack';
 
 /* ==================== Shared Modal Escape & Focus Hygiene Hook ==================== */
@@ -370,6 +371,7 @@ export const AuditLogDrawer: React.FC<AuditDrawerProps> = ({
   onClose,
   executionScorecard,
 }) => {
+  const privacyMode = usePrivacyMode();
   const [events, setEvents] = useState<AuditEvent[]>([]);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -408,8 +410,12 @@ export const AuditLogDrawer: React.FC<AuditDrawerProps> = ({
   const formattedEntries = useMemo(
     () =>
       events.map((ev) => {
-        const payloadText = safeStringifyPayload(ev.payload);
-        const searchIndex = `${ev.eventType} ${ev.orderId ?? ''} ${ev.refId ?? ''} ${ev.correlationId} ${payloadText}`.toLowerCase();
+        const payloadText = privacyMode
+          ? '[Payload hidden while Privacy Mode is active — press Shift+P to reveal]'
+          : safeStringifyPayload(ev.payload);
+        const searchIndex = privacyMode
+          ? `${ev.eventType} ${ev.orderId ?? ''} ${ev.refId ?? ''} ${ev.correlationId}`.toLowerCase()
+          : `${ev.eventType} ${ev.orderId ?? ''} ${ev.refId ?? ''} ${ev.correlationId} ${payloadText}`.toLowerCase();
         return {
           ev,
           payloadText,
@@ -418,7 +424,7 @@ export const AuditLogDrawer: React.FC<AuditDrawerProps> = ({
           fillSummary: extractFillPriceSummary(ev.payload),
         };
       }),
-    [events],
+    [events, privacyMode],
   );
 
   const filtered = useMemo(() => {
@@ -631,6 +637,7 @@ const SHORTCUT_ROWS: Array<{ keys: string[]; desc: string }> = [
   { keys: ['Hold 160ms'], desc: 'ARMED tactile dispatch (early release cancels cleanly)' },
   { keys: ['⌘/Ctrl', '↵'], desc: 'Submit Quick Order Ticket (250ms anti-bounce + distinct keyup)' },
   { keys: ['Shift', 'X'], desc: 'CANCEL ALL working orders immediately' },
+  { keys: ['Shift', 'P'], desc: 'Toggle Privacy Mode (mask balances, P&L, sizes & account IDs)' },
   { keys: ['R'], desc: 'Force telemetry snapshot refresh' },
   { keys: ['Shift', 'Click Chart'], desc: 'Pick chart price level to arm ⚡ Underlying Trigger' },
   { keys: ['Esc'], desc: 'Cancel any inline confirm / close modals (always active)' },

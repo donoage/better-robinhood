@@ -11,6 +11,12 @@ files:
 extraResources:
   - from: staged-runtime
     to: app-runtime
+    filter:
+      - '**/*'
+  - from: staged-runtime/node_modules
+    to: app-runtime/node_modules
+    filter:
+      - '**/*'
 mac:
   category: public.app-category.finance
   hardenedRuntime: true

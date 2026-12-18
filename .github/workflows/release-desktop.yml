@@ -60,10 +60,8 @@ jobs:
             '
           fi
 
-      - name: Stage runtime & smoke-test Electron ELECTRON_RUN_AS_NODE BFF
-        run: |
-          npm run stage:runtime -w @better-robinhood/desktop
-          node packages/desktop/scripts/smoke-staged-runtime.mjs
+      - name: Stage desktop runtime
+        run: npm run stage:runtime -w @better-robinhood/desktop
 
       - name: Build macOS installers (${{ matrix.arch }})
         working-directory: packages/desktop
@@ -79,6 +77,11 @@ jobs:
             unset CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
           fi
           npx electron-builder --mac --${{ matrix.arch }} --publish never --config ./electron-builder.yml
+
+      - name: Smoke-test packaged macOS app bundle (${{ matrix.arch }})
+        env:
+          BRH_SMOKE_REQUIRE_PACKAGED: '1'
+        run: node packages/desktop/scripts/smoke-staged-runtime.mjs
 
       - uses: actions/upload-artifact@v4
         with:
@@ -122,11 +125,9 @@ jobs:
             '
           fi
 
-      - name: Stage runtime & smoke-test Electron ELECTRON_RUN_AS_NODE BFF
+      - name: Stage desktop runtime
         shell: bash
-        run: |
-          npm run stage:runtime -w @better-robinhood/desktop
-          node packages/desktop/scripts/smoke-staged-runtime.mjs
+        run: npm run stage:runtime -w @better-robinhood/desktop
 
       - name: Build Windows installer
         working-directory: packages/desktop
@@ -139,6 +140,12 @@ jobs:
             unset WIN_CSC_LINK WIN_CSC_KEY_PASSWORD
           fi
           npx electron-builder --win --x64 --publish never --config ./electron-builder.yml
+
+      - name: Smoke-test packaged Windows app bundle (x64)
+        shell: bash
+        env:
+          BRH_SMOKE_REQUIRE_PACKAGED: '1'
+        run: node packages/desktop/scripts/smoke-staged-runtime.mjs
 
       - uses: actions/upload-artifact@v4
         with:

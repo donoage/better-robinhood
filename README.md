@@ -6,6 +6,18 @@ Open-source desktop options workstation built on top of the official **Robinhood
 
 ---
 
+## Download Installers
+
+Prebuilt macOS (Apple Silicon & Intel) and Windows (x64) installers are published publicly on **[GitHub Releases](https://github.com/donoage/better-robinhood/releases/latest)** with `SHA256SUMS.txt` checksums:
+
+- **macOS (Apple Silicon / M1–M4):** `Better-Robinhood-*-mac-arm64.dmg`
+- **macOS (Intel):** `Better-Robinhood-*-mac-x64.dmg`
+- **Windows (64-bit):** `Better-Robinhood-*-win-x64.exe`
+
+> **First launch (unsigned preview builds):** Until platform code-signing certificates are added, macOS Gatekeeper may require opening via **Right-click → Open** (or **System Settings → Privacy & Security → Open Anyway**), and Windows SmartScreen may require **More info → Run anyway**.
+
+---
+
 ## Why Local-First?
 
 Robinhood's official MCP OAuth flow is designed for local user-run clients (`127.0.0.1` loopback callbacks), not third-party multi-tenant web servers. Running Better Robinhood locally on your own macOS or Windows machine means:

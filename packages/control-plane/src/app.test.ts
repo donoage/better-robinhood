@@ -382,4 +382,63 @@ describe('Better Robinhood Control Plane', () => {
       await ctx.close();
     }
   });
+
+  it('renders publicReleasesUrl on /downloads when no private R2 releases are registered and rejects non-https URLs', async () => {
+    const discord = new FakeDiscordClient();
+    const ctx = createControlPlaneApp({
+      publicOrigin: 'https://rh.example.com',
+      discordClient: discord,
+      allowedRoleIds: ['200000000000000001'],
+      publicReleasesUrl: 'https://github.com/example/better-robinhood/releases/latest',
+      logLevel: 'silent',
+    });
+    const ctxUnsafe = createControlPlaneApp({
+      publicOrigin: 'https://rh.example.com',
+      discordClient: discord,
+      allowedRoleIds: ['200000000000000001'],
+      publicReleasesUrl: 'javascript:alert(1)',
+      logLevel: 'silent',
+    });
+
+    try {
+      for (const [instance, expectLink] of [
+        [ctx, true],
+        [ctxUnsafe, false],
+      ] as const) {
+        const start = await instance.app.inject({ method: 'GET', url: '/auth/discord?mode=web' });
+        const stateCookie = String(start.headers['set-cookie']).split(';')[0]!;
+        const state = new URL(String(start.headers['location'])).searchParams.get('state')!;
+        const cb = await instance.app.inject({
+          method: 'GET',
+          url: `/auth/discord/callback?code=ok&state=${encodeURIComponent(state)}`,
+          headers: { cookie: stateCookie },
+        });
+        const rawSetCookies = cb.headers['set-cookie'];
+        const setCookieList = Array.isArray(rawSetCookies)
+          ? rawSetCookies
+          : rawSetCookies
+            ? [String(rawSetCookies)]
+            : [];
+        const sessionCookie = setCookieList
+          .map((c) => c.split(';')[0]!)
+          .find((c) => c.startsWith('__Host-brh_session='))!;
+        const dl = await instance.app.inject({
+          method: 'GET',
+          url: '/downloads',
+          headers: { cookie: sessionCookie },
+        });
+        expect(dl.statusCode).toBe(200);
+        if (expectLink) {
+          expect(dl.body).toContain('https://github.com/example/better-robinhood/releases/latest');
+          expect(dl.body).toContain('Download Better Robinhood');
+        } else {
+          expect(dl.body).not.toContain('javascript:');
+          expect(dl.body).toContain('No installers have been published yet');
+        }
+      }
+    } finally {
+      await ctx.close();
+      await ctxUnsafe.close();
+    }
+  });
 });

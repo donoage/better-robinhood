@@ -50,6 +50,7 @@ export interface ControlPlaneAppOptions {
   store?: ControlPlaneStore;
   ed25519Key?: Ed25519KeyMaterial;
   r2Config?: R2PresignConfig | null;
+  publicReleasesUrl?: string | null;
   releasePublishToken?: string | null;
   jwtTtlSeconds?: number;
   refreshTtlDays?: number;
@@ -169,6 +170,17 @@ export function createControlPlaneApp(opts: ControlPlaneAppOptions): ControlPlan
   const roleCacheTtlMs = opts.roleCacheTtlMs ?? DEFAULT_ROLE_CACHE_TTL_MS;
   const discordOutageGraceMs = opts.discordOutageGraceMs ?? DEFAULT_DISCORD_OUTAGE_GRACE_MS;
   const discordRedirectUri = `${publicOrigin}/auth/discord/callback`;
+  let publicReleasesUrl: string | null = null;
+  if (opts.publicReleasesUrl && opts.publicReleasesUrl.trim().length > 0) {
+    try {
+      const parsedRel = new URL(opts.publicReleasesUrl.trim());
+      if (parsedRel.protocol === 'https:') {
+        publicReleasesUrl = parsedRel.toString();
+      }
+    } catch {
+      // Ignore invalid optional releases URL
+    }
+  }
 
   const app = Fastify({
     trustProxy: opts.trustProxy ?? false,
@@ -751,15 +763,18 @@ export function createControlPlaneApp(opts: ControlPlaneAppOptions): ControlPlan
 
     const latest = await store.listLatestReleases();
     const buttonsHtml =
-      latest.length === 0
-        ? `<p>No signed installers have been published yet.</p>`
-        : latest
+      latest.length > 0
+        ? latest
             .map(
               (rel) =>
                 `<a class="btn btn-dl" href="/api/v1/releases/download/${encodeURIComponent(rel.platform)}">` +
                 `Download ${escapeHtml(rel.platform)} (v${escapeHtml(rel.version)})</a>`,
             )
-            .join('');
+            .join('')
+        : publicReleasesUrl
+          ? `<a class="btn btn-dl" href="${escapeHtml(publicReleasesUrl)}" target="_blank" rel="noopener noreferrer">` +
+            `Download Better Robinhood (macOS &amp; Windows)</a>`
+          : `<p>No installers have been published yet.</p>`;
 
     return reply
       .code(200)
@@ -768,7 +783,7 @@ export function createControlPlaneApp(opts: ControlPlaneAppOptions): ControlPlan
         renderHtmlPage(
           'Downloads — Better Robinhood',
           `<h1>Better Robinhood Downloads</h1>` +
-            `<p>Welcome, <strong>${escapeHtml(checked.user.discordUsername)}</strong>. Choose your signed installer:</p>` +
+            `<p>Welcome, <strong>${escapeHtml(checked.user.discordUsername)}</strong>. Download the desktop app for macOS or Windows:</p>` +
             `<div>${buttonsHtml}</div>` +
             `<p class="meta">After installing, sign in with Discord and connect your own Robinhood MCP account locally.</p>` +
             `<form method="POST" action="/logout"><button class="btn" type="submit">Sign out</button></form>`,

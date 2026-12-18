@@ -14,10 +14,12 @@ mac:
   category: public.app-category.finance
   hardenedRuntime: true
   gatekeeperAssess: false
+  artifactName: Better-Robinhood-${version}-mac-${arch}.${ext}
   target:
     - dmg
     - zip
 win:
+  artifactName: Better-Robinhood-${version}-win-${arch}.${ext}
   target:
     - target: nsis
       arch:

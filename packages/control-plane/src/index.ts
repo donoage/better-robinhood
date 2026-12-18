@@ -88,6 +88,7 @@ async function main(): Promise<void> {
     store,
     ed25519Key,
     r2Config,
+    publicReleasesUrl: (process.env['CP_PUBLIC_RELEASES_URL'] ?? '').trim() || null,
     releasePublishToken,
     jwtTtlSeconds: Number(process.env['CP_JWT_TTL_SECONDS'] ?? 43200),
     refreshTtlDays: Number(process.env['CP_REFRESH_TTL_DAYS'] ?? 30),

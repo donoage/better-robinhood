@@ -45,6 +45,7 @@ const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
 execFileSync(npmCmd, ['install', '--omit=dev', '--no-audit', '--no-fund'], {
   cwd: stageDir,
   stdio: 'inherit',
+  shell: process.platform === 'win32',
 });
 
 // Dereference workspace package links inside staged-runtime/node_modules/@better-robinhood/

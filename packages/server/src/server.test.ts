@@ -75,8 +75,11 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     expect(loaded?.accessToken).toBe('secret-access-token');
     expect(loaded?.refreshToken).toBe('secret-refresh-token');
 
-    const mode = statSync(store.filePath).mode & 0o777;
-    expect(mode).toBe(0o600);
+    const fileStat = statSync(store.filePath);
+    expect(fileStat.size).toBeGreaterThan(0);
+    if (process.platform !== 'win32') {
+      expect(fileStat.mode & 0o777).toBe(0o600);
+    }
 
     await store.clear();
     expect(await store.load()).toBeNull();
@@ -2995,9 +2998,12 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     expect(failedDelLogoutRes.warning).toMatch(/Keychain deletion failed/i);
     expect(warnings.some((w) => /Keychain deletion failed/i.test(w))).toBe(true);
 
-    // .logged-out marker exists with 0600 permissions and valid JSON timestamp
+    // .logged-out marker exists with 0600 permissions (on POSIX) and valid JSON timestamp
     const markerStat = statSync(store.loggedOutMarkerPath);
-    expect(markerStat.mode & 0o777).toBe(0o600);
+    expect(markerStat.size).toBeGreaterThan(0);
+    if (process.platform !== 'win32') {
+      expect(markerStat.mode & 0o777).toBe(0o600);
+    }
     const markerJson = JSON.parse(readFileSync(store.loggedOutMarkerPath, 'utf8')) as { loggedOutAtMs: number };
     expect(markerJson.loggedOutAtMs).toBe(fakeNow);
 

@@ -429,84 +429,89 @@ describe('ExecutionEngine & SqliteLedger Pass-1 Hardening + Best-Price SMART Cha
     tempDirs.push(dir);
     const dbPath = join(dir, 'cockpit.sqlite');
     const ledger = new SqliteLedger(dbPath);
-    const mode = statSync(dbPath).mode & 0o777;
-    expect(mode).toBe(0o600);
+    try {
+      const dbStat = statSync(dbPath);
+      expect(dbStat.size).toBeGreaterThan(0);
+      if (process.platform !== 'win32') {
+        expect(dbStat.mode & 0o777).toBe(0o600);
+      }
 
-    const now = OPEN_MARKET_NOW_MS;
-    ledger.insertOrder({
-      id: 'ord-a',
-      refId: '22222222-2222-4222-8222-222222222222',
-      payloadHash: 'h1',
-      brokerOrderId: null,
-      parentOrderId: null,
-      sagaId: null,
-      accountNumber: 'ACCT-A',
-      optionId: 'opt-shared',
-      contractLabel: 'SPY $550C',
-      action: 'BTO',
-      side: 'buy',
-      positionEffect: 'open',
-      quantity: 1,
-      filledQuantity: 0,
-      limitPriceSubCents: 20_000,
-      multiplier: 100,
-      state: 'RECONCILING',
-      rejectReason: null,
-      createdAtMs: now,
-      updatedAtMs: now,
-    });
-    ledger.insertSaga({
-      id: 'saga-a',
-      sagaType: 'REPLACE',
-      accountNumber: 'ACCT-A',
-      optionId: 'opt-shared',
-      state: 'RUNNING',
-      context: {},
-      createdAtMs: now,
-      updatedAtMs: now,
-    });
+      const now = OPEN_MARKET_NOW_MS;
+      ledger.insertOrder({
+        id: 'ord-a',
+        refId: '22222222-2222-4222-8222-222222222222',
+        payloadHash: 'h1',
+        brokerOrderId: null,
+        parentOrderId: null,
+        sagaId: null,
+        accountNumber: 'ACCT-A',
+        optionId: 'opt-shared',
+        contractLabel: 'SPY $550C',
+        action: 'BTO',
+        side: 'buy',
+        positionEffect: 'open',
+        quantity: 1,
+        filledQuantity: 0,
+        limitPriceSubCents: 20_000,
+        multiplier: 100,
+        state: 'RECONCILING',
+        rejectReason: null,
+        createdAtMs: now,
+        updatedAtMs: now,
+      });
+      ledger.insertSaga({
+        id: 'saga-a',
+        sagaType: 'REPLACE',
+        accountNumber: 'ACCT-A',
+        optionId: 'opt-shared',
+        state: 'RUNNING',
+        context: {},
+        createdAtMs: now,
+        updatedAtMs: now,
+      });
 
-    // Account A is locked; Account B on the exact same optionId is NOT blocked!
-    expect(ledger.findLockingOrdersByOptionId('opt-shared', undefined, 'ACCT-A')).toHaveLength(1);
-    expect(ledger.findLockingOrdersByOptionId('opt-shared', undefined, 'ACCT-B')).toHaveLength(0);
-    expect(ledger.hasRunningSaga('opt-shared', undefined, 'ACCT-A')).toBe(true);
-    expect(ledger.hasRunningSaga('opt-shared', undefined, 'ACCT-B')).toBe(false);
-    expect(ledger.listRecentOrders(10, 'ACCT-A')).toHaveLength(1);
-    expect(ledger.listRecentOrders(10, 'ACCT-B')).toHaveLength(0);
+      // Account A is locked; Account B on the exact same optionId is NOT blocked!
+      expect(ledger.findLockingOrdersByOptionId('opt-shared', undefined, 'ACCT-A')).toHaveLength(1);
+      expect(ledger.findLockingOrdersByOptionId('opt-shared', undefined, 'ACCT-B')).toHaveLength(0);
+      expect(ledger.hasRunningSaga('opt-shared', undefined, 'ACCT-A')).toBe(true);
+      expect(ledger.hasRunningSaga('opt-shared', undefined, 'ACCT-B')).toBe(false);
+      expect(ledger.listRecentOrders(10, 'ACCT-A')).toHaveLength(1);
+      expect(ledger.listRecentOrders(10, 'ACCT-B')).toHaveLength(0);
 
-    // Account-scoped forceUnlockContract on ACCT-B leaves ACCT-A untouched
-    const getOrdersSpy = vi.fn(async () => []);
-    const mcpClient = {
-      getTransportState: () => 'READY' as const,
-      getOptionOrders: getOrdersSpy,
-    } as unknown as OfficialRobinhoodMcpClient;
-    const stateProvider: BrokerStateProvider = {
-      getAccounts: () => [],
-      getActiveAccountNumber: () => 'ACCT-A',
-      getPortfolio: () => null,
-      getOptionPositions: () => [],
-      getBrokerOrders: () => [],
-      getQuote: () => null,
-      upsertQuote: () => {},
-      updateBrokerOrders: vi.fn(),
-      updateOptionPositions: vi.fn(),
-    };
-    const engine = new ExecutionEngine({ ledger, mcpClient, stateProvider });
+      // Account-scoped forceUnlockContract on ACCT-B leaves ACCT-A untouched
+      const getOrdersSpy = vi.fn(async () => []);
+      const mcpClient = {
+        getTransportState: () => 'READY' as const,
+        getOptionOrders: getOrdersSpy,
+      } as unknown as OfficialRobinhoodMcpClient;
+      const stateProvider: BrokerStateProvider = {
+        getAccounts: () => [],
+        getActiveAccountNumber: () => 'ACCT-A',
+        getPortfolio: () => null,
+        getOptionPositions: () => [],
+        getBrokerOrders: () => [],
+        getQuote: () => null,
+        upsertQuote: () => {},
+        updateBrokerOrders: vi.fn(),
+        updateOptionPositions: vi.fn(),
+      };
+      const engine = new ExecutionEngine({ ledger, mcpClient, stateProvider });
 
-    expect(engine.forceUnlockContract('opt-shared', 'wrong acct', undefined, 'ACCT-B')).toHaveLength(0);
-    expect(ledger.hasRunningSaga('opt-shared', undefined, 'ACCT-A')).toBe(true);
+      expect(engine.forceUnlockContract('opt-shared', 'wrong acct', undefined, 'ACCT-B')).toHaveLength(0);
+      expect(ledger.hasRunningSaga('opt-shared', undefined, 'ACCT-A')).toBe(true);
 
-    expect(engine.forceUnlockContract('opt-shared', 'verified', undefined, 'ACCT-A')).toHaveLength(1);
-    expect(ledger.hasRunningSaga('opt-shared', undefined, 'ACCT-A')).toBe(false);
+      expect(engine.forceUnlockContract('opt-shared', 'verified', undefined, 'ACCT-A')).toHaveLength(1);
+      expect(ledger.hasRunningSaga('opt-shared', undefined, 'ACCT-A')).toBe(false);
 
-    // cancelAllOrders("   ") normalizes whitespace to active account ACCT-A and bounds open-order scan
-    await engine.cancelAllOrders('   ');
-    expect(getOrdersSpy).toHaveBeenCalledWith('ACCT-A', expect.anything(), {
-      stateGroup: 'open',
-      maxPages: 3,
-    });
-
-    ledger.close();
+      // cancelAllOrders("   ") normalizes whitespace to active account ACCT-A and bounds open-order scan
+      await engine.cancelAllOrders('   ');
+      expect(getOrdersSpy).toHaveBeenCalledWith('ACCT-A', expect.anything(), {
+        stateGroup: 'open',
+        maxPages: 3,
+      });
+    } finally {
+      ledger.close();
+    }
   });
 
   it('Pass-2: maps voided/pending_cancelled in OrderFSM and protects cheap close-sells from $0.01 stub quotes', () => {

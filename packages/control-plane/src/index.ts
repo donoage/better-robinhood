@@ -52,7 +52,7 @@ async function main(): Promise<void> {
     guildId: (process.env['DISCORD_GUILD_ID'] ?? '').trim(),
   });
 
-  const pgUrl = (process.env['CP_PG_URL'] ?? '').trim();
+  const pgUrl = readSecretFromEnvOrFile('CP_PG_URL', 'CP_PG_URL_FILE');
   const store: ControlPlaneStore = pgUrl
     ? new PostgresControlPlaneStore(pgUrl)
     : new InMemoryControlPlaneStore();

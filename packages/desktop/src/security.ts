@@ -2,11 +2,17 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+export interface GitHubUpdateRepo {
+  owner: string;
+  repo: string;
+}
+
 export interface DesktopBuildConfig {
   entitlementRequired: boolean;
   controlPlaneUrl: string | null;
   entitlementPublicKeyPem: string | null;
   updateFeedUrl: string | null;
+  githubUpdateRepo: GitHubUpdateRepo | null;
   logoApiUrl: string | null;
 }
 
@@ -15,8 +21,31 @@ const DEFAULT_CONFIG: DesktopBuildConfig = {
   controlPlaneUrl: null,
   entitlementPublicKeyPem: null,
   updateFeedUrl: null,
+  githubUpdateRepo: null,
   logoApiUrl: null,
 };
+
+const GITHUB_IDENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+
+export function parseGitHubRepoSlug(raw: unknown): GitHubUpdateRepo | null {
+  let owner = '';
+  let repo = '';
+  if (typeof raw === 'string') {
+    const parts = raw.trim().split('/');
+    if (parts.length !== 2) return null;
+    [owner, repo] = parts as [string, string];
+  } else if (raw && typeof raw === 'object') {
+    const obj = raw as { owner?: unknown; repo?: unknown };
+    if (typeof obj.owner !== 'string' || typeof obj.repo !== 'string') return null;
+    owner = obj.owner.trim();
+    repo = obj.repo.trim();
+  } else {
+    return null;
+  }
+  if (!GITHUB_IDENT_RE.test(owner) || !GITHUB_IDENT_RE.test(repo)) return null;
+  if (owner === '.' || owner === '..' || repo === '.' || repo === '..') return null;
+  return { owner, repo };
+}
 
 export function loadDesktopBuildConfig(configPathOverride?: string): DesktopBuildConfig {
   const currentDir = dirname(fileURLToPath(import.meta.url));
@@ -25,12 +54,15 @@ export function loadDesktopBuildConfig(configPathOverride?: string): DesktopBuil
     return { ...DEFAULT_CONFIG };
   }
   try {
-    const raw = JSON.parse(readFileSync(candidatePath, 'utf8')) as Partial<DesktopBuildConfig>;
+    const raw = JSON.parse(readFileSync(candidatePath, 'utf8')) as Partial<DesktopBuildConfig> & {
+      githubUpdateRepo?: unknown;
+    };
     return {
       entitlementRequired: raw.entitlementRequired === true,
       controlPlaneUrl: typeof raw.controlPlaneUrl === 'string' && raw.controlPlaneUrl.trim() ? raw.controlPlaneUrl.trim().replace(/\/+$/, '') : null,
       entitlementPublicKeyPem: typeof raw.entitlementPublicKeyPem === 'string' && raw.entitlementPublicKeyPem.trim() ? raw.entitlementPublicKeyPem.trim() : null,
       updateFeedUrl: typeof raw.updateFeedUrl === 'string' && raw.updateFeedUrl.trim() ? raw.updateFeedUrl.trim().replace(/\/+$/, '') : null,
+      githubUpdateRepo: parseGitHubRepoSlug(raw.githubUpdateRepo),
       logoApiUrl: typeof raw.logoApiUrl === 'string' && raw.logoApiUrl.trim() ? raw.logoApiUrl.trim().replace(/\/+$/, '') : null,
     };
   } catch {

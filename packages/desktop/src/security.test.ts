@@ -1,7 +1,12 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   isAllowedExternalUrl,
   isLocalAppUrl,
+  loadDesktopBuildConfig,
+  parseGitHubRepoSlug,
   parseReadyIpcLine,
   resolvePlatformUpdateSlug,
 } from './security.js';
@@ -53,5 +58,41 @@ describe('Desktop shell security guards', () => {
     expect(resolvePlatformUpdateSlug('darwin', 'x64')).toBe('mac-x64');
     expect(resolvePlatformUpdateSlug('win32', 'x64')).toBe('win-x64');
     expect(resolvePlatformUpdateSlug('linux', 'x64')).toBeNull();
+  });
+
+  it('validates GitHub update repo slugs and loads build-config.json safely', () => {
+    expect(parseGitHubRepoSlug('example-org/better-robinhood')).toEqual({
+      owner: 'example-org',
+      repo: 'better-robinhood',
+    });
+    expect(parseGitHubRepoSlug({ owner: 'example-org', repo: 'app.v2' })).toEqual({
+      owner: 'example-org',
+      repo: 'app.v2',
+    });
+    expect(parseGitHubRepoSlug('../evil/repo')).toBeNull();
+    expect(parseGitHubRepoSlug('https://github.com/a/b')).toBeNull();
+    expect(parseGitHubRepoSlug('only-one-part')).toBeNull();
+
+    const dir = mkdtempSync(join(tmpdir(), 'brh-cfg-test-'));
+    try {
+      const cfgPath = join(dir, 'build-config.json');
+      writeFileSync(
+        cfgPath,
+        JSON.stringify({
+          entitlementRequired: true,
+          controlPlaneUrl: 'https://rh.example.com/',
+          githubUpdateRepo: 'example-org/better-robinhood',
+        }),
+      );
+      const loaded = loadDesktopBuildConfig(cfgPath);
+      expect(loaded.entitlementRequired).toBe(true);
+      expect(loaded.controlPlaneUrl).toBe('https://rh.example.com');
+      expect(loaded.githubUpdateRepo).toEqual({
+        owner: 'example-org',
+        repo: 'better-robinhood',
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

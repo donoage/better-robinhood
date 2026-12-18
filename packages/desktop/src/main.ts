@@ -178,29 +178,39 @@ async function tryCheckForUpdates(
   ready: ReadyIpcMessage,
   config: DesktopBuildConfig,
 ): Promise<boolean> {
-  if (!app.isPackaged || !config.updateFeedUrl) return true;
+  if (!app.isPackaged || (!config.githubUpdateRepo && !config.updateFeedUrl)) return true;
   const slug = resolvePlatformUpdateSlug();
   if (!slug) return true;
   try {
-    let authHeaders: Record<string, string> | undefined;
-    if (config.entitlementRequired) {
-      const res = await fetch(`${ready.url}/internal/entitlement-token`, {
-        headers: { 'x-desktop-ipc-secret': desktopIpcSecret },
-        signal: AbortSignal.timeout(5_000),
-      });
-      if (!res.ok) return false; // Retry after user completes Discord sign-in
-      const data = (await res.json()) as { accessJwt?: string };
-      if (!data.accessJwt) return false;
-      authHeaders = { Authorization: `Bearer ${data.accessJwt}` };
-    }
     const { autoUpdater } = await import('electron-updater');
     autoUpdater.autoDownload = true;
     autoUpdater.autoInstallOnAppQuit = true;
-    autoUpdater.requestHeaders = authHeaders ?? null;
-    autoUpdater.setFeedURL({
-      provider: 'generic',
-      url: `${config.updateFeedUrl}/api/v1/updates/${slug}`,
-    });
+
+    if (config.githubUpdateRepo) {
+      autoUpdater.requestHeaders = null;
+      autoUpdater.setFeedURL({
+        provider: 'github',
+        owner: config.githubUpdateRepo.owner,
+        repo: config.githubUpdateRepo.repo,
+      });
+    } else if (config.updateFeedUrl) {
+      let authHeaders: Record<string, string> | undefined;
+      if (config.entitlementRequired) {
+        const res = await fetch(`${ready.url}/internal/entitlement-token`, {
+          headers: { 'x-desktop-ipc-secret': desktopIpcSecret },
+          signal: AbortSignal.timeout(5_000),
+        });
+        if (!res.ok) return false; // Retry after user completes Discord sign-in
+        const data = (await res.json()) as { accessJwt?: string };
+        if (!data.accessJwt) return false;
+        authHeaders = { Authorization: `Bearer ${data.accessJwt}` };
+      }
+      autoUpdater.requestHeaders = authHeaders ?? null;
+      autoUpdater.setFeedURL({
+        provider: 'generic',
+        url: `${config.updateFeedUrl}/api/v1/updates/${slug}`,
+      });
+    }
     await autoUpdater.checkForUpdates();
     return true;
   } catch {
@@ -209,7 +219,7 @@ async function tryCheckForUpdates(
 }
 
 function scheduleAutoUpdater(ready: ReadyIpcMessage, config: DesktopBuildConfig): void {
-  if (!app.isPackaged || !config.updateFeedUrl) return;
+  if (!app.isPackaged || (!config.githubUpdateRepo && !config.updateFeedUrl)) return;
   void tryCheckForUpdates(ready, config);
   updateRetryTimer = setInterval(() => {
     void tryCheckForUpdates(ready, config);

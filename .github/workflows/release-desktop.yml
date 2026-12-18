@@ -8,7 +8,7 @@ on:
         type: boolean
         default: true
       release_tag:
-        description: Optional tag name (e.g. v0.1.0) to publish a public GitHub Release
+        description: Optional tag name (e.g. v0.1.1) to publish a public GitHub Release
         type: string
         default: ''
   push:
@@ -45,6 +45,7 @@ jobs:
           CONTROL_PLANE_URL: ${{ secrets.BRH_CONTROL_PLANE_URL }}
           ENTITLEMENT_PUBKEY_PEM: ${{ secrets.BRH_ENTITLEMENT_PUBLIC_KEY_PEM }}
           UPDATE_FEED_URL: ${{ secrets.BRH_UPDATE_FEED_URL }}
+          GITHUB_UPDATE_REPO: ${{ github.repository }}
           LOGO_API_URL: ${{ secrets.BRH_LOGO_API_URL }}
         run: |
           if [ -n "$CONTROL_PLANE_URL" ] && [ -n "$ENTITLEMENT_PUBKEY_PEM" ]; then
@@ -54,6 +55,7 @@ jobs:
                 entitlementRequired: true,
                 controlPlaneUrl: process.env.CONTROL_PLANE_URL,
                 entitlementPublicKeyPem: process.env.ENTITLEMENT_PUBKEY_PEM,
+                githubUpdateRepo: process.env.GITHUB_UPDATE_REPO || null,
                 updateFeedUrl: process.env.UPDATE_FEED_URL || process.env.CONTROL_PLANE_URL,
                 logoApiUrl: process.env.LOGO_API_URL || null
               }, null, 2));
@@ -72,11 +74,20 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           CSC_IDENTITY_AUTO_DISCOVERY: ${{ secrets.APPLE_CSC_LINK != '' && 'true' || 'false' }}
+          GH_OWNER: ${{ github.repository_owner }}
+          GH_REPO: ${{ github.event.repository.name }}
         run: |
           if [ -z "${CSC_LINK:-}" ]; then
             unset CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
           fi
-          npx electron-builder --mac --${{ matrix.arch }} --publish never --config ./electron-builder.yml
+          npx electron-builder --mac --${{ matrix.arch }} --publish never \
+            --config ./electron-builder.yml \
+            -c.publish.provider=github \
+            -c.publish.owner="$GH_OWNER" \
+            -c.publish.repo="$GH_REPO"
+          if [ -f release/latest-mac.yml ]; then
+            cp release/latest-mac.yml "release/latest-mac-${{ matrix.arch }}.yml"
+          fi
 
       - name: Smoke-test packaged macOS app bundle (${{ matrix.arch }})
         env:
@@ -90,6 +101,7 @@ jobs:
             packages/desktop/release/*.dmg
             packages/desktop/release/*.zip
             packages/desktop/release/*.blockmap
+            packages/desktop/release/latest-mac-${{ matrix.arch }}.yml
 
   package-win:
     name: Package Windows (x64)
@@ -110,6 +122,7 @@ jobs:
           CONTROL_PLANE_URL: ${{ secrets.BRH_CONTROL_PLANE_URL }}
           ENTITLEMENT_PUBKEY_PEM: ${{ secrets.BRH_ENTITLEMENT_PUBLIC_KEY_PEM }}
           UPDATE_FEED_URL: ${{ secrets.BRH_UPDATE_FEED_URL }}
+          GITHUB_UPDATE_REPO: ${{ github.repository }}
           LOGO_API_URL: ${{ secrets.BRH_LOGO_API_URL }}
         run: |
           if [ -n "$CONTROL_PLANE_URL" ] && [ -n "$ENTITLEMENT_PUBKEY_PEM" ]; then
@@ -119,6 +132,7 @@ jobs:
                 entitlementRequired: true,
                 controlPlaneUrl: process.env.CONTROL_PLANE_URL,
                 entitlementPublicKeyPem: process.env.ENTITLEMENT_PUBKEY_PEM,
+                githubUpdateRepo: process.env.GITHUB_UPDATE_REPO || null,
                 updateFeedUrl: process.env.UPDATE_FEED_URL || process.env.CONTROL_PLANE_URL,
                 logoApiUrl: process.env.LOGO_API_URL || null
               }, null, 2));
@@ -135,11 +149,17 @@ jobs:
         env:
           WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          GH_OWNER: ${{ github.repository_owner }}
+          GH_REPO: ${{ github.event.repository.name }}
         run: |
           if [ -z "${WIN_CSC_LINK:-}" ]; then
             unset WIN_CSC_LINK WIN_CSC_KEY_PASSWORD
           fi
-          npx electron-builder --win --x64 --publish never --config ./electron-builder.yml
+          npx electron-builder --win --x64 --publish never \
+            --config ./electron-builder.yml \
+            -c.publish.provider=github \
+            -c.publish.owner="$GH_OWNER" \
+            -c.publish.repo="$GH_REPO"
 
       - name: Smoke-test packaged Windows app bundle (x64)
         shell: bash
@@ -153,6 +173,7 @@ jobs:
           path: |
             packages/desktop/release/*.exe
             packages/desktop/release/*.blockmap
+            packages/desktop/release/latest.yml
 
   publish-release:
     name: Publish Public GitHub Release
@@ -169,7 +190,7 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA-256 checksums and publish GitHub Release
+      - name: Merge macOS update manifests, generate SHA-256 checksums, and publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
@@ -181,6 +202,55 @@ jobs:
             exit 1
           fi
           cd release-assets
+
+          # Merge arm64 and x64 latest-mac.yml entries into a single multi-arch latest-mac.yml for electron-updater
+          python3 - <<'PY'
+          import pathlib, re
+
+          def parse_files_block(text: str) -> list[str]:
+              lines = text.splitlines()
+              out, in_files = [], False
+              for line in lines:
+                  if line.startswith("files:"):
+                      in_files = True
+                      continue
+                  if in_files:
+                      if line.startswith("  ") or line.startswith("- "):
+                          out.append(line)
+                      else:
+                          break
+              return out
+
+          arm = pathlib.Path("latest-mac-arm64.yml")
+          x64 = pathlib.Path("latest-mac-x64.yml")
+          if arm.exists() and x64.exists():
+              arm_text = arm.read_text(encoding="utf-8")
+              x64_text = x64.read_text(encoding="utf-8")
+              version = re.search(r"^version:\s*(.+)$", arm_text, re.M).group(1).strip()
+              release_date = re.search(r"^releaseDate:\s*(.+)$", arm_text, re.M).group(1).strip()
+              # Keep x64 zip as top-level fallback path/sha512, include both arm64 + x64 in files:
+              fallback_path = re.search(r"^path:\s*(.+)$", x64_text, re.M).group(1).strip()
+              fallback_sha = re.search(r"^sha512:\s*(.+)$", x64_text, re.M).group(1).strip()
+              merged_files = parse_files_block(arm_text) + parse_files_block(x64_text)
+              merged = "\n".join([
+                  f"version: {version}",
+                  "files:",
+                  *merged_files,
+                  f"path: {fallback_path}",
+                  f"sha512: {fallback_sha}",
+                  f"releaseDate: {release_date}",
+                  "",
+              ])
+              pathlib.Path("latest-mac.yml").write_text(merged, encoding="utf-8")
+              arm.unlink()
+              x64.unlink()
+              print("Merged multi-arch latest-mac.yml cleanly")
+          elif arm.exists():
+              arm.rename("latest-mac.yml")
+          elif x64.exists():
+              x64.rename("latest-mac.yml")
+          PY
+
           ls -lh
           sha256sum -- *.dmg *.zip *.exe > SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -190,6 +260,6 @@ jobs:
             gh release create "$TAG" \
               --target "$TARGET_SHA" \
               --title "Better Robinhood $TAG" \
-              --notes "Cross-platform desktop installers for Better Robinhood (macOS Apple Silicon, macOS Intel, Windows x64). Verify downloads against SHA256SUMS.txt." \
+              --notes "Cross-platform desktop installers for Better Robinhood (macOS Apple Silicon, macOS Intel, Windows x64) with GitHub Releases auto-update manifests. Verify downloads against SHA256SUMS.txt." \
               -- *
           fi

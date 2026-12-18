@@ -355,11 +355,11 @@ export function createControlPlaneApp(opts: ControlPlaneAppOptions): ControlPlan
   // Health & Public JWKS
   // -------------------------------------------------------------------------
 
-  app.get('/healthz', async (_req, reply) => {
+  app.get('/healthz', { logLevel: 'silent' }, async (_req, reply) => {
     return reply.code(200).send({ ok: true });
   });
 
-  app.get('/readyz', async (_req, reply) => {
+  app.get('/readyz', { logLevel: 'silent' }, async (_req, reply) => {
     const dbOk = await store.ping();
     return reply.code(dbOk ? 200 : 503).send({ ok: dbOk });
   });

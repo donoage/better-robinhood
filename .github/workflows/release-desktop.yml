@@ -74,7 +74,11 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           CSC_IDENTITY_AUTO_DISCOVERY: ${{ secrets.APPLE_CSC_LINK != '' && 'true' || 'false' }}
-        run: npx electron-builder --mac --${{ matrix.arch }} --publish never --config ./electron-builder.yml
+        run: |
+          if [ -z "${CSC_LINK:-}" ]; then
+            unset CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
+          fi
+          npx electron-builder --mac --${{ matrix.arch }} --publish never --config ./electron-builder.yml
 
       - uses: actions/upload-artifact@v4
         with:
@@ -126,10 +130,15 @@ jobs:
 
       - name: Build Windows installer
         working-directory: packages/desktop
+        shell: bash
         env:
           WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
-        run: npx electron-builder --win --x64 --publish never --config ./electron-builder.yml
+        run: |
+          if [ -z "${WIN_CSC_LINK:-}" ]; then
+            unset WIN_CSC_LINK WIN_CSC_KEY_PASSWORD
+          fi
+          npx electron-builder --win --x64 --publish never --config ./electron-builder.yml
 
       - uses: actions/upload-artifact@v4
         with:

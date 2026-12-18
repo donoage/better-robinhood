@@ -960,17 +960,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
       };
     }, [isAuthenticated, linkedSymbol, bounds, requiredIntervalsKey, writeCachedBars]);
 
-    // Gate L2 polling strictly on at least one visible pod needing equity/L2 depth and an open session
-    const hasVisibleEquityPod = useMemo(() => {
-      if (maximizedPodIdx !== null) {
-        return pods[maximizedPodIdx]?.mode === 'equity';
-      }
-      for (let i = 0; i < podCount; i++) {
-        if (pods[i]?.mode === 'equity') return true;
-      }
-      return false;
-    }, [pods, podCount, maximizedPodIdx]);
-
+    // Gate L2 polling off outside US extended trading hours on real servers (sim stays live for testing)
     const isL2MarketClosed = useMemo(() => {
       if (snapshot?.isSimServer) return false;
       const nowMs = snapshot?.serverNowMs && snapshot.serverNowMs > 0 ? snapshot.serverNowMs : Date.now();
@@ -988,7 +978,6 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
         !isAuthenticated ||
         !linkedSymbol ||
         CASH_INDEX_SYMBOLS.has(linkedSymbol) ||
-        !hasVisibleEquityPod ||
         isL2MarketClosed
       ) {
         return;
@@ -1024,7 +1013,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
         clearInterval(timer);
         activeController?.abort();
       };
-    }, [isAuthenticated, linkedSymbol, l2RefreshNonce, hasVisibleEquityPod, isL2MarketClosed]);
+    }, [isAuthenticated, linkedSymbol, l2RefreshNonce, isL2MarketClosed]);
 
     // Always gate bars to the current (linkedSymbol|bounds) context — zero stale-symbol Render 1 bleed!
     const activeBarsByInterval: BarsByInterval = useMemo(() => {

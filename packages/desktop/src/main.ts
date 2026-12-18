@@ -1,0 +1,341 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { app, BrowserWindow, dialog, Menu, nativeImage, shell, Tray } from 'electron';
+import {
+  isAllowedExternalUrl,
+  isLocalAppUrl,
+  loadDesktopBuildConfig,
+  parseReadyIpcLine,
+  resolvePlatformUpdateSlug,
+  type DesktopBuildConfig,
+  type ReadyIpcMessage,
+} from './security.js';
+
+const currentDir = dirname(fileURLToPath(import.meta.url));
+const desktopIpcSecret = randomBytes(24).toString('base64url');
+let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
+let bffChild: ChildProcess | null = null;
+let bffReady: ReadyIpcMessage | null = null;
+let updateRetryTimer: ReturnType<typeof setInterval> | null = null;
+let isQuitting = false;
+
+function resolveServerEntryPath(): string {
+  const packagedCandidate = join(process.resourcesPath, 'app-runtime', 'packages', 'server', 'dist', 'index.js');
+  if (app.isPackaged && existsSync(packagedCandidate)) {
+    return packagedCandidate;
+  }
+  return resolve(currentDir, '..', '..', 'server', 'dist', 'index.js');
+}
+
+function buildTrayIcon() {
+  const svg =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18">' +
+    '<rect width="18" height="18" rx="4" fill="#10b981"/>' +
+    '<path d="M5 12.5L9 5.5L13 12.5H5Z" fill="#052e16"/>' +
+    '</svg>';
+  return nativeImage.createFromDataURL(`data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`);
+}
+
+function buildSanitizedChildEnv(config: DesktopBuildConfig): NodeJS.ProcessEnv {
+  const baseEnv: NodeJS.ProcessEnv = { ...process.env };
+  if (app.isPackaged) {
+    // Strip user-supplied RH_* overrides in packaged builds so build-config.json security invariants cannot be bypassed
+    for (const key of Object.keys(baseEnv)) {
+      if (key.startsWith('RH_')) {
+        delete baseEnv[key];
+      }
+    }
+  }
+
+  const userDataDir = app.getPath('userData');
+  const childEnv: NodeJS.ProcessEnv = {
+    ...baseEnv,
+    ELECTRON_RUN_AS_NODE: '1',
+    NODE_ENV: 'production',
+    RH_START_SERVER: '1',
+    RH_DESKTOP_IPC: '1',
+    RH_DESKTOP_IPC_SECRET: desktopIpcSecret,
+    RH_HOST: '127.0.0.1',
+    RH_PORT: app.isPackaged ? '41973' : (process.env['RH_PORT'] ?? '41973'),
+    RH_DATA_DIR: userDataDir,
+    RH_PG_DISABLED: '1',
+  };
+
+  if (config.entitlementRequired) {
+    childEnv['RH_ENTITLEMENT_REQUIRED'] = '1';
+    if (config.controlPlaneUrl) childEnv['RH_CONTROL_PLANE_URL'] = config.controlPlaneUrl;
+    if (config.entitlementPublicKeyPem) {
+      childEnv['RH_ENTITLEMENT_PUBLIC_KEY_PEM'] = config.entitlementPublicKeyPem;
+    }
+  }
+  if (config.logoApiUrl) {
+    childEnv['RH_LOGO_API_URL'] = config.logoApiUrl;
+  }
+  return childEnv;
+}
+
+function spawnLocalBff(config: DesktopBuildConfig): Promise<ReadyIpcMessage> {
+  return new Promise((resolveReady, rejectReady) => {
+    const serverEntry = resolveServerEntryPath();
+    if (!existsSync(serverEntry)) {
+      rejectReady(new Error(`Server build not found at ${serverEntry}. Run npm run build first.`));
+      return;
+    }
+
+    const child = spawn(process.execPath, [serverEntry], {
+      env: buildSanitizedChildEnv(config),
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    bffChild = child;
+
+    let settled = false;
+    let stdoutBuf = '';
+    const stderrLines: string[] = [];
+
+    const timeout = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      rejectReady(new Error(`Timed out waiting for local BFF startup (${stderrLines.slice(-4).join(' | ')})`));
+    }, 20_000);
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutBuf += chunk.toString('utf8');
+      const lines = stdoutBuf.split(/\r?\n/);
+      stdoutBuf = lines.pop() ?? '';
+      for (const line of lines) {
+        const msg = parseReadyIpcLine(line);
+        if (msg && !settled) {
+          settled = true;
+          clearTimeout(timeout);
+          resolveReady(msg);
+        }
+      }
+    });
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      const text = chunk.toString('utf8').trim();
+      if (text) {
+        stderrLines.push(text.slice(0, 300));
+        if (stderrLines.length > 20) stderrLines.shift();
+      }
+    });
+
+    child.once('exit', (code, signal) => {
+      bffChild = null;
+      if (!settled) {
+        settled = true;
+        clearTimeout(timeout);
+        rejectReady(
+          new Error(
+            `Local BFF exited early (code=${code ?? 'null'}, signal=${signal ?? 'null'}): ${stderrLines.slice(-4).join(' | ')}`,
+          ),
+        );
+      } else if (!isQuitting) {
+        app.quit();
+      }
+    });
+  });
+}
+
+async function stopLocalBff(): Promise<void> {
+  if (updateRetryTimer) {
+    clearInterval(updateRetryTimer);
+    updateRetryTimer = null;
+  }
+  const child = bffChild;
+  if (!child || child.exitCode !== null) return;
+  await new Promise<void>((resolveStop) => {
+    const killTimer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // ignore already exited
+      }
+      resolveStop();
+    }, 5_000);
+
+    child.once('exit', () => {
+      clearTimeout(killTimer);
+      resolveStop();
+    });
+
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      clearTimeout(killTimer);
+      resolveStop();
+    }
+  });
+  bffChild = null;
+}
+
+async function tryCheckForUpdates(
+  ready: ReadyIpcMessage,
+  config: DesktopBuildConfig,
+): Promise<boolean> {
+  if (!app.isPackaged || !config.updateFeedUrl) return true;
+  const slug = resolvePlatformUpdateSlug();
+  if (!slug) return true;
+  try {
+    let authHeaders: Record<string, string> | undefined;
+    if (config.entitlementRequired) {
+      const res = await fetch(`${ready.url}/internal/entitlement-token`, {
+        headers: { 'x-desktop-ipc-secret': desktopIpcSecret },
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (!res.ok) return false; // Retry after user completes Discord sign-in
+      const data = (await res.json()) as { accessJwt?: string };
+      if (!data.accessJwt) return false;
+      authHeaders = { Authorization: `Bearer ${data.accessJwt}` };
+    }
+    const { autoUpdater } = await import('electron-updater');
+    autoUpdater.autoDownload = true;
+    autoUpdater.autoInstallOnAppQuit = true;
+    autoUpdater.requestHeaders = authHeaders ?? null;
+    autoUpdater.setFeedURL({
+      provider: 'generic',
+      url: `${config.updateFeedUrl}/api/v1/updates/${slug}`,
+    });
+    await autoUpdater.checkForUpdates();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function scheduleAutoUpdater(ready: ReadyIpcMessage, config: DesktopBuildConfig): void {
+  if (!app.isPackaged || !config.updateFeedUrl) return;
+  void tryCheckForUpdates(ready, config);
+  updateRetryTimer = setInterval(() => {
+    void tryCheckForUpdates(ready, config);
+  }, 5 * 60_000);
+  updateRetryTimer.unref();
+}
+
+function createMainWindow(ready: ReadyIpcMessage, config: DesktopBuildConfig): BrowserWindow {
+  const win = new BrowserWindow({
+    width: 1480,
+    height: 920,
+    minWidth: 960,
+    minHeight: 680,
+    title: 'Better Robinhood',
+    backgroundColor: '#111214',
+    webPreferences: {
+      preload: join(currentDir, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+    },
+  });
+
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (isAllowedExternalUrl(url, config.controlPlaneUrl)) {
+      void shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
+  win.webContents.on('will-navigate', (event, url) => {
+    if (isLocalAppUrl(url, ready.port)) {
+      return;
+    }
+    event.preventDefault();
+    if (isAllowedExternalUrl(url, config.controlPlaneUrl)) {
+      void shell.openExternal(url);
+    }
+  });
+
+  win.on('close', (event) => {
+    if (!isQuitting && tray) {
+      // Keep BFF running in tray so armed local price triggers stay alive
+      event.preventDefault();
+      win.hide();
+    }
+  });
+
+  void win.loadURL(ready.bootstrapUrl);
+  return win;
+}
+
+function setupTray(): void {
+  if (tray) return;
+  tray = new Tray(buildTrayIcon());
+  tray.setToolTip('Better Robinhood (Local Engine Active)');
+  const menu = Menu.buildFromTemplate([
+    {
+      label: 'Open Better Robinhood',
+      click: () => {
+        mainWindow?.show();
+        mainWindow?.focus();
+      },
+    },
+    { type: 'separator' },
+    {
+      label: 'Quit Better Robinhood',
+      click: () => {
+        isQuitting = true;
+        app.quit();
+      },
+    },
+  ]);
+  tray.setContextMenu(menu);
+  tray.on('double-click', () => {
+    mainWindow?.show();
+    mainWindow?.focus();
+  });
+}
+
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+
+  app.on('activate', () => {
+    if (mainWindow) {
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+
+  app.on('before-quit', (event) => {
+    if (!isQuitting) {
+      isQuitting = true;
+    }
+    if (bffChild && bffChild.exitCode === null) {
+      event.preventDefault();
+      void stopLocalBff().finally(() => {
+        app.exit(0);
+      });
+    }
+  });
+
+  app
+    .whenReady()
+    .then(async () => {
+      const config = loadDesktopBuildConfig();
+      bffReady = await spawnLocalBff(config);
+      setupTray();
+      mainWindow = createMainWindow(bffReady, config);
+      scheduleAutoUpdater(bffReady, config);
+    })
+    .catch((err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      dialog.showErrorBox('Better Robinhood failed to start', msg);
+      void stopLocalBff().finally(() => {
+        app.exit(1);
+      });
+    });
+}

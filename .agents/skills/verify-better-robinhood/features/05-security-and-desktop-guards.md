@@ -1,0 +1,26 @@
+# Feature 05 — Security Boundaries, Desktop URL Guards & Cross-Platform Boot
+
+## How to reach it
+- BFF security hooks: `packages/server/src/api/createApp.ts` (`Host`, `Origin`, `Sec-Fetch-Site`, HttpOnly cookie, `X-CSRF-Token`, `/internal/entitlement-token` IPC secret).
+- Desktop shell guards: `packages/desktop/src/security.ts` (`isAllowedExternalUrl`, `isLocalAppUrl`, `parseReadyIpcLine`, `resolvePlatformUpdateSlug`).
+
+## How to drive it
+1. Run security & fault-injection suites:
+   ```bash
+   cd "$REPO_ROOT"
+   npx vitest run \
+     packages/desktop/src/security.test.ts \
+     packages/server/src/server.test.ts \
+     tests/integration/fault-injection.test.ts
+   ```
+2. Against running `$BASE_URL`, verify cross-origin rejection and CSRF enforcement:
+   - `POST $BASE_URL/api/v1/policy` with `Origin: https://evil.example.com` → HTTP `403` (`FORBIDDEN_ORIGIN`).
+   - `POST $BASE_URL/api/v1/policy` with valid session cookie + `Origin: $BASE_URL` but missing `X-CSRF-Token` → HTTP `403` (`INVALID_CSRF`).
+   - `GET $BASE_URL/api/v1/logos/SPY` → HTTP `200` `image/svg+xml` (`X-Logo-Source: sim-fallback` in sim mode).
+
+## Result that proves it works
+- Every cross-origin / missing-CSRF / forbidden-scheme request is rejected (`403` / `401`) without mutating state.
+- Desktop shell rejects `http://`, `file://`, `javascript:`, and spoofed subdomains (`rh.example.com.evil.com`), permitting only allowlisted HTTPS OAuth/control-plane URLs in `shell.openExternal` and only the exact bound `127.0.0.1:<port>` inside `BrowserWindow`.
+
+## Known gotchas
+- `packages/server/src/index.ts` uses `/[/\\]index\.(ts|js)$/` so direct startup works on both macOS/Linux (`/`) and Windows (`\`).

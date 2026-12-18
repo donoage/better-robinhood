@@ -1,0 +1,121 @@
+name: Build Desktop Installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      require_entitlement:
+        description: Embed Discord entitlement config in installers (requires repo secrets)
+        type: boolean
+        default: false
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  package-mac:
+    name: Package macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-14
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+
+      - name: Write optional build-config.json
+        if: ${{ inputs.require_entitlement || startsWith(github.ref, 'refs/tags/v') }}
+        env:
+          CONTROL_PLANE_URL: ${{ secrets.BRH_CONTROL_PLANE_URL }}
+          ENTITLEMENT_PUBKEY_PEM: ${{ secrets.BRH_ENTITLEMENT_PUBLIC_KEY_PEM }}
+          UPDATE_FEED_URL: ${{ secrets.BRH_UPDATE_FEED_URL }}
+          LOGO_API_URL: ${{ secrets.BRH_LOGO_API_URL }}
+        run: |
+          if [ -n "$CONTROL_PLANE_URL" ] && [ -n "$ENTITLEMENT_PUBKEY_PEM" ]; then
+            node -e '
+              const fs = require("fs");
+              fs.writeFileSync("packages/desktop/build-config.json", JSON.stringify({
+                entitlementRequired: true,
+                controlPlaneUrl: process.env.CONTROL_PLANE_URL,
+                entitlementPublicKeyPem: process.env.ENTITLEMENT_PUBKEY_PEM,
+                updateFeedUrl: process.env.UPDATE_FEED_URL || process.env.CONTROL_PLANE_URL,
+                logoApiUrl: process.env.LOGO_API_URL || null
+              }, null, 2));
+            '
+          fi
+
+      - name: Build macOS installers (${{ matrix.arch }})
+        env:
+          CSC_LINK: ${{ secrets.APPLE_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.APPLE_CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: npm run package:mac -w @better-robinhood/desktop
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: better-robinhood-mac-${{ matrix.arch }}
+          path: |
+            packages/desktop/release/*.dmg
+            packages/desktop/release/*.zip
+            packages/desktop/release/*.yml
+
+  package-win:
+    name: Package Windows (.exe)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+
+      - name: Write optional build-config.json
+        if: ${{ inputs.require_entitlement || startsWith(github.ref, 'refs/tags/v') }}
+        shell: bash
+        env:
+          CONTROL_PLANE_URL: ${{ secrets.BRH_CONTROL_PLANE_URL }}
+          ENTITLEMENT_PUBKEY_PEM: ${{ secrets.BRH_ENTITLEMENT_PUBLIC_KEY_PEM }}
+          UPDATE_FEED_URL: ${{ secrets.BRH_UPDATE_FEED_URL }}
+          LOGO_API_URL: ${{ secrets.BRH_LOGO_API_URL }}
+        run: |
+          if [ -n "$CONTROL_PLANE_URL" ] && [ -n "$ENTITLEMENT_PUBKEY_PEM" ]; then
+            node -e '
+              const fs = require("fs");
+              fs.writeFileSync("packages/desktop/build-config.json", JSON.stringify({
+                entitlementRequired: true,
+                controlPlaneUrl: process.env.CONTROL_PLANE_URL,
+                entitlementPublicKeyPem: process.env.ENTITLEMENT_PUBKEY_PEM,
+                updateFeedUrl: process.env.UPDATE_FEED_URL || process.env.CONTROL_PLANE_URL,
+                logoApiUrl: process.env.LOGO_API_URL || null
+              }, null, 2));
+            '
+          fi
+
+      - name: Build Windows installer
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: npm run package:win -w @better-robinhood/desktop
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: better-robinhood-win
+          path: |
+            packages/desktop/release/*.exe
+            packages/desktop/release/*.yml

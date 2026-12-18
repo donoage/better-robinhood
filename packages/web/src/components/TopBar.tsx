@@ -1,0 +1,1622 @@
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import {
+  formatCentsDisplay,
+  SUBCENTS_PER_DOLLAR,
+  type CockpitSnapshot,
+  type RiskPolicy,
+} from '@better-robinhood/shared';
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronRight,
+  ExternalLink,
+  Keyboard,
+  LayoutDashboard,
+  LayoutGrid,
+  Lock,
+  Moon,
+  RefreshCw,
+  ScrollText,
+  Search,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sun,
+  Volume2,
+  VolumeX,
+  XCircle,
+  Zap,
+} from 'lucide-react';
+import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
+import {
+  computeFreshness,
+  formatCompactDollars,
+  formatCountdownSec,
+  formatPct,
+  maskAccountNumber,
+} from '../utils/format';
+import { RiskSettingsPopover } from './RiskSettingsPopover';
+import { TickerLogo } from './TickerLogo';
+
+export type WorkspaceView = 'desk' | 'tos';
+export type ThemeMode = 'dark' | 'paper';
+
+export interface TopBarProps {
+  snapshot: CockpitSnapshot | null;
+  wsStatus: 'connecting' | 'open' | 'reconnecting' | 'closed';
+  workspaceView: WorkspaceView;
+  themeMode?: ThemeMode;
+  safetyMode: ExecutionSafetyMode;
+  armedExpiresAtMs: number;
+  armedTotalSec: number;
+  workingOrderCount: number;
+  armedTriggerCount: number;
+  soundEnabled: boolean;
+  isRefreshing: boolean;
+  isCancellingAll: boolean;
+  isSwitchingAccount?: boolean;
+  onChangeWorkspaceView: (view: WorkspaceView) => void;
+  onToggleTheme?: () => void;
+  onToggleSound: () => void;
+  onRefresh: () => void;
+  onSelectAccount: (accountNumber: string) => Promise<void>;
+  onToggleTradingMode: (nextMode: 'READ_ONLY' | 'LIVE') => Promise<void>;
+  onUpdatePolicy: (patch: Partial<RiskPolicy>) => Promise<void>;
+  onSetArmed: (mode: ExecutionSafetyMode, extend?: boolean) => void;
+  onCancelAll: () => Promise<void>;
+  onOpenAuthModal: () => void;
+  onOpenAuditDrawer: () => void;
+  onOpenHelpModal: () => void;
+  onOpenCommandPalette: () => void;
+}
+
+/* ==================== Isolated 1Hz Freshness Leaves ==================== */
+
+const FreshnessTicker: React.FC<{
+  lastPollSuccessMs: number;
+  staleMs: number;
+  frozenMs: number;
+  variant?: 'compact' | 'detail';
+  className?: string;
+}> = React.memo(({ lastPollSuccessMs, staleMs, frozenMs, variant = 'compact', className = '' }) => {
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    setNowMs(Date.now());
+  }, [lastPollSuccessMs]);
+
+  useEffect(() => {
+    const id = setInterval(() => {
+      setNowMs(Date.now());
+    }, 1_000);
+    return () => clearInterval(id);
+  }, []);
+
+  const freshness = computeFreshness(lastPollSuccessMs, nowMs, staleMs, frozenMs);
+
+  if (variant === 'detail') {
+    return (
+      <span
+        className={`inline-flex items-center px-1.5 py-0.5 rounded font-mono-num text-data whitespace-nowrap ${
+          freshness.level === 'FROZEN'
+            ? 'bg-[#D1594D]/16 border border-[#D1594D]/45 text-[#E06D61] font-semibold'
+            : freshness.level === 'STALE'
+              ? 'bg-[#D4A14B]/14 border border-[#D4A14B]/40 text-[#D4A14B] font-medium'
+              : 'bg-white/[0.05] border border-white/[0.08] text-[#9BA1AE]'
+        } ${className}`}
+      >
+        {freshness.label}
+      </span>
+    );
+  }
+
+  const compactText = lastPollSuccessMs <= 0 ? '—' : `${freshness.ageSec}s`;
+
+  return (
+    <span
+      className={`font-mono-num text-data whitespace-nowrap ${
+        freshness.level === 'FROZEN'
+          ? 'text-[#E06D61] font-semibold'
+          : freshness.level === 'STALE'
+            ? 'text-[#D4A14B] font-medium'
+            : 'text-[#7A8190]'
+      } ${className}`}
+    >
+      {compactText}
+    </span>
+  );
+});
+FreshnessTicker.displayName = 'FreshnessTicker';
+
+/* ==================== Isolated 1Hz Armed Countdown Leaf ==================== */
+
+const ArmedCountdown: React.FC<{
+  expiresAtMs: number;
+  totalSec: number;
+  isOneClick: boolean;
+}> = React.memo(({ expiresAtMs, totalSec, isOneClick }) => {
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (isOneClick || expiresAtMs <= 0) return;
+    setNowMs(Date.now());
+    const id = setInterval(() => {
+      setNowMs(Date.now());
+    }, 1_000);
+    return () => clearInterval(id);
+  }, [expiresAtMs, isOneClick]);
+
+  const hasTimer = expiresAtMs > 0 && !isOneClick;
+  const remainingSec =
+    hasTimer ? Math.max(0, Math.ceil((expiresAtMs - nowMs) / 1000)) : 0;
+  const ringR = 8.5;
+  const ringC = 2 * Math.PI * ringR;
+  const progress = hasTimer
+    ? totalSec > 0
+      ? Math.max(0, Math.min(1, remainingSec / totalSec))
+      : 0
+    : 1;
+  const ringDashOffset = ringC * (1 - progress);
+
+  const ringBg = isOneClick ? 'rgba(209,89,77,0.24)' : 'rgba(212,161,75,0.24)';
+  const ringStroke = isOneClick ? '#D1594D' : '#D4A14B';
+
+  return (
+    <>
+      <span className="relative w-5 h-5 flex items-center justify-center shrink-0">
+        <svg className="w-5 h-5 -rotate-90" viewBox="0 0 22 22" aria-hidden="true">
+          <circle cx={11} cy={11} r={ringR} fill="none" stroke={ringBg} strokeWidth={2} />
+          <circle
+            cx={11}
+            cy={11}
+            r={ringR}
+            fill="none"
+            stroke={ringStroke}
+            strokeWidth={2}
+            strokeLinecap="round"
+            strokeDasharray={ringC}
+            strokeDashoffset={ringDashOffset}
+            style={{ transition: 'stroke-dashoffset 250ms linear' }}
+          />
+        </svg>
+        <Zap
+          className={`w-2.5 h-2.5 absolute ${isOneClick ? 'text-[#E06D61]' : 'text-[#D4A14B]'}`}
+        />
+      </span>
+      <span className="font-display tracking-wide whitespace-nowrap">
+        {isOneClick ? '1-CLICK' : 'HOLD'}
+      </span>
+      {hasTimer && (
+        <span
+          className={`font-mono-num text-data min-w-[33px] ${
+            isOneClick ? 'text-[#EBC5C1]' : 'text-[#E9D7B2]'
+          }`}
+        >
+          {formatCountdownSec(remainingSec)}
+        </span>
+      )}
+    </>
+  );
+});
+ArmedCountdown.displayName = 'ArmedCountdown';
+
+/* ==================== Bespoke OpenMarket-Inspired Ascending Ribbon & Flame-Node Emblem ==================== */
+
+const PrismApexMark: React.FC<{
+  tone: 'sim' | 'oneclick' | 'hold' | 'live' | 'readonly';
+}> = React.memo(({ tone }) => {
+  const uid = useId();
+  const nodeColor = {
+    sim: '#D4A14B',
+    oneclick: '#D1594D',
+    hold: '#D4A14B',
+    live: '#26A69A',
+    readonly: '#26A69A',
+  }[tone];
+
+  return (
+    <svg
+      width={24}
+      height={24}
+      viewBox="0 0 26 26"
+      className="shrink-0 block"
+      aria-hidden="true"
+    >
+      <defs>
+        <linearGradient id={`${uid}-om-bg`} x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0%" stopColor="#1F2126" />
+          <stop offset="100%" stopColor="#141517" />
+        </linearGradient>
+        <linearGradient id={`${uid}-om-ribbon`} x1="12%" y1="88%" x2="88%" y2="14%">
+          <stop offset="0%" stopColor="#D1594D" />
+          <stop offset="34%" stopColor="#D4A14B" />
+          <stop offset="68%" stopColor="#8C7AE6" />
+          <stop offset="100%" stopColor="#26A69A" />
+        </linearGradient>
+        <radialGradient id={`${uid}-om-glow`} cx="78%" cy="22%" r="48%">
+          <stop offset="0%" stopColor={nodeColor} stopOpacity="0.45" />
+          <stop offset="100%" stopColor={nodeColor} stopOpacity="0" />
+        </radialGradient>
+      </defs>
+      {/* Matte rounded badge frame */}
+      <rect
+        x={1.25}
+        y={1.25}
+        width={23.5}
+        height={23.5}
+        rx={6}
+        fill={`url(#${uid}-om-bg)`}
+        stroke="rgba(255,255,255,0.12)"
+        strokeWidth={1}
+      />
+      {/* Soft ambient apex halo */}
+      <circle cx={19.2} cy={7.2} r={7.5} fill={`url(#${uid}-om-glow)`} className="motion-safe:animate-pulse" />
+      {/* Secondary translucent echo ribbon */}
+      <path
+        d="M5.4 19.6 C9.4 18.8, 10.6 13.6, 13.8 12.1 C16.3 10.9, 17.6 9.5, 19.3 7.1"
+        fill="none"
+        stroke={`url(#${uid}-om-ribbon)`}
+        strokeWidth={3.4}
+        strokeLinecap="round"
+        opacity={0.28}
+      />
+      {/* Primary ascending iridescent light ribbon */}
+      <path
+        d="M5.4 19.2 C9.2 18.4, 10.8 13.1, 14.0 11.7 C16.4 10.6, 17.7 9.2, 19.3 7.0"
+        fill="none"
+        stroke={`url(#${uid}-om-ribbon)`}
+        strokeWidth={1.85}
+        strokeLinecap="round"
+      />
+      {/* Glowing 4-point apex flame-node star */}
+      <path
+        d="M19.3 4.2 L20.1 6.2 L22.1 7.0 L20.1 7.8 L19.3 9.8 L18.5 7.8 L16.5 7.0 L18.5 6.2 Z"
+        fill="#F4F5F7"
+        className="motion-safe:animate-pulse"
+      />
+      <circle cx={19.3} cy={7.0} r={1.05} fill={nodeColor} />
+    </svg>
+  );
+});
+PrismApexMark.displayName = 'PrismApexMark';
+
+/* ==================== TopBar Component ==================== */
+
+export const TopBar: React.FC<TopBarProps> = React.memo(
+  ({
+    snapshot,
+    wsStatus,
+    workspaceView,
+    themeMode = 'dark',
+    safetyMode,
+    armedExpiresAtMs,
+    armedTotalSec,
+    workingOrderCount,
+    armedTriggerCount,
+    soundEnabled,
+    isRefreshing,
+    isCancellingAll,
+    isSwitchingAccount = false,
+    onChangeWorkspaceView,
+    onToggleTheme,
+    onToggleSound,
+    onRefresh,
+    onSelectAccount,
+    onToggleTradingMode,
+    onUpdatePolicy,
+    onSetArmed,
+    onCancelAll,
+    onOpenAuthModal,
+    onOpenAuditDrawer,
+    onOpenHelpModal,
+    onOpenCommandPalette,
+  }) => {
+    const [openMenu, setOpenMenu] = useState<'mode' | 'tools' | 'settings' | 'armed' | null>(null);
+    const [confirmLiveStep, setConfirmLiveStep] = useState(false);
+    const [confirmCancelReadOnly, setConfirmCancelReadOnly] = useState(false);
+    const [localCancelling, setLocalCancelling] = useState(false);
+    const [isRateLimited, setIsRateLimited] = useState<boolean>(() =>
+      Boolean(snapshot?.rateLimitedUntilMs && snapshot.rateLimitedUntilMs > Date.now()),
+    );
+    const menuContainerRef = useRef<HTMLDivElement>(null);
+
+    const rateLimitedUntilMs = snapshot?.rateLimitedUntilMs;
+    useEffect(() => {
+      if (!rateLimitedUntilMs) {
+        setIsRateLimited(false);
+        return;
+      }
+      const remainingMs = rateLimitedUntilMs - Date.now();
+      if (remainingMs <= 0) {
+        setIsRateLimited(false);
+        return;
+      }
+      setIsRateLimited(true);
+      const timer = setTimeout(() => setIsRateLimited(false), remainingMs);
+      return () => clearTimeout(timer);
+    }, [rateLimitedUntilMs]);
+
+    useEffect(() => {
+      if (openMenu === null) return;
+      const onDocClick = (e: MouseEvent) => {
+        if (menuContainerRef.current && !menuContainerRef.current.contains(e.target as Node)) {
+          setOpenMenu(null);
+          setConfirmLiveStep(false);
+          setConfirmCancelReadOnly(false);
+        }
+      };
+      const onEsc = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') {
+          e.stopPropagation();
+          setOpenMenu(null);
+          setConfirmLiveStep(false);
+          setConfirmCancelReadOnly(false);
+        }
+      };
+      document.addEventListener('mousedown', onDocClick);
+      window.addEventListener('keydown', onEsc);
+      return () => {
+        document.removeEventListener('mousedown', onDocClick);
+        window.removeEventListener('keydown', onEsc);
+      };
+    }, [openMenu]);
+
+    const policy = snapshot?.policy;
+    const portfolio = snapshot?.portfolio ?? null;
+    const accounts = snapshot?.accounts ?? [];
+    const activeAccount =
+      accounts.find((a) => a.accountNumber === snapshot?.activeAccountNumber) ??
+      accounts[0] ??
+      null;
+    const agenticAccount = accounts.find((a) => a.agenticAllowed) ?? null;
+
+    const isSim = snapshot?.isSimServer ?? false;
+    const isLivePolicy = policy?.mode === 'LIVE';
+    const isAccountTradable = activeAccount?.agenticAllowed ?? true;
+    const canRouteLive = isLivePolicy && isAccountTradable;
+    const isArmed = canRouteLive && safetyMode !== 'SAFE';
+    const isOneClick = isArmed && safetyMode === 'ARMED_ONE_CLICK';
+    const transportState = snapshot?.transportState ?? 'DISCONNECTED';
+    const extendMinutes = Math.max(1, Math.round((policy?.armedAutoDisarmSec ?? 600) / 60));
+
+    const cancelling = isCancellingAll || localCancelling;
+
+    useEffect(() => {
+      if (isLivePolicy || workingOrderCount === 0) {
+        setConfirmCancelReadOnly(false);
+      }
+    }, [isLivePolicy, workingOrderCount]);
+
+    useEffect(() => {
+      if (!confirmCancelReadOnly) return;
+      const timer = setTimeout(() => setConfirmCancelReadOnly(false), 4_000);
+      return () => clearTimeout(timer);
+    }, [confirmCancelReadOnly]);
+
+    const handleCancelAllClick = async () => {
+      if (cancelling) return;
+      // In READ-ONLY mode, require an explicit 2-click inline confirmation (4s window) so 1 accidental click
+      // while browsing cannot dispatch live cancellations; in LIVE (SAFE/ARMED), keep 1-click instant Kill Switch!
+      if (!isLivePolicy && !confirmCancelReadOnly) {
+        setConfirmCancelReadOnly(true);
+        return;
+      }
+      setConfirmCancelReadOnly(false);
+      setLocalCancelling(true);
+      try {
+        await onCancelAll();
+      } finally {
+        setLocalCancelling(false);
+      }
+    };
+
+    const handleSplitArmedMainClick = () => {
+      if (!canRouteLive) {
+        setOpenMenu((m) => (m === 'armed' ? null : 'armed'));
+        return;
+      }
+      setOpenMenu(null);
+      if (isArmed) {
+        onSetArmed('SAFE');
+      } else {
+        const defaultArmedMode: ExecutionSafetyMode =
+          policy?.armedDefaultTrigger === 'ONE_CLICK' ? 'ARMED_ONE_CLICK' : 'ARMED_HOLD';
+        onSetArmed(defaultArmedMode);
+      }
+    };
+
+    const armedTriggers = useMemo(
+      () => (snapshot?.priceTriggers ?? []).filter((t) => t.status === 'ARMED'),
+      [snapshot?.priceTriggers],
+    );
+
+    const armedTriggersTooltip = useMemo(() => {
+      if (armedTriggers.length === 0) {
+        return `${armedTriggerCount} armed underlying price trigger${armedTriggerCount === 1 ? '' : 's'}`;
+      }
+      const lines = armedTriggers.map(
+        (t) =>
+          `• ${t.contractLabel}: ${t.underlyingSymbol} ${t.condition === 'GTE' ? '≥' : '≤'} $${(
+            t.targetUnderlyingSubCents / SUBCENTS_PER_DOLLAR
+          ).toFixed(2)} (${t.exitPercent}% ${t.exitStyle})`,
+      );
+      return `Armed Underlying Triggers (${armedTriggers.length}):\n${lines.join('\n')}`;
+    }, [armedTriggers, armedTriggerCount]);
+
+    const mcpStatusMeta = (() => {
+      if (transportState === 'READY' && wsStatus === 'open') {
+        return {
+          label: 'MCP LIVE',
+          dotClass: 'bg-[#26A69A]',
+          labelClass: 'text-[#F4F5F7]',
+          pillClass: 'border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15]',
+        };
+      }
+      if (transportState === 'AUTH_REQUIRED') {
+        return {
+          label: 'AUTH',
+          dotClass: 'bg-[#D4A14B]',
+          labelClass: 'text-[#E9D7B2]',
+          pillClass: 'border-[#D4A14B]/40 bg-[#D4A14B]/12 hover:bg-[#D4A14B]/18',
+        };
+      }
+      if (
+        transportState === 'CONNECTING' ||
+        wsStatus === 'connecting' ||
+        wsStatus === 'reconnecting'
+      ) {
+        return {
+          label: 'RECONNECT',
+          dotClass: 'bg-[#F4F5F7]',
+          labelClass: 'text-[#F4F5F7]',
+          pillClass: 'border-white/[0.12] bg-[#1B1D21] hover:bg-white/[0.07]',
+        };
+      }
+      if (transportState === 'DEGRADED' || transportState === 'SCHEMA_MISMATCH') {
+        return {
+          label: transportState === 'SCHEMA_MISMATCH' ? 'SCHEMA' : 'DEGRADED',
+          dotClass: 'bg-[#D4A14B]',
+          labelClass: 'text-[#D4A14B]',
+          pillClass: 'border-[#D4A14B]/40 bg-[#D4A14B]/12 hover:bg-[#D4A14B]/18',
+        };
+      }
+      return {
+        label: 'OFFLINE',
+        dotClass: 'bg-[#D1594D]',
+        labelClass: 'text-[#E06D61]',
+        pillClass: 'border-[#D1594D]/45 bg-[#D1594D]/14 hover:bg-[#D1594D]/20',
+      };
+    })();
+
+    const dayPnlPositive = (portfolio?.dayPnlCents ?? 0) >= 0;
+    const effectiveCapCents = snapshot?.effectiveCaps.maxOrderNotionalCents ?? 0;
+
+    const brandTone = isSim
+      ? 'sim'
+      : isOneClick
+        ? 'oneclick'
+        : isArmed
+          ? 'hold'
+          : isLivePolicy
+            ? 'live'
+            : 'readonly';
+
+    return (
+      <header
+        ref={menuContainerRef}
+        className={`relative z-30 h-[46px] shrink-0 px-2.5 flex items-center justify-between gap-2 bg-[#141517] border-b border-b-white/[0.075] transition-colors ${
+          isOneClick
+            ? 'border-t-2 border-t-[#D1594D]'
+            : isArmed
+              ? 'border-t-2 border-t-[#D4A14B]'
+              : ''
+        }`}
+      >
+        {/* Group 1 (Left): Prism Mark + Compact Account/Mode Pill + Instant-Snap Workspace Switcher */}
+        <div className="flex items-center gap-1.5 min-[1200px]:gap-2 shrink-0">
+          <div className="flex items-center gap-2 min-[1024px]:pr-2 min-[1024px]:border-r min-[1024px]:border-white/[0.075] shrink-0">
+            <PrismApexMark tone={brandTone} />
+            <div className="hidden min-[1560px]:block leading-none">
+              <div className="font-display font-semibold text-xs tracking-[0.04em] text-[#F4F5F7] whitespace-nowrap inline-flex items-center gap-1">
+                <span>APEX</span>
+                <span className="w-1.5 h-1.5 rounded-full bg-[#D1594D] inline-block" aria-hidden="true" />
+                <span className="text-[#9BA1AE] font-medium">RH</span>
+              </div>
+              <div className="text-2xs font-mono-num text-[#7A8190] tracking-wider uppercase whitespace-nowrap mt-0.5">
+                {snapshot?.marketSessionLabel ?? 'TELEMETRY'}
+              </div>
+            </div>
+          </div>
+
+          {/* Compact Account / Execution Mode Pill */}
+          <div className="relative shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmLiveStep(false);
+                setOpenMenu((m) => (m === 'mode' ? null : 'mode'));
+              }}
+              className={`h-7 px-1.5 min-[1120px]:px-2 rounded-md flex items-center gap-1.5 text-data min-[1120px]:text-data font-medium tracking-tight transition-colors whitespace-nowrap ${
+                openMenu === 'mode'
+                  ? 'bg-white/[0.1] text-[#F4F5F7]'
+                  : isLivePolicy && (activeAccount?.agenticAllowed ?? true)
+                    ? 'bg-[#26A69A]/[0.1] hover:bg-[#26A69A]/[0.16] text-[#F4F5F7]'
+                    : 'hover:bg-white/[0.06] text-[#F4F5F7]'
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  isLivePolicy && (activeAccount?.agenticAllowed ?? true)
+                    ? 'bg-[#26A69A]'
+                    : isSim
+                      ? 'bg-[#D4A14B]'
+                      : 'bg-[#9BA1AE]'
+                }`}
+              />
+              <span
+                className={`font-display font-semibold uppercase tracking-wide ${
+                  isLivePolicy && (activeAccount?.agenticAllowed ?? true)
+                    ? 'text-[#33B8AB]'
+                    : isSim
+                      ? 'text-[#D4A14B]'
+                      : 'text-[#9BA1AE]'
+                }`}
+              >
+                {isSim
+                  ? canRouteLive
+                    ? 'SIM · LIVE'
+                    : 'SIM · RO'
+                  : !isAccountTradable
+                    ? 'RO'
+                    : isLivePolicy
+                      ? 'LIVE'
+                      : 'READ-ONLY'}
+              </span>
+              <span className="hidden min-[1120px]:inline text-[#7A8190] font-normal">·</span>
+              <span className="hidden min-[1120px]:inline font-mono-num text-data text-[#9BA1AE]">
+                {isSwitchingAccount ? (
+                  <span className="text-[#D4A14B] animate-pulse">Switching…</span>
+                ) : (
+                  <>
+                    <span className="hidden min-[1380px]:inline">
+                      {activeAccount?.agenticAllowed ? 'Agentic ' : 'Primary '}
+                    </span>
+                    {maskAccountNumber(activeAccount?.accountNumber)}
+                  </>
+                )}
+              </span>
+              <ChevronDown
+                className={`w-3 h-3 text-[#7A8190] shrink-0 transition-transform duration-150 ${
+                  openMenu === 'mode' ? 'rotate-180' : ''
+                }`}
+                aria-hidden="true"
+              />
+            </button>
+
+            {openMenu === 'mode' && (
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-label="Execution mode and connected accounts"
+                className="animate-mode-pop absolute left-0 top-[38px] z-50 w-[304px] rounded-[6px] cockpit-elevated border border-white/[0.08] shadow-2xl p-3.5 text-xs"
+              >
+                <div className="text-compact uppercase tracking-wider text-[#7A8190] font-semibold mb-2">
+                  Execution Mode
+                </div>
+                {isLivePolicy ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      void onToggleTradingMode('READ_ONLY');
+                    }}
+                    className="w-full py-2 px-3 rounded-lg bg-white/[0.07] border border-white/[0.12] text-[#F4F5F7] hover:bg-white/[0.12] font-medium flex items-center justify-between transition-colors"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <Lock className="w-3.5 h-3.5 text-[#9BA1AE]" /> Switch to READ-ONLY
+                    </span>
+                    <span className="text-compact text-[#9BA1AE]">Instant</span>
+                  </button>
+                ) : !confirmLiveStep ? (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmLiveStep(true)}
+                    className="w-full py-2 px-3 rounded-[6px] bg-[#26A69A]/14 border border-[#26A69A]/40 text-[#4DC4B8] hover:bg-[#26A69A]/22 font-semibold flex items-center justify-between transition-colors"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <Zap className="w-3.5 h-3.5" /> Enable LIVE Order Routing
+                    </span>
+                    <span className="text-compact text-[#4DC4B8]">Confirm →</span>
+                  </button>
+                ) : (
+                  <div className="p-2.5 rounded-[6px] bg-[#D4A14B]/[0.09] border border-[#D4A14B]/35 space-y-2.5">
+                    <div className="flex items-start gap-2 text-data text-[#E9D7B2] leading-snug">
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[#D4A14B]" />
+                      <span>
+                        {isAccountTradable ? (
+                          <>
+                            LIVE mode allows submitting real option orders on{' '}
+                            <strong className="text-white">
+                              {maskAccountNumber(activeAccount?.accountNumber)}
+                            </strong>{' '}
+                            (SAFE 2-step stays active by default).
+                          </>
+                        ) : (
+                          <>
+                            Enables LIVE policy (active Primary account{' '}
+                            <strong className="text-white">
+                              {maskAccountNumber(activeAccount?.accountNumber)}
+                            </strong>{' '}
+                            stays read-only; switch to Agentic to route orders).
+                          </>
+                        )}
+                      </span>
+                    </div>
+                    <div className="flex gap-1.5 justify-end">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmLiveStep(false)}
+                        className="px-2.5 py-1 rounded-md border border-white/[0.1] text-[#9BA1AE] hover:bg-white/[0.06] hover:text-[#F4F5F7]"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setConfirmLiveStep(false);
+                          setOpenMenu(null);
+                          void onToggleTradingMode('LIVE');
+                        }}
+                        className="px-3 py-1 rounded-[6px] bg-[#26A69A] text-[#141517] font-display font-bold hover:bg-[#33B8AB]"
+                      >
+                        Confirm LIVE
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {accounts.length > 0 && (
+                  <div className="mt-3 pt-2.5 border-t border-white/[0.07]">
+                    <div className="text-compact uppercase tracking-wider text-[#7A8190] font-semibold mb-1.5">
+                      Connected Accounts
+                    </div>
+                    <div className="space-y-1">
+                      {accounts.map((acc) => {
+                        const active = acc.accountNumber === activeAccount?.accountNumber;
+                        const prettyType = acc.type.replace(/_/g, ' ');
+                        const prettyLevel = acc.optionLevel
+                          .replace(/^option_level_/i, 'Level ')
+                          .replace(/_/g, ' ');
+                        return (
+                          <button
+                            key={acc.accountNumber}
+                            type="button"
+                            onClick={() => {
+                              setOpenMenu(null);
+                              if (!active) {
+                                void onSelectAccount(acc.accountNumber);
+                              }
+                            }}
+                            className={`w-full px-2.5 py-1.5 rounded-[6px] border text-left flex items-center justify-between transition-colors ${
+                              active
+                                ? 'bg-white/[0.09] border-white/[0.22] text-[#F4F5F7]'
+                                : 'bg-[#181A1E] border-white/[0.075] text-[#9BA1AE] hover:border-white/[0.16] hover:text-[#F4F5F7]'
+                            }`}
+                          >
+                            <div>
+                              <div className="font-medium text-xs flex items-center gap-1.5">
+                                <span>
+                                  {acc.agenticAllowed ? 'Agentic Account' : 'Primary Account'}{' '}
+                                  <span className="font-mono-num text-[#9BA1AE]">
+                                    {maskAccountNumber(acc.accountNumber)}
+                                  </span>
+                                </span>
+                                {active && (
+                                  <span className="text-2xs px-1 py-px rounded bg-[#26A69A]/16 text-[#4DC4B8] font-mono-num font-bold">
+                                    ACTIVE
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-compact text-[#7A8190] capitalize">
+                                {prettyType} · {prettyLevel}
+                              </div>
+                            </div>
+                            {!acc.agenticAllowed && (
+                              <span className="text-compact px-1.5 py-0.5 rounded bg-white/[0.06] text-[#9BA1AE] border border-white/[0.08] shrink-0">
+                                Read-Only
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {activeAccount && !activeAccount.agenticAllowed && (
+                      <div className="mt-2 text-compact text-[#7A8190] leading-snug">
+                        Primary is Read-Only over Robinhood MCP. Switch to Agentic Account to route orders.
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Crisp Flat OpenMarket Workspace Switcher (Desk | ToS Grid) */}
+          <div
+            role="group"
+            aria-label="Workspace mode"
+            className="h-7 p-0.5 rounded-md bg-[#1B1D21] border border-white/[0.075] inline-flex items-center gap-0.5 shrink-0 whitespace-nowrap"
+          >
+            {(
+              [
+                {
+                  id: 'desk' as const,
+                  label: 'Desk',
+                  Icon: LayoutDashboard,
+                  tip: 'Active Desk: Full-Height Option Chain + Hero Chart & Holdings + Order Blade (Alt+1)',
+                },
+                {
+                  id: 'tos' as const,
+                  label: 'ToS Grid',
+                  Icon: LayoutGrid,
+                  tip: 'ThinkOrSwim Flexible Grid: 9 Timeframes + 3 Active Traders + Tape (Alt+2)',
+                },
+              ]
+            ).map(({ id, label, Icon, tip }) => {
+              const active = workspaceView === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  title={tip}
+                  aria-pressed={active}
+                  data-testid={`workspace-btn-${id}`}
+                  onClick={() => onChangeWorkspaceView(id)}
+                  className={`h-[22px] px-2 rounded text-data font-display inline-flex items-center gap-1 shrink-0 whitespace-nowrap active:scale-[0.98] transition-all duration-150 ${
+                    active
+                      ? 'bg-[#F4F5F7] text-[#141517] font-semibold'
+                      : 'text-[#9BA1AE] font-medium hover:text-[#F4F5F7] hover:bg-white/[0.05]'
+                  }`}
+                >
+                  <Icon className="w-3 h-3 shrink-0" strokeWidth={1.65} aria-hidden="true" />
+                  <span>{label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Quiet Account Type Caption (visible on >=1560px) */}
+          {activeAccount && (
+            <div className="hidden min-[1560px]:inline-flex items-center gap-1 text-data text-[#7A8190] font-mono-num pl-1 shrink-0 whitespace-nowrap">
+              <span className="capitalize">{activeAccount.type.replace(/_/g, ' ')}</span>
+              {activeAccount.type !== 'cash' && activeAccount.dayTradeCount != null && (
+                <>
+                  <span>·</span>
+                  <span
+                    className={
+                      activeAccount.dayTradeCount >= 3
+                        ? 'text-[#D4A14B] font-semibold'
+                        : 'text-[#9BA1AE]'
+                    }
+                  >
+                    PDT {activeAccount.dayTradeCount}/3
+                  </span>
+                </>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Group 2 (Center): Hero Portfolio Telemetry (NET LIQ + Glowing Sparkline + Day P&L | OPT BP) */}
+        <div className="flex items-center gap-1.5 min-[920px]:gap-2 min-[1120px]:gap-3.5 min-[1400px]:gap-4 min-w-0 overflow-hidden">
+          {/* Open Hero NET LIQ + Glowing Sparkline + Day P&L */}
+          <div
+            className="flex items-center gap-1.5 min-[920px]:gap-2 min-[1200px]:gap-2.5 shrink-0"
+            title={
+              portfolio
+                ? `Cash: ${formatCentsDisplay(portfolio.cashCents)} | Options Value: ${formatCentsDisplay(
+                    portfolio.optionsValueCents,
+                  )} | Equity: ${formatCentsDisplay(portfolio.equityValueCents)}`
+                : 'Waiting for portfolio telemetry'
+            }
+          >
+            <div className="leading-none">
+              <div className="text-2xs uppercase tracking-[0.08em] text-[#7A8190] font-semibold mb-0.5">
+                NET LIQ
+              </div>
+              <div className="font-mono-num text-xs min-[920px]:text-sm min-[1120px]:text-base font-bold tracking-tight text-[#F4F5F7] whitespace-nowrap">
+                {isSwitchingAccount && !portfolio ? (
+                  <span className="text-data text-[#9BA1AE] font-medium animate-pulse">
+                    Switching…
+                  </span>
+                ) : portfolio ? (
+                  <>
+                    <span className="min-[920px]:hidden">
+                      {Math.abs(portfolio.totalValueCents) >= 10_000_000
+                        ? formatCompactDollars(portfolio.totalValueCents)
+                        : `${portfolio.totalValueCents < 0 ? '-' : ''}$${Math.round(
+                            Math.abs(portfolio.totalValueCents) / 100,
+                          ).toLocaleString('en-US')}`}
+                    </span>
+                    <span className="hidden min-[920px]:inline">
+                      {formatCompactDollars(portfolio.totalValueCents)}
+                    </span>
+                  </>
+                ) : (
+                  '—'
+                )}
+              </div>
+            </div>
+
+            <div className="leading-tight text-right whitespace-nowrap">
+              <div
+                className={`font-mono-num text-xs font-semibold ${
+                  dayPnlPositive ? 'text-[#26A69A]' : 'text-[#D1594D]'
+                }`}
+              >
+                {portfolio ? formatCompactDollars(portfolio.dayPnlCents, true) : '—'}
+              </div>
+              <div
+                className={`font-mono-num text-compact ${
+                  dayPnlPositive ? 'text-[#26A69A]' : 'text-[#D1594D]'
+                }`}
+              >
+                {portfolio ? formatPct(portfolio.dayPnlPct, true, 2) : '0.00%'}
+              </div>
+            </div>
+          </div>
+
+          <div className="w-px h-5 bg-white/[0.08] shrink-0" aria-hidden="true" />
+
+          {/* Open Hero OPT BP */}
+          <div
+            className="leading-none shrink-0 whitespace-nowrap"
+            title={
+              portfolio
+                ? `Options Buying Power: ${formatCentsDisplay(
+                    portfolio.optionsBuyingPowerCents,
+                  )} | Cash: ${formatCentsDisplay(portfolio.cashCents)}`
+                : undefined
+            }
+          >
+            <div className="text-2xs uppercase tracking-[0.08em] text-[#7A8190] font-semibold mb-0.5">
+              OPT BP
+            </div>
+            <div className="font-mono-num text-xs min-[920px]:text-sm min-[1120px]:text-sm font-bold tracking-tight text-[#F4F5F7]">
+              {isSwitchingAccount && !portfolio ? (
+                <span className="text-data text-[#9BA1AE] font-medium animate-pulse">
+                  Switching…
+                </span>
+              ) : portfolio ? (
+                <>
+                  <span className="min-[920px]:hidden">
+                    {Math.abs(portfolio.optionsBuyingPowerCents) >= 10_000_000
+                      ? formatCompactDollars(portfolio.optionsBuyingPowerCents)
+                      : `${portfolio.optionsBuyingPowerCents < 0 ? '-' : ''}$${Math.round(
+                          Math.abs(portfolio.optionsBuyingPowerCents) / 100,
+                        ).toLocaleString('en-US')}`}
+                  </span>
+                  <span className="hidden min-[920px]:inline">
+                    {formatCompactDollars(portfolio.optionsBuyingPowerCents)}
+                  </span>
+                </>
+              ) : (
+                '—'
+              )}
+            </div>
+          </div>
+
+          {/* Live VIX / SPX Index Pulse from Robinhood MCP (shown on >=1440px, zero 1280 overlap) */}
+          {snapshot?.marketPulse && snapshot.marketPulse.length > 0 && (() => {
+            const vix = snapshot.marketPulse.find((p) => p.symbol === 'VIX');
+            const spx = snapshot.marketPulse.find((p) => p.symbol === 'SPX');
+            if (!vix && !spx) return null;
+            return (
+              <div className="hidden min-[1440px]:flex items-center gap-3 shrink-0 whitespace-nowrap">
+                <div className="w-px h-5 bg-white/[0.08] shrink-0" aria-hidden="true" />
+                {vix && (
+                  <div
+                    className="leading-none"
+                    title={`CBOE VIX Volatility Index: ${(vix.priceSubCents / SUBCENTS_PER_DOLLAR).toFixed(2)} (${formatPct(vix.changePct, true, 2)})`}
+                  >
+                    <div className="flex items-center gap-1 text-2xs uppercase tracking-[0.08em] text-[#7A8190] font-semibold mb-0.5">
+                      <TickerLogo symbol={vix.symbol} size={13} />
+                      <span>VIX</span>
+                    </div>
+                    <div className="font-mono-num text-xs font-bold flex items-baseline gap-1">
+                      <span className="text-[#F4F5F7]">
+                        {(vix.priceSubCents / SUBCENTS_PER_DOLLAR).toFixed(2)}
+                      </span>
+                      <span
+                        className={`text-compact font-semibold ${
+                          vix.changePct > 0 ? 'text-[#D1594D]' : 'text-[#26A69A]'
+                        }`}
+                      >
+                        {formatPct(vix.changePct, true, 1)}
+                      </span>
+                    </div>
+                  </div>
+                )}
+                {spx && (
+                  <div
+                    className="hidden min-[1620px]:block leading-none"
+                    title={`S&P 500 Index: ${(spx.priceSubCents / SUBCENTS_PER_DOLLAR).toFixed(2)} (${formatPct(spx.changePct, true, 2)})`}
+                  >
+                    <div className="flex items-center gap-1 text-2xs uppercase tracking-[0.08em] text-[#7A8190] font-semibold mb-0.5">
+                      <TickerLogo symbol={spx.symbol} size={13} />
+                      <span>SPX</span>
+                    </div>
+                    <div className="font-mono-num text-xs font-bold flex items-baseline gap-1">
+                      <span className="text-[#F4F5F7]">
+                        {(spx.priceSubCents / SUBCENTS_PER_DOLLAR).toLocaleString('en-US', {
+                          maximumFractionDigits: 0,
+                        })}
+                      </span>
+                      <span
+                        className={`text-compact font-semibold ${
+                          spx.changePct >= 0 ? 'text-[#26A69A]' : 'text-[#D1594D]'
+                        }`}
+                      >
+                        {formatPct(spx.changePct, true, 1)}
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* Open CASH (shown on >=1740px) */}
+          <div className="hidden min-[1740px]:flex items-center gap-4 shrink-0 whitespace-nowrap">
+            <div className="w-px h-5 bg-white/[0.08] shrink-0" aria-hidden="true" />
+            <div className="leading-none">
+              <div className="text-2xs uppercase tracking-[0.08em] text-[#7A8190] font-semibold mb-0.5">
+                CASH
+              </div>
+              <div className="font-mono-num text-sm font-semibold text-[#9BA1AE]">
+                {portfolio ? formatCompactDollars(portfolio.cashCents) : '—'}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Group 3 (Right): Flat Matte Action Strip (Theme + Search ⌘K + MCP/Tools + SAFE/ARMED + CANCEL ALL) */}
+        <div className="flex items-center gap-1 min-[1180px]:gap-1.5 shrink-0">
+          {/* OpenMarket Dark / Paper Theme Toggle */}
+          {onToggleTheme && (
+            <button
+              type="button"
+              data-testid="theme-toggle-btn"
+              onClick={onToggleTheme}
+              aria-label={themeMode === 'dark' ? 'Switch to Paper theme' : 'Switch to Dark theme'}
+              title="Switch between OpenMarket Dark and Warm Paper theme"
+              className="h-7 px-1.5 lg:px-2 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7] flex items-center justify-center gap-1 text-data font-display font-medium active:scale-[0.98] transition-all duration-150 shrink-0 whitespace-nowrap"
+            >
+              {themeMode === 'dark' ? (
+                <Sun className="w-3 h-3 shrink-0" strokeWidth={1.65} aria-hidden="true" />
+              ) : (
+                <Moon className="w-3 h-3 shrink-0" strokeWidth={1.65} aria-hidden="true" />
+              )}
+              <span className="hidden lg:inline">{themeMode === 'dark' ? 'Paper' : 'Dark'}</span>
+            </button>
+          )}
+
+          {/* Clearly Labeled Command Palette Trigger (Search ⌘K) */}
+          <button
+            type="button"
+            onClick={() => {
+              setOpenMenu(null);
+              onOpenCommandPalette();
+            }}
+            aria-label="Open command palette"
+            title="Search tickers or run commands (⌘K or /)"
+            className="h-7 px-1.5 lg:px-2 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7] flex items-center justify-center gap-1.5 text-data font-display font-medium active:scale-[0.98] transition-all duration-150 shrink-0 whitespace-nowrap"
+          >
+            <Search className="w-3 h-3 shrink-0" strokeWidth={1.65} aria-hidden="true" />
+            <span className="hidden lg:inline">Search</span>
+            <kbd className="hidden lg:inline font-mono-num text-compact leading-none px-1 py-0.5 rounded bg-[#141517] border border-white/[0.1] text-[#9BA1AE]">
+              ⌘K
+            </kbd>
+          </button>
+
+          {/* Unified Live Status & Utilities Pill + Popover */}
+          <div className="relative shrink-0">
+            <button
+              type="button"
+              data-testid="status-tools-btn"
+              aria-label="System status and tools"
+              aria-expanded={openMenu === 'tools' || openMenu === 'settings'}
+              title={
+                armedTriggerCount > 0
+                  ? armedTriggersTooltip
+                  : (snapshot?.transportMessage ?? 'System status, telemetry refresh & workspace tools')
+              }
+              onClick={() =>
+                setOpenMenu((m) => (m === 'tools' || m === 'settings' ? null : 'tools'))
+              }
+              className={`h-7 px-2 rounded-md border flex items-center gap-1.5 text-data font-medium tracking-wide active:scale-[0.98] transition-all duration-150 whitespace-nowrap shrink-0 ${
+                openMenu === 'tools' || openMenu === 'settings'
+                  ? 'border-white/[0.2] bg-white/[0.09]'
+                  : mcpStatusMeta.pillClass
+              }`}
+            >
+              <span
+                aria-hidden="true"
+                className={`inline-flex rounded-full h-2 w-2 shrink-0 ${mcpStatusMeta.dotClass} ${
+                  transportState === 'READY' && wsStatus === 'open'
+                    ? 'motion-safe:animate-pulse'
+                    : ''
+                }`}
+              />
+              <span className={`font-mono-num font-semibold ${mcpStatusMeta.labelClass}`}>
+                {mcpStatusMeta.label}
+              </span>
+              <FreshnessTicker
+                lastPollSuccessMs={snapshot?.lastPollSuccessMs ?? 0}
+                staleMs={policy?.staleQuoteWarningMs ?? 5_000}
+                frozenMs={policy?.frozenQuoteBlockMs ?? 15_000}
+                variant="compact"
+                className="hidden min-[1024px]:inline"
+              />
+              {isRateLimited && (
+                <span
+                  title="Robinhood MCP rate-limit cooldown active — background polling paused, cancels remain active"
+                  className="inline-flex items-center px-1 py-0.5 rounded bg-[#D4A14B]/20 border border-[#D4A14B]/45 text-[#D4A14B] text-compact font-mono-num font-bold leading-none shrink-0"
+                >
+                  RL
+                </span>
+              )}
+              {armedTriggerCount > 0 && (
+                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#D4A14B]/14 border border-[#D4A14B]/35 text-[#D4A14B] text-compact font-mono-num font-bold leading-none shrink-0">
+                  <span>TRIG</span>
+                  <span>{armedTriggerCount}</span>
+                </span>
+              )}
+              {(snapshot?.pendingApprovalsCount ?? 0) > 0 && (
+                <span
+                  title="Pending Robinhood manual trade approvals — confirm in your Robinhood app"
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#D4A14B]/20 border border-[#D4A14B]/45 text-[#D4A14B] text-compact font-mono-num font-bold leading-none shrink-0"
+                >
+                  <span>APP {snapshot?.pendingApprovalsCount}</span>
+                </span>
+              )}
+              <span className="hidden min-[1180px]:inline text-[#7A8190]">·</span>
+              <span className="hidden min-[1180px]:inline font-display text-data text-[#9BA1AE]">
+                Tools
+              </span>
+              <ChevronDown
+                className={`w-3 h-3 text-[#7A8190] shrink-0 transition-transform duration-150 ${
+                  openMenu === 'tools' || openMenu === 'settings' ? 'rotate-180' : ''
+                }`}
+                aria-hidden="true"
+              />
+            </button>
+
+            {openMenu === 'tools' && (
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-label="System status and tools"
+                className="animate-mode-pop absolute right-0 top-[38px] z-50 w-[356px] max-w-[calc(100vw-1.5rem)] rounded-[6px] cockpit-elevated border border-white/[0.08] shadow-2xl p-3 text-xs space-y-2.5"
+              >
+                {/* Transport & Telemetry Header */}
+                <div className="rounded-[6px] bg-[#181A1E] border border-white/[0.075] p-2.5 space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        aria-hidden="true"
+                        className={`w-2 h-2 rounded-full shrink-0 ${mcpStatusMeta.dotClass}`}
+                      />
+                      <div className="min-w-0">
+                        <div className="font-mono-num text-data font-semibold text-[#F4F5F7] whitespace-nowrap">
+                          {mcpStatusMeta.label}
+                        </div>
+                        <div className="text-compact text-[#7A8190] uppercase tracking-wider whitespace-nowrap">
+                          {snapshot?.marketSessionLabel ?? 'TELEMETRY'}
+                        </div>
+                      </div>
+                    </div>
+                    <FreshnessTicker
+                      lastPollSuccessMs={snapshot?.lastPollSuccessMs ?? 0}
+                      staleMs={policy?.staleQuoteWarningMs ?? 5_000}
+                      frozenMs={policy?.frozenQuoteBlockMs ?? 15_000}
+                      variant="detail"
+                      className="shrink-0"
+                    />
+                  </div>
+
+                  {snapshot?.transportMessage && (
+                    <div className="text-data font-mono-num text-[#9BA1AE] leading-snug break-words">
+                      {snapshot.transportMessage}
+                    </div>
+                  )}
+
+                  {isRateLimited && (
+                    <div className="text-data font-mono-num text-[#E9D7B2] bg-[#D4A14B]/12 border border-[#D4A14B]/35 rounded-[6px] px-2 py-1 leading-snug">
+                      Rate-limit backoff active — background polling paused; urgent cancels stay active.
+                    </div>
+                  )}
+
+                  <div className="flex items-center gap-1.5 pt-0.5">
+                    <button
+                      type="button"
+                      onClick={onRefresh}
+                      aria-label="Refresh telemetry"
+                      className="flex-1 h-7 px-2.5 rounded-[6px] bg-white/[0.06] hover:bg-white/[0.11] border border-white/[0.08] text-[#F4F5F7] font-medium flex items-center justify-between transition-colors"
+                    >
+                      <span className="inline-flex items-center gap-1.5 text-data">
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${
+                            isRefreshing ? 'motion-safe:animate-spin text-[#26A69A]' : 'text-[#9BA1AE]'
+                          }`}
+                        />
+                        Refresh Now
+                      </span>
+                      <kbd className="kbd-cap">R</kbd>
+                    </button>
+
+                    {transportState === 'READY' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpenMenu(null);
+                          onOpenAuthModal();
+                        }}
+                        title="Inspect Robinhood MCP OAuth connection"
+                        className="h-7 px-2 rounded-md border border-white/[0.08] text-data text-[#9BA1AE] hover:text-[#F4F5F7] hover:bg-white/[0.06] transition-colors shrink-0"
+                      >
+                        OAuth
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Connect Robinhood Row (shown prominently whenever not READY) */}
+                {transportState !== 'READY' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      onOpenAuthModal();
+                    }}
+                    className="w-full px-2.5 py-2 rounded-[6px] bg-[#26A69A]/14 border border-[#26A69A]/40 text-[#4DC4B8] hover:bg-[#26A69A]/22 font-display font-semibold flex items-center justify-between transition-colors"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      Connect Robinhood
+                    </span>
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                )}
+
+                {/* Armed Underlying Triggers Summary (when active) */}
+                {armedTriggerCount > 0 && (
+                  <div className="rounded-[6px] bg-[#D4A14B]/[0.08] border border-[#D4A14B]/30 px-2.5 py-2 space-y-1">
+                    <div className="flex items-center justify-between text-data font-semibold text-[#E9D7B2]">
+                      <span className="inline-flex items-center gap-1">
+                        <Zap className="w-3 h-3 text-[#D4A14B]" />
+                        <span>Armed Price Triggers</span>
+                      </span>
+                      <span className="font-mono-num text-[#D4A14B]">{armedTriggerCount}</span>
+                    </div>
+                    {armedTriggers.slice(0, 3).map((t) => (
+                      <div
+                        key={t.id}
+                        className="font-mono-num text-compact text-[#9BA1AE] flex items-center justify-between gap-2 truncate"
+                      >
+                        <span className="truncate text-[#F4F5F7]">{t.contractLabel}</span>
+                        <span className="shrink-0 text-[#D4A14B]">
+                          {t.underlyingSymbol} {t.condition === 'GTE' ? '≥' : '≤'} $
+                          {(t.targetUnderlyingSubCents / SUBCENTS_PER_DOLLAR).toFixed(2)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Workspace Utilities List */}
+                <div className="space-y-1 pt-0.5 border-t border-white/[0.075]">
+                  <button
+                    type="button"
+                    onClick={onToggleSound}
+                    aria-label="Toggle audio cues"
+                    className="w-full px-2.5 py-2 rounded-[6px] hover:bg-white/[0.06] text-[#F4F5F7] flex items-center justify-between transition-colors"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      {soundEnabled ? (
+                        <Volume2 className="w-3.5 h-3.5 text-[#26A69A]" />
+                      ) : (
+                        <VolumeX className="w-3.5 h-3.5 text-[#7A8190]" />
+                      )}
+                      <span>Sound Cues</span>
+                    </span>
+                    <span
+                      className={`font-mono-num text-compact px-1.5 py-0.5 rounded border ${
+                        soundEnabled
+                          ? 'bg-[#26A69A]/14 border-[#26A69A]/35 text-[#4DC4B8]'
+                          : 'bg-white/[0.05] border-white/[0.08] text-[#9BA1AE]'
+                      }`}
+                    >
+                      {soundEnabled ? 'On' : 'Off'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={!policy}
+                    onClick={() => setOpenMenu('settings')}
+                    aria-label="Risk settings"
+                    className="w-full px-2.5 py-2 rounded-lg hover:bg-white/[0.06] text-[#F4F5F7] flex items-center justify-between transition-colors disabled:opacity-50"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <SlidersHorizontal className="w-3.5 h-3.5 text-[#9BA1AE]" />
+                      <span>Risk Policy &amp; Caps</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1 text-data font-mono-num text-[#9BA1AE]">
+                      {effectiveCapCents > 0 && `≤ ${formatCentsDisplay(effectiveCapCents)}`}
+                      <ChevronRight className="w-3.5 h-3.5 text-[#7A8190]" />
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      onOpenAuditDrawer();
+                    }}
+                    aria-label="Audit log"
+                    className="w-full px-2.5 py-2 rounded-lg hover:bg-white/[0.06] text-[#F4F5F7] flex items-center justify-between transition-colors"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <ScrollText className="w-3.5 h-3.5 text-[#9BA1AE]" />
+                      <span>Execution Audit Ledger</span>
+                    </span>
+                    <ChevronRight className="w-3.5 h-3.5 text-[#7A8190]" />
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOpenMenu(null);
+                      onOpenHelpModal();
+                    }}
+                    aria-label="Keyboard shortcuts"
+                    className="w-full px-2.5 py-2 rounded-lg hover:bg-white/[0.06] text-[#F4F5F7] flex items-center justify-between transition-colors"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <Keyboard className="w-3.5 h-3.5 text-[#9BA1AE]" />
+                      <span>Keyboard Shortcuts</span>
+                    </span>
+                    <kbd className="kbd-cap">?</kbd>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {openMenu === 'settings' && policy && (
+              <RiskSettingsPopover
+                policy={policy}
+                portfolio={portfolio}
+                onSave={onUpdatePolicy}
+                onClose={() => setOpenMenu(null)}
+              />
+            )}
+          </div>
+
+          {/* Flat Matte SAFE / ARMED Split Pill */}
+          <div className="relative shrink-0">
+            <div
+              className={`h-7 rounded-md border inline-flex items-stretch overflow-hidden transition-colors ${
+                !canRouteLive
+                  ? 'bg-[#1B1D21] border-white/[0.08] text-[#9BA1AE]'
+                  : isOneClick
+                    ? 'bg-[#D1594D]/16 border-[#D1594D]/55 text-[#F4D5D1]'
+                    : isArmed
+                      ? 'bg-[#D4A14B]/16 border-[#D4A14B]/50 text-[#E9D7B2]'
+                      : 'bg-[#1B1D21] border-white/[0.1] text-[#F4F5F7] hover:border-white/[0.18]'
+              }`}
+            >
+              <button
+                type="button"
+                onClick={handleSplitArmedMainClick}
+                title={
+                  !isAccountTradable
+                    ? 'Primary account is READ-ONLY — switch to Agentic account to arm execution'
+                    : !isLivePolicy
+                      ? 'READ-ONLY active — click to enable LIVE order routing'
+                      : isArmed
+                        ? `Armed (${isOneClick ? '1-Click' : 'Hold 160ms'}) · Cap ≤${formatCentsDisplay(
+                            effectiveCapCents,
+                          )} — click to return to SAFE`
+                        : 'SAFE 2-step active — click to arm immediately'
+                }
+                className="px-2 flex items-center gap-1.5 text-data font-semibold whitespace-nowrap hover:bg-white/[0.05] transition-colors"
+              >
+                {isArmed ? (
+                  <ArmedCountdown
+                    expiresAtMs={armedExpiresAtMs}
+                    totalSec={armedTotalSec}
+                    isOneClick={isOneClick}
+                  />
+                ) : (
+                  <>
+                    <ShieldCheck
+                      aria-hidden="true"
+                      strokeWidth={1.65}
+                      className={`w-3.5 h-3.5 shrink-0 ${
+                        canRouteLive ? 'text-[#26A69A]' : 'text-[#9BA1AE]'
+                      }`}
+                    />
+                    <span className="font-display tracking-wide">SAFE</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setOpenMenu((m) => (m === 'armed' ? null : 'armed'))}
+                aria-label="Configure execution safety mode"
+                aria-expanded={openMenu === 'armed'}
+                title="Choose SAFE, Hold 160ms, 1-Click, or extend ARMED timer"
+                className={`px-1.5 flex items-center justify-center gap-0.5 text-compact font-display font-medium border-l transition-colors hover:bg-white/[0.07] ${
+                  isOneClick
+                    ? 'border-[#D1594D]/35'
+                    : isArmed
+                      ? 'border-[#D4A14B]/35'
+                      : 'border-white/[0.08]'
+                }`}
+              >
+                <span className="hidden lg:inline opacity-85">Mode</span>
+                <ChevronDown
+                  className={`w-3 h-3 opacity-80 transition-transform duration-150 ${
+                    openMenu === 'armed' ? 'rotate-180' : ''
+                  }`}
+                  aria-hidden="true"
+                />
+              </button>
+            </div>
+
+            {openMenu === 'armed' && (
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-label="Execution safety mode"
+                className="animate-mode-pop absolute right-0 top-[38px] z-50 w-[308px] rounded-[6px] cockpit-elevated border border-white/[0.08] shadow-2xl p-3.5 text-xs space-y-2.5"
+              >
+                {!isAccountTradable ? (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center gap-2 font-display font-semibold text-sm text-[#E9D7B2]">
+                      <Lock className="w-4 h-4 text-[#D4A14B] shrink-0" />
+                      <span>Primary Account is Read-Only</span>
+                    </div>
+                    <p className="text-data text-[#9BA1AE] leading-relaxed">
+                      Account{' '}
+                      <strong className="text-white">
+                        {maskAccountNumber(activeAccount?.accountNumber)}
+                      </strong>{' '}
+                      is read-only over Robinhood MCP. Switch to an Agentic account to route or arm
+                      live orders.
+                    </p>
+                    <div className="flex items-center justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setOpenMenu(null)}
+                        className="px-2.5 py-1.5 rounded-[6px] border border-white/[0.08] text-[#9BA1AE] hover:bg-white/[0.06] hover:text-[#F4F5F7]"
+                      >
+                        Close
+                      </button>
+                      {agenticAccount && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setOpenMenu(null);
+                            try {
+                              await onSelectAccount(agenticAccount.accountNumber);
+                            } catch {
+                              // Caller handles toast notification
+                            }
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[6px] bg-[#26A69A] text-[#141517] font-display font-bold hover:bg-[#33B8AB]"
+                        >
+                          Switch to Agentic {maskAccountNumber(agenticAccount.accountNumber)}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : !isLivePolicy ? (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center gap-2 font-display font-semibold text-sm text-[#E9D7B2]">
+                      <AlertTriangle className="w-4 h-4 text-[#D4A14B] shrink-0" />
+                      <span>Enable LIVE to Arm Execution</span>
+                    </div>
+                    <p className="text-data text-[#9BA1AE] leading-relaxed">
+                      Cockpit is currently in <strong className="text-[#F4F5F7]">READ-ONLY</strong>{' '}
+                      mode. Enable LIVE order routing on{' '}
+                      <strong className="text-white">
+                        {maskAccountNumber(activeAccount?.accountNumber)}
+                      </strong>{' '}
+                      to unlock Hold 160ms and 1-Click execution.
+                    </p>
+                    <div className="flex items-center justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => setOpenMenu(null)}
+                        className="px-2.5 py-1.5 rounded-[6px] border border-white/[0.08] text-[#9BA1AE] hover:bg-white/[0.06] hover:text-[#F4F5F7]"
+                      >
+                        Stay Read-Only
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await onToggleTradingMode('LIVE');
+                            setOpenMenu(null);
+                          } catch {
+                            // Keep popover open; caller displays error toast
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[6px] bg-[#26A69A] text-[#141517] font-display font-bold hover:bg-[#33B8AB]"
+                      >
+                        <Zap className="w-3.5 h-3.5" />
+                        Enable LIVE
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex items-center justify-between">
+                      <span className="font-display font-semibold text-sm text-[#F4F5F7]">
+                        Execution Trigger Mode
+                      </span>
+                      <span className="font-mono-num text-data px-1.5 py-0.5 rounded bg-[#181A1E] text-[#9BA1AE] border border-white/[0.08]">
+                        Cap ≤ {formatCentsDisplay(effectiveCapCents)}
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSetArmed('SAFE');
+                        setOpenMenu(null);
+                      }}
+                      className={`w-full p-2.5 rounded-[6px] border text-left transition-colors ${
+                        !isArmed
+                          ? 'bg-white/[0.09] border-white/[0.2] text-[#F4F5F7]'
+                          : 'bg-[#181A1E] border-white/[0.075] text-[#9BA1AE] hover:border-white/[0.15]'
+                      }`}
+                    >
+                      <div className="font-semibold flex items-center gap-1.5 text-[#F4F5F7]">
+                        <ShieldCheck className="w-3.5 h-3.5 text-[#26A69A]" /> SAFE (Default 2-Step)
+                      </div>
+                      <div className="text-data text-[#9BA1AE] mt-0.5">
+                        Click once to arm inline confirmation (180ms anti-bounce, 10s timeout).
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSetArmed('ARMED_HOLD');
+                        setOpenMenu(null);
+                      }}
+                      className={`w-full p-2.5 rounded-[6px] border text-left transition-colors ${
+                        safetyMode === 'ARMED_HOLD'
+                          ? 'bg-[#D4A14B]/16 border-[#D4A14B]/50 text-[#E9D7B2]'
+                          : 'bg-[#181A1E] border-white/[0.075] text-[#9BA1AE] hover:border-[#D4A14B]/35'
+                      }`}
+                    >
+                      <div className="font-semibold flex items-center justify-between text-[#F4F5F7]">
+                        <span className="flex items-center gap-1.5">
+                          <Zap className="w-3.5 h-3.5 text-[#D4A14B]" /> ARMED · Hold 160ms
+                        </span>
+                        <span className="text-compact px-1.5 py-0.5 rounded bg-[#D4A14B]/18 text-[#D4A14B]">
+                          Recommended
+                        </span>
+                      </div>
+                      <div className="text-data text-[#9BA1AE] mt-0.5">
+                        Press &amp; hold 160ms to fire; releasing early cancels cleanly with zero
+                        network call.
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSetArmed('ARMED_ONE_CLICK');
+                        setOpenMenu(null);
+                      }}
+                      className={`w-full p-2.5 rounded-[6px] border text-left transition-colors ${
+                        safetyMode === 'ARMED_ONE_CLICK'
+                          ? 'bg-[#D1594D]/16 border-[#D1594D]/55 text-[#F4D5D1]'
+                          : 'bg-[#181A1E] border-white/[0.075] text-[#9BA1AE] hover:border-[#D1594D]/40'
+                      }`}
+                    >
+                      <div className="font-semibold flex items-center justify-between text-[#F4F5F7]">
+                        <span className="flex items-center gap-1.5">
+                          <Zap className="w-3.5 h-3.5 text-[#E06D61]" /> ARMED · 1-Click Direct
+                        </span>
+                        <span className="text-compact text-[#E06D61]">Opt-In</span>
+                      </div>
+                      <div className="text-data text-[#9BA1AE] mt-0.5">
+                        Instant single-click dispatch (Snap BID/ASK &amp; Flat All still require
+                        Hold 220ms).
+                      </div>
+                    </button>
+
+                    {isArmed && (
+                      <div className="pt-2 border-t border-white/[0.075] flex items-center justify-between gap-2">
+                        <span className="text-data text-[#9BA1AE]">Reset auto-disarm clock</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSetArmed(safetyMode, true);
+                            setOpenMenu(null);
+                          }}
+                          className="px-2.5 py-1 rounded-[6px] bg-[#D4A14B]/16 border border-[#D4A14B]/45 text-[#D4A14B] hover:bg-[#D4A14B]/24 font-mono-num text-data font-semibold"
+                        >
+                          +{extendMinutes}m Extend
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Crisp CANCEL ALL (N) — 1-click Kill Switch in LIVE; 2-click inline confirm in READ-ONLY */}
+          <button
+            type="button"
+            disabled={cancelling}
+            onClick={() => void handleCancelAllClick()}
+            aria-label={
+              confirmCancelReadOnly && !isLivePolicy
+                ? 'Confirm cancel all working orders'
+                : 'Cancel all working orders'
+            }
+            title={
+              !isLivePolicy
+                ? confirmCancelReadOnly
+                  ? 'Click again to confirm cancelling all working orders'
+                  : 'READ-ONLY mode: click twice to confirm cancelling all working orders'
+                : 'Cancel ALL working orders immediately (Shift+X) — always 1-click, works even in SAFE or FROZEN quotes'
+            }
+            className={`h-7 px-1.5 lg:px-2 min-[1180px]:px-2.5 rounded-md border flex items-center gap-1.5 text-data font-semibold tracking-tight transition-colors whitespace-nowrap shrink-0 disabled:opacity-70 ${
+              confirmCancelReadOnly && !isLivePolicy
+                ? 'bg-[#D4A14B]/20 border-[#D4A14B]/65 text-[#E9D7B2] hover:bg-[#D4A14B]/28'
+                : workingOrderCount > 0 || cancelling
+                  ? 'bg-[#D1594D]/16 border-[#D1594D]/45 text-[#E06D61] hover:bg-[#D1594D]/24 hover:text-white'
+                  : 'bg-[#D1594D]/12 border-[#D1594D]/28 text-[#E06D61] hover:bg-[#D1594D]/22 hover:text-white'
+            }`}
+          >
+            <XCircle
+              aria-hidden="true"
+              strokeWidth={1.65}
+              className={`hidden min-[1024px]:block w-3.5 h-3.5 shrink-0 ${
+                confirmCancelReadOnly && !isLivePolicy ? 'text-[#D4A14B]' : 'text-[#E06D61]'
+              } ${cancelling ? 'motion-safe:animate-pulse' : ''}`}
+            />
+            <span className="font-display">
+              {cancelling ? (
+                'CANCELLING…'
+              ) : confirmCancelReadOnly && !isLivePolicy ? (
+                'CONFIRM CANCEL'
+              ) : (
+                <>
+                  <span className="hidden lg:inline">CANCEL ALL</span>
+                  <span className="lg:hidden">CXL ALL</span>
+                </>
+              )}
+            </span>
+            {!cancelling && (
+              <span className="font-mono-num text-data px-1 py-px rounded bg-black/45 text-[#F4F5F7]">
+                {workingOrderCount}
+              </span>
+            )}
+          </button>
+        </div>
+      </header>
+    );
+  },
+);
+TopBar.displayName = 'TopBar';

@@ -1,0 +1,697 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  SUBCENTS_PER_DOLLAR,
+  type AuditEvent,
+  type ExecutionScorecard,
+  type TransportState,
+} from '@better-robinhood/shared';
+import {
+  ExternalLink,
+  Keyboard,
+  RefreshCw,
+  ScrollText,
+  ShieldCheck,
+  Sparkles,
+  X,
+  Zap,
+} from 'lucide-react';
+import { cockpitApi } from '../api/client';
+export { ToastStack, type ToastItem } from './ToastStack';
+
+/* ==================== Shared Modal Escape & Focus Hygiene Hook ==================== */
+
+function useModalDialogBehavior(
+  open: boolean,
+  onClose: () => void,
+  initialFocusRef?: React.RefObject<HTMLElement | null>,
+): void {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!open) return;
+    const prevFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const frame = requestAnimationFrame(() => {
+      initialFocusRef?.current?.focus();
+    });
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener('keydown', onKeyDown);
+      if (prevFocus && document.contains(prevFocus)) {
+        prevFocus.focus();
+      }
+    };
+  }, [open, initialFocusRef]);
+}
+
+/* ==================== OAuth Onboarding Modal ==================== */
+
+interface OAuthModalProps {
+  open: boolean;
+  transportState: TransportState;
+  transportMessage: string | null;
+  isSimServer: boolean;
+  onClose: () => void;
+  onStartOAuth: () => Promise<void>;
+}
+
+export const OAuthModal: React.FC<OAuthModalProps> = ({
+  open,
+  transportState,
+  transportMessage,
+  isSimServer,
+  onClose,
+  onStartOAuth,
+}) => {
+  const [starting, setStarting] = useState(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  useModalDialogBehavior(open, onClose, dialogRef);
+
+  if (!open) return null;
+
+  const isConnected = transportState === 'READY';
+
+  const handleConnect = async () => {
+    setStarting(true);
+    try {
+      await onStartOAuth();
+    } catch {
+      // Caller displays toast on failure
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Robinhood MCP Connection"
+        className="animate-mode-pop w-full max-w-[490px] rounded-[6px] cockpit-elevated border border-white/[0.11] overflow-hidden focus:outline-none"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="px-5 py-4 border-b border-white/[0.075] flex items-center justify-between bg-[#181A1E]">
+          <div className="flex items-center gap-3">
+            <div className="w-8 h-8 rounded-[4px] bg-[#26A69A]/14 border border-[#26A69A]/35 flex items-center justify-center">
+              <ShieldCheck className="w-4 h-4 text-[#26A69A]" />
+            </div>
+            <div>
+              <h2 className="font-display font-bold text-base text-[#E8EAEE]">
+                Robinhood MCP Connection
+              </h2>
+              <div className="text-data font-mono-num text-[#8F95A0]">
+                Status:{' '}
+                <strong className={isConnected ? 'text-[#26A69A]' : 'text-[#D4A14B]'}>
+                  {transportState}
+                </strong>
+                {isSimServer && ' · SIM DEV SERVER'}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-[4px] hover:bg-white/[0.07] text-[#8F95A0] hover:text-[#E8EAEE] transition-colors"
+            aria-label="Close modal"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        <div className="p-5 space-y-4 text-xs leading-relaxed bg-[#141517]">
+          {transportMessage && (
+            <div className="p-3 rounded-[4px] bg-[#181A1E] border border-white/[0.075] text-[#8F95A0] font-mono-num text-data">
+              {transportMessage}
+            </div>
+          )}
+
+          {/* Crisp Agentic Account + Trade Approvals OFF Checklist */}
+          <div className="rounded-[6px] bg-[#D4A14B]/[0.10] border border-[#D4A14B]/35 p-3.5 space-y-2.5">
+            <div className="flex items-center gap-1.5 font-display font-semibold text-[#E8C684] text-xs">
+              <Zap className="w-4 h-4 text-[#D4A14B]" />
+              Pre-Flight Checklist for Sub-Second Fills
+            </div>
+            <ul className="space-y-2 text-[#8F95A0] text-xs">
+              <li className="flex items-start gap-2">
+                <span className="mt-0.5 w-4 h-4 rounded-full bg-[#D4A14B]/18 text-[#D4A14B] font-mono-num text-compact font-bold flex items-center justify-center shrink-0">
+                  1
+                </span>
+                <span>
+                  <strong className="text-[#E8EAEE]">Fund your Robinhood Agentic Account:</strong>{' '}
+                  Orders placed via Robinhood MCP execute strictly on your dedicated Agentic
+                  Brokerage account (Primary account holdings appear read-only).
+                </span>
+              </li>
+              <li className="flex items-start gap-2">
+                <span className="mt-0.5 w-4 h-4 rounded-full bg-[#D4A14B]/18 text-[#D4A14B] font-mono-num text-compact font-bold flex items-center justify-center shrink-0">
+                  2
+                </span>
+                <span>
+                  <strong className="text-[#E8EAEE]">
+                    Toggle Trade Approvals OFF in Robinhood:
+                  </strong>{' '}
+                  In Robinhood → Agentic Settings, disable per-order Trade Approvals so ARMED exits
+                  and order walks route immediately without waiting on mobile push approval.
+                </span>
+              </li>
+            </ul>
+          </div>
+
+          <div className="flex items-center justify-between pt-1">
+            <div className="text-data text-[#646A75] flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 text-[#8F95A0]" />
+              OAuth PKCE tokens stay local on 127.0.0.1
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-3 py-2 rounded-[4px] border border-white/[0.11] text-[#8F95A0] hover:bg-white/[0.06] hover:text-[#E8EAEE] transition-colors"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                disabled={starting}
+                onClick={() => void handleConnect()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-[4px] bg-[#26A69A] text-[#111214] hover:bg-[#33B8AB] font-display font-bold transition-colors disabled:opacity-50"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                {starting
+                  ? 'Opening OAuth…'
+                  : isConnected
+                    ? 'Reconnect Robinhood OAuth'
+                    : 'Sign In with Robinhood'}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+/* ==================== Audit Log Slide-Over Drawer ==================== */
+
+interface AuditDrawerProps {
+  open: boolean;
+  onClose: () => void;
+  executionScorecard?: ExecutionScorecard | null;
+}
+
+function deriveScorecardFromAuditEvents(events: readonly AuditEvent[]): ExecutionScorecard | null {
+  const seenOrders = new Set<string>();
+  const ackMsList: number[] = [];
+  const slippageList: number[] = [];
+  let smartFillCount = 0;
+  let smartStep1Count = 0;
+  let smartChaseStepsTotal = 0;
+
+  for (const ev of events) {
+    if (!ev.orderId || seenOrders.has(ev.orderId)) continue;
+    const ackMs = ev.payload['timeToFirstAckMs'];
+    const slippage = ev.payload['slippageVsMidSubCents'];
+    const chaseSteps = ev.payload['chaseSteps'];
+    const hasAck = typeof ackMs === 'number' && Number.isFinite(ackMs) && ackMs >= 0;
+    const hasSlip = typeof slippage === 'number' && Number.isFinite(slippage);
+    if (!hasAck && !hasSlip) continue;
+
+    seenOrders.add(ev.orderId);
+    if (hasAck) ackMsList.push(Math.round(ackMs));
+    if (hasSlip) slippageList.push(Math.round(slippage));
+    const style = ev.payload['executionStyle'] ?? ev.payload['orderType'];
+    if (style === 'smart_chase') {
+      smartFillCount += 1;
+      const hops =
+        typeof chaseSteps === 'number' && Number.isFinite(chaseSteps) && chaseSteps >= 0
+          ? Math.trunc(chaseSteps)
+          : 0;
+      smartChaseStepsTotal += hops;
+      if (hops === 0) smartStep1Count += 1;
+    }
+  }
+  if (seenOrders.size === 0) return null;
+  ackMsList.sort((a, b) => a - b);
+  const pct = (sorted: number[], p: number): number | null => {
+    if (sorted.length === 0) return null;
+    return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1))]!;
+  };
+  return {
+    sampleCount: seenOrders.size,
+    smartFillCount,
+    step1FillRatePct:
+      smartFillCount > 0 ? Math.round((smartStep1Count / smartFillCount) * 1000) / 10 : null,
+    avgChaseSteps:
+      smartFillCount > 0 ? Math.round((smartChaseStepsTotal / smartFillCount) * 100) / 100 : null,
+    avgSlippageVsMidSubCents:
+      slippageList.length > 0
+        ? Math.round(slippageList.reduce((acc, v) => acc + v, 0) / slippageList.length)
+        : null,
+    p50AckMs: pct(ackMsList, 0.5),
+    p95AckMs: pct(ackMsList, 0.95),
+  };
+}
+
+function getAuditEventTone(eventType: string): string {
+  const upper = eventType.toUpperCase();
+  if (
+    upper.includes('NEEDS_MANUAL_INTERVENTION') ||
+    upper.includes('MANUAL') ||
+    upper.includes('DRIFT') ||
+    upper.includes('SCHEMA') ||
+    upper.includes('FAILED') ||
+    upper.includes('ERROR') ||
+    upper.includes('REJECT')
+  ) {
+    return 'text-[#DE6E62]';
+  }
+  if (
+    upper.includes('EXPIRED') ||
+    upper.includes('VOIDED') ||
+    upper.includes('ABORT') ||
+    upper.includes('CANCEL')
+  ) {
+    return 'text-[#DE8264]';
+  }
+  if (upper.includes('FILL')) return 'text-[#26A69A]';
+  if (upper.includes('TRIGGER') || upper.includes('RISK') || upper.includes('ARM') || upper.includes('RECONCIL')) {
+    return 'text-[#D4A14B]';
+  }
+  return 'text-[#E8EAEE]';
+}
+
+function getAuditStateBadge(ev: AuditEvent): { label: string; className: string } | null {
+  const rawState = typeof ev.payload?.['state'] === 'string' ? ev.payload['state'].toUpperCase() : '';
+  const combined = `${ev.eventType.toUpperCase()} ${rawState}`;
+
+  if (combined.includes('NEEDS_MANUAL_INTERVENTION')) {
+    return {
+      label: 'MANUAL INTERVENTION',
+      className: 'bg-[#D1594D]/20 border-[#D1594D]/50 text-[#F0B4AE]',
+    };
+  }
+  if (combined.includes('NOT_FOUND_EXPIRED') || combined.includes('EXPIRED')) {
+    return {
+      label: 'EXPIRED',
+      className: 'bg-[#D4A14B]/14 border-[#D4A14B]/40 text-[#E8C684]',
+    };
+  }
+  if (combined.includes('VOIDED')) {
+    return {
+      label: 'VOIDED',
+      className: 'bg-white/[0.08] border-white/[0.16] text-[#8F95A0]',
+    };
+  }
+  if (combined.includes('ABORTED') || combined.includes('FAILED')) {
+    return {
+      label: combined.includes('ABORTED') ? 'ABORTED' : 'FAILED',
+      className: 'bg-[#D1594D]/14 border-[#D1594D]/40 text-[#DE6E62]',
+    };
+  }
+  return null;
+}
+
+function extractFillPriceSummary(payload: Record<string, unknown>): string | null {
+  const avgFill = payload['averageFillPriceSubCents'];
+  if (typeof avgFill === 'number' && Number.isFinite(avgFill) && avgFill > 0) {
+    return `Avg Fill $${(avgFill / SUBCENTS_PER_DOLLAR).toFixed(2)}`;
+  }
+  const fillPx = payload['fillPriceSubCents'];
+  if (typeof fillPx === 'number' && Number.isFinite(fillPx) && fillPx > 0) {
+    return `Fill $${(fillPx / SUBCENTS_PER_DOLLAR).toFixed(2)}`;
+  }
+  const avgStr = payload['average_price'];
+  if (typeof avgStr === 'string' && avgStr.trim().length > 0) {
+    const n = Number(avgStr);
+    if (Number.isFinite(n) && n > 0) {
+      return `Avg Fill $${n.toFixed(2)}`;
+    }
+  }
+  return null;
+}
+
+function safeFormatAuditTime(tsMs: number): string {
+  if (!Number.isFinite(tsMs) || tsMs <= 0) return '—';
+  const dt = new Date(tsMs);
+  if (Number.isNaN(dt.getTime())) return '—';
+  return dt.toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+function safeStringifyPayload(payload: Record<string, unknown>): string {
+  try {
+    return JSON.stringify(payload, null, 2);
+  } catch {
+    return '[unserializable payload]';
+  }
+}
+
+export const AuditLogDrawer: React.FC<AuditDrawerProps> = ({
+  open,
+  onClose,
+  executionScorecard,
+}) => {
+  const [events, setEvents] = useState<AuditEvent[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [filter, setFilter] = useState('');
+  const filterInputRef = useRef<HTMLInputElement | null>(null);
+  const loadSeqRef = useRef(0);
+
+  useModalDialogBehavior(open, onClose, filterInputRef);
+
+  const loadEvents = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const list = await cockpitApi.getAuditEvents(150);
+      if (seq !== loadSeqRef.current) return;
+      setEvents(list);
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to load audit events');
+    } finally {
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (open) {
+      void loadEvents();
+    } else {
+      loadSeqRef.current += 1;
+    }
+  }, [open, loadEvents]);
+
+  const formattedEntries = useMemo(
+    () =>
+      events.map((ev) => {
+        const payloadText = safeStringifyPayload(ev.payload);
+        const searchIndex = `${ev.eventType} ${ev.orderId ?? ''} ${ev.refId ?? ''} ${ev.correlationId} ${payloadText}`.toLowerCase();
+        return {
+          ev,
+          payloadText,
+          searchIndex,
+          stateBadge: getAuditStateBadge(ev),
+          fillSummary: extractFillPriceSummary(ev.payload),
+        };
+      }),
+    [events],
+  );
+
+  const filtered = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    if (!q) return formattedEntries;
+    return formattedEntries.filter((entry) => entry.searchIndex.includes(q));
+  }, [formattedEntries, filter]);
+
+  const effectiveScorecard = useMemo(() => {
+    if (executionScorecard !== undefined) {
+      return executionScorecard && executionScorecard.sampleCount > 0 ? executionScorecard : null;
+    }
+    return deriveScorecardFromAuditEvents(events);
+  }, [executionScorecard, events]);
+
+  if (!open) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex justify-end"
+      onClick={onClose}
+    >
+      <aside
+        role="dialog"
+        aria-modal="true"
+        aria-label="Execution Audit Ledger"
+        className="w-full max-w-[520px] h-full bg-[#141517] border-l border-white/[0.11] flex flex-col"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="px-4 py-3 border-b border-white/[0.075] bg-[#181A1E] flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <ScrollText className="w-4 h-4 text-[#E8EAEE]" />
+            <h2 className="font-display font-bold text-sm text-[#E8EAEE]">
+              Execution Audit Ledger
+            </h2>
+            <span className="font-mono-num text-data px-1.5 py-0.5 rounded-[4px] bg-[#202328] border border-white/[0.075] text-[#8F95A0]">
+              {filtered.length}
+            </span>
+          </div>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => void loadEvents()}
+              disabled={loading}
+              className="p-1.5 rounded-[4px] hover:bg-white/[0.07] text-[#8F95A0] hover:text-[#E8EAEE] transition-colors disabled:opacity-50"
+              title="Reload audit trail"
+              aria-label="Reload audit trail"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'motion-safe:animate-spin text-[#E8EAEE]' : ''}`} />
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1.5 rounded-[4px] hover:bg-white/[0.07] text-[#8F95A0] hover:text-[#E8EAEE] transition-colors"
+              aria-label="Close audit drawer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        <div className="px-4 py-2.5 border-b border-white/[0.075] space-y-2">
+          {effectiveScorecard && effectiveScorecard.sampleCount > 0 && (
+            <div
+              data-testid="execution-scorecard"
+              className="grid grid-cols-4 gap-1.5 rounded-[6px] bg-[#181A1E] border border-white/[0.075] px-2.5 py-2 font-mono-num"
+            >
+              <div>
+                <div className="text-2xs uppercase tracking-wider text-[#646A75]">Step-1 Fill</div>
+                <div className="text-xs font-bold text-[#33B8AB]">
+                  {effectiveScorecard.step1FillRatePct !== null
+                    ? `${effectiveScorecard.step1FillRatePct.toFixed(0)}%`
+                    : '—'}
+                </div>
+              </div>
+              <div>
+                <div className="text-2xs uppercase tracking-wider text-[#646A75]">vs Mid</div>
+                <div
+                  className={`text-xs font-bold ${
+                    effectiveScorecard.avgSlippageVsMidSubCents === null
+                      ? 'text-[#8F95A0]'
+                      : effectiveScorecard.avgSlippageVsMidSubCents <= 0
+                        ? 'text-[#33B8AB]'
+                        : 'text-[#D4A14B]'
+                  }`}
+                >
+                  {effectiveScorecard.avgSlippageVsMidSubCents !== null
+                    ? `${effectiveScorecard.avgSlippageVsMidSubCents > 0 ? '+' : effectiveScorecard.avgSlippageVsMidSubCents < 0 ? '-' : ''}$${(
+                        Math.abs(effectiveScorecard.avgSlippageVsMidSubCents) / SUBCENTS_PER_DOLLAR
+                      ).toFixed(2)}`
+                    : '—'}
+                </div>
+              </div>
+              <div>
+                <div className="text-2xs uppercase tracking-wider text-[#646A75]">ACK p50/p95</div>
+                <div className="text-xs font-bold text-[#E8EAEE]">
+                  {effectiveScorecard.p50AckMs !== null
+                    ? `${effectiveScorecard.p50AckMs}/${effectiveScorecard.p95AckMs ?? effectiveScorecard.p50AckMs}ms`
+                    : '—'}
+                </div>
+              </div>
+              <div className="text-right">
+                <div className="text-2xs uppercase tracking-wider text-[#646A75]">
+                  Fills ({effectiveScorecard.sampleCount})
+                </div>
+                <div className="text-xs font-bold text-[#C4C9D4]">
+                  {effectiveScorecard.avgChaseSteps !== null
+                    ? `${effectiveScorecard.avgChaseSteps.toFixed(1)} hops`
+                    : `${effectiveScorecard.sampleCount}`}
+                </div>
+              </div>
+            </div>
+          )}
+          <input
+            ref={filterInputRef}
+            type="text"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            placeholder="Filter by event type, symbol, orderId, refId…"
+            aria-label="Filter audit events"
+            className="w-full h-8 px-2.5 rounded-[4px] bg-[#202328] border border-white/[0.11] text-xs text-[#E8EAEE] placeholder:text-[#646A75] focus:border-white/[0.24]"
+          />
+        </div>
+
+        {errorMsg && (
+          <div
+            role="alert"
+            className="mx-4 mt-2.5 rounded-[4px] bg-[#D1594D]/14 border border-[#D1594D]/35 px-3 py-2 text-data text-[#F0B4AE] flex items-center justify-between gap-2"
+          >
+            <span className="truncate">{errorMsg}</span>
+            <button
+              type="button"
+              onClick={() => void loadEvents()}
+              className="px-2 py-0.5 rounded-[4px] bg-white/[0.08] hover:bg-white/[0.15] text-[#E8EAEE] font-mono-num text-compact shrink-0"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
+        <div className="flex-1 overflow-y-auto cockpit-scroll divide-y divide-white/[0.075]">
+          {filtered.length === 0 ? (
+            <div className="p-8 text-center text-xs text-[#646A75]">
+              {loading
+                ? 'Loading audit events…'
+                : filter.trim()
+                  ? `No audit events match "${filter.trim()}".`
+                  : 'No audit events recorded yet.'}
+            </div>
+          ) : (
+            filtered.map(({ ev, payloadText, stateBadge, fillSummary }) => (
+              <div key={ev.seq} className="px-4 py-2.5 text-xs space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                    <span
+                      className={`font-mono-num text-data font-semibold ${getAuditEventTone(ev.eventType)}`}
+                    >
+                      #{ev.seq} · {ev.eventType}
+                    </span>
+                    {stateBadge && (
+                      <span
+                        className={`font-mono-num text-2xs font-bold px-1.5 py-px rounded-[4px] border ${stateBadge.className}`}
+                      >
+                        {stateBadge.label}
+                      </span>
+                    )}
+                    {fillSummary && (
+                      <span className="font-mono-num text-compact font-semibold px-1.5 py-px rounded-[4px] bg-[#26A69A]/14 border border-[#26A69A]/35 text-[#8BE0D7]">
+                        {fillSummary}
+                      </span>
+                    )}
+                  </div>
+                  <span className="font-mono-num text-compact text-[#646A75] shrink-0">
+                    {safeFormatAuditTime(ev.tsMs)}
+                  </span>
+                </div>
+                {(ev.orderId || ev.refId) && (
+                  <div className="flex items-center gap-2 text-compact font-mono-num text-[#646A75] flex-wrap">
+                    {ev.orderId && <span>ord:{ev.orderId}</span>}
+                    {ev.refId && <span>ref:{ev.refId.slice(0, 12)}</span>}
+                  </div>
+                )}
+                <pre className="text-data font-mono-num text-[#8F95A0] bg-[#181A1E] rounded-[4px] p-2.5 overflow-x-auto border border-white/[0.075]">
+                  {payloadText}
+                </pre>
+              </div>
+            ))
+          )}
+        </div>
+      </aside>
+    </div>
+  );
+};
+
+/* ==================== Keyboard Shortcuts Modal (`?`) ==================== */
+
+const SHORTCUT_ROWS: Array<{ keys: string[]; desc: string }> = [
+  { keys: ['⌘K', '/'], desc: 'Open Command Palette & jump to any ticker' },
+  { keys: ['Alt', '1'], desc: 'Switch workspace: Active Desk' },
+  { keys: ['Alt', '2'], desc: 'Switch workspace: ToS Flexible Grid' },
+  { keys: ['1', '–', '6'], desc: 'Switch pinned watchlist (SPY, QQQ, NVDA, TSLA, AAPL, IWM)' },
+  { keys: ['0'], desc: 'Jump to nearest 0DTE / shortest expiration' },
+  { keys: ['↑', '↓'], desc: 'Step highlighted strike row up / down' },
+  { keys: ['Alt', '←/→'], desc: 'Previous / next expiration pill' },
+  { keys: ['C', 'P'], desc: 'Flip active Quick Ticket contract to Call / Put' },
+  { keys: ['S', 'L', 'K'], desc: 'Order execution mode: Smart Chase / Limit / Market' },
+  { keys: ['B', 'M', 'A'], desc: 'Snapshot live BID / MID / ASK into Quick Ticket' },
+  { keys: ['-', '='], desc: 'Step limit price down / up by 1 valid min_tick' },
+  { keys: ['[', ']'], desc: 'Decrease / increase contract quantity by 1' },
+  { keys: ['Hold 160ms'], desc: 'ARMED tactile dispatch (early release cancels cleanly)' },
+  { keys: ['⌘/Ctrl', '↵'], desc: 'Submit Quick Order Ticket (250ms anti-bounce + distinct keyup)' },
+  { keys: ['Shift', 'X'], desc: 'CANCEL ALL working orders immediately' },
+  { keys: ['R'], desc: 'Force telemetry snapshot refresh' },
+  { keys: ['Shift', 'Click Chart'], desc: 'Pick chart price level to arm ⚡ Underlying Trigger' },
+  { keys: ['Esc'], desc: 'Cancel any inline confirm / close modals (always active)' },
+];
+
+export const ShortcutsModal: React.FC<{ open: boolean; onClose: () => void }> = ({
+  open,
+  onClose,
+}) => {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalDialogBehavior(open, onClose, dialogRef);
+
+  if (!open) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Cockpit Keyboard Shortcuts"
+        className="animate-mode-pop w-full max-w-[490px] rounded-[6px] cockpit-elevated border border-white/[0.11] overflow-hidden focus:outline-none"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="px-4 py-3 border-b border-white/[0.075] bg-[#181A1E] flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Keyboard className="w-4 h-4 text-[#E8EAEE]" />
+            <h2 className="font-display font-bold text-sm text-[#E8EAEE]">
+              Cockpit Keyboard Shortcuts
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1 rounded-[4px] hover:bg-white/[0.07] text-[#8F95A0] hover:text-[#E8EAEE] transition-colors"
+            aria-label="Close shortcuts"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+        <div className="p-4 bg-[#141517] divide-y divide-white/[0.075] text-xs max-h-[75vh] overflow-y-auto cockpit-scroll">
+          {SHORTCUT_ROWS.map((row) => (
+            <div key={row.desc} className="py-2 flex items-center justify-between gap-3">
+              <span className="text-[#8F95A0]">{row.desc}</span>
+              <div className="flex items-center gap-1 shrink-0">
+                {row.keys.map((k) => (
+                  <kbd key={k} className="kbd-cap">
+                    {k}
+                  </kbd>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export const ShortcutsHelpModal = ShortcutsModal;

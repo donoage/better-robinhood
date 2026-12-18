@@ -1,0 +1,1535 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CandlestickSeries,
+  ColorType,
+  createChart,
+  createTextWatermark,
+  CrosshairMode,
+  HistogramSeries,
+  LineSeries,
+  LineStyle,
+  type AutoscaleInfo,
+  type CandlestickData,
+  type HistogramData,
+  type IChartApi,
+  type IPriceLine,
+  type ISeriesApi,
+  type ITextWatermarkPluginApi,
+  type LineData,
+  type MouseEventParams,
+  type Time,
+  type UTCTimestamp,
+} from 'lightweight-charts';
+import { SUBCENTS_PER_DOLLAR } from '@better-robinhood/shared';
+import { Maximize2, Minimize2 } from 'lucide-react';
+import {
+  computeEma,
+  computeIntradayVwap,
+  computeMacd,
+  computeRsi,
+  computeSma,
+  sanitizeCandleBars,
+  type CandleBar,
+  type ChartBounds,
+  type ChartInterval,
+} from '../lib/chartsAndAnalytics';
+import {
+  canMutateLiveCandle,
+  computeSessionReferenceOpen,
+  getOpenMarketChartPalette,
+} from '../lib/chartUtils';
+import { useIsPaperTheme } from '../hooks/useIsPaperTheme';
+import { TickerLogo } from './TickerLogo';
+
+export type TosTimeframeId = '5m' | '15m' | '30m' | '1h' | '4h' | '12h' | 'D' | 'Wk' | 'Mo';
+
+const ALL_TOS_TIMEFRAMES: readonly TosTimeframeId[] = [
+  '5m',
+  '15m',
+  '30m',
+  '1h',
+  '4h',
+  '12h',
+  'D',
+  'Wk',
+  'Mo',
+];
+
+export interface TosChartTileProps {
+  timeframeId: TosTimeframeId;
+  timeframeLabel: string;
+  interval: ChartInterval;
+  bounds: ChartBounds;
+  symbol: string;
+  bars: readonly CandleBar[];
+  liveSpotSubCents: number | null;
+  bidSubCents?: number | null;
+  askSubCents?: number | null;
+  changePct?: number | null;
+  isLoading: boolean;
+  showStudies: boolean;
+  showMovingAverages?: boolean;
+  isMaximized: boolean;
+  linkGroup?: number;
+  onToggleMaximize: (tf: TosTimeframeId) => void;
+  onChangeSymbol?: (nextSymbol: string) => void;
+  onChangeTimeframe?: (nextTf: TosTimeframeId) => void;
+  testId?: string;
+}
+
+const RIGHT_OFFSET_BARS = 6;
+const DEFAULT_MAX_VISIBLE_BARS = 110;
+
+function isHigherTimeframe(timeframeId: TosTimeframeId, interval: ChartInterval): boolean {
+  if (timeframeId === 'D' || timeframeId === 'Wk' || timeframeId === 'Mo') {
+    return true;
+  }
+  const raw = interval as string;
+  return raw === 'day' || raw === 'week' || raw === 'month';
+}
+
+function canMutateTosLiveCandle(
+  symbol: string,
+  timeframeId: TosTimeframeId,
+  interval: ChartInterval,
+  bounds: ChartBounds,
+  nowMs: number,
+): boolean {
+  // Never mutate daily / weekly / monthly historical candles from intraday live ticks
+  if (isHigherTimeframe(timeframeId, interval)) {
+    return false;
+  }
+  return canMutateLiveCandle(symbol, interval, bounds, nowMs);
+}
+
+function formatVolCompact(vol: number): string {
+  if (!Number.isFinite(vol) || vol <= 0) return '0';
+  if (vol >= 1_000_000_000) return `${(vol / 1_000_000_000).toFixed(1)}B`;
+  if (vol >= 1_000_000) return `${(vol / 1_000_000).toFixed(1)}M`;
+  if (vol >= 1_000) return `${(vol / 1_000).toFixed(0)}k`;
+  return String(Math.round(vol));
+}
+
+function formatOhlcvLine(o: number, h: number, l: number, c: number, v: number): string {
+  if (!Number.isFinite(o) || !Number.isFinite(h) || !Number.isFinite(l) || !Number.isFinite(c)) {
+    return '';
+  }
+  return `O ${o.toFixed(2)}  H ${h.toFixed(2)}  L ${l.toFixed(2)}  C ${c.toFixed(2)}  V ${formatVolCompact(v)}`;
+}
+
+function formatRsiValue(val: number | null): string {
+  if (val === null || !Number.isFinite(val)) return '—';
+  return val.toFixed(1);
+}
+
+function formatMacdValues(
+  macd: number | null,
+  signal: number | null,
+  hist: number | null,
+): string {
+  if (macd === null || !Number.isFinite(macd)) return '—';
+  const mStr = macd.toFixed(2);
+  const sStr = signal !== null && Number.isFinite(signal) ? signal.toFixed(2) : '—';
+  const hStr =
+    hist !== null && Number.isFinite(hist) ? `${hist >= 0 ? '+' : ''}${hist.toFixed(2)}` : '—';
+  return `${mStr} / ${sStr} (${hStr})`;
+}
+
+const TosChartTileInner: React.FC<TosChartTileProps> = ({
+  timeframeId,
+  timeframeLabel,
+  interval,
+  bounds,
+  symbol,
+  bars,
+  liveSpotSubCents,
+  bidSubCents,
+  askSubCents,
+  changePct,
+  isLoading,
+  showStudies,
+  showMovingAverages = true,
+  isMaximized,
+  onToggleMaximize,
+  onChangeSymbol,
+  onChangeTimeframe,
+  testId,
+}) => {
+  const [editingSymbol, setEditingSymbol] = useState(false);
+  const [symbolDraft, setSymbolDraft] = useState(symbol);
+  const [tileWidth, setTileWidth] = useState<number>(420);
+  const isPaper = useIsPaperTheme();
+  const isPaperRef = useRef(isPaper);
+  isPaperRef.current = isPaper;
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const ohlcvRef = useRef<HTMLSpanElement | null>(null);
+  const rsiOverlayRef = useRef<HTMLDivElement | null>(null);
+  const rsiValueRef = useRef<HTMLSpanElement | null>(null);
+  const macdOverlayRef = useRef<HTMLDivElement | null>(null);
+  const macdValueRef = useRef<HTMLSpanElement | null>(null);
+  const symbolInputRef = useRef<HTMLInputElement | null>(null);
+
+  // lightweight-charts v5.4 imperative refs (zero React re-renders on hover/ticks)
+  const chartRef = useRef<IChartApi | null>(null);
+  const candleSeriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
+  const volumeSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null);
+  const ema9SeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const ema20SeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const sma50SeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const vwapSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const rsiSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const rsiUpperLineRef = useRef<IPriceLine | null>(null);
+  const rsiLowerLineRef = useRef<IPriceLine | null>(null);
+  const macdHistSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null);
+  const macdLineSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const macdSignalSeriesRef = useRef<ISeriesApi<'Line'> | null>(null);
+  const watermarkRef = useRef<ITextWatermarkPluginApi<Time> | null>(null);
+
+  const lastBarRef = useRef<CandleBar | null>(null);
+  const latestRsiRef = useRef<number | null>(null);
+  const latestMacdRef = useRef<{ macd: number; signal: number; histogram: number } | null>(null);
+  const isCrosshairActiveRef = useRef<boolean>(false);
+  const fittedContextKeyRef = useRef<string>('');
+  const userHasInteractedRef = useRef<boolean>(false);
+  const suppressRangeInteractionRef = useRef<boolean>(false);
+  const barsCountRef = useRef<number>(0);
+  const lastMeasuredWidthRef = useRef<number>(0);
+  const syncStudyOverlayPositionsRef = useRef<(() => void) | null>(null);
+  const overlayRafRef = useRef<number | null>(null);
+
+  // Latest prop refs for imperative handlers
+  const symbolRef = useRef(symbol);
+  symbolRef.current = symbol;
+  const timeframeIdRef = useRef(timeframeId);
+  timeframeIdRef.current = timeframeId;
+  const intervalRef = useRef(interval);
+  intervalRef.current = interval;
+  const boundsRef = useRef(bounds);
+  boundsRef.current = bounds;
+  const liveSpotRef = useRef(liveSpotSubCents);
+  liveSpotRef.current = liveSpotSubCents;
+  const isMaximizedRef = useRef(isMaximized);
+  isMaximizedRef.current = isMaximized;
+
+  useEffect(() => {
+    if (!editingSymbol) {
+      setSymbolDraft(symbol);
+    } else {
+      symbolInputRef.current?.focus();
+      symbolInputRef.current?.select();
+    }
+  }, [editingSymbol, symbol]);
+
+  // Cancel inline edit if onChangeSymbol becomes unavailable
+  useEffect(() => {
+    if (!onChangeSymbol && editingSymbol) {
+      setEditingSymbol(false);
+    }
+  }, [onChangeSymbol, editingSymbol]);
+
+  const sanitizedBars = useMemo(() => sanitizeCandleBars(bars), [bars]);
+
+  const lastBar = sanitizedBars[sanitizedBars.length - 1] ?? null;
+  const displaySpot =
+    liveSpotSubCents && Number.isFinite(liveSpotSubCents) && liveSpotSubCents > 0
+      ? liveSpotSubCents / SUBCENTS_PER_DOLLAR
+      : lastBar && Number.isFinite(lastBar.close)
+        ? lastBar.close
+        : null;
+
+  const refOpen = useMemo(
+    () =>
+      computeSessionReferenceOpen(
+        sanitizedBars,
+        isHigherTimeframe(timeframeId, interval) ? 'day' : interval,
+      ),
+    [sanitizedBars, timeframeId, interval],
+  );
+
+  const resolvedChangePct = useMemo(() => {
+    if (typeof changePct === 'number' && Number.isFinite(changePct)) {
+      return changePct;
+    }
+    if (
+      displaySpot !== null &&
+      Number.isFinite(displaySpot) &&
+      refOpen !== null &&
+      Number.isFinite(refOpen) &&
+      refOpen > 0
+    ) {
+      return ((displaySpot - refOpen) / refOpen) * 100;
+    }
+    return null;
+  }, [changePct, displaySpot, refOpen]);
+
+  const isPositive = (resolvedChangePct ?? 0) >= 0;
+
+  const bidDollars =
+    bidSubCents && Number.isFinite(bidSubCents) && bidSubCents > 0
+      ? bidSubCents / SUBCENTS_PER_DOLLAR
+      : null;
+  const askDollars =
+    askSubCents && Number.isFinite(askSubCents) && askSubCents > 0
+      ? askSubCents / SUBCENTS_PER_DOLLAR
+      : null;
+
+  // Mount (or cleanly recreate on showStudies toggle) lightweight-charts v5.4 multi-pane instance
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const higherTf = isHigherTimeframe(timeframeIdRef.current, intervalRef.current);
+    const palette = getOpenMarketChartPalette(isPaperRef.current);
+
+    const chart = createChart(el, {
+      autoSize: true,
+      layout: {
+        background: { type: ColorType.Solid, color: palette.canvasBg },
+        textColor: palette.axisText,
+        fontFamily:
+          "'Azeret Mono', 'Geist Mono', 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace",
+        fontSize: 9.5,
+        attributionLogo: false,
+        panes: {
+          enableResize: true,
+          separatorColor: palette.paneSeparator,
+          separatorHoverColor: palette.paneSeparatorHover,
+        },
+      },
+      grid: {
+        vertLines: { color: palette.gridLine },
+        horzLines: { color: palette.gridLine },
+      },
+      crosshair: {
+        mode: CrosshairMode.Normal,
+        vertLine: {
+          color: palette.crosshairLine,
+          width: 1,
+          style: LineStyle.Dashed,
+          labelBackgroundColor: palette.crosshairLabelBg,
+        },
+        horzLine: {
+          color: palette.crosshairLine,
+          width: 1,
+          style: LineStyle.Dashed,
+          labelBackgroundColor: palette.crosshairLabelBg,
+        },
+      },
+      rightPriceScale: {
+        borderColor: palette.scaleBorder,
+        scaleMargins: { top: 0.1, bottom: 0.18 },
+        entireTextOnly: true,
+      },
+      timeScale: {
+        borderColor: palette.scaleBorder,
+        timeVisible: !higherTf,
+        secondsVisible: intervalRef.current === '15second' || intervalRef.current === '30second',
+        rightOffset: RIGHT_OFFSET_BARS,
+        fixLeftEdge: false,
+        fixRightEdge: false,
+      },
+      handleScroll: {
+        mouseWheel: true,
+        pressedMouseMove: true,
+        horzTouchDrag: true,
+        vertTouchDrag: false,
+      },
+      handleScale: {
+        mouseWheel: true,
+        pinch: true,
+        axisPressedMouseMove: true,
+      },
+    });
+
+    // Pane 0: Subtle centered symbol watermark
+    const firstPane = chart.panes()[0];
+    if (firstPane) {
+      watermarkRef.current = createTextWatermark(firstPane, {
+        horzAlign: 'center',
+        vertAlign: 'center',
+        lines: [
+          {
+            text: symbolRef.current,
+            color: palette.watermark,
+            fontSize: isMaximizedRef.current ? 44 : 26,
+            fontStyle: 'bold',
+            fontFamily: "'Geist', 'Inter', system-ui, sans-serif",
+          },
+        ],
+      });
+    }
+
+    // Pane 0: Main Candlestick Series
+    const candleSeries = chart.addSeries(
+      CandlestickSeries,
+      {
+        upColor: palette.upCandle,
+        downColor: palette.downCandle,
+        borderVisible: false,
+        borderUpColor: palette.upCandle,
+        borderDownColor: palette.downCandle,
+        wickUpColor: palette.upCandle,
+        wickDownColor: palette.downCandle,
+        priceLineColor: palette.priceLine,
+        priceLineWidth: 1,
+        priceLineStyle: LineStyle.Dotted,
+      },
+      0,
+    );
+
+    // Pane 0: Volume Histogram overlaid at bottom 20%
+    const volumeSeries = chart.addSeries(
+      HistogramSeries,
+      {
+        priceFormat: { type: 'volume' },
+        priceScaleId: '',
+        lastValueVisible: false,
+        priceLineVisible: false,
+      },
+      0,
+    );
+    volumeSeries.priceScale().applyOptions({
+      scaleMargins: { top: 0.8, bottom: 0 },
+    });
+
+    // Pane 0: Moving Averages & Intraday VWAP
+    const ema9Series = chart.addSeries(
+      LineSeries,
+      {
+        color: palette.ema9,
+        lineWidth: 1,
+        priceLineVisible: false,
+        lastValueVisible: false,
+        crosshairMarkerVisible: false,
+      },
+      0,
+    );
+
+    const ema20Series = chart.addSeries(
+      LineSeries,
+      {
+        color: palette.ema20,
+        lineWidth: 1,
+        priceLineVisible: false,
+        lastValueVisible: false,
+        crosshairMarkerVisible: false,
+      },
+      0,
+    );
+
+    const sma50Series = chart.addSeries(
+      LineSeries,
+      {
+        color: palette.sma50,
+        lineWidth: 1,
+        priceLineVisible: false,
+        lastValueVisible: false,
+        crosshairMarkerVisible: false,
+      },
+      0,
+    );
+
+    const vwapSeries = chart.addSeries(
+      LineSeries,
+      {
+        color: palette.vwap,
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        priceLineVisible: false,
+        lastValueVisible: false,
+        crosshairMarkerVisible: false,
+      },
+      0,
+    );
+
+    // Optional Pane 1 (RSI 14) & Pane 2 (MACD 12, 26, 9)
+    let rsiSeries: ISeriesApi<'Line'> | null = null;
+    let rsiUpperLine: IPriceLine | null = null;
+    let rsiLowerLine: IPriceLine | null = null;
+    let macdHistSeries: ISeriesApi<'Histogram'> | null = null;
+    let macdLineSeries: ISeriesApi<'Line'> | null = null;
+    let macdSignalSeries: ISeriesApi<'Line'> | null = null;
+
+    if (showStudies) {
+      rsiSeries = chart.addSeries(
+        LineSeries,
+        {
+          color: palette.rsiLine,
+          lineWidth: 1,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          crosshairMarkerVisible: false,
+          autoscaleInfoProvider: (original: () => AutoscaleInfo | null) => {
+            const res = original();
+            if (!res || !res.priceRange) {
+              return { priceRange: { minValue: 20, maxValue: 80 } };
+            }
+            return {
+              ...res,
+              priceRange: {
+                minValue: Math.min(20, res.priceRange.minValue),
+                maxValue: Math.max(80, res.priceRange.maxValue),
+              },
+            };
+          },
+        },
+        1,
+      );
+      rsiUpperLine = rsiSeries.createPriceLine({
+        price: 70,
+        color: palette.rsiUpper,
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: false,
+        title: '',
+      });
+      rsiLowerLine = rsiSeries.createPriceLine({
+        price: 30,
+        color: palette.rsiLower,
+        lineWidth: 1,
+        lineStyle: LineStyle.Dashed,
+        axisLabelVisible: false,
+        title: '',
+      });
+
+      macdHistSeries = chart.addSeries(
+        HistogramSeries,
+        {
+          priceLineVisible: false,
+          lastValueVisible: false,
+          base: 0,
+        },
+        2,
+      );
+      macdLineSeries = chart.addSeries(
+        LineSeries,
+        {
+          color: palette.macdLine,
+          lineWidth: 1,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          crosshairMarkerVisible: false,
+        },
+        2,
+      );
+      macdSignalSeries = chart.addSeries(
+        LineSeries,
+        {
+          color: palette.macdSignal,
+          lineWidth: 1,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          crosshairMarkerVisible: false,
+        },
+        2,
+      );
+
+      // Apply ~60% / ~20% / ~20% vertical proportions via stretch factors
+      const panes = chart.panes();
+      panes[0]?.setStretchFactor(3);
+      panes[1]?.setStretchFactor(1);
+      panes[2]?.setStretchFactor(1);
+
+      try {
+        chart.priceScale('right', 1).applyOptions({
+          scaleMargins: { top: 0.12, bottom: 0.12 },
+          borderColor: palette.scaleBorder,
+        });
+        chart.priceScale('right', 2).applyOptions({
+          scaleMargins: { top: 0.14, bottom: 0.14 },
+          borderColor: palette.scaleBorder,
+        });
+      } catch {
+        // ignore if price scale not yet initialized
+      }
+    }
+
+    chartRef.current = chart;
+    candleSeriesRef.current = candleSeries;
+    volumeSeriesRef.current = volumeSeries;
+    ema9SeriesRef.current = ema9Series;
+    ema20SeriesRef.current = ema20Series;
+    sma50SeriesRef.current = sma50Series;
+    vwapSeriesRef.current = vwapSeries;
+    rsiSeriesRef.current = rsiSeries;
+    rsiUpperLineRef.current = rsiUpperLine;
+    rsiLowerLineRef.current = rsiLowerLine;
+    macdHistSeriesRef.current = macdHistSeries;
+    macdLineSeriesRef.current = macdLineSeries;
+    macdSignalSeriesRef.current = macdSignalSeries;
+
+    const syncStudyOverlayPositions = () => {
+      if (!showStudies || chartRef.current !== chart) return;
+      const rootRect = el.getBoundingClientRect();
+      if (rootRect.height <= 0) return;
+      const panes = chart.panes();
+      const pane1El = panes[1]?.getHTMLElement?.();
+      const pane2El = panes[2]?.getHTMLElement?.();
+
+      if (rsiOverlayRef.current && pane1El) {
+        const r1 = pane1El.getBoundingClientRect();
+        if (r1.height > 0) {
+          rsiOverlayRef.current.style.top = `${Math.max(0, Math.round(r1.top - rootRect.top) + 3)}px`;
+        }
+      }
+      if (macdOverlayRef.current && pane2El) {
+        const r2 = pane2El.getBoundingClientRect();
+        if (r2.height > 0) {
+          macdOverlayRef.current.style.top = `${Math.max(0, Math.round(r2.top - rootRect.top) + 3)}px`;
+        }
+      }
+    };
+
+    const scheduleSyncOverlayPositions = () => {
+      if (overlayRafRef.current !== null) {
+        window.cancelAnimationFrame(overlayRafRef.current);
+      }
+      overlayRafRef.current = window.requestAnimationFrame(() => {
+        overlayRafRef.current = null;
+        syncStudyOverlayPositions();
+      });
+    };
+
+    syncStudyOverlayPositionsRef.current = scheduleSyncOverlayPositions;
+    scheduleSyncOverlayPositions();
+
+    const handleCrosshairMove = (param: MouseEventParams<Time>) => {
+      const ohlcvEl = ohlcvRef.current;
+
+      if (param.point && param.time !== undefined) {
+        const cData = param.seriesData.get(candleSeries) as CandlestickData<Time> | undefined;
+        const vData = param.seriesData.get(volumeSeries) as HistogramData<Time> | undefined;
+
+        if (cData && typeof cData.open === 'number') {
+          isCrosshairActiveRef.current = true;
+          const vol = vData && typeof vData.value === 'number' ? vData.value : 0;
+          if (ohlcvEl) {
+            ohlcvEl.textContent = formatOhlcvLine(
+              cData.open,
+              cData.high,
+              cData.low,
+              cData.close,
+              vol,
+            );
+          }
+
+          if (rsiSeries && rsiValueRef.current) {
+            const rData = param.seriesData.get(rsiSeries) as LineData<Time> | undefined;
+            rsiValueRef.current.textContent = formatRsiValue(
+              rData && typeof rData.value === 'number' ? rData.value : null,
+            );
+          }
+
+          if (macdLineSeries && macdSignalSeries && macdHistSeries && macdValueRef.current) {
+            const mData = param.seriesData.get(macdLineSeries) as LineData<Time> | undefined;
+            const sData = param.seriesData.get(macdSignalSeries) as LineData<Time> | undefined;
+            const hData = param.seriesData.get(macdHistSeries) as HistogramData<Time> | undefined;
+            macdValueRef.current.textContent = formatMacdValues(
+              mData && typeof mData.value === 'number' ? mData.value : null,
+              sData && typeof sData.value === 'number' ? sData.value : null,
+              hData && typeof hData.value === 'number' ? hData.value : null,
+            );
+          }
+          return;
+        }
+      }
+
+      isCrosshairActiveRef.current = false;
+      const latest = lastBarRef.current;
+      if (ohlcvEl) {
+        ohlcvEl.textContent = latest
+          ? formatOhlcvLine(latest.open, latest.high, latest.low, latest.close, latest.volume)
+          : '';
+      }
+      if (rsiValueRef.current) {
+        rsiValueRef.current.textContent = formatRsiValue(latestRsiRef.current);
+      }
+      if (macdValueRef.current) {
+        const latestMacd = latestMacdRef.current;
+        macdValueRef.current.textContent = latestMacd
+          ? formatMacdValues(latestMacd.macd, latestMacd.signal, latestMacd.histogram)
+          : '—';
+      }
+    };
+
+    const handleVisibleLogicalRangeChange = () => {
+      if (suppressRangeInteractionRef.current) return;
+      userHasInteractedRef.current = true;
+    };
+
+    const handlePointerUp = () => {
+      // Pane separator drag finishes on pointerup; re-align pane labels
+      scheduleSyncOverlayPositions();
+    };
+
+    window.addEventListener('pointerup', handlePointerUp, { passive: true });
+
+    const initialW = el.clientWidth;
+    if (initialW > 0) {
+      const roundedInitW = Math.round(initialW);
+      setTileWidth(roundedInitW);
+      lastMeasuredWidthRef.current = roundedInitW;
+    }
+
+    const resizeObs =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver((entries) => {
+            if (chartRef.current !== chart) return;
+            const rect = entries[0]?.contentRect;
+            if (
+              !rect ||
+              !Number.isFinite(rect.width) ||
+              !Number.isFinite(rect.height) ||
+              rect.width <= 0 ||
+              rect.height <= 0
+            ) {
+              return;
+            }
+            const roundedW = Math.round(rect.width);
+            setTileWidth((prev) => (Math.abs(prev - roundedW) >= 8 ? roundedW : prev));
+            scheduleSyncOverlayPositions();
+
+            const widthDelta = Math.abs(roundedW - lastMeasuredWidthRef.current);
+            if (widthDelta >= 24) {
+              lastMeasuredWidthRef.current = roundedW;
+              if (!userHasInteractedRef.current && barsCountRef.current > 0) {
+                const count = barsCountRef.current;
+                const maxInitial = isMaximizedRef.current ? 220 : DEFAULT_MAX_VISIBLE_BARS;
+                const fromIdx = count <= maxInitial ? -1 : count - maxInitial;
+                suppressRangeInteractionRef.current = true;
+                try {
+                  chart.timeScale().setVisibleLogicalRange({
+                    from: fromIdx,
+                    to: count - 1 + RIGHT_OFFSET_BARS,
+                  });
+                } catch {
+                  // ignore transient layout errors
+                } finally {
+                  suppressRangeInteractionRef.current = false;
+                }
+              }
+            }
+          })
+        : null;
+
+    if (resizeObs) resizeObs.observe(el);
+    chart.subscribeCrosshairMove(handleCrosshairMove);
+    chart.timeScale().subscribeVisibleLogicalRangeChange(handleVisibleLogicalRangeChange);
+
+    return () => {
+      if (overlayRafRef.current !== null) {
+        window.cancelAnimationFrame(overlayRafRef.current);
+        overlayRafRef.current = null;
+      }
+      syncStudyOverlayPositionsRef.current = null;
+      resizeObs?.disconnect();
+      window.removeEventListener('pointerup', handlePointerUp);
+      chart.unsubscribeCrosshairMove(handleCrosshairMove);
+      chart.timeScale().unsubscribeVisibleLogicalRangeChange(handleVisibleLogicalRangeChange);
+      try {
+        watermarkRef.current?.detach();
+      } catch {
+        // ignore if already detached
+      }
+      watermarkRef.current = null;
+      chart.remove();
+      chartRef.current = null;
+      candleSeriesRef.current = null;
+      volumeSeriesRef.current = null;
+      ema9SeriesRef.current = null;
+      ema20SeriesRef.current = null;
+      sma50SeriesRef.current = null;
+      vwapSeriesRef.current = null;
+      rsiSeriesRef.current = null;
+      rsiUpperLineRef.current = null;
+      rsiLowerLineRef.current = null;
+      macdHistSeriesRef.current = null;
+      macdLineSeriesRef.current = null;
+      macdSignalSeriesRef.current = null;
+      lastBarRef.current = null;
+      latestRsiRef.current = null;
+      latestMacdRef.current = null;
+      barsCountRef.current = 0;
+      fittedContextKeyRef.current = '';
+      userHasInteractedRef.current = false;
+    };
+  }, [showStudies]);
+
+  // Live Dark <-> Warm Paper theme updates via applyOptions (zero chart remount!)
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const palette = getOpenMarketChartPalette(isPaper);
+    chart.applyOptions({
+      layout: {
+        background: { type: ColorType.Solid, color: palette.canvasBg },
+        textColor: palette.axisText,
+        panes: {
+          separatorColor: palette.paneSeparator,
+          separatorHoverColor: palette.paneSeparatorHover,
+        },
+      },
+      grid: {
+        vertLines: { color: palette.gridLine },
+        horzLines: { color: palette.gridLine },
+      },
+      crosshair: {
+        vertLine: {
+          color: palette.crosshairLine,
+          labelBackgroundColor: palette.crosshairLabelBg,
+        },
+        horzLine: {
+          color: palette.crosshairLine,
+          labelBackgroundColor: palette.crosshairLabelBg,
+        },
+      },
+      rightPriceScale: {
+        borderColor: palette.scaleBorder,
+      },
+      timeScale: {
+        borderColor: palette.scaleBorder,
+      },
+    });
+    if (showStudies) {
+      try {
+        chart.priceScale('right', 1).applyOptions({ borderColor: palette.scaleBorder });
+        chart.priceScale('right', 2).applyOptions({ borderColor: palette.scaleBorder });
+      } catch {
+        // ignore if panes unavailable
+      }
+    }
+    candleSeriesRef.current?.applyOptions({
+      upColor: palette.upCandle,
+      downColor: palette.downCandle,
+      borderUpColor: palette.upCandle,
+      borderDownColor: palette.downCandle,
+      wickUpColor: palette.upCandle,
+      wickDownColor: palette.downCandle,
+      priceLineColor: palette.priceLine,
+    });
+    ema9SeriesRef.current?.applyOptions({ color: palette.ema9 });
+    ema20SeriesRef.current?.applyOptions({ color: palette.ema20 });
+    sma50SeriesRef.current?.applyOptions({ color: palette.sma50 });
+    vwapSeriesRef.current?.applyOptions({ color: palette.vwap });
+    rsiSeriesRef.current?.applyOptions({ color: palette.rsiLine });
+    rsiUpperLineRef.current?.applyOptions({ color: palette.rsiUpper });
+    rsiLowerLineRef.current?.applyOptions({ color: palette.rsiLower });
+    macdLineSeriesRef.current?.applyOptions({ color: palette.macdLine });
+    macdSignalSeriesRef.current?.applyOptions({ color: palette.macdSignal });
+    watermarkRef.current?.applyOptions({
+      lines: [
+        {
+          text: symbolRef.current,
+          color: palette.watermark,
+          fontSize: isMaximizedRef.current ? 44 : 26,
+          fontStyle: 'bold',
+          fontFamily: "'Geist', 'Inter', system-ui, sans-serif",
+        },
+      ],
+    });
+  }, [isPaper, showStudies]);
+
+  // Update centered watermark symbol / size without rebuilding the chart
+  useEffect(() => {
+    try {
+      chartRef.current?.priceScale('right', 0).applyOptions({ autoScale: true });
+    } catch {
+      // ignore if chart not mounted
+    }
+    const palette = getOpenMarketChartPalette(isPaperRef.current);
+    watermarkRef.current?.applyOptions({
+      lines: [
+        {
+          text: symbol,
+          color: palette.watermark,
+          fontSize: isMaximized ? 44 : 26,
+          fontStyle: 'bold',
+          fontFamily: "'Geist', 'Inter', system-ui, sans-serif",
+        },
+      ],
+    });
+  }, [symbol, isMaximized, showStudies]);
+
+  // Keep timeScale visibility aligned with timeframeId & interval
+  useEffect(() => {
+    const higherTf = isHigherTimeframe(timeframeId, interval);
+    try {
+      chartRef.current?.priceScale('right', 0).applyOptions({ autoScale: true });
+    } catch {
+      // ignore if chart not mounted
+    }
+    chartRef.current?.applyOptions({
+      timeScale: {
+        timeVisible: !higherTf,
+        secondsVisible: interval === '15second' || interval === '30second',
+      },
+    });
+  }, [timeframeId, interval, showStudies]);
+
+  // Hydrate candles, volume, RSI 14, and MACD (12, 26, 9) when bars or study visibility change
+  useEffect(() => {
+    const chart = chartRef.current;
+    const candleSeries = candleSeriesRef.current;
+    const volumeSeries = volumeSeriesRef.current;
+    if (!chart || !candleSeries || !volumeSeries) return;
+
+    const rsiSeries = rsiSeriesRef.current;
+    const macdHistSeries = macdHistSeriesRef.current;
+    const macdLineSeries = macdLineSeriesRef.current;
+    const macdSignalSeries = macdSignalSeriesRef.current;
+
+    if (sanitizedBars.length === 0) {
+      suppressRangeInteractionRef.current = true;
+      try {
+        candleSeries.setData([]);
+        volumeSeries.setData([]);
+        rsiSeries?.setData([]);
+        macdHistSeries?.setData([]);
+        macdLineSeries?.setData([]);
+        macdSignalSeries?.setData([]);
+      } finally {
+        suppressRangeInteractionRef.current = false;
+      }
+      lastBarRef.current = null;
+      latestRsiRef.current = null;
+      latestMacdRef.current = null;
+      barsCountRef.current = 0;
+      fittedContextKeyRef.current = '';
+      userHasInteractedRef.current = false;
+      if (ohlcvRef.current) ohlcvRef.current.textContent = '';
+      if (rsiValueRef.current) rsiValueRef.current.textContent = '—';
+      if (macdValueRef.current) macdValueRef.current.textContent = '—';
+      return;
+    }
+
+    const palette = getOpenMarketChartPalette(isPaper);
+    const allowLiveMutation = canMutateTosLiveCandle(
+      symbol,
+      timeframeId,
+      interval,
+      bounds,
+      Date.now(),
+    );
+
+    const candleData: CandlestickData<UTCTimestamp>[] = new Array(sanitizedBars.length);
+    const volumeData: HistogramData<UTCTimestamp>[] = new Array(sanitizedBars.length);
+    const workingBars: CandleBar[] = new Array(sanitizedBars.length);
+
+    for (let i = 0; i < sanitizedBars.length; i++) {
+      const b = sanitizedBars[i]!;
+      const t = b.timeSec as UTCTimestamp;
+      const isLast = i === sanitizedBars.length - 1;
+      const livePx =
+        isLast &&
+        allowLiveMutation &&
+        liveSpotRef.current &&
+        Number.isFinite(liveSpotRef.current) &&
+        liveSpotRef.current > 0
+          ? liveSpotRef.current / SUBCENTS_PER_DOLLAR
+          : null;
+      const close = livePx ?? b.close;
+      const high = livePx !== null ? Math.max(b.high, livePx) : b.high;
+      const low = livePx !== null ? Math.min(b.low, livePx) : b.low;
+
+      candleData[i] = {
+        time: t,
+        open: b.open,
+        high,
+        low,
+        close,
+      };
+      volumeData[i] = {
+        time: t,
+        value: b.volume,
+        color: close >= b.open ? palette.upVolume : palette.downVolume,
+      };
+      workingBars[i] = {
+        timeSec: b.timeSec,
+        open: b.open,
+        high,
+        low,
+        close,
+        volume: b.volume,
+      };
+    }
+
+    suppressRangeInteractionRef.current = true;
+    try {
+      candleSeries.setData(candleData);
+      volumeSeries.setData(volumeData);
+    } finally {
+      suppressRangeInteractionRef.current = false;
+    }
+
+    const latest = workingBars[workingBars.length - 1]!;
+    lastBarRef.current = latest;
+    barsCountRef.current = workingBars.length;
+
+    if (!isCrosshairActiveRef.current && ohlcvRef.current) {
+      ohlcvRef.current.textContent = formatOhlcvLine(
+        latest.open,
+        latest.high,
+        latest.low,
+        latest.close,
+        latest.volume,
+      );
+    }
+
+    // Hydrate Pane 1 (RSI 14) & Pane 2 (MACD 12, 26, 9) when studies are enabled
+    if (showStudies && rsiSeries && macdHistSeries && macdLineSeries && macdSignalSeries) {
+      const rsiPoints = computeRsi(workingBars, 14);
+      const rsiData: LineData<UTCTimestamp>[] = [];
+      for (const p of rsiPoints) {
+        if (Number.isFinite(p.value)) {
+          rsiData.push({ time: p.timeSec as UTCTimestamp, value: p.value });
+        }
+      }
+      suppressRangeInteractionRef.current = true;
+      try {
+        rsiSeries.setData(rsiData);
+      } finally {
+        suppressRangeInteractionRef.current = false;
+      }
+      const lastRsi = rsiData.length > 0 ? rsiData[rsiData.length - 1]!.value : null;
+      latestRsiRef.current = lastRsi;
+      if (!isCrosshairActiveRef.current && rsiValueRef.current) {
+        rsiValueRef.current.textContent = formatRsiValue(lastRsi);
+      }
+
+      const macdPoints = computeMacd(workingBars, 12, 26, 9);
+      const macdLineData: LineData<UTCTimestamp>[] = [];
+      const macdSignalData: LineData<UTCTimestamp>[] = [];
+      const macdHistData: HistogramData<UTCTimestamp>[] = [];
+      let lastMacdPoint: { macd: number; signal: number; histogram: number } | null = null;
+
+      for (const p of macdPoints) {
+        const t = p.timeSec as UTCTimestamp;
+        if (Number.isFinite(p.macd)) {
+          macdLineData.push({ time: t, value: p.macd });
+        }
+        if (Number.isFinite(p.signal)) {
+          macdSignalData.push({ time: t, value: p.signal });
+        }
+        if (Number.isFinite(p.histogram)) {
+          macdHistData.push({
+            time: t,
+            value: p.histogram,
+            color: p.histogram >= 0 ? palette.macdHistUp : palette.macdHistDown,
+          });
+        }
+        if (Number.isFinite(p.macd) && Number.isFinite(p.signal) && Number.isFinite(p.histogram)) {
+          lastMacdPoint = { macd: p.macd, signal: p.signal, histogram: p.histogram };
+        }
+      }
+
+      suppressRangeInteractionRef.current = true;
+      try {
+        macdHistSeries.setData(macdHistData);
+        macdLineSeries.setData(macdLineData);
+        macdSignalSeries.setData(macdSignalData);
+      } finally {
+        suppressRangeInteractionRef.current = false;
+      }
+      latestMacdRef.current = lastMacdPoint;
+      if (!isCrosshairActiveRef.current && macdValueRef.current) {
+        macdValueRef.current.textContent = lastMacdPoint
+          ? formatMacdValues(lastMacdPoint.macd, lastMacdPoint.signal, lastMacdPoint.histogram)
+          : '—';
+      }
+      syncStudyOverlayPositionsRef.current?.();
+    } else {
+      latestRsiRef.current = null;
+      latestMacdRef.current = null;
+    }
+
+    // Fit visible range on first hydration for a given context
+    const contextKey = `${symbol}:${timeframeId}:${interval}:${bounds}:${showStudies ? '1' : '0'}`;
+    if (fittedContextKeyRef.current !== contextKey) {
+      fittedContextKeyRef.current = contextKey;
+      userHasInteractedRef.current = false;
+      try {
+        chart.priceScale('right', 0).applyOptions({ autoScale: true });
+      } catch {
+        // ignore if chart disposed
+      }
+      const count = workingBars.length;
+      const maxInitial = isMaximizedRef.current ? 220 : DEFAULT_MAX_VISIBLE_BARS;
+      const fromIdx = count <= maxInitial ? -1 : count - maxInitial;
+      suppressRangeInteractionRef.current = true;
+      try {
+        chart.timeScale().setVisibleLogicalRange({
+          from: fromIdx,
+          to: count - 1 + RIGHT_OFFSET_BARS,
+        });
+      } catch {
+        // ignore transient layout errors when container has zero width
+      } finally {
+        suppressRangeInteractionRef.current = false;
+      }
+    }
+  }, [sanitizedBars, symbol, timeframeId, interval, bounds, showStudies, isPaper]);
+
+  // Compute & apply Moving Averages (EMA 9, EMA 20, SMA 50) + intraday VWAP
+  useEffect(() => {
+    const ema9Series = ema9SeriesRef.current;
+    const ema20Series = ema20SeriesRef.current;
+    const sma50Series = sma50SeriesRef.current;
+    const vwapSeries = vwapSeriesRef.current;
+    if (!ema9Series || !ema20Series || !sma50Series || !vwapSeries) return;
+
+    if (!showMovingAverages || sanitizedBars.length === 0) {
+      ema9Series.applyOptions({ visible: false });
+      ema20Series.applyOptions({ visible: false });
+      sma50Series.applyOptions({ visible: false });
+      vwapSeries.applyOptions({ visible: false });
+      ema9Series.setData([]);
+      ema20Series.setData([]);
+      sma50Series.setData([]);
+      vwapSeries.setData([]);
+      return;
+    }
+
+    const e9: LineData<UTCTimestamp>[] = computeEma(sanitizedBars, 9)
+      .filter((p) => Number.isFinite(p.value))
+      .map((p) => ({ time: p.timeSec as UTCTimestamp, value: p.value }));
+
+    const e20: LineData<UTCTimestamp>[] = computeEma(sanitizedBars, 20)
+      .filter((p) => Number.isFinite(p.value))
+      .map((p) => ({ time: p.timeSec as UTCTimestamp, value: p.value }));
+
+    const s50: LineData<UTCTimestamp>[] = computeSma(sanitizedBars, 50)
+      .filter((p) => Number.isFinite(p.value))
+      .map((p) => ({ time: p.timeSec as UTCTimestamp, value: p.value }));
+
+    suppressRangeInteractionRef.current = true;
+    try {
+      ema9Series.setData(e9);
+      ema20Series.setData(e20);
+      sma50Series.setData(s50);
+      ema9Series.applyOptions({ visible: e9.length > 0 });
+      ema20Series.applyOptions({ visible: e20.length > 0 });
+      sma50Series.applyOptions({ visible: s50.length > 0 });
+
+      if (!isHigherTimeframe(timeframeId, interval)) {
+        const vwapData: LineData<UTCTimestamp>[] = computeIntradayVwap(sanitizedBars, interval)
+          .filter((p) => Number.isFinite(p.value))
+          .map((p) => ({ time: p.timeSec as UTCTimestamp, value: p.value }));
+        vwapSeries.setData(vwapData);
+        vwapSeries.applyOptions({ visible: vwapData.length > 0 });
+      } else {
+        vwapSeries.setData([]);
+        vwapSeries.applyOptions({ visible: false });
+      }
+    } finally {
+      suppressRangeInteractionRef.current = false;
+    }
+  }, [showMovingAverages, sanitizedBars, timeframeId, interval, showStudies]);
+
+  // Realtime quote ticks: safely update ONLY active intraday bar (never mutate D/Wk/Mo historicals)
+  useEffect(() => {
+    if (!liveSpotSubCents || liveSpotSubCents <= 0) return;
+    if (
+      !canMutateTosLiveCandle(
+        symbolRef.current,
+        timeframeIdRef.current,
+        intervalRef.current,
+        boundsRef.current,
+        Date.now(),
+      )
+    ) {
+      return;
+    }
+
+    const candleSeries = candleSeriesRef.current;
+    const lastBarCur = lastBarRef.current;
+    if (!candleSeries || !lastBarCur) return;
+
+    const spot = liveSpotSubCents / SUBCENTS_PER_DOLLAR;
+    if (!Number.isFinite(spot) || spot <= 0) return;
+
+    const updated: CandleBar = {
+      ...lastBarCur,
+      high: Math.max(lastBarCur.high, spot),
+      low: Math.min(lastBarCur.low, spot),
+      close: spot,
+    };
+    lastBarRef.current = updated;
+
+    try {
+      candleSeries.update({
+        time: updated.timeSec as UTCTimestamp,
+        open: updated.open,
+        high: updated.high,
+        low: updated.low,
+        close: updated.close,
+      });
+      const livePalette = getOpenMarketChartPalette(isPaperRef.current);
+      volumeSeriesRef.current?.update({
+        time: updated.timeSec as UTCTimestamp,
+        value: updated.volume,
+        color: updated.close >= updated.open ? livePalette.upVolume : livePalette.downVolume,
+      });
+    } catch {
+      // ignore out-of-order update race during rapid symbol/timeframe transitions
+    }
+
+    if (!isCrosshairActiveRef.current && ohlcvRef.current) {
+      ohlcvRef.current.textContent = formatOhlcvLine(
+        updated.open,
+        updated.high,
+        updated.low,
+        updated.close,
+        updated.volume,
+      );
+    }
+  }, [liveSpotSubCents]);
+
+  const commitSymbolEdit = () => {
+    const cleaned = symbolDraft.trim().toUpperCase().replace(/[^A-Z0-9.]/g, '');
+    setEditingSymbol(false);
+    if (cleaned && cleaned !== symbol.toUpperCase() && onChangeSymbol) {
+      onChangeSymbol(cleaned);
+    } else {
+      setSymbolDraft(symbol);
+    }
+  };
+
+  const showBidAsk = tileWidth >= 440 && (bidDollars !== null || askDollars !== null);
+  const showMaLegend = showMovingAverages && tileWidth >= 450;
+  const isIntraday = !isHigherTimeframe(timeframeId, interval);
+
+  return (
+    <div
+      data-testid={testId ?? `tos-chart-tile-${timeframeId}`}
+      className={`relative h-full w-full min-h-0 min-w-0 flex flex-col rounded-[4px] border overflow-hidden transition-colors ${
+        isPaper
+          ? 'border-[#181A1E]/[0.10] hover:border-[#181A1E]/[0.18] bg-[#F6F3EB]'
+          : 'border-white/[0.075] hover:border-white/[0.14] bg-[#141517]'
+      }`}
+    >
+      {/* Exact 28px OpenMarket Editorial Chart Header Bar (aligned with Active Trader header) */}
+      <div
+        className={`shrink-0 h-[28px] px-2 border-b flex items-center justify-between gap-2 select-none ${
+          isPaper
+            ? 'border-[#181A1E]/[0.10] bg-[#EFECE4]'
+            : 'border-white/[0.075] bg-[#181A1E]'
+        }`}
+      >
+        {/* Left: Symbol + Live Price / %Chg + Bid/Ask */}
+        <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
+          {editingSymbol && onChangeSymbol ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                commitSymbolEdit();
+              }}
+              className="inline-flex items-center gap-1 shrink-0"
+            >
+              <TickerLogo symbol={symbol} size={14} />
+              <input
+                ref={symbolInputRef}
+                type="text"
+                value={symbolDraft}
+                onChange={(e) => setSymbolDraft(e.target.value.toUpperCase())}
+                onBlur={commitSymbolEdit}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.stopPropagation();
+                    setSymbolDraft(symbol);
+                    setEditingSymbol(false);
+                  }
+                }}
+                aria-label="Edit linked chart symbol"
+                className={`w-[58px] h-[20px] px-1.5 rounded-[3px] border font-mono-num text-data font-bold uppercase focus:outline-none ${
+                  isPaper
+                    ? 'bg-[#F6F3EB] border-[#181A1E]/30 text-[#181A1E] focus:border-[#181A1E]'
+                    : 'bg-[#141517] border-white/25 text-[#E8EAEE] focus:border-[#E8EAEE]'
+                }`}
+              />
+            </form>
+          ) : onChangeSymbol ? (
+            <button
+              type="button"
+              onClick={() => setEditingSymbol(true)}
+              title="Click to change linked symbol"
+              className={`h-[20px] px-1 rounded-[3px] font-mono-num text-data font-bold tracking-tight whitespace-nowrap transition-colors shrink-0 inline-flex items-center gap-1.5 ${
+                isPaper
+                  ? 'text-[#181A1E] hover:bg-[#181A1E]/[0.07]'
+                  : 'text-[#E8EAEE] hover:bg-white/[0.08]'
+              }`}
+            >
+              <TickerLogo symbol={symbol} size={14} />
+              <span>{symbol}</span>
+            </button>
+          ) : (
+            <span
+              className={`h-[20px] px-1 font-mono-num text-data font-bold tracking-tight whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 ${
+                isPaper ? 'text-[#181A1E]' : 'text-[#E8EAEE]'
+              }`}
+            >
+              <TickerLogo symbol={symbol} size={14} />
+              <span>{symbol}</span>
+            </span>
+          )}
+
+          {/* Live Price (OpenMarket Teal-Jade / Terracotta-Coral) */}
+          {displaySpot !== null && (
+            <span
+              className={`font-mono-num text-data font-semibold shrink-0 whitespace-nowrap ${
+                resolvedChangePct === null
+                  ? isPaper
+                    ? 'text-[#181A1E]'
+                    : 'text-[#E8EAEE]'
+                  : isPositive
+                    ? isPaper
+                      ? 'text-[#1E8A7E]'
+                      : 'text-[#26A69A]'
+                    : isPaper
+                      ? 'text-[#C44E43]'
+                      : 'text-[#D1594D]'
+              }`}
+            >
+              {displaySpot.toFixed(2)}
+            </span>
+          )}
+
+          {/* % Change */}
+          {resolvedChangePct !== null && (
+            <span
+              className={`px-1.5 h-[18px] inline-flex items-center rounded-[3px] font-mono-num text-compact font-semibold shrink-0 whitespace-nowrap leading-none ${
+                isPositive
+                  ? isPaper
+                    ? 'bg-[#1E8A7E]/[0.12] text-[#1E8A7E]'
+                    : 'bg-[#26A69A]/[0.13] text-[#26A69A]'
+                  : isPaper
+                    ? 'bg-[#C44E43]/[0.12] text-[#C44E43]'
+                    : 'bg-[#D1594D]/[0.13] text-[#D1594D]'
+              }`}
+            >
+              {isPositive ? '+' : ''}
+              {resolvedChangePct.toFixed(2)}%
+            </span>
+          )}
+
+          {/* Clear Bid / Ask */}
+          {showBidAsk && (
+            <span
+              className={`font-mono-num text-compact shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 ml-0.5 ${
+                isPaper ? 'text-[#646A75]' : 'text-[#7E8591]'
+              }`}
+            >
+              {bidDollars !== null && (
+                <span>
+                  Bid{' '}
+                  <span className={isPaper ? 'text-[#2E323A]' : 'text-[#C5CBD6]'}>
+                    {bidDollars.toFixed(2)}
+                  </span>
+                </span>
+              )}
+              {askDollars !== null && (
+                <span>
+                  Ask{' '}
+                  <span className={isPaper ? 'text-[#2E323A]' : 'text-[#C5CBD6]'}>
+                    {askDollars.toFixed(2)}
+                  </span>
+                </span>
+              )}
+            </span>
+          )}
+        </div>
+
+        {/* Right: Timeframe Selector / Badge + Thin Icon & Label Maximize/Restore */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          {onChangeTimeframe ? (
+            <select
+              aria-label="Chart timeframe"
+              value={timeframeId}
+              onChange={(e) => onChangeTimeframe(e.target.value as TosTimeframeId)}
+              title="Change chart timeframe"
+              className={`h-[20px] pl-1.5 pr-5 rounded-[3px] border font-mono-num text-compact font-bold leading-none cursor-pointer whitespace-nowrap shrink-0 focus:outline-none transition-colors ${
+                isPaper
+                  ? 'bg-[#F6F3EB] text-[#181A1E] border-[#181A1E]/[0.14] hover:border-[#181A1E]/30 focus:border-[#181A1E]/45'
+                  : 'bg-[#141517] text-[#E8EAEE] border-white/[0.10] hover:border-white/[0.20] focus:border-white/[0.35]'
+              }`}
+            >
+              {ALL_TOS_TIMEFRAMES.map((tf) => (
+                <option
+                  key={tf}
+                  value={tf}
+                  className={isPaper ? 'bg-[#F6F3EB] text-[#181A1E]' : 'bg-[#181A1E] text-[#E8EAEE]'}
+                >
+                  {tf}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <span
+              className={`px-1.5 h-[20px] inline-flex items-center rounded-[3px] border font-mono-num text-compact font-bold leading-none whitespace-nowrap shrink-0 ${
+                isPaper
+                  ? 'bg-[#181A1E]/[0.06] text-[#2E323A] border-[#181A1E]/[0.10]'
+                  : 'bg-white/[0.06] text-[#C5CBD6] border-white/[0.08]'
+              }`}
+            >
+              {timeframeLabel}
+            </span>
+          )}
+
+          <button
+            type="button"
+            onClick={() => onToggleMaximize(timeframeId)}
+            title={isMaximized ? 'Restore grid' : `Maximize ${timeframeLabel} chart`}
+            aria-label={
+              isMaximized
+                ? `Restore grid from ${timeframeLabel}`
+                : `Maximize ${timeframeLabel} chart`
+            }
+            className={`h-[20px] px-1.5 rounded-[3px] border font-mono-num text-compact font-semibold leading-none inline-flex items-center justify-center gap-1 whitespace-nowrap shrink-0 transition-colors ${
+              isMaximized
+                ? isPaper
+                  ? 'bg-[#181A1E] text-[#F6F3EB] border-[#181A1E]'
+                  : 'bg-[#E8EAEE] text-[#141517] border-[#E8EAEE]'
+                : isPaper
+                  ? 'border-[#181A1E]/[0.12] bg-[#181A1E]/[0.04] text-[#646A75] hover:text-[#181A1E] hover:bg-[#181A1E]/[0.09]'
+                  : 'border-white/[0.08] bg-white/[0.04] text-[#9BA1AE] hover:text-[#E8EAEE] hover:bg-white/[0.1] hover:border-white/[0.15]'
+            }`}
+          >
+            {isMaximized ? (
+              <Minimize2 className="w-3 h-3 shrink-0" strokeWidth={1.6} aria-hidden="true" />
+            ) : (
+              <Maximize2 className="w-3 h-3 shrink-0" strokeWidth={1.6} aria-hidden="true" />
+            )}
+            <span>{isMaximized ? 'Restore' : 'Max'}</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Exact 20px Imperative OHLCV Readout Strip (zero React re-renders, zero mid-value clipping) */}
+      <div
+        className={`shrink-0 h-[20px] px-2 border-b flex items-center justify-between gap-2 select-none overflow-hidden ${
+          isPaper
+            ? 'border-[#181A1E]/[0.07] bg-[#F6F3EB]'
+            : 'border-white/[0.05] bg-[#141517]'
+        }`}
+      >
+        <span
+          ref={ohlcvRef}
+          className={`font-mono-num text-2xs whitespace-nowrap min-w-0 truncate ${
+            isPaper ? 'text-[#646A75]' : 'text-[#7E8591]'
+          }`}
+        />
+
+        {showMaLegend && (
+          <div className="flex items-center gap-2 shrink-0 font-mono-num text-2xs leading-none whitespace-nowrap">
+            <span className={isPaper ? 'text-[#A88132]/90' : 'text-[#C9A255]/85'}>EMA9</span>
+            <span className={isPaper ? 'text-[#4B78A3]/90' : 'text-[#6A96BF]/85'}>EMA20</span>
+            <span className={isPaper ? 'text-[#7A639E]/90' : 'text-[#957FB8]/85'}>SMA50</span>
+            {isIntraday && (
+              <span className={isPaper ? 'text-[#181A1E]/50' : 'text-[#E8EAEE]/45'}>VWAP</span>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Multi-Pane Chart Canvas Surface */}
+      <div className="relative flex-1 min-h-0 w-full overscroll-x-none">
+        <div ref={containerRef} className="absolute inset-0 overscroll-x-none touch-pan-y" />
+
+        {/* Study Pane Overlay Labels (imperatively positioned & updated — zero hover re-renders) */}
+        {showStudies && sanitizedBars.length > 0 && (
+          <>
+            <div
+              ref={rsiOverlayRef}
+              style={{ top: '60%' }}
+              className={`pointer-events-none absolute left-1.5 z-10 px-1 py-px rounded-[3px] font-mono-num text-2xs leading-tight inline-flex items-center gap-1 ${
+                isPaper ? 'bg-[#F6F3EB]/85 text-[#4B78A3]' : 'bg-[#141517]/80 text-[#6E95BC]'
+              }`}
+            >
+              <span className="font-semibold">RSI(14)</span>
+              <span ref={rsiValueRef} className={isPaper ? 'text-[#525864]' : 'text-[#A3AAB7]'}>
+                —
+              </span>
+            </div>
+
+            <div
+              ref={macdOverlayRef}
+              style={{ top: '80%' }}
+              className={`pointer-events-none absolute left-1.5 z-10 px-1 py-px rounded-[3px] font-mono-num text-2xs leading-tight inline-flex items-center gap-1 ${
+                isPaper ? 'bg-[#F6F3EB]/85 text-[#4B78A3]' : 'bg-[#141517]/80 text-[#6E95BC]'
+              }`}
+            >
+              <span className="font-semibold">MACD(12,26,9)</span>
+              <span ref={macdValueRef} className={isPaper ? 'text-[#525864]' : 'text-[#A3AAB7]'}>
+                —
+              </span>
+            </div>
+          </>
+        )}
+
+        {/* Empty / Initial Loading State */}
+        {sanitizedBars.length === 0 && (
+          <div
+            className={`pointer-events-none absolute inset-0 z-10 flex items-center justify-center ${
+              isPaper ? 'bg-[#F6F3EB]/90' : 'bg-[#141517]/90'
+            }`}
+          >
+            <div
+              className={`flex flex-col items-center gap-1.5 text-data font-mono-num ${
+                isPaper ? 'text-[#646A75]' : 'text-[#7E8591]'
+              }`}
+            >
+              <div
+                className={`h-1 w-20 rounded-full overflow-hidden ${
+                  isPaper ? 'bg-[#181A1E]/[0.10]' : 'bg-white/[0.07]'
+                } ${isLoading ? 'opacity-100' : 'opacity-40'}`}
+              >
+                {isLoading && (
+                  <div
+                    className={`h-full w-full bg-gradient-to-r ${
+                      isPaper
+                        ? 'from-[#181A1E]/5 via-[#181A1E]/35 to-[#181A1E]/5'
+                        : 'from-white/5 via-white/35 to-white/5'
+                    } animate-pulse`}
+                  />
+                )}
+              </div>
+              <span>
+                {isLoading
+                  ? `Loading ${symbol} ${timeframeLabel}…`
+                  : `No bars for ${symbol} (${timeframeLabel})`}
+              </span>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+export const TosChartTile: React.FC<TosChartTileProps> = React.memo(
+  TosChartTileInner,
+  (prev, next) => {
+    return (
+      prev.timeframeId === next.timeframeId &&
+      prev.timeframeLabel === next.timeframeLabel &&
+      prev.interval === next.interval &&
+      prev.bounds === next.bounds &&
+      prev.symbol === next.symbol &&
+      prev.bars === next.bars &&
+      prev.liveSpotSubCents === next.liveSpotSubCents &&
+      prev.bidSubCents === next.bidSubCents &&
+      prev.askSubCents === next.askSubCents &&
+      prev.changePct === next.changePct &&
+      prev.isLoading === next.isLoading &&
+      prev.showStudies === next.showStudies &&
+      prev.showMovingAverages === next.showMovingAverages &&
+      prev.isMaximized === next.isMaximized &&
+      prev.linkGroup === next.linkGroup &&
+      prev.onToggleMaximize === next.onToggleMaximize &&
+      prev.onChangeSymbol === next.onChangeSymbol &&
+      prev.onChangeTimeframe === next.onChangeTimeframe &&
+      prev.testId === next.testId
+    );
+  },
+);
+TosChartTile.displayName = 'TosChartTile';

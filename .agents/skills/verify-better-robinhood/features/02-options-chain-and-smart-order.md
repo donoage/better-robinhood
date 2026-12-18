@@ -1,0 +1,21 @@
+# Feature 02 — Options Chain, Desk/ToS Grid & SMART Order Execution
+
+## How to reach it
+- UI: `Desk` (`Alt+1`) shows the straddle option chain + `QuickTicket` / `TradeLadder`; `ToS Grid` (`Alt+2`) shows `2`, `4`, or `6` paired `[Chart | Active Trader]` pods with 81-rung option DOM ladders and equity `L2 Book`.
+- API: `POST /api/v1/chain/select`, `POST /api/v1/quotes/focus`, `POST /api/v1/orders/preview`, `POST /api/v1/orders`.
+
+## How to drive it
+1. Call `POST /api/v1/chain/select` with `{ "symbol": "SPY", "strikeRadius": 12 }` and pick an ATM call contract (`optionId`, `strikeSubCents`, `expirationDate`).
+2. Call `POST /api/v1/quotes/focus` with `{ "optionIds": [optionId] }`.
+3. Preview a 1-contract `BTO` order with `POST /api/v1/orders/preview` (`executionType: "smart_chase"`), verify `allowed: true` once `policy.mode === "LIVE"`.
+4. Submit via `POST /api/v1/orders` with a fresh UUIDv4 `refId` and confirm `201` + persisted SQLite `orders` and `audit_events` rows.
+5. For UI changes, run `npm run test:e2e` to exercise `Desk`, `ToS Grid` (`2/4/6` pods), Dark/Paper themes, and responsive viewports (`1440×900`, `1280×800`, `900×800`).
+
+## Result that proves it works
+- `chain/select` returns non-empty strikes with bid/ask/mark/greeks.
+- `orders` returns `201` with `order.refId === refId` and transitions to `ACCEPTED_WORKING` or `FILLED`.
+- Re-submitting the identical `refId` + payload returns `200` (`idempotentReplay: true`) without duplicating the order row in SQLite.
+
+## Known gotchas
+- Always build `@better-robinhood/shared` before typechecking `@better-robinhood/web` after contract edits.
+- Never place `@container` on `w-auto shrink-0` flex items in `packages/web`.

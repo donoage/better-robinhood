@@ -1,0 +1,281 @@
+import React, { useMemo } from 'react';
+import { formatCentsDisplay, type OptionPosition } from '@better-robinhood/shared';
+import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
+import { formatCompactDollars, formatPct } from '../utils/format';
+import { HoldConfirmButton } from './HoldConfirmButton';
+
+export interface PortfolioGreeksFooterProps {
+  optionPositions: OptionPosition[];
+  activeAccountNumber?: string | null;
+  safetyMode: ExecutionSafetyMode;
+  isLiveMode: boolean;
+  isFrozenQuotes: boolean;
+  isSwitchingAccount?: boolean;
+  isFlatteningAll?: boolean;
+  onFlattenAll: () => Promise<void>;
+}
+
+function formatSignedDelta(delta: number): string {
+  const rounded = Math.round(delta);
+  if (rounded > 0) return `+${rounded} Δ`;
+  if (rounded < 0) return `${rounded} Δ`;
+  return '0 Δ';
+}
+
+function formatThetaDay(thetaDay: number): string {
+  const abs = Math.abs(thetaDay);
+  if (abs < 0.05) return '$0/d';
+  const sign = thetaDay > 0 ? '+' : '-';
+  if (abs >= 1000) return `${sign}$${(abs / 1000).toFixed(1)}k/d`;
+  if (abs >= 10) return `${sign}$${Math.round(abs)}/d`;
+  return `${sign}$${abs.toFixed(1)}/d`;
+}
+
+function formatFooterPnl(cents: number): string {
+  const abs = Math.abs(cents) / 100;
+  const sign = cents < 0 ? '-' : cents > 0 ? '+' : '';
+  if (abs >= 1_000_000) return `${sign}$${(abs / 1_000_000).toFixed(2)}M`;
+  if (abs >= 10_000) return `${sign}$${(abs / 1_000).toFixed(1)}k`;
+  if (abs >= 1_000) return `${sign}$${Math.round(abs).toLocaleString('en-US')}`;
+  return formatCompactDollars(cents, true);
+}
+
+/**
+ * Slim-rail & wide-ready Portfolio Greeks & Exposure Telemetry Footer docked beneath Options Holdings.
+ * Designed for razor-sharp zero-clipping fit inside a 276px–300px Left Rail as well as wider viewports.
+ * Collapses to a slim h-9 flat-book bar when no option positions are open.
+ */
+export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React.memo(
+  ({
+    optionPositions,
+    activeAccountNumber = null,
+    safetyMode,
+    isLiveMode,
+    isFrozenQuotes,
+    isSwitchingAccount = false,
+    isFlatteningAll = false,
+    onFlattenAll,
+  }) => {
+    const metrics = useMemo(() => {
+      let totalUnrealizedPnlCents = 0;
+      let totalCostBasisCents = 0;
+      let netDelta = 0;
+      let netThetaDay = 0;
+      let netGamma = 0;
+      let longExposureCents = 0;
+      let shortExposureCents = 0;
+      let winners = 0;
+      let losers = 0;
+      let tradableCount = 0;
+
+      for (const pos of optionPositions) {
+        totalUnrealizedPnlCents += pos.unrealizedPnlCents;
+        const costBasis = Math.round(
+          (pos.averageCostPerShareSubCents * pos.quantity * pos.multiplier) / 100,
+        );
+        totalCostBasisCents += costBasis;
+
+        const dir = pos.positionType === 'long' ? 1 : -1;
+        const shares = pos.quantity * pos.multiplier;
+        if (pos.delta != null && Number.isFinite(pos.delta)) {
+          netDelta += dir * pos.delta * shares;
+        }
+        if (pos.theta != null && Number.isFinite(pos.theta)) {
+          netThetaDay += dir * pos.theta * shares;
+        }
+        if (pos.gamma != null && Number.isFinite(pos.gamma)) {
+          netGamma += dir * pos.gamma * shares;
+        }
+
+        const absMv = Math.abs(pos.marketValueCents);
+        if (pos.positionType === 'long') longExposureCents += absMv;
+        else shortExposureCents += absMv;
+
+        if (pos.unrealizedPnlCents > 0) winners += 1;
+        else if (pos.unrealizedPnlCents < 0) losers += 1;
+
+        if (
+          pos.tradable &&
+          pos.quantity > 0 &&
+          (!activeAccountNumber || pos.accountNumber === activeAccountNumber)
+        ) {
+          tradableCount += 1;
+        }
+      }
+
+      const totalPnlPct =
+        totalCostBasisCents > 0 ? (totalUnrealizedPnlCents / totalCostBasisCents) * 100 : 0;
+      const netMarketValueCents = longExposureCents - shortExposureCents;
+
+      return {
+        totalUnrealizedPnlCents,
+        totalCostBasisCents,
+        netMarketValueCents,
+        totalPnlPct,
+        netDelta,
+        netThetaDay,
+        netGamma,
+        winners,
+        losers,
+        tradableCount,
+      };
+    }, [optionPositions, activeAccountNumber]);
+
+    // Slim h-9 collapsed status bar when options book is flat (or hydrating after account switch)
+    if (optionPositions.length === 0) {
+      return (
+        <div className="h-9 shrink-0 border-t border-white/[0.075] bg-[#141517] px-3 flex items-center justify-between gap-2 text-compact font-mono-num text-[#646A75] select-none">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span
+              className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                isSwitchingAccount ? 'bg-[#D4A14B] animate-pulse' : 'bg-[#646A75]'
+              }`}
+            />
+            <span className="uppercase tracking-wider font-semibold text-[#8F95A0] truncate">
+              {isSwitchingAccount ? 'Switching account…' : 'Book Flat'}
+            </span>
+          </div>
+          {!isSwitchingAccount && (
+            <div className="flex items-center gap-2 shrink-0 text-compact">
+              <span>Δ 0</span>
+              <span>Θ $0/d</span>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    const pnlPositive = metrics.totalUnrealizedPnlCents >= 0;
+    const deltaBias: 'BULL' | 'BEAR' | 'NEUT' =
+      metrics.netDelta > 5 ? 'BULL' : metrics.netDelta < -5 ? 'BEAR' : 'NEUT';
+    const isThetaCarry = metrics.netThetaDay >= 0;
+
+    const flattenDisabled =
+      !isLiveMode ||
+      safetyMode === 'SAFE' ||
+      isFrozenQuotes ||
+      isFlatteningAll ||
+      metrics.tradableCount === 0;
+    const flattenDisabledTitle = isFlatteningAll
+      ? 'Flattening open option positions…'
+      : !isLiveMode
+        ? 'Switch from READ-ONLY to LIVE to flatten positions'
+        : safetyMode === 'SAFE'
+          ? 'ARM execution in top bar to Flatten All (300ms hold)'
+          : isFrozenQuotes
+            ? 'Quotes frozen — refresh before flattening'
+            : 'No tradable option positions to flatten';
+
+    return (
+      <div className="shrink-0 border-t border-white/[0.075] bg-[#141517] px-2.5 py-1.5 select-none">
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0 flex-1 flex flex-wrap items-center gap-x-3 gap-y-1">
+            {/* Open P&L */}
+            <div
+              className="min-w-0"
+              title={`Open P&L: ${formatCentsDisplay(
+                metrics.totalUnrealizedPnlCents,
+                true,
+              )} on ${formatCentsDisplay(metrics.totalCostBasisCents)} cost basis (${metrics.winners}W / ${metrics.losers}L)`}
+            >
+              <div className="text-2xs uppercase tracking-wider text-[#646A75] font-semibold whitespace-nowrap">
+                Open P&amp;L
+              </div>
+              <div className="flex items-baseline gap-1 whitespace-nowrap">
+                <span
+                  className={`font-mono-num text-xs leading-tight font-bold tracking-tight ${
+                    pnlPositive ? 'text-[#26A69A]' : 'text-[#D1594D]'
+                  }`}
+                >
+                  {formatFooterPnl(metrics.totalUnrealizedPnlCents)}
+                </span>
+                <span
+                  className={`font-mono-num text-compact leading-tight font-semibold ${
+                    pnlPositive ? 'text-[#2EB5A8]/85' : 'text-[#DE6E62]/90'
+                  }`}
+                >
+                  {formatPct(metrics.totalPnlPct, true, 1)}
+                </span>
+              </div>
+            </div>
+
+            {/* Options Value */}
+            <div
+              className="min-w-0 border-l border-white/[0.075] pl-2.5"
+              title={`Net Options Market Value: ${formatCentsDisplay(metrics.netMarketValueCents)}`}
+            >
+              <div className="text-2xs uppercase tracking-wider text-[#646A75] font-semibold whitespace-nowrap">
+                Options Val
+              </div>
+              <div className="font-mono-num text-xs leading-tight font-semibold text-[#E8EAEE] whitespace-nowrap">
+                {formatCentsDisplay(metrics.netMarketValueCents)}
+              </div>
+            </div>
+
+            {/* Net Delta */}
+            <div
+              className="min-w-0 border-l border-white/[0.075] pl-2.5"
+              title={`Net Share-Equivalent Delta: ${metrics.netDelta.toFixed(1)} Δ (${deltaBias}) · Net Gamma: ${metrics.netGamma >= 0 ? '+' : ''}${metrics.netGamma.toFixed(2)} Γ`}
+            >
+              <div className="text-2xs uppercase tracking-wider text-[#646A75] font-semibold whitespace-nowrap">
+                Net Delta
+              </div>
+              <div
+                className={`font-mono-num text-xs leading-tight font-bold whitespace-nowrap ${
+                  deltaBias === 'BULL'
+                    ? 'text-[#26A69A]'
+                    : deltaBias === 'BEAR'
+                      ? 'text-[#D1594D]'
+                      : 'text-[#E8EAEE]'
+                }`}
+              >
+                {formatSignedDelta(metrics.netDelta)}
+              </div>
+            </div>
+
+            {/* Theta / Day */}
+            <div
+              className="min-w-0 border-l border-white/[0.075] pl-2.5"
+              title={`Net Daily Time Decay: ${formatThetaDay(metrics.netThetaDay)} (${
+                isThetaCarry ? 'Positive carry from net short options' : 'Daily theta burn on long options'
+              })`}
+            >
+              <div className="text-2xs uppercase tracking-wider text-[#646A75] font-semibold whitespace-nowrap">
+                Theta / Day
+              </div>
+              <div
+                className={`font-mono-num text-xs leading-tight font-bold whitespace-nowrap ${
+                  isThetaCarry ? 'text-[#26A69A]' : 'text-[#D1594D]'
+                }`}
+              >
+                {formatThetaDay(metrics.netThetaDay)}
+              </div>
+            </div>
+          </div>
+
+          <HoldConfirmButton
+            mode={safetyMode}
+            tone="crimson"
+            size="sm"
+            holdDurationMs={300}
+            requireHoldEvenWhenOneClick={true}
+            disabled={flattenDisabled}
+            disabledTitle={flattenDisabledTitle}
+            holdHint={`Hold 300ms to cancel resting orders & flatten all ${metrics.tradableCount} tradable option position${metrics.tradableCount === 1 ? '' : 's'}`}
+            label={
+              <span className="font-display font-semibold tracking-tight text-data">
+                Flat All
+              </span>
+            }
+            confirmLabel="Flat All"
+            executingLabel="Flattening…"
+            onExecute={onFlattenAll}
+            className="shrink-0"
+            dataTestId="flatten-all-btn"
+          />
+        </div>
+      </div>
+    );
+  },
+);
+PortfolioGreeksFooter.displayName = 'PortfolioGreeksFooter';

@@ -1,0 +1,29 @@
+appId: com.betterrobinhood.desktop
+productName: Better Robinhood
+copyright: Copyright © 2026 Better Robinhood Contributors
+directories:
+  output: release
+files:
+  - dist/**/*
+  - package.json
+  - build-config.json
+extraResources:
+  - from: staged-runtime
+    to: app-runtime
+mac:
+  category: public.app-category.finance
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  target:
+    - dmg
+    - zip
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+nsis:
+  oneClick: true
+  perMachine: false
+  allowToChangeInstallationDirectory: false
+  shortcutName: Better Robinhood

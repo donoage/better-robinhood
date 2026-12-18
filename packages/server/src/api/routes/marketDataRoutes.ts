@@ -1,0 +1,1151 @@
+import type { FastifyInstance, FastifyReply } from 'fastify';
+import {
+  ChartBoundsSchema,
+  ChartIntervalSchema,
+  SUBCENTS_PER_DOLLAR,
+  getEasternParts,
+  getMarketSessionStatus,
+  is24HourMarketOpen,
+  type CandleBar,
+  type ChainSnapshot,
+  type ChartBounds,
+  type ChartInterval,
+  type ChartsCandlesResponse,
+  type EquityPriceBookSnapshot,
+  type OptionContractQuote,
+  type OptionPosition,
+  type SymbolCandles,
+} from '@better-robinhood/shared';
+import { z } from 'zod';
+import { AuthRequiredError } from '../../auth/oauthManager.js';
+import { AbortError } from '../../clock.js';
+import {
+  computeHistoricalStartIso,
+  type EquityQuoteInfo,
+  type OfficialRobinhoodMcpClient,
+  type OptionInstrumentInfo,
+} from '../../mcp/officialMcpClient.js';
+import { RequestLane } from '../../mcp/rateGovernor.js';
+import {
+  getEffectiveTargetHistoryStartSec,
+  getHistoryChunkPlan,
+  getMaxReturnedBars,
+  INTERVAL_STEP_SEC,
+  mergeCandleBars,
+  type PgCandleCache,
+  type PgCandleSeriesResult,
+} from '../../storage/pgCandleCache.js';
+
+const VALID_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function isMarketOpenForChartBounds(tsMs: number, bounds: string, symbol?: string): boolean {
+  if (bounds === '24_5') {
+    return is24HourMarketOpen(tsMs);
+  }
+  const status = getMarketSessionStatus(tsMs, symbol);
+  if (status.state === 'REGULAR_OPEN' || status.state === 'EARLY_CLOSE_SOON' || status.state === 'EXTENDED_CURB') {
+    return true;
+  }
+  if (bounds === 'extended') {
+    const et = getEasternParts(tsMs);
+    if (et.dayOfWeek === 0 || et.dayOfWeek === 6) return false;
+    if (status.label.toLowerCase().includes('holiday')) return false;
+    return et.minutesFromMidnight >= 4 * 60 && et.minutesFromMidnight < 20 * 60;
+  }
+  return false;
+}
+
+export interface RegisterMarketDataRoutesDeps {
+  mcpClient: OfficialRobinhoodMcpClient;
+  pgCandleCache?: PgCandleCache;
+  initPersistence?: () => Promise<unknown>;
+  shutdownSignal?: AbortSignal;
+  clock: { now(): number };
+  isSimServer: boolean;
+  ignoreMarketClosed: boolean;
+  validSymbolRe: RegExp;
+  safeOptionIdRe: RegExp;
+  l2BookTtlMs: number;
+  optionCandlesTtlMs: number;
+  maxConcurrentQuoteWarms: number;
+  chartCandlesCache: Map<string, { data: SymbolCandles; fetchedAtMs: number }>;
+  chartCandlesInFlight: Map<string, Promise<SymbolCandles | null>>;
+  underlyingQuotesCache: Map<string, number>;
+  underlyingQuoteAsOfCache: Map<string, number>;
+  equityQuoteCache: Map<string, EquityQuoteInfo>;
+  priceBookCache: Map<string, { book: EquityPriceBookSnapshot | null; fetchedAtMs: number }>;
+  priceBookInFlight: Map<string, Promise<EquityPriceBookSnapshot | null>>;
+  optionCandlesCache: Map<string, { bars: CandleBar[]; fetchedAtMs: number }>;
+  optionCandlesInFlight: Map<string, Promise<CandleBar[]>>;
+  quoteCache: Map<string, OptionContractQuote>;
+  instrumentCache: Map<string, OptionInstrumentInfo>;
+  quoteWarmInFlight: Map<string, Promise<OptionContractQuote | null>>;
+  getSelectedChainSymbol: () => string;
+  getSelectedStrikeRadius: () => number;
+  getChartCacheEpoch: () => number;
+  getEnrichmentEpoch: () => number;
+  getAuthSessionEpoch: () => number;
+  getIsClosing: () => boolean;
+  getFocusedOptionId: () => string | null;
+  setFocusedOptionId: (optionId: string | null) => void;
+  getFocusedOptionIds: () => string[];
+  setFocusedOptionIds: (optionIds: string[]) => void;
+  getOptionPositions: () => OptionPosition[];
+  setOptionPositions: (positions: OptionPosition[]) => void;
+  getActiveChain: () => ChainSnapshot | null;
+  setActiveChain: (chain: ChainSnapshot | null) => void;
+  loadChain: (
+    symbol: string,
+    expiration?: string | null,
+    strikeRadius?: number,
+    lane?: RequestLane,
+    callerSignal?: AbortSignal,
+    settlement?: 'pm' | 'am' | null,
+  ) => Promise<ChainSnapshot | null>;
+  setChartCandlesCacheEntry: (key: string, data: SymbolCandles, fetchedAtMs: number) => void;
+  setPriceBookCacheEntry: (key: string, book: EquityPriceBookSnapshot | null, fetchedAtMs: number) => void;
+  setOptionCandlesCacheEntry: (key: string, bars: CandleBar[], fetchedAtMs: number) => void;
+  upsertQuoteRaceSafe: (incoming: OptionContractQuote) => OptionContractQuote;
+  mergeQuotesIntoOptionPositions: (rawPositions: OptionPosition[]) => OptionPosition[];
+  broadcastSnapshot: () => void;
+  broadcastQuoteDelta: (params: {
+    optionIds: Iterable<string>;
+    underlyingSymbols: Iterable<string>;
+    includeOptionPositions?: boolean;
+    includeEquityPositions?: boolean;
+    includeTriggers?: boolean;
+    touchedChain?: boolean;
+  }) => void;
+  sendDomainError: (reply: FastifyReply, err: unknown) => FastifyReply;
+}
+
+export function registerMarketDataRoutes(
+  app: FastifyInstance,
+  deps: RegisterMarketDataRoutesDeps,
+): void {
+  const {
+    mcpClient,
+    pgCandleCache,
+    initPersistence,
+    shutdownSignal,
+    clock,
+    isSimServer,
+    ignoreMarketClosed,
+    validSymbolRe,
+    safeOptionIdRe,
+    l2BookTtlMs,
+    optionCandlesTtlMs,
+    maxConcurrentQuoteWarms,
+    chartCandlesCache,
+    chartCandlesInFlight,
+    underlyingQuotesCache,
+    underlyingQuoteAsOfCache,
+    equityQuoteCache,
+    priceBookCache,
+    priceBookInFlight,
+    optionCandlesCache,
+    optionCandlesInFlight,
+    quoteCache,
+    instrumentCache,
+    quoteWarmInFlight,
+    getSelectedChainSymbol,
+    getSelectedStrikeRadius,
+    getChartCacheEpoch,
+    getEnrichmentEpoch,
+    getAuthSessionEpoch,
+    getIsClosing,
+    getFocusedOptionId,
+    setFocusedOptionId,
+    getFocusedOptionIds,
+    setFocusedOptionIds,
+    getOptionPositions,
+    setOptionPositions,
+    getActiveChain,
+    setActiveChain,
+    loadChain,
+    setChartCandlesCacheEntry,
+    setPriceBookCacheEntry,
+    setOptionCandlesCacheEntry,
+    upsertQuoteRaceSafe,
+    mergeQuotesIntoOptionPositions,
+    broadcastSnapshot,
+    broadcastQuoteDelta,
+    sendDomainError,
+  } = deps;
+
+  app.post('/api/v1/chain/select', async (req, reply) => {
+    const reqAbort = new AbortController();
+    const onClose = () => {
+      if (!reply.raw.writableEnded && !reply.sent) reqAbort.abort();
+    };
+    reply.raw.on('close', onClose);
+    try {
+      const body = z
+        .object({
+          symbol: z
+            .string()
+            .trim()
+            .transform((s) => s.toUpperCase())
+            .refine((s) => validSymbolRe.test(s), 'Invalid symbol format'),
+          expiration: z
+            .preprocess(
+              (v) => (typeof v === 'string' && v.trim() === '' ? null : v),
+              z
+                .string()
+                .trim()
+                .refine((s) => VALID_DATE_RE.test(s), 'Expiration must be YYYY-MM-DD')
+                .nullable()
+                .optional(),
+            ),
+          strikeRadius: z.number().int().min(1).max(60).optional(),
+          radius: z.number().int().min(1).max(60).optional(),
+          settlement: z.preprocess(
+            (v) => (typeof v === 'string' ? (v.trim() === '' ? null : v.trim().toLowerCase()) : v),
+            z.enum(['pm', 'am']).nullable().optional(),
+          ),
+        })
+        .parse(req.body);
+      const chain = await loadChain(
+        body.symbol,
+        body.expiration ?? null,
+        body.strikeRadius ?? body.radius ?? getSelectedStrikeRadius(),
+        RequestLane.INTERACTIVE,
+        reqAbort.signal,
+        body.settlement ?? null,
+      );
+      if (!chain) {
+        return reply.code(404).send({
+          error: `No option chain available for ${body.symbol}`,
+          code: 'NO_OPTION_CHAIN',
+        });
+      }
+      broadcastSnapshot();
+      return reply.code(200).send({ ok: true, activeChain: chain });
+    } catch (err) {
+      if (err instanceof AbortError) {
+        return reply.code(409).send({ error: 'Chain request superseded or aborted', code: 'REQUEST_ABORTED' });
+      }
+      return sendDomainError(reply, err);
+    } finally {
+      reply.raw.off('close', onClose);
+    }
+  });
+
+  app.get('/api/v1/chain', async (req, reply) => {
+    const reqAbort = new AbortController();
+    const onClose = () => {
+      if (!reply.raw.writableEnded && !reply.sent) reqAbort.abort();
+    };
+    reply.raw.on('close', onClose);
+    try {
+      const q = (req.query ?? {}) as Record<string, unknown>;
+      const rawSymbol =
+        typeof q['symbol'] === 'string' && q['symbol'].trim().length > 0
+          ? q['symbol'].trim().toUpperCase()
+          : getSelectedChainSymbol();
+      if (!validSymbolRe.test(rawSymbol)) {
+        return reply.code(400).send({ error: 'Invalid symbol parameter', code: 'VALIDATION_ERROR' });
+      }
+      const rawExp =
+        typeof q['expiration'] === 'string' && q['expiration'].trim().length > 0
+          ? q['expiration'].trim()
+          : null;
+      if (rawExp !== null && !VALID_DATE_RE.test(rawExp)) {
+        return reply.code(400).send({ error: 'Invalid expiration format (expected YYYY-MM-DD)', code: 'VALIDATION_ERROR' });
+      }
+      const radiusParam = q['strikeRadius'] !== undefined ? q['strikeRadius'] : q['radius'];
+      let radius = getSelectedStrikeRadius();
+      if (radiusParam !== undefined && String(radiusParam).trim() !== '') {
+        const parsedRadius = Number(radiusParam);
+        if (!Number.isFinite(parsedRadius) || !Number.isInteger(parsedRadius) || parsedRadius < 1 || parsedRadius > 60) {
+          return reply
+            .code(400)
+            .send({ error: 'strikeRadius/radius must be an integer between 1 and 60', code: 'VALIDATION_ERROR' });
+        }
+        radius = parsedRadius;
+      }
+      const rawSettlement =
+        typeof q['settlement'] === 'string' && q['settlement'].trim().length > 0
+          ? q['settlement'].trim().toLowerCase()
+          : null;
+      if (rawSettlement !== null && rawSettlement !== 'pm' && rawSettlement !== 'am') {
+        return reply
+          .code(400)
+          .send({ error: "Invalid settlement parameter (expected 'pm' or 'am')", code: 'VALIDATION_ERROR' });
+      }
+      const chain = await loadChain(
+        rawSymbol,
+        rawExp,
+        radius,
+        RequestLane.INTERACTIVE,
+        reqAbort.signal,
+        rawSettlement as 'pm' | 'am' | null,
+      );
+      if (!chain) {
+        return reply.code(404).send({
+          error: `No option chain available for ${rawSymbol}`,
+          code: 'NO_OPTION_CHAIN',
+        });
+      }
+      broadcastSnapshot();
+      return reply.code(200).send({ ok: true, activeChain: chain });
+    } catch (err) {
+      if (err instanceof AbortError) {
+        return reply.code(409).send({ error: 'Chain request superseded or aborted', code: 'REQUEST_ABORTED' });
+      }
+      return sendDomainError(reply, err);
+    } finally {
+      reply.raw.off('close', onClose);
+    }
+  });
+
+  const candleBackfillInFlight = new Set<string>();
+
+  function scheduleCandleBackfill(params: {
+    sym: string;
+    interval: ChartInterval;
+    bounds: ChartBounds;
+    earliestCoveredSec: number;
+    targetStartSec: number;
+    reqEpoch: number;
+  }): void {
+    if (!pgCandleCache?.isReady()) return;
+    const { sym, interval, bounds, targetStartSec, reqEpoch } = params;
+    const cacheKey = `${sym}:${interval}:${bounds}`;
+    if (candleBackfillInFlight.has(cacheKey)) return;
+    const isIndex = mcpClient.isKnownIndexSymbol(sym);
+    const plan = getHistoryChunkPlan(isIndex, interval, bounds);
+    const stepSec = INTERVAL_STEP_SEC[interval];
+    const alignSec = isIndex && interval === '15minute' ? 900 : 60;
+    if (params.earliestCoveredSec <= targetStartSec + stepSec || plan.maxTotalChunks <= plan.maxSyncChunks) {
+      return;
+    }
+
+    candleBackfillInFlight.add(cacheKey);
+    void (async () => {
+      try {
+        let cursorEndSec = Math.ceil(params.earliestCoveredSec / alignSec) * alignSec;
+        const maxBgChunks = Math.max(0, plan.maxTotalChunks - plan.maxSyncChunks);
+        const maxBars = getMaxReturnedBars(interval, bounds);
+        for (let chunkIdx = 0; chunkIdx < maxBgChunks; chunkIdx++) {
+          if (
+            getIsClosing() ||
+            shutdownSignal?.aborted ||
+            reqEpoch !== getChartCacheEpoch() ||
+            mcpClient.getTransportState() !== 'READY' ||
+            cursorEndSec <= targetStartSec + stepSec
+          ) {
+            break;
+          }
+          const rawStartSec = Math.floor(plan.stepBackFrom(cursorEndSec * 1000) / (alignSec * 1000)) * alignSec;
+          const alignedTargetSec = Math.floor(targetStartSec / alignSec) * alignSec;
+          const chunkStartSec = Math.max(alignedTargetSec, Math.min(rawStartSec, cursorEndSec - alignSec));
+          if (chunkStartSec >= cursorEndSec) break;
+          const startTimeIso = new Date(chunkStartSec * 1000).toISOString();
+          const endTimeIso = new Date(cursorEndSec * 1000).toISOString();
+          const fetchedMap = await mcpClient.getEquityHistoricals(
+            { symbols: [sym], interval, bounds, startTimeIso, endTimeIso },
+            RequestLane.BACKGROUND,
+          );
+          if (getIsClosing() || shutdownSignal?.aborted || reqEpoch !== getChartCacheEpoch()) {
+            break;
+          }
+          const entry = fetchedMap.get(sym);
+          if (!entry) {
+            break;
+          }
+          const fetchedBars = entry.bars;
+          await pgCandleCache.upsertBars(sym, interval, bounds, fetchedBars, chunkStartSec, cursorEndSec);
+          if (fetchedBars.length > 0 && !getIsClosing() && reqEpoch === getChartCacheEpoch()) {
+            const curCached = chartCandlesCache.get(cacheKey);
+            if (curCached) {
+              const merged = mergeCandleBars(fetchedBars, curCached.data.bars, maxBars);
+              setChartCandlesCacheEntry(
+                cacheKey,
+                { ...curCached.data, bars: merged },
+                curCached.fetchedAtMs,
+              );
+            }
+          }
+          cursorEndSec = chunkStartSec;
+        }
+      } catch {
+        // Best-effort background backfill; next refresh can retry cleanly
+      } finally {
+        candleBackfillInFlight.delete(cacheKey);
+      }
+    })();
+  }
+
+  app.get('/api/v1/charts/candles', async (req, reply) => {
+    try {
+      if (initPersistence) {
+        await initPersistence();
+      }
+      const q = (req.query ?? {}) as Record<string, unknown>;
+      const rawSymbols =
+        typeof q['symbols'] === 'string' && q['symbols'].trim().length > 0
+          ? q['symbols']
+          : 'SPY,QQQ,NVDA,TSLA';
+      const parsedSymbols = [
+        ...new Set(
+          rawSymbols
+            .split(',')
+            .map((s) => s.trim().toUpperCase())
+            .filter((s) => /^[A-Z0-9.\-^]{1,12}$/.test(s)),
+        ),
+      ].slice(0, 12);
+      const symbols = parsedSymbols.length > 0 ? parsedSymbols : ['SPY', 'QQQ', 'NVDA', 'TSLA'];
+
+      const interval = ChartIntervalSchema.parse(
+        typeof q['interval'] === 'string' && q['interval'].trim().length > 0 ? q['interval'].trim() : '5minute',
+      );
+      const bounds = ChartBoundsSchema.parse(
+        typeof q['bounds'] === 'string' && q['bounds'].trim().length > 0 ? q['bounds'].trim() : 'regular',
+      );
+
+      const ttlMsByInterval: Record<ChartInterval, number> = {
+        '15second': 4_500,
+        '30second': 4_500,
+        minute: 9_000,
+        '5minute': 18_000,
+        '10minute': 18_000,
+        '15minute': 18_000,
+        '30minute': 18_000,
+        hour: 55_000,
+        '4hour': 60_000,
+        day: 55_000,
+        week: 300_000,
+        month: 300_000,
+      };
+      const ttlMs = ttlMsByInterval[interval];
+      const nowMs = clock.now();
+      const nowSec = Math.floor(nowMs / 1000);
+      const stepSec = INTERVAL_STEP_SEC[interval];
+      const maxBars = getMaxReturnedBars(interval, bounds);
+      const getSymTargetStartSec = (sym: string): number =>
+        getEffectiveTargetHistoryStartSec(nowMs, mcpClient.isKnownIndexSymbol(sym), interval, bounds);
+      const charts: Record<string, SymbolCandles> = {};
+      const inFlightToAwait: Array<{ sym: string; promise: Promise<SymbolCandles | null> }> = [];
+      const missingSymbols: string[] = [];
+
+      for (const sym of symbols) {
+        const cacheKey = `${sym}:${interval}:${bounds}`;
+        const cached = chartCandlesCache.get(cacheKey);
+        if (cached && nowMs - cached.fetchedAtMs < ttlMs) {
+          charts[sym] = cached.data;
+        } else {
+          const existingInFlight = chartCandlesInFlight.get(cacheKey);
+          if (existingInFlight) {
+            inFlightToAwait.push({ sym, promise: existingInFlight });
+          } else {
+            missingSymbols.push(sym);
+          }
+        }
+      }
+
+      const pgReady = Boolean(pgCandleCache?.isReady());
+      if (missingSymbols.length > 0 && (mcpClient.getTransportState() === 'READY' || pgReady)) {
+        const reqEpoch = getChartCacheEpoch();
+        const batchResultPromise = (async (): Promise<Map<string, SymbolCandles>> => {
+          const out = new Map<string, SymbolCandles>();
+          const pgBySym = new Map<string, PgCandleSeriesResult>();
+          if (pgReady && pgCandleCache) {
+            const pgEntries = await Promise.all(
+              missingSymbols.map(async (sym) => ({
+                sym,
+                res: await pgCandleCache.getSeries(
+                  sym,
+                  interval,
+                  bounds,
+                  getSymTargetStartSec(sym),
+                  maxBars,
+                ),
+              })),
+            );
+            for (const { sym, res } of pgEntries) {
+              pgBySym.set(sym, res);
+            }
+          }
+
+          if (mcpClient.getTransportState() !== 'READY') {
+            for (const sym of missingSymbols) {
+              const pgSeries = pgBySym.get(sym);
+              if (pgSeries && pgSeries.bars.length > 0) {
+                out.set(sym, {
+                  symbol: sym,
+                  interval,
+                  bounds,
+                  bars: pgSeries.bars,
+                  asOfMs: nowMs,
+                });
+              }
+            }
+            return out;
+          }
+
+          // When PG is not active (e.g., sim mode / unit tests), preserve single batched MCP call
+          if (!pgReady || !pgCandleCache) {
+            const fetchedMap = await mcpClient.getEquityHistoricals(
+              { symbols: missingSymbols, interval, bounds },
+              RequestLane.INTERACTIVE,
+            );
+            for (const [sym, entry] of fetchedMap.entries()) {
+              out.set(sym, entry);
+            }
+            return out;
+          }
+
+          const overlapSec = Math.max(stepSec * 2, 900);
+          const incrementalEquitySyms: string[] = [];
+          const incrementalIndexSyms: string[] = [];
+          const coldSyms: string[] = [];
+          let minIncEqStartSec = nowSec;
+          let minIncIdxStartSec = nowSec;
+
+          for (const sym of missingSymbols) {
+            const pgSeries = pgBySym.get(sym);
+            const cov = pgSeries?.coverage;
+            const isIndex = mcpClient.isKnownIndexSymbol(sym);
+            const symTargetStartSec = getSymTargetStartSec(sym);
+            const alignSec = isIndex && interval === '15minute' ? 900 : 60;
+            const plan = getHistoryChunkPlan(isIndex, interval, bounds);
+            const oneChunkBackSec =
+              Math.floor(plan.stepBackFrom(nowMs) / (alignSec * 1000)) * alignSec;
+            if (
+              cov &&
+              cov.earliestFetchedSec <= symTargetStartSec + stepSec &&
+              cov.latestFetchedSec >= oneChunkBackSec
+            ) {
+              const rawTail = Math.max(
+                symTargetStartSec,
+                oneChunkBackSec,
+                cov.latestFetchedSec - overlapSec,
+              );
+              const symTailStart = Math.floor(rawTail / alignSec) * alignSec;
+              if (isIndex) {
+                incrementalIndexSyms.push(sym);
+                if (symTailStart < minIncIdxStartSec) minIncIdxStartSec = symTailStart;
+              } else {
+                incrementalEquitySyms.push(sym);
+                if (symTailStart < minIncEqStartSec) minIncEqStartSec = symTailStart;
+              }
+            } else {
+              coldSyms.push(sym);
+            }
+          }
+
+          const branches: Array<Promise<void>> = [];
+
+          const runIncrementalGroup = (
+            groupSyms: string[],
+            groupStartSec: number,
+            alignSec: number,
+          ): Promise<void> =>
+            (async () => {
+              const alignedStartSec = Math.floor(groupStartSec / alignSec) * alignSec;
+              const startTimeIso = new Date(alignedStartSec * 1000).toISOString();
+              const fetchedMap = await mcpClient.getEquityHistoricals(
+                { symbols: groupSyms, interval, bounds, startTimeIso },
+                RequestLane.INTERACTIVE,
+              );
+              const fetchedAt = clock.now();
+              await Promise.all(
+                groupSyms.map(async (sym) => {
+                  const pgSeries = pgBySym.get(sym);
+                  const fetchedEntry = fetchedMap.get(sym);
+                  const fetchedBars = fetchedEntry?.bars ?? [];
+                  if (fetchedEntry) {
+                    await pgCandleCache.upsertBars(
+                      sym,
+                      interval,
+                      bounds,
+                      fetchedBars,
+                      alignedStartSec,
+                      Math.floor(fetchedAt / 1000),
+                    );
+                  }
+                  const mergedBars = mergeCandleBars(pgSeries?.bars ?? [], fetchedBars, maxBars);
+                  if (mergedBars.length > 0 || fetchedEntry) {
+                    out.set(sym, {
+                      symbol: sym,
+                      interval,
+                      bounds,
+                      bars: mergedBars,
+                      asOfMs: fetchedEntry?.asOfMs ?? fetchedAt,
+                    });
+                  }
+                }),
+              );
+            })();
+
+          if (incrementalEquitySyms.length > 0) {
+            branches.push(runIncrementalGroup(incrementalEquitySyms, minIncEqStartSec, 60));
+          }
+          if (incrementalIndexSyms.length > 0) {
+            const idxAlignSec = interval === '15minute' ? 900 : 60;
+            branches.push(runIncrementalGroup(incrementalIndexSyms, minIncIdxStartSec, idxAlignSec));
+          }
+
+          if (coldSyms.length > 0) {
+            branches.push(
+              (async () => {
+                // Chunk 1: fetch latest chunk in one batched MCP call across all cold symbols
+                const fetchedChunk1 = await mcpClient.getEquityHistoricals(
+                  { symbols: coldSyms, interval, bounds },
+                  RequestLane.INTERACTIVE,
+                );
+                const chunk1DoneMs = clock.now();
+                const chunk1DoneSec = Math.floor(chunk1DoneMs / 1000);
+                const syncChunk2Syms: Array<{
+                  sym: string;
+                  chunk1StartSec: number;
+                  chunk2StartSec: number;
+                }> = [];
+                const mergedBySym = new Map<
+                  string,
+                  { bars: CandleBar[]; earliestSec: number; asOfMs: number; targetStartSec: number }
+                >();
+
+                await Promise.all(
+                  coldSyms.map(async (sym) => {
+                    const pgSeries = pgBySym.get(sym);
+                    const isIndex = mcpClient.isKnownIndexSymbol(sym);
+                    const symTargetStartSec = getSymTargetStartSec(sym);
+                    const alignSec = isIndex && interval === '15minute' ? 900 : 60;
+                    const plan = getHistoryChunkPlan(isIndex, interval, bounds);
+                    const chunk1StartSec = Math.max(
+                      Math.floor(symTargetStartSec / alignSec) * alignSec,
+                      Math.floor(plan.stepBackFrom(nowMs) / (alignSec * 1000)) * alignSec,
+                    );
+                    const entry1 = fetchedChunk1.get(sym);
+                    const bars1 = entry1?.bars ?? [];
+                    if (entry1) {
+                      await pgCandleCache.upsertBars(
+                        sym,
+                        interval,
+                        bounds,
+                        bars1,
+                        chunk1StartSec,
+                        chunk1DoneSec,
+                      );
+                    }
+                    const merged = mergeCandleBars(pgSeries?.bars ?? [], bars1, maxBars);
+                    // Only carry forward prior PG earliestFetchedSec if prior coverage is contiguous
+                    // with chunk1StartSec; if disjoint after a multi-day gap, walk back across the hole.
+                    const isContiguousWithPrior = Boolean(
+                      pgSeries?.coverage &&
+                        pgSeries.coverage.latestFetchedSec >= chunk1StartSec - Math.max(stepSec * 2, 900),
+                    );
+                    const earliestCov = isContiguousWithPrior
+                      ? Math.min(pgSeries!.coverage!.earliestFetchedSec, chunk1StartSec)
+                      : chunk1StartSec;
+                    mergedBySym.set(sym, {
+                      bars: merged,
+                      earliestSec: earliestCov,
+                      asOfMs: entry1?.asOfMs ?? chunk1DoneMs,
+                      targetStartSec: symTargetStartSec,
+                    });
+                    if (
+                      entry1 &&
+                      plan.maxSyncChunks >= 2 &&
+                      earliestCov > symTargetStartSec + stepSec
+                    ) {
+                      const rawChunk2Start =
+                        Math.floor(plan.stepBackFrom(chunk1StartSec * 1000) / (alignSec * 1000)) * alignSec;
+                      const chunk2StartSec = Math.max(
+                        Math.floor(symTargetStartSec / alignSec) * alignSec,
+                        Math.min(rawChunk2Start, chunk1StartSec - alignSec),
+                      );
+                      if (chunk2StartSec < chunk1StartSec) {
+                        syncChunk2Syms.push({ sym, chunk1StartSec, chunk2StartSec });
+                      }
+                    }
+                  }),
+                );
+
+                // Chunk 2 (sync) for 2-chunk intervals like 5m 24_5 equities so full 20+ trading days arrive immediately
+                if (syncChunk2Syms.length > 0) {
+                  const minStartSec = Math.min(...syncChunk2Syms.map((s) => s.chunk2StartSec));
+                  const maxEndSec = Math.max(...syncChunk2Syms.map((s) => s.chunk1StartSec));
+                  const fetchedChunk2 = await mcpClient.getEquityHistoricals(
+                    {
+                      symbols: syncChunk2Syms.map((s) => s.sym),
+                      interval,
+                      bounds,
+                      startTimeIso: new Date(minStartSec * 1000).toISOString(),
+                      endTimeIso: new Date(maxEndSec * 1000).toISOString(),
+                    },
+                    RequestLane.INTERACTIVE,
+                  );
+                  await Promise.all(
+                    syncChunk2Syms.map(async ({ sym, chunk1StartSec, chunk2StartSec }) => {
+                      const entry2 = fetchedChunk2.get(sym);
+                      const bars2 = entry2?.bars ?? [];
+                      if (entry2) {
+                        await pgCandleCache.upsertBars(
+                          sym,
+                          interval,
+                          bounds,
+                          bars2,
+                          chunk2StartSec,
+                          chunk1StartSec,
+                        );
+                      }
+                      const cur = mergedBySym.get(sym);
+                      if (cur) {
+                        cur.bars = mergeCandleBars(bars2, cur.bars, maxBars);
+                        if (entry2) {
+                          cur.earliestSec = Math.min(cur.earliestSec, chunk2StartSec);
+                        }
+                      }
+                    }),
+                  );
+                }
+
+                for (const sym of coldSyms) {
+                  const state = mergedBySym.get(sym);
+                  if (state && (state.bars.length > 0 || fetchedChunk1.has(sym))) {
+                    out.set(sym, {
+                      symbol: sym,
+                      interval,
+                      bounds,
+                      bars: state.bars,
+                      asOfMs: state.asOfMs,
+                    });
+                    if (state.earliestSec > state.targetStartSec + stepSec) {
+                      scheduleCandleBackfill({
+                        sym,
+                        interval,
+                        bounds,
+                        earliestCoveredSec: state.earliestSec,
+                        targetStartSec: state.targetStartSec,
+                        reqEpoch,
+                      });
+                    }
+                  }
+                }
+              })(),
+            );
+          }
+
+          const settled = await Promise.allSettled(branches);
+          let firstFatalErr: unknown = null;
+          let firstAnyErr: unknown = null;
+          let rejectedCount = 0;
+          for (const r of settled) {
+            if (r.status === 'rejected') {
+              rejectedCount += 1;
+              if (firstAnyErr === null) firstAnyErr = r.reason;
+              if (
+                firstFatalErr === null &&
+                (r.reason instanceof AuthRequiredError || r.reason instanceof AbortError)
+              ) {
+                firstFatalErr = r.reason;
+              }
+            }
+          }
+          if (firstFatalErr !== null) {
+            throw firstFatalErr;
+          }
+          // Fall back to cached PG bars for any symbol whose branch failed transiently
+          for (const sym of missingSymbols) {
+            if (!out.has(sym)) {
+              const pgSeries = pgBySym.get(sym);
+              if (pgSeries && pgSeries.bars.length > 0) {
+                out.set(sym, {
+                  symbol: sym,
+                  interval,
+                  bounds,
+                  bars: pgSeries.bars,
+                  asOfMs: nowMs,
+                });
+              }
+            }
+          }
+          if (rejectedCount === branches.length && branches.length > 0 && out.size === 0 && firstAnyErr !== null) {
+            throw firstAnyErr;
+          }
+          return out;
+        })();
+
+        for (const sym of missingSymbols) {
+          const cacheKey = `${sym}:${interval}:${bounds}`;
+          const symPromise = batchResultPromise
+            .then((fetchedMap) => {
+              const entry = fetchedMap.get(sym) ?? null;
+              if (entry && reqEpoch === getChartCacheEpoch()) {
+                setChartCandlesCacheEntry(cacheKey, entry, clock.now());
+              }
+              return entry;
+            })
+            .finally(() => {
+              if (chartCandlesInFlight.get(cacheKey) === symPromise) {
+                chartCandlesInFlight.delete(cacheKey);
+              }
+            });
+          chartCandlesInFlight.set(cacheKey, symPromise);
+          inFlightToAwait.push({ sym, promise: symPromise });
+        }
+      }
+
+      if (inFlightToAwait.length > 0) {
+        const resolved = await Promise.all(
+          inFlightToAwait.map(async ({ sym, promise }) => ({ sym, data: await promise })),
+        );
+        for (const { sym, data } of resolved) {
+          if (data) {
+            charts[sym] = data;
+          }
+        }
+      }
+
+      // Immutably merge any newer live underlying quote into the current bar bucket
+      // (never overwrite a prior completed day/bucket candle)
+      const mergeNowMs = clock.now();
+      const isExtendedOr24x5 = bounds === '24_5' || bounds === 'extended';
+      if (interval !== 'day' && interval !== 'week' && interval !== 'month') {
+        for (const [sym, series] of Object.entries(charts)) {
+          const liveSpotSubCents = underlyingQuotesCache.get(sym);
+          const liveAsOfMs = underlyingQuoteAsOfCache.get(sym) ?? 0;
+          const eq = equityQuoteCache.get(sym);
+          const lastTradeAtMs = eq?.lastTradeAtMs ?? 0;
+          const hasRecentExtendedTrade =
+            !isExtendedOr24x5 ||
+            (lastTradeAtMs > 0 && mergeNowMs - lastTradeAtMs <= 15 * 60_000) ||
+            (isSimServer && lastTradeAtMs === 0);
+          if (
+            liveSpotSubCents &&
+            liveSpotSubCents > 0 &&
+            liveAsOfMs > series.asOfMs &&
+            series.bars.length > 0 &&
+            isMarketOpenForChartBounds(liveAsOfMs, bounds, sym) &&
+            hasRecentExtendedTrade
+          ) {
+            const spotDollars = Number((liveSpotSubCents / SUBCENTS_PER_DOLLAR).toFixed(4));
+            const lastBar = series.bars[series.bars.length - 1]!;
+            const liveSec = Math.floor(liveAsOfMs / 1000);
+            const bucketSec = Math.floor(liveSec / stepSec) * stepSec;
+            if (bucketSec > lastBar.timeSec) {
+              const syntheticBar: CandleBar = {
+                timeSec: bucketSec,
+                open: spotDollars,
+                high: spotDollars,
+                low: spotDollars,
+                close: spotDollars,
+                volume: 0,
+              };
+              const mergedBars = [...series.bars, syntheticBar].slice(-maxBars);
+              charts[sym] = {
+                ...series,
+                bars: mergedBars,
+                asOfMs: liveAsOfMs,
+              };
+            } else if (bucketSec === lastBar.timeSec) {
+              const updatedLast: CandleBar = {
+                ...lastBar,
+                close: spotDollars,
+                high: Math.max(lastBar.high, spotDollars),
+                low: Math.min(lastBar.low, spotDollars),
+              };
+              charts[sym] = {
+                ...series,
+                bars: [...series.bars.slice(0, -1), updatedLast],
+                asOfMs: liveAsOfMs,
+              };
+            }
+          }
+        }
+      }
+
+      const response: ChartsCandlesResponse = {
+        ok: true,
+        interval,
+        bounds,
+        charts,
+      };
+      return reply.code(200).send(response);
+    } catch (err) {
+      return sendDomainError(reply, err);
+    }
+  });
+
+  app.get('/api/v1/market/l2', async (req, reply) => {
+    try {
+      const q = (req.query ?? {}) as Record<string, unknown>;
+      const rawSym =
+        typeof q['symbol'] === 'string' && q['symbol'].trim().length > 0
+          ? q['symbol'].trim().toUpperCase()
+          : getSelectedChainSymbol();
+      if (!/^[A-Z0-9.\-^]{1,12}$/.test(rawSym)) {
+        return reply.code(400).send({ error: 'Invalid symbol parameter', code: 'VALIDATION_ERROR' });
+      }
+
+      if (mcpClient.isKnownIndexSymbol(rawSym)) {
+        return reply.code(200).send({ ok: true, book: null });
+      }
+
+      const nowMs = clock.now();
+      const cached = priceBookCache.get(rawSym);
+      if (cached && nowMs - cached.fetchedAtMs < l2BookTtlMs) {
+        return reply.code(200).send({ ok: true, book: cached.book });
+      }
+
+      if (mcpClient.getTransportState() !== 'READY') {
+        return reply.code(200).send({ ok: true, book: cached?.book ?? null });
+      }
+
+      let inFlight = priceBookInFlight.get(rawSym);
+      if (!inFlight) {
+        const reqEpoch = getEnrichmentEpoch();
+        inFlight = mcpClient
+          .getEquityPriceBook(rawSym, RequestLane.INTERACTIVE)
+          .then((book) => {
+            if (reqEpoch === getEnrichmentEpoch() && !getIsClosing()) {
+              setPriceBookCacheEntry(rawSym, book, clock.now());
+            }
+            return book;
+          })
+          .finally(() => {
+            if (priceBookInFlight.get(rawSym) === inFlight) {
+              priceBookInFlight.delete(rawSym);
+            }
+          });
+        priceBookInFlight.set(rawSym, inFlight);
+      }
+
+      const book = await inFlight;
+      return reply.code(200).send({ ok: true, book });
+    } catch (err) {
+      return sendDomainError(reply, err);
+    }
+  });
+
+  app.get('/api/v1/charts/option-candles', async (req, reply) => {
+    try {
+      const q = (req.query ?? {}) as Record<string, unknown>;
+      const optionId = typeof q['optionId'] === 'string' ? q['optionId'].trim() : '';
+      if (!optionId || !safeOptionIdRe.test(optionId)) {
+        return reply.code(400).send({ error: 'Valid optionId query parameter is required', code: 'VALIDATION_ERROR' });
+      }
+      const interval = ChartIntervalSchema.parse(
+        typeof q['interval'] === 'string' && q['interval'].trim().length > 0 ? q['interval'].trim() : '5minute',
+      );
+
+      const cacheKey = `${optionId}:${interval}`;
+      const nowMs = clock.now();
+      const cached = optionCandlesCache.get(cacheKey);
+      if (cached && nowMs - cached.fetchedAtMs < optionCandlesTtlMs) {
+        return reply.code(200).send({ ok: true, optionId, interval, bars: cached.bars });
+      }
+
+      if (mcpClient.getTransportState() !== 'READY') {
+        return reply.code(200).send({ ok: true, optionId, interval, bars: cached?.bars ?? [] });
+      }
+
+      let inFlight = optionCandlesInFlight.get(cacheKey);
+      if (!inFlight) {
+        const reqEpoch = getEnrichmentEpoch();
+        const startTimeIso = computeHistoricalStartIso(nowMs, interval, 'regular');
+        inFlight = mcpClient
+          .getOptionHistoricals(optionId, interval, startTimeIso, RequestLane.INTERACTIVE)
+          .then((bars) => {
+            if (reqEpoch === getEnrichmentEpoch() && !getIsClosing()) {
+              setOptionCandlesCacheEntry(cacheKey, bars, clock.now());
+            }
+            return bars;
+          })
+          .finally(() => {
+            if (optionCandlesInFlight.get(cacheKey) === inFlight) {
+              optionCandlesInFlight.delete(cacheKey);
+            }
+          });
+        optionCandlesInFlight.set(cacheKey, inFlight);
+      }
+
+      const bars = await inFlight;
+      return reply.code(200).send({ ok: true, optionId, interval, bars });
+    } catch (err) {
+      return sendDomainError(reply, err);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Focus-Pin & Pre-Warm Option Quote Routes
+  // -------------------------------------------------------------------------
+
+  app.post('/api/v1/quotes/focus', async (req, reply) => {
+    try {
+      const body = z
+        .object({
+          optionId: z
+            .string()
+            .trim()
+            .regex(safeOptionIdRe, 'Invalid optionId format')
+            .nullable()
+            .optional(),
+          optionIds: z
+            .array(z.string().trim().regex(safeOptionIdRe, 'Invalid optionId format'))
+            .max(16)
+            .optional(),
+        })
+        .parse(req.body ?? {});
+
+      if (body.optionIds !== undefined) {
+        setFocusedOptionIds(body.optionIds);
+      } else {
+        setFocusedOptionId(body.optionId ?? null);
+      }
+      const pinned = getFocusedOptionIds();
+      return reply.code(200).send({ ok: true, optionId: getFocusedOptionId(), optionIds: pinned });
+    } catch (err) {
+      return sendDomainError(reply, err);
+    }
+  });
+
+  app.post('/api/v1/quotes/warm', async (req, reply) => {
+    try {
+      const body = z
+        .object({
+          optionId: z.string().trim().regex(safeOptionIdRe, 'Invalid optionId format'),
+          source: z.enum(['hover', 'intent']).optional(),
+        })
+        .parse(req.body ?? {});
+
+      const source = body.source ?? 'intent';
+      const nowMs = clock.now();
+      const existing = quoteCache.get(body.optionId) ?? null;
+      const existingAgeMs = existing ? nowMs - existing.quoteAsOfMs : Number.POSITIVE_INFINITY;
+      const gov = mcpClient.getRateGovernor();
+
+      // (a) Never warm during an active urgent trading saga
+      if (gov.isUrgentSagaActive()) {
+        return reply.code(200).send({ ok: true, quote: existing });
+      }
+      // (b) Skip if cached quote is already <=350ms fresh
+      if (existing && existingAgeMs <= 350) {
+        return reply.code(200).send({ ok: true, quote: existing });
+      }
+      // (c) Protect Lane 0's 3-token burst reserve:
+      //     - Speculative hover warms ALWAYS require >=3.5 total tokens (even on cache miss)
+      //     - Intent warms with <=750ms cached quote also skip when tokens < 3.5
+      if (
+        gov.getAvailableTotalTokens() < 3.5 &&
+        (source === 'hover' || (existing !== null && existingAgeMs <= 750))
+      ) {
+        return reply.code(200).send({ ok: true, quote: existing });
+      }
+      // (d) Market session gating when live (not sim / not ignoreMarketClosed)
+      if (!isSimServer && !ignoreMarketClosed) {
+        const cachedInst = instrumentCache.get(body.optionId);
+        const sym = existing?.symbol ?? cachedInst?.symbol;
+        const exp = existing?.expirationDate ?? cachedInst?.expirationDate;
+        const settle = existing?.settleOnOpen ?? cachedInst?.settleOnOpen;
+        const sessionState = getMarketSessionStatus(nowMs, sym, exp, settle).state;
+        if (sessionState === 'CLOSED' && !existing?.overnightMarkOnly) {
+          return reply.code(200).send({ ok: true, quote: existing });
+        }
+        if ((sessionState === 'EXTENDED_CURB' || existing?.overnightMarkOnly) && existingAgeMs <= 4_500) {
+          return reply.code(200).send({ ok: true, quote: existing });
+        }
+      }
+
+      if (mcpClient.getTransportState() !== 'READY') {
+        return reply.code(200).send({ ok: true, quote: existing });
+      }
+
+      let inFlight = quoteWarmInFlight.get(body.optionId);
+      if (!inFlight) {
+        if (quoteWarmInFlight.size >= maxConcurrentQuoteWarms) {
+          return reply.code(200).send({ ok: true, quote: existing });
+        }
+        const reqEpoch = getAuthSessionEpoch();
+        const hints = new Map<string, OptionInstrumentInfo>();
+        const cachedInst = instrumentCache.get(body.optionId);
+        if (cachedInst) {
+          hints.set(body.optionId, cachedInst);
+        } else if (existing && existing.symbol !== 'UNKNOWN') {
+          hints.set(body.optionId, {
+            optionId: existing.optionId,
+            chainId: existing.chainId,
+            symbol: existing.symbol,
+            expirationDate: existing.expirationDate,
+            strikeSubCents: existing.strikeSubCents,
+            optionType: existing.optionType,
+            multiplier: existing.multiplier,
+            minTicks: existing.minTicks,
+            tradable: true,
+            state: 'active',
+          });
+        }
+        inFlight = mcpClient
+          .getOptionQuotes(
+            [body.optionId],
+            RequestLane.INTERACTIVE,
+            hints.size > 0 ? hints : undefined,
+          )
+          .then((fetched) => {
+            if (reqEpoch !== getAuthSessionEpoch() || getIsClosing()) {
+              return null;
+            }
+            const fresh = fetched.get(body.optionId) ?? null;
+            if (fresh) {
+              const currentCached = quoteCache.get(fresh.optionId);
+              const merged = upsertQuoteRaceSafe(fresh);
+              if (!currentCached || merged !== currentCached) {
+                const currentOptionPositions = getOptionPositions();
+                let touchedPositions = false;
+                if (currentOptionPositions.some((p) => p.optionId === merged.optionId)) {
+                  setOptionPositions(mergeQuotesIntoOptionPositions(currentOptionPositions));
+                  touchedPositions = true;
+                }
+                const currentActiveChain = getActiveChain();
+                let touchedChain = false;
+                if (currentActiveChain) {
+                  const nextStrikes = currentActiveChain.strikes.map((row) => {
+                    if (row.call?.optionId === merged.optionId) {
+                      touchedChain = true;
+                      return { ...row, call: merged };
+                    }
+                    if (row.put?.optionId === merged.optionId) {
+                      touchedChain = true;
+                      return { ...row, put: merged };
+                    }
+                    return row;
+                  });
+                  if (touchedChain) {
+                    setActiveChain({ ...currentActiveChain, strikes: nextStrikes, asOfMs: clock.now() });
+                  }
+                }
+                if (touchedChain || touchedPositions) {
+                  broadcastQuoteDelta({
+                    optionIds: [merged.optionId],
+                    underlyingSymbols: [],
+                    includeOptionPositions: touchedPositions,
+                    touchedChain,
+                  });
+                }
+              }
+              return merged;
+            }
+            return quoteCache.get(body.optionId) ?? null;
+          })
+          .catch(() => (reqEpoch === getAuthSessionEpoch() && !getIsClosing() ? (quoteCache.get(body.optionId) ?? null) : null))
+          .finally(() => {
+            if (quoteWarmInFlight.get(body.optionId) === inFlight) {
+              quoteWarmInFlight.delete(body.optionId);
+            }
+          });
+        quoteWarmInFlight.set(body.optionId, inFlight);
+      }
+
+      const quote = await inFlight;
+      return reply.code(200).send({ ok: true, quote });
+    } catch (err) {
+      if (err instanceof z.ZodError) {
+        return sendDomainError(reply, err);
+      }
+      return reply.code(200).send({ ok: true, quote: null });
+    }
+  });
+}

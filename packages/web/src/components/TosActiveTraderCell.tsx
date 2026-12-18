@@ -1,0 +1,2761 @@
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {
+  computeDte,
+  computeMidSubCents,
+  computeSpreadBps,
+  getEasternParts,
+  getMarketSessionStatus,
+  isAllHoursIndexOrderEligible,
+  PENNY_MIN_TICKS,
+  roundToTick,
+  stepPriceByTicks,
+  WORKING_ORDER_STATE_SET,
+  type BrokerOrder,
+  type CockpitSnapshot,
+  type CreatePriceTriggerRequest,
+  type EquityPosition,
+  type EquityPriceBookLevel,
+  type EquityPriceBookSnapshot,
+  type OptionAction,
+  type OptionContractQuote,
+  type OptionPosition,
+  type SingleLegOrderIntent,
+} from '@better-robinhood/shared';
+import {
+  Activity,
+  Crosshair,
+  Layers,
+  Link2,
+  List,
+  SlidersHorizontal,
+} from 'lucide-react';
+import { cockpitApi } from '../api/client';
+import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
+import { TickerLogo } from './TickerLogo';
+import {
+  formatClockTime,
+  formatCompactDollars,
+  formatContractLabel,
+  formatDteBadge,
+  formatPct,
+  formatSubCentsPlain,
+  generateUuidV4,
+} from '../utils/format';
+import { formatCompactSize, isPassiveLadderPrice } from './tradeLadderLogic';
+
+export interface TosTapePrint {
+  id: string;
+  tsMs: number;
+  priceSubCents: number;
+  size: number;
+  side: 'up' | 'down' | 'flat';
+}
+
+export interface TosActiveTraderCellProps {
+  slotId: string;
+  mode: 'option' | 'equity';
+  onChangeMode?: (nextMode: 'option' | 'equity') => void;
+  snapshot: CockpitSnapshot | null;
+  quote?: OptionContractQuote | null;
+  position?: OptionPosition | null;
+  availableOptions?: readonly OptionContractQuote[];
+  onSelectOptionId?: (optionId: string) => void;
+  equitySymbol?: string;
+  equityPriceSubCents?: number | null;
+  equityChangePct?: number | null;
+  equityPosition?: EquityPosition | null;
+  equityBook?: EquityPriceBookSnapshot | null;
+  onChangeEquitySymbol?: (nextSymbol: string) => void;
+  tapePrints: readonly TosTapePrint[];
+  safetyMode: ExecutionSafetyMode;
+  isLiveMode: boolean;
+  isFrozenQuotes: boolean;
+  smartFastPace?: boolean;
+  smartFallbackToMarket?: boolean;
+  onSubmitOrder: (refId: string, intent: SingleLegOrderIntent) => Promise<boolean>;
+  onCancelOrder: (brokerOrderId: string) => Promise<void>;
+  onFlattenPosition: (pos: OptionPosition) => Promise<void>;
+  onCreatePriceTrigger?: (req: CreatePriceTriggerRequest) => Promise<void>;
+  onLinkSymbol?: (symbol: string) => void;
+}
+
+type OrderTemplate = 'Single' | 'SMART';
+type RightPanelView = 'AT' | 'L2' | 'GREEKS';
+
+interface PendingOrderConfirm {
+  kind: 'ORDER';
+  intent: SingleLegOrderIntent;
+  label: string;
+  tone: 'buy' | 'sell';
+}
+
+interface PendingFlattenConfirm {
+  kind: 'FLATTEN';
+  position: OptionPosition;
+  label: string;
+}
+
+interface PendingTriggerConfirm {
+  kind: 'TRIGGER';
+  request: CreatePriceTriggerRequest;
+  positionType: 'long' | 'short';
+  positionQty: number;
+  label: string;
+}
+
+type PendingConfirm = PendingOrderConfirm | PendingFlattenConfirm | PendingTriggerConfirm;
+
+interface StatusPill {
+  tone: 'warn' | 'error' | 'info' | 'ok';
+  text: string;
+  offer0dteAck?: boolean;
+  offerWideSpreadAck?: boolean;
+}
+
+interface EquityLadderRow {
+  key: string;
+  priceSubCents: number;
+  bidQty: number;
+  askQty: number;
+  isBid: boolean;
+  isAsk: boolean;
+  isLast: boolean;
+  isAvg: boolean;
+}
+
+const OPTION_QTY_PRESETS = [1, 5, 10, 25] as const;
+const EQUITY_QTY_PRESETS = [100, 300, 500] as const;
+const LADDER_HALF_ROWS = 40; // 81 tick-aligned rungs: fills full height in 2×1, 2×2, 2×3, and maximized views
+const DEFAULT_DOM_SPLIT_PCT = 62;
+const MIN_DOM_SPLIT_PCT = 35;
+const MAX_DOM_SPLIT_PCT = 80;
+
+function readSession0DteAck(todayDate: string): boolean {
+  try {
+    return window.sessionStorage.getItem(`rh_cockpit_0dte_ack_${todayDate}`) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function writeSession0DteAck(todayDate: string, value: boolean): void {
+  try {
+    window.sessionStorage.setItem(`rh_cockpit_0dte_ack_${todayDate}`, value ? 'true' : 'false');
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function formatEquityQty(qty: number): string {
+  if (!Number.isFinite(qty)) return '0';
+  if (Number.isInteger(qty)) return String(qty);
+  return qty.toFixed(2);
+}
+
+function formatCompactTelemetryDollars(cents: number, signed = false): string {
+  const abs = Math.abs(cents) / 100;
+  const prefix = cents < 0 ? '-' : signed && cents > 0 ? '+' : '';
+  if (abs >= 1_000_000) return `${prefix}$${(abs / 1_000_000).toFixed(1)}M`;
+  if (abs >= 10_000) return `${prefix}$${(abs / 1_000).toFixed(1)}k`;
+  if (abs >= 100 || Math.abs(abs - Math.round(abs)) < 0.005) {
+    return `${prefix}$${Math.round(abs).toLocaleString('en-US')}`;
+  }
+  return formatCompactDollars(cents, signed);
+}
+
+export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.memo(
+  ({
+    slotId,
+    mode,
+    onChangeMode,
+    snapshot,
+    quote = null,
+    position = null,
+    availableOptions = [],
+    onSelectOptionId,
+    equitySymbol = 'SPY',
+    equityPriceSubCents = null,
+    equityChangePct = null,
+    equityPosition = null,
+    equityBook = null,
+    onChangeEquitySymbol,
+    tapePrints,
+    safetyMode,
+    isLiveMode,
+    isFrozenQuotes,
+    smartFastPace = false,
+    smartFallbackToMarket = false,
+    onSubmitOrder,
+    onCancelOrder,
+    onFlattenPosition,
+    onCreatePriceTrigger,
+    onLinkSymbol,
+  }) => {
+    const policy = snapshot?.policy ?? null;
+    const activeAccountNumber =
+      snapshot?.activeAccountNumber ??
+      position?.accountNumber ??
+      equityPosition?.accountNumber ??
+      '';
+    const activeAccount = useMemo(
+      () => snapshot?.accounts.find((a) => a.accountNumber === activeAccountNumber) ?? null,
+      [snapshot?.accounts, activeAccountNumber],
+    );
+    const isAccountTradable = Boolean(activeAccount?.agenticAllowed);
+
+    const nowMs = snapshot?.serverNowMs ?? Date.now();
+    const todayDate = useMemo(() => getEasternParts(nowMs).dateStr, [nowMs]);
+
+    const [qty, setQty] = useState<number>(() => (mode === 'equity' ? 100 : 1));
+    const [qtyDraft, setQtyDraft] = useState<string>(() => (mode === 'equity' ? '100' : '1'));
+    const [template, setTemplate] = useState<OrderTemplate>('Single');
+    const [autoSend, setAutoSend] = useState<boolean>(false);
+    const [ack0dte, setAck0dte] = useState<boolean>(() => readSession0DteAck(todayDate));
+    const [ackWideSpread, setAckWideSpread] = useState<boolean>(false);
+    const [mainView, setMainView] = useState<RightPanelView>('AT');
+    const [showAt, setShowAt] = useState<boolean>(true);
+    const [showTs, setShowTs] = useState<boolean>(false);
+    const [domSplitPct, setDomSplitPct] = useState<number>(DEFAULT_DOM_SPLIT_PCT);
+    const [isDraggingSplit, setIsDraggingSplit] = useState<boolean>(false);
+    const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
+    const [statusPill, setStatusPill] = useState<StatusPill | null>(null);
+    const [busy, setBusy] = useState<boolean>(false);
+
+    // Editable equity symbol state
+    const [editingSymbol, setEditingSymbol] = useState<boolean>(false);
+    const [symbolDraft, setSymbolDraft] = useState<string>(equitySymbol);
+    const symbolInputRef = useRef<HTMLInputElement | null>(null);
+
+    // Anchor price & DOM scroll refs for auto-centering
+    const [anchorSubCents, setAnchorSubCents] = useState<number>(0);
+    const [isHoveringDom, setIsHoveringDom] = useState<boolean>(false);
+    const domScrollRef = useRef<HTMLDivElement | null>(null);
+    const centerRowRef = useRef<HTMLDivElement | null>(null);
+    const splitContainerRef = useRef<HTMLDivElement | null>(null);
+    const lastOptionIdRef = useRef<string | null>(null);
+    const lastEquitySymRef = useRef<string>(equitySymbol);
+    const prevModeRef = useRef<'option' | 'equity'>(mode);
+    const statusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const busyRef = useRef<boolean>(false);
+    const dragCleanupRef = useRef<(() => void) | null>(null);
+
+    const flashStatus = useCallback(
+      (
+        tone: StatusPill['tone'],
+        text: string,
+        opts?: { offer0dteAck?: boolean; offerWideSpreadAck?: boolean },
+      ) => {
+        if (statusTimerRef.current !== null) {
+          clearTimeout(statusTimerRef.current);
+        }
+        setStatusPill({
+          tone,
+          text,
+          offer0dteAck: opts?.offer0dteAck,
+          offerWideSpreadAck: opts?.offerWideSpreadAck,
+        });
+        statusTimerRef.current = setTimeout(() => {
+          statusTimerRef.current = null;
+          setStatusPill(null);
+        }, 4200);
+      },
+      [],
+    );
+
+    useEffect(() => {
+      return () => {
+        if (statusTimerRef.current !== null) {
+          clearTimeout(statusTimerRef.current);
+        }
+        dragCleanupRef.current?.();
+      };
+    }, []);
+
+    useEffect(() => {
+      setAck0dte(readSession0DteAck(todayDate));
+    }, [todayDate]);
+
+    useEffect(() => {
+      setSymbolDraft(equitySymbol);
+    }, [equitySymbol]);
+
+    useEffect(() => {
+      if (editingSymbol) {
+        symbolInputRef.current?.focus();
+        symbolInputRef.current?.select();
+      }
+    }, [editingSymbol]);
+
+    // Reset wide-spread acknowledgement when switching option contracts
+    useEffect(() => {
+      setAckWideSpread(false);
+    }, [quote?.optionId]);
+
+    // Reset autoSend automatically whenever not ARMED_ONE_CLICK or not LIVE
+    useEffect(() => {
+      if (safetyMode !== 'ARMED_ONE_CLICK' || !isLiveMode) {
+        setAutoSend(false);
+      }
+    }, [safetyMode, isLiveMode]);
+
+    // Reset safe default quantity & view when flipping between Option and Stock modes
+    useEffect(() => {
+      if (prevModeRef.current === mode) return;
+      prevModeRef.current = mode;
+      const defaultQty = mode === 'equity' ? 100 : 1;
+      setQty(defaultQty);
+      setQtyDraft(String(defaultQty));
+      if (mode === 'equity') {
+        setMainView((v) => (v === 'GREEKS' ? 'AT' : v));
+      }
+    }, [mode]);
+
+    // Clear staged confirmation if contract, account, position, acks, or safety regime change
+    useEffect(() => {
+      setPendingConfirm(null);
+    }, [
+      quote?.optionId,
+      mode,
+      safetyMode,
+      isLiveMode,
+      isFrozenQuotes,
+      activeAccountNumber,
+      ack0dte,
+      ackWideSpread,
+      position?.optionId,
+      position?.positionType,
+      position?.quantity,
+      position?.availableQty,
+    ]);
+
+    // Escape key dismisses staged confirmation
+    useEffect(() => {
+      if (!pendingConfirm) return;
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') {
+          setPendingConfirm(null);
+        }
+      };
+      window.addEventListener('keydown', onKeyDown);
+      return () => window.removeEventListener('keydown', onKeyDown);
+    }, [pendingConfirm]);
+
+    // Option pricing math
+    const minTicks = quote?.minTicks ?? PENNY_MIN_TICKS;
+    const minTickFloor = Math.max(100, minTicks.belowTickSubCents);
+
+    const safeBidSubCents =
+      quote && quote.bidSubCents > 0 ? roundToTick(quote.bidSubCents, minTicks, 'down') : 0;
+    const safeAskSubCents =
+      quote && quote.askSubCents > 0 ? roundToTick(quote.askSubCents, minTicks, 'up') : 0;
+    const liveMidSubCents = quote
+      ? computeMidSubCents(quote.bidSubCents, quote.askSubCents, minTicks)
+      : 0;
+    const liveMarkSubCents = quote
+      ? quote.markSubCents > 0
+        ? quote.markSubCents
+        : liveMidSubCents
+      : 0;
+    const roundedMarkSubCents =
+      quote && liveMarkSubCents > 0 ? roundToTick(liveMarkSubCents, minTicks, 'nearest') : 0;
+    const roundedLastSubCents =
+      quote && quote.lastTradeSubCents > 0
+        ? roundToTick(quote.lastTradeSubCents, minTicks, 'nearest')
+        : 0;
+    const roundedAvgCostSubCents =
+      quote && position && position.averageCostPerShareSubCents > 0
+        ? roundToTick(position.averageCostPerShareSubCents, minTicks, 'nearest')
+        : 0;
+
+    // Keep anchor centered on option switch or when not hovering
+    useEffect(() => {
+      if (mode !== 'option') return;
+      const optId = quote?.optionId ?? null;
+      const targetCenter =
+        roundedMarkSubCents > 0
+          ? roundedMarkSubCents
+          : safeBidSubCents > 0 && safeAskSubCents > 0
+            ? roundToTick(Math.round((safeBidSubCents + safeAskSubCents) / 2), minTicks, 'nearest')
+            : safeAskSubCents > 0
+              ? safeAskSubCents
+              : safeBidSubCents > 0
+                ? safeBidSubCents
+                : minTickFloor;
+
+      if (optId !== lastOptionIdRef.current) {
+        lastOptionIdRef.current = optId;
+        setAnchorSubCents(targetCenter);
+        return;
+      }
+      if (!isHoveringDom && targetCenter > 0) {
+        setAnchorSubCents(targetCenter);
+      }
+    }, [
+      mode,
+      quote?.optionId,
+      roundedMarkSubCents,
+      safeBidSubCents,
+      safeAskSubCents,
+      minTicks,
+      minTickFloor,
+      isHoveringDom,
+    ]);
+
+    const dte = quote ? computeDte(quote.expirationDate, nowMs) : 1;
+    const is0Dte = mode === 'option' && Boolean(quote) && dte <= 0;
+    const requires0DteAckForOpen = is0Dte && (policy?.require0dteAck ?? true);
+    const spreadBps = quote ? computeSpreadBps(quote.bidSubCents, quote.askSubCents) : 0;
+    const isWideSpread =
+      mode === 'option' &&
+      Boolean(quote) &&
+      (Boolean(quote?.overnightMarkOnly) || spreadBps >= (policy?.spreadWarningBps ?? 500));
+    const allowShortOptions = policy?.allowShortOptions ?? true;
+    const allowMarketOrders = policy?.allowMarketOrders ?? true;
+
+    const quoteSession = quote
+      ? getMarketSessionStatus(
+          nowMs,
+          quote.symbol,
+          quote.expirationDate,
+          quote.settleOnOpen ?? position?.settleOnOpen,
+        )
+      : null;
+    const isExtendedCurb =
+      quoteSession?.state === 'EXTENDED_CURB' ||
+      Boolean(
+        quote &&
+          quoteSession?.state === 'CLOSED' &&
+          isAllHoursIndexOrderEligible(
+            nowMs,
+            quote.symbol,
+            quote.expirationDate,
+            quote.settleOnOpen ?? position?.settleOnOpen,
+          ),
+      );
+
+    const heldLongQty = position && position.positionType === 'long' ? position.availableQty : 0;
+    const heldShortQty = position && position.positionType === 'short' ? position.availableQty : 0;
+
+    // Deduplicated options for dropdown
+    const selectorOptions = useMemo(() => {
+      const map = new Map<string, OptionContractQuote>();
+      if (quote) {
+        map.set(quote.optionId, quote);
+      }
+      for (const opt of availableOptions) {
+        if (!map.has(opt.optionId)) {
+          map.set(opt.optionId, opt);
+        }
+      }
+      return Array.from(map.values());
+    }, [availableOptions, quote]);
+
+    // Working broker orders for this option contract
+    const contractWorkingOrders = useMemo(() => {
+      if (mode !== 'option' || !quote?.optionId || !snapshot?.brokerOrders) {
+        return [] as BrokerOrder[];
+      }
+      return snapshot.brokerOrders.filter((order) => {
+        if (order.isMultiLeg) return false;
+        if (!WORKING_ORDER_STATE_SET.has(order.state.toLowerCase())) return false;
+        if (activeAccountNumber && order.accountNumber !== activeAccountNumber) return false;
+        return order.legs[0]?.optionId === quote.optionId;
+      });
+    }, [mode, quote?.optionId, snapshot?.brokerOrders, activeAccountNumber]);
+
+    const { workingBuyCount, workingSellCount, buyOrdersByPrice, sellOrdersByPrice } = useMemo(() => {
+      let buyCount = 0;
+      let sellCount = 0;
+      const buyMap = new Map<number, BrokerOrder[]>();
+      const sellMap = new Map<number, BrokerOrder[]>();
+      for (const order of contractWorkingOrders) {
+        const leg = order.legs[0];
+        if (!leg) continue;
+        const px =
+          order.limitPriceSubCents > 0
+            ? (roundToTick(order.limitPriceSubCents, minTicks, 'nearest') as number)
+            : roundedMarkSubCents;
+        if (leg.side === 'buy') {
+          buyCount += 1;
+          const list = buyMap.get(px) ?? [];
+          list.push(order);
+          buyMap.set(px, list);
+        } else {
+          sellCount += 1;
+          const list = sellMap.get(px) ?? [];
+          list.push(order);
+          sellMap.set(px, list);
+        }
+      }
+      return {
+        workingBuyCount: buyCount,
+        workingSellCount: sellCount,
+        buyOrdersByPrice: buyMap,
+        sellOrdersByPrice: sellMap,
+      };
+    }, [contractWorkingOrders, minTicks, roundedMarkSubCents]);
+
+    // Full tick-aligned price ladder for Option DOM (81 rungs centered on live mark/anchor)
+    const hasOptionQuote = mode === 'option' && Boolean(quote);
+    const optionLadderPrices = useMemo(() => {
+      if (!hasOptionQuote) return [] as number[];
+      const center = anchorSubCents > 0 ? anchorSubCents : roundedMarkSubCents || minTickFloor;
+      const seen = new Set<number>();
+      const rows: number[] = [];
+      for (let offset = LADDER_HALF_ROWS; offset >= -LADDER_HALF_ROWS; offset--) {
+        const px = stepPriceByTicks(center, offset, minTicks) as number;
+        if (!seen.has(px)) {
+          seen.add(px);
+          rows.push(px);
+        }
+      }
+      return rows;
+    }, [hasOptionQuote, anchorSubCents, roundedMarkSubCents, minTicks, minTickFloor]);
+
+    const optionCenterPrice = useMemo(() => {
+      if (optionLadderPrices.length === 0) return 0;
+      if (roundedMarkSubCents > 0 && optionLadderPrices.includes(roundedMarkSubCents)) {
+        return roundedMarkSubCents;
+      }
+      if (anchorSubCents > 0 && optionLadderPrices.includes(anchorSubCents)) {
+        return anchorSubCents;
+      }
+      return optionLadderPrices[Math.floor(optionLadderPrices.length / 2)] ?? 0;
+    }, [optionLadderPrices, roundedMarkSubCents, anchorSubCents]);
+
+    const optionMaxBookSize = useMemo(() => {
+      const b = quote?.bidSize ?? 0;
+      const a = quote?.askSize ?? 0;
+      return Math.max(1, b, a);
+    }, [quote?.bidSize, quote?.askSize]);
+
+    // Only consume equityBook when its symbol matches active symbol
+    const matchedEquityBook = useMemo(() => {
+      if (!equityBook) return null;
+      const bookSym = equityBook.symbol.trim().toUpperCase();
+      const targetEqSym = equitySymbol.trim().toUpperCase();
+      const targetOptSym = quote?.symbol?.trim().toUpperCase() ?? '';
+      if (mode === 'equity') {
+        return targetEqSym && bookSym === targetEqSym ? equityBook : null;
+      }
+      if ((targetEqSym && bookSym === targetEqSym) || (targetOptSym && bookSym === targetOptSym)) {
+        return equityBook;
+      }
+      return null;
+    }, [equityBook, equitySymbol, quote?.symbol, mode]);
+
+    const l2DisplaySymbol = (
+      matchedEquityBook?.symbol ||
+      (mode === 'option' ? equitySymbol || quote?.symbol || '' : equitySymbol)
+    )
+      .trim()
+      .toUpperCase();
+
+    // Sorted L2 book & imbalance telemetry (available in BOTH option L2 Book tab and equity Depth tab)
+    const {
+      sortedEquityBids,
+      sortedEquityAsks,
+      l2MaxDepthQty,
+      l2TotalBidQty,
+      l2TotalAskQty,
+      l2BidImbalancePct,
+    } = useMemo(() => {
+      const rawBids = (matchedEquityBook?.bids ?? []).filter((b) => b.priceSubCents > 0);
+      const rawAsks = (matchedEquityBook?.asks ?? []).filter((a) => a.priceSubCents > 0);
+      const descBids = [...rawBids]
+        .sort((a, b) => b.priceSubCents - a.priceSubCents)
+        .slice(0, LADDER_HALF_ROWS);
+      const ascAsks = [...rawAsks]
+        .sort((a, b) => a.priceSubCents - b.priceSubCents)
+        .slice(0, LADDER_HALF_ROWS);
+      let maxQty = 1;
+      let totalBid = 0;
+      let totalAsk = 0;
+      for (const b of descBids) {
+        if (b.quantity > maxQty) maxQty = b.quantity;
+        totalBid += b.quantity;
+      }
+      for (const a of ascAsks) {
+        if (a.quantity > maxQty) maxQty = a.quantity;
+        totalAsk += a.quantity;
+      }
+      const totalAll = totalBid + totalAsk;
+      const bidPct = totalAll > 0 ? Math.round((totalBid / totalAll) * 100) : 50;
+      return {
+        sortedEquityBids: descBids,
+        sortedEquityAsks: ascAsks,
+        l2MaxDepthQty: maxQty,
+        l2TotalBidQty: totalBid,
+        l2TotalAskQty: totalAsk,
+        l2BidImbalancePct: bidPct,
+      };
+    }, [matchedEquityBook]);
+
+    // Equity L2 best bid/ask and ladder rows
+    const equityBestBid = useMemo(() => {
+      if (sortedEquityBids.length > 0) {
+        return sortedEquityBids[0]!.priceSubCents;
+      }
+      return equityPosition && equityPosition.bidSubCents > 0 ? equityPosition.bidSubCents : 0;
+    }, [sortedEquityBids, equityPosition]);
+
+    const equityBestAsk = useMemo(() => {
+      if (sortedEquityAsks.length > 0) {
+        return sortedEquityAsks[0]!.priceSubCents;
+      }
+      return equityPosition && equityPosition.askSubCents > 0 ? equityPosition.askSubCents : 0;
+    }, [sortedEquityAsks, equityPosition]);
+
+    const equityLivePrice =
+      equityPriceSubCents && equityPriceSubCents > 0
+        ? equityPriceSubCents
+        : equityPosition && equityPosition.lastPriceSubCents > 0
+          ? equityPosition.lastPriceSubCents
+          : equityBestBid > 0 && equityBestAsk > 0
+            ? Math.round((equityBestBid + equityBestAsk) / 2)
+            : 0;
+
+    const { equityLadderRows, equityCenterKey, equityMaxDepthQty, hasRealEquityBook } = useMemo(() => {
+      if (mode !== 'equity') {
+        return {
+          equityLadderRows: [] as EquityLadderRow[],
+          equityCenterKey: '',
+          equityMaxDepthQty: 1,
+          hasRealEquityBook: false,
+        };
+      }
+      const avgPx = equityPosition?.averageCostSubCents ?? 0;
+
+      if (sortedEquityBids.length > 0 || sortedEquityAsks.length > 0) {
+        const topAsksDesc = sortedEquityAsks.slice(0, LADDER_HALF_ROWS).reverse();
+        const topBidsDesc = sortedEquityBids.slice(0, LADDER_HALF_ROWS);
+
+        const bestAskPx = sortedEquityAsks[0]?.priceSubCents ?? 0;
+        const bestBidPx = sortedEquityBids[0]?.priceSubCents ?? 0;
+
+        let maxQty = 1;
+        const rows: EquityLadderRow[] = [];
+
+        for (const lvl of topAsksDesc) {
+          if (lvl.quantity > maxQty) maxQty = lvl.quantity;
+          rows.push({
+            key: `ask-${lvl.priceSubCents}`,
+            priceSubCents: lvl.priceSubCents,
+            bidQty: 0,
+            askQty: lvl.quantity,
+            isBid: false,
+            isAsk: lvl.priceSubCents === bestAskPx,
+            isLast: equityLivePrice > 0 && Math.abs(lvl.priceSubCents - equityLivePrice) <= 50,
+            isAvg: avgPx > 0 && Math.abs(lvl.priceSubCents - avgPx) <= 50,
+          });
+        }
+        for (const lvl of topBidsDesc) {
+          if (lvl.quantity > maxQty) maxQty = lvl.quantity;
+          rows.push({
+            key: `bid-${lvl.priceSubCents}`,
+            priceSubCents: lvl.priceSubCents,
+            bidQty: lvl.quantity,
+            askQty: 0,
+            isBid: lvl.priceSubCents === bestBidPx,
+            isAsk: false,
+            isLast: equityLivePrice > 0 && Math.abs(lvl.priceSubCents - equityLivePrice) <= 50,
+            isAvg: avgPx > 0 && Math.abs(lvl.priceSubCents - avgPx) <= 50,
+          });
+        }
+
+        const spreadRow =
+          rows.find((r) => r.isBid) ??
+          rows.find((r) => r.isAsk) ??
+          rows[Math.floor(rows.length / 2)];
+
+        return {
+          equityLadderRows: rows,
+          equityCenterKey: spreadRow?.key ?? '',
+          equityMaxDepthQty: maxQty,
+          hasRealEquityBook: true,
+        };
+      }
+
+      const rows: EquityLadderRow[] = [];
+      let centerKey = '';
+      if (equityLivePrice > 0) {
+        const tickStep =
+          equityLivePrice >= 40_000_000
+            ? 2500
+            : equityLivePrice >= 10_000_000
+              ? 1000
+              : 100;
+        const center = Math.max(tickStep, Math.round(equityLivePrice / tickStep) * tickStep);
+        const seenPx = new Set<number>();
+        for (let offset = LADDER_HALF_ROWS; offset >= -LADDER_HALF_ROWS; offset--) {
+          const px = Math.max(tickStep, center + offset * tickStep);
+          if (seenPx.has(px)) continue;
+          seenPx.add(px);
+          const key = `tick-${px}`;
+          if (offset === 0) centerKey = key;
+          rows.push({
+            key,
+            priceSubCents: px,
+            bidQty: 0,
+            askQty: 0,
+            isBid: equityBestBid > 0 && Math.abs(px - equityBestBid) < tickStep,
+            isAsk: equityBestAsk > 0 && Math.abs(px - equityBestAsk) < tickStep,
+            isLast: offset === 0,
+            isAvg: avgPx > 0 && Math.abs(px - avgPx) < tickStep,
+          });
+        }
+      }
+      return {
+        equityLadderRows: rows,
+        equityCenterKey: centerKey,
+        equityMaxDepthQty: 1,
+        hasRealEquityBook: false,
+      };
+    }, [
+      mode,
+      sortedEquityBids,
+      sortedEquityAsks,
+      equityPosition,
+      equityLivePrice,
+      equityBestBid,
+      equityBestAsk,
+    ]);
+
+    const isHoveringDomRef = useRef(isHoveringDom);
+    isHoveringDomRef.current = isHoveringDom;
+
+    // Auto-center DOM scroll container on Mark / Bid-Ask / Last row
+    const scrollDomToCenter = useCallback(() => {
+      const container = domScrollRef.current;
+      const row = centerRowRef.current;
+      if (!container || !row) return;
+      const targetTop = Math.max(
+        0,
+        row.offsetTop - container.clientHeight / 2 + row.clientHeight / 2,
+      );
+      container.scrollTop = targetTop;
+    }, []);
+
+    // Re-center automatically when DOM container height changes (e.g. 2x1 <-> 2x2 <-> 2x3 or splitter drag)
+    useEffect(() => {
+      if (!showAt || mainView !== 'AT') return;
+      const container = domScrollRef.current;
+      if (!container || typeof ResizeObserver === 'undefined') return;
+      let lastH = container.clientHeight;
+      let rafId = 0;
+      const ro = new ResizeObserver((entries) => {
+        const h = Math.round(entries[0]?.contentRect.height ?? container.clientHeight);
+        if (h > 0 && Math.abs(h - lastH) >= 4) {
+          lastH = h;
+          if (!isHoveringDomRef.current) {
+            window.cancelAnimationFrame(rafId);
+            rafId = window.requestAnimationFrame(() => {
+              if (!isHoveringDomRef.current) scrollDomToCenter();
+            });
+          }
+        }
+      });
+      ro.observe(container);
+      return () => {
+        window.cancelAnimationFrame(rafId);
+        ro.disconnect();
+      };
+    }, [showAt, mainView, scrollDomToCenter]);
+
+    useLayoutEffect(() => {
+      if (!showAt || mainView !== 'AT') return;
+      const symChanged = mode === 'equity' && lastEquitySymRef.current !== equitySymbol;
+      if (symChanged) {
+        lastEquitySymRef.current = equitySymbol;
+      }
+      if (isHoveringDom && !symChanged) return;
+
+      scrollDomToCenter();
+      const rafId = window.requestAnimationFrame(() => {
+        scrollDomToCenter();
+      });
+      return () => window.cancelAnimationFrame(rafId);
+    }, [
+      mode,
+      showAt,
+      mainView,
+      quote?.optionId,
+      equitySymbol,
+      optionCenterPrice,
+      anchorSubCents,
+      equityCenterKey,
+      isHoveringDom,
+      scrollDomToCenter,
+    ]);
+
+    // Vertical resize handle drag between DOM (AT) and Time & Sales (TS)
+    const handleStartSplitDrag = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      const container = splitContainerRef.current;
+      if (!container) return;
+
+      dragCleanupRef.current?.();
+      setIsDraggingSplit(true);
+
+      const updateWidth = (clientX: number) => {
+        const rect = container.getBoundingClientRect();
+        if (rect.width <= 0) return;
+        const pct = ((clientX - rect.left) / rect.width) * 100;
+        const clamped = Math.max(MIN_DOM_SPLIT_PCT, Math.min(MAX_DOM_SPLIT_PCT, pct));
+        setDomSplitPct(clamped);
+      };
+
+      const onPointerMove = (moveEvent: PointerEvent) => {
+        updateWidth(moveEvent.clientX);
+      };
+
+      const cleanup = () => {
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerUp);
+        window.removeEventListener('pointercancel', onPointerUp);
+        document.body.style.cursor = '';
+        dragCleanupRef.current = null;
+        setIsDraggingSplit(false);
+      };
+
+      const onPointerUp = () => {
+        cleanup();
+      };
+
+      document.body.style.cursor = 'col-resize';
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', onPointerUp);
+      window.addEventListener('pointercancel', onPointerUp);
+      dragCleanupRef.current = cleanup;
+    }, []);
+
+    const handleHoverWarmQuote = useCallback(() => {
+      if (mode === 'option' && quote?.optionId && isLiveMode) {
+        void cockpitApi.warmQuote(quote.optionId, { source: 'hover' });
+      }
+    }, [mode, quote?.optionId, isLiveMode]);
+
+    const handleIntentWarmQuote = useCallback(() => {
+      if (mode === 'option' && quote?.optionId && isLiveMode) {
+        void cockpitApi.warmQuote(quote.optionId, { source: 'intent' });
+      }
+    }, [mode, quote?.optionId, isLiveMode]);
+
+    // Safety & action helpers
+    const resolveOptionAction = useCallback(
+      (side: 'buy' | 'sell'): { action: OptionAction; blockedReason?: string } => {
+        if (side === 'buy') {
+          if (position?.positionType === 'short') {
+            if (qty <= heldShortQty) return { action: 'BTC' };
+            return {
+              action: 'BTC',
+              blockedReason:
+                heldShortQty > 0
+                  ? `Only ${heldShortQty} short avail`
+                  : 'Short qty locked by working orders',
+            };
+          }
+          return { action: 'BTO' };
+        }
+        if (position?.positionType === 'long') {
+          if (qty <= heldLongQty) return { action: 'STC' };
+          return {
+            action: 'STC',
+            blockedReason:
+              heldLongQty > 0
+                ? `Only ${heldLongQty} long avail`
+                : 'Long qty locked by working orders',
+          };
+        }
+        if (!allowShortOptions) {
+          return { action: 'STO', blockedReason: 'STO disabled in Risk Policy' };
+        }
+        return { action: 'STO' };
+      },
+      [position?.positionType, qty, heldShortQty, heldLongQty, allowShortOptions],
+    );
+
+    const checkLiveOrderGates = useCallback((): string | null => {
+      if (mode === 'equity') {
+        return 'Equity L2 · View Only (option orders only)';
+      }
+      if (!quote || !activeAccountNumber) {
+        return 'Select an option contract';
+      }
+      if (!isLiveMode) {
+        return 'READ-ONLY';
+      }
+      if (isFrozenQuotes) {
+        return 'FROZEN';
+      }
+      if (!isAccountTradable) {
+        return 'Primary RO';
+      }
+      return null;
+    }, [mode, quote, activeAccountNumber, isLiveMode, isFrozenQuotes, isAccountTradable]);
+
+    const canDirectFire = isLiveMode && safetyMode === 'ARMED_ONE_CLICK' && autoSend;
+
+    const executeIntentNow = useCallback(
+      async (intent: SingleLegOrderIntent, label: string) => {
+        if (busyRef.current) return;
+        busyRef.current = true;
+        setBusy(true);
+        try {
+          const ok = await onSubmitOrder(generateUuidV4(), intent);
+          if (ok) {
+            flashStatus('ok', `Sent ${label}`);
+          } else {
+            flashStatus('warn', `Rejected: ${label}`);
+          }
+        } catch {
+          flashStatus('error', `Failed: ${label}`);
+        } finally {
+          busyRef.current = false;
+          setBusy(false);
+        }
+      },
+      [onSubmitOrder, flashStatus],
+    );
+
+    const stageOrSendOptionOrder = useCallback(
+      (params: {
+        side: 'buy' | 'sell';
+        orderType: 'limit' | 'market' | 'smart_chase';
+        limitPriceSubCents: number;
+        ackCollarOverride?: boolean;
+      }) => {
+        const gateErr = checkLiveOrderGates();
+        if (gateErr) {
+          flashStatus(mode === 'equity' ? 'info' : 'warn', gateErr);
+          return;
+        }
+        if (!quote || !activeAccountNumber) return;
+
+        const { action, blockedReason } = resolveOptionAction(params.side);
+        if (blockedReason) {
+          flashStatus('warn', blockedReason);
+          return;
+        }
+
+        const isClose = action === 'STC' || action === 'BTC';
+        if (!isClose && requires0DteAckForOpen && !ack0dte) {
+          flashStatus('warn', '0DTE open requires 0DTE Ack', { offer0dteAck: true });
+          return;
+        }
+        if (!isClose && isWideSpread && !ackWideSpread) {
+          flashStatus(
+            'warn',
+            quote.overnightMarkOnly
+              ? 'GTH mark-only — ack required to open'
+              : 'Wide spread — ack required to open',
+            { offerWideSpreadAck: true },
+          );
+          return;
+        }
+
+        if (params.orderType === 'market') {
+          if (!allowMarketOrders) {
+            flashStatus('warn', 'Market orders disabled in Risk Policy');
+            return;
+          }
+          if (isExtendedCurb) {
+            flashStatus('warn', 'Use Limit during Curb/All-Hrs');
+            return;
+          }
+          if (params.side === 'buy' && safeAskSubCents <= 0) {
+            flashStatus('warn', 'No live ask quote — cannot MKT buy');
+            return;
+          }
+          if (params.side === 'sell' && safeBidSubCents <= 0) {
+            flashStatus('warn', 'Zero bid — cannot MKT sell');
+            return;
+          }
+        }
+
+        if (params.limitPriceSubCents <= 0) {
+          flashStatus('warn', 'No valid quote price');
+          return;
+        }
+
+        const safeLimitPrice = Math.max(
+          minTickFloor,
+          roundToTick(params.limitPriceSubCents, minTicks, 'nearest'),
+        );
+
+        const intent: SingleLegOrderIntent = {
+          accountNumber: activeAccountNumber,
+          optionId: quote.optionId,
+          symbol: quote.symbol,
+          strikeSubCents: quote.strikeSubCents,
+          expirationDate: quote.expirationDate,
+          optionType: quote.optionType,
+          action,
+          orderType: params.orderType,
+          quantity: Math.max(1, Math.trunc(qty)),
+          limitPriceSubCents: safeLimitPrice,
+          timeInForce: 'gfd',
+          marketHours: isExtendedCurb ? 'regular_curb_hours' : 'regular_hours',
+          skipBrokerReview: true,
+          ack0dte: isClose ? true : ack0dte,
+          ackWideSpread: isClose ? true : ackWideSpread,
+          ackCollarOverride: params.ackCollarOverride ?? false,
+          smartFastPace,
+          smartFallbackToMarket,
+        };
+
+        const typeTag =
+          params.orderType === 'market'
+            ? 'MKT'
+            : params.orderType === 'smart_chase'
+              ? 'SMART'
+              : `@ $${formatSubCentsPlain(safeLimitPrice)}`;
+        const label = `${action} ${intent.quantity}× ${typeTag}`;
+
+        // Always keep 2-step inline confirmation for STO and opening MKT orders even when autoSend is checked
+        const mustConfirm = action === 'STO' || (!isClose && params.orderType === 'market');
+
+        if (canDirectFire && !mustConfirm) {
+          void executeIntentNow(intent, label);
+        } else {
+          setPendingConfirm({
+            kind: 'ORDER',
+            intent,
+            label,
+            tone: params.side,
+          });
+        }
+      },
+      [
+        checkLiveOrderGates,
+        flashStatus,
+        mode,
+        quote,
+        activeAccountNumber,
+        resolveOptionAction,
+        requires0DteAckForOpen,
+        ack0dte,
+        isWideSpread,
+        ackWideSpread,
+        allowMarketOrders,
+        isExtendedCurb,
+        safeAskSubCents,
+        safeBidSubCents,
+        minTickFloor,
+        minTicks,
+        qty,
+        smartFastPace,
+        smartFallbackToMarket,
+        canDirectFire,
+        executeIntentNow,
+      ],
+    );
+
+    const handleMarketButtonClick = useCallback(
+      (side: 'buy' | 'sell') => {
+        if (mode === 'equity') {
+          flashStatus('info', 'Equity L2 · View Only (option orders only)');
+          return;
+        }
+        const gateErr = checkLiveOrderGates();
+        if (gateErr) {
+          flashStatus('warn', gateErr);
+          return;
+        }
+
+        if (template === 'Single') {
+          if (!allowMarketOrders) {
+            flashStatus('warn', 'Market orders disabled in Risk Policy');
+            return;
+          }
+          if (isExtendedCurb) {
+            flashStatus('warn', 'Use Limit during Curb/All-Hrs');
+            return;
+          }
+          if (side === 'buy' && safeAskSubCents <= 0) {
+            flashStatus('warn', 'No live ask quote — cannot MKT buy');
+            return;
+          }
+          if (side === 'sell' && safeBidSubCents <= 0) {
+            flashStatus('warn', 'Zero bid — cannot MKT sell');
+            return;
+          }
+          stageOrSendOptionOrder({
+            side,
+            orderType: 'market',
+            limitPriceSubCents: side === 'buy' ? safeAskSubCents : safeBidSubCents,
+          });
+          return;
+        }
+
+        const smartRefPrice =
+          side === 'buy'
+            ? safeAskSubCents || roundedMarkSubCents
+            : safeBidSubCents || roundedMarkSubCents;
+        if (smartRefPrice <= 0) {
+          flashStatus('warn', side === 'buy' ? 'No live ask quote' : 'Zero bid — cannot SMART sell');
+          return;
+        }
+        stageOrSendOptionOrder({
+          side,
+          orderType: 'smart_chase',
+          limitPriceSubCents: smartRefPrice,
+        });
+      },
+      [
+        mode,
+        flashStatus,
+        checkLiveOrderGates,
+        template,
+        allowMarketOrders,
+        isExtendedCurb,
+        safeAskSubCents,
+        safeBidSubCents,
+        roundedMarkSubCents,
+        stageOrSendOptionOrder,
+      ],
+    );
+
+    const handleCancelAllClick = useCallback(async () => {
+      if (mode === 'equity') {
+        flashStatus('info', 'Equity L2 · View Only (option orders only)');
+        return;
+      }
+      if (!isLiveMode) {
+        flashStatus('warn', 'READ-ONLY');
+        return;
+      }
+      if (!isAccountTradable) {
+        flashStatus('warn', 'Primary RO');
+        return;
+      }
+      if (contractWorkingOrders.length === 0) {
+        flashStatus('info', 'No working orders');
+        return;
+      }
+      if (busyRef.current) return;
+      busyRef.current = true;
+      setBusy(true);
+      try {
+        await Promise.allSettled(
+          contractWorkingOrders.map((order) => onCancelOrder(order.brokerOrderId)),
+        );
+        flashStatus('ok', `Cancel sent (${contractWorkingOrders.length})`);
+      } finally {
+        busyRef.current = false;
+        setBusy(false);
+      }
+    }, [
+      mode,
+      flashStatus,
+      isLiveMode,
+      isAccountTradable,
+      contractWorkingOrders,
+      onCancelOrder,
+    ]);
+
+    const handleCancelSingleOrder = useCallback(
+      async (e: React.MouseEvent, brokerOrderId: string) => {
+        e.stopPropagation();
+        if (!isLiveMode) {
+          flashStatus('warn', 'READ-ONLY');
+          return;
+        }
+        if (!isAccountTradable) {
+          flashStatus('warn', 'Primary RO');
+          return;
+        }
+        if (busyRef.current) return;
+        busyRef.current = true;
+        setBusy(true);
+        try {
+          await onCancelOrder(brokerOrderId);
+          flashStatus('ok', 'Cancel requested');
+        } catch {
+          flashStatus('error', 'Cancel failed');
+        } finally {
+          busyRef.current = false;
+          setBusy(false);
+        }
+      },
+      [isLiveMode, isAccountTradable, onCancelOrder, flashStatus],
+    );
+
+    const executeFlattenNow = useCallback(
+      async (pos: OptionPosition) => {
+        if (busyRef.current) return;
+        busyRef.current = true;
+        setBusy(true);
+        try {
+          await onFlattenPosition(pos);
+          flashStatus('ok', `Flatten sent (${pos.quantity}×)`);
+        } catch {
+          flashStatus('error', 'Flatten failed');
+        } finally {
+          busyRef.current = false;
+          setBusy(false);
+        }
+      },
+      [onFlattenPosition, flashStatus],
+    );
+
+    const handleFlattenClick = useCallback(() => {
+      const gateErr = checkLiveOrderGates();
+      if (gateErr) {
+        flashStatus(mode === 'equity' ? 'info' : 'warn', gateErr);
+        return;
+      }
+      if (!position || position.quantity <= 0) {
+        flashStatus('info', 'No open position');
+        return;
+      }
+      if (!position.tradable) {
+        flashStatus('warn', 'Position is not tradable');
+        return;
+      }
+      if (canDirectFire) {
+        void executeFlattenNow(position);
+      } else {
+        setPendingConfirm({
+          kind: 'FLATTEN',
+          position,
+          label: `FLATTEN ${position.positionType.toUpperCase()} ${position.quantity}×`,
+        });
+      }
+    }, [checkLiveOrderGates, flashStatus, mode, position, canDirectFire, executeFlattenNow]);
+
+    const handleDomCellClick = useCallback(
+      (e: React.MouseEvent, rowPriceSubCents: number, side: 'buy' | 'sell') => {
+        if (mode === 'equity') {
+          flashStatus('info', 'Equity L2 · View Only (option orders only)');
+          return;
+        }
+        if (e.shiftKey && onCreatePriceTrigger && position && position.quantity > 0 && quote) {
+          const gateErr = checkLiveOrderGates();
+          if (gateErr) {
+            flashStatus('warn', gateErr);
+            return;
+          }
+          const condition = position.positionType === 'long' ? 'LTE' : 'GTE';
+          const req: CreatePriceTriggerRequest = {
+            accountNumber: activeAccountNumber,
+            optionId: quote.optionId,
+            priceBasis: 'OPTION_MARK',
+            triggerRole: 'EXIT',
+            quantity: Math.min(position.quantity, Math.max(1, Math.trunc(qty))),
+            exitPercent: 100,
+            exitStyle: 'SMART',
+            condition,
+            targetUnderlyingSubCents: rowPriceSubCents,
+            allowImmediateTrigger: false,
+          };
+          setPendingConfirm({
+            kind: 'TRIGGER',
+            request: req,
+            positionType: position.positionType,
+            positionQty: position.quantity,
+            label: `STOP ${condition === 'LTE' ? '≤' : '≥'} $${formatSubCentsPlain(rowPriceSubCents)}`,
+          });
+          return;
+        }
+        stageOrSendOptionOrder({
+          side,
+          orderType: 'limit',
+          limitPriceSubCents: rowPriceSubCents,
+          ackCollarOverride: isPassiveLadderPrice(
+            side,
+            rowPriceSubCents,
+            safeBidSubCents,
+            safeAskSubCents,
+          ),
+        });
+      },
+      [
+        mode,
+        flashStatus,
+        onCreatePriceTrigger,
+        position,
+        quote,
+        checkLiveOrderGates,
+        activeAccountNumber,
+        qty,
+        stageOrSendOptionOrder,
+        safeBidSubCents,
+        safeAskSubCents,
+      ],
+    );
+
+    const handleConfirmPending = useCallback(async () => {
+      if (!pendingConfirm) return;
+      const item = pendingConfirm;
+      setPendingConfirm(null);
+      const gateErr = checkLiveOrderGates();
+      if (gateErr) {
+        flashStatus('warn', gateErr);
+        return;
+      }
+      if (item.kind === 'ORDER') {
+        if (
+          item.intent.accountNumber !== activeAccountNumber ||
+          item.intent.optionId !== quote?.optionId
+        ) {
+          flashStatus('warn', 'Order context changed — re-stage');
+          return;
+        }
+        await executeIntentNow(item.intent, item.label);
+      } else if (item.kind === 'FLATTEN') {
+        if (
+          !position ||
+          item.position.optionId !== position.optionId ||
+          item.position.accountNumber !== activeAccountNumber ||
+          item.position.quantity !== position.quantity ||
+          item.position.positionType !== position.positionType ||
+          !position.tradable
+        ) {
+          flashStatus('warn', 'Position changed or not tradable');
+          return;
+        }
+        await executeFlattenNow(position);
+      } else if (item.kind === 'TRIGGER' && onCreatePriceTrigger) {
+        if (
+          item.request.accountNumber !== activeAccountNumber ||
+          item.request.optionId !== quote?.optionId ||
+          !position ||
+          position.optionId !== item.request.optionId ||
+          position.positionType !== item.positionType ||
+          position.quantity !== item.positionQty
+        ) {
+          flashStatus('warn', 'Trigger context changed — re-stage');
+          return;
+        }
+        if (busyRef.current) return;
+        busyRef.current = true;
+        setBusy(true);
+        try {
+          await onCreatePriceTrigger(item.request);
+          flashStatus('ok', `Armed ${item.label}`);
+        } catch {
+          flashStatus('error', 'Failed to arm stop');
+        } finally {
+          busyRef.current = false;
+          setBusy(false);
+        }
+      }
+    }, [
+      pendingConfirm,
+      checkLiveOrderGates,
+      flashStatus,
+      activeAccountNumber,
+      quote?.optionId,
+      position,
+      executeIntentNow,
+      executeFlattenNow,
+      onCreatePriceTrigger,
+    ]);
+
+    const applyQty = useCallback((next: number) => {
+      const clamped = Math.max(1, Math.min(99_999, Math.trunc(next)));
+      setQty(clamped);
+      setQtyDraft(String(clamped));
+    }, []);
+
+    const handleSubmitSymbolEdit = useCallback(
+      (e: React.FormEvent) => {
+        e.preventDefault();
+        const cleaned = symbolDraft.trim().toUpperCase().replace(/[^A-Z0-9.\-^/]/g, '');
+        setEditingSymbol(false);
+        if (cleaned && cleaned !== equitySymbol.toUpperCase()) {
+          onChangeEquitySymbol?.(cleaned);
+        } else {
+          setSymbolDraft(equitySymbol);
+        }
+      },
+      [symbolDraft, equitySymbol, onChangeEquitySymbol],
+    );
+
+    // Reverse-chronological tape prints (newest first without mutating prop)
+    const newestTapePrints = useMemo(() => {
+      if (tapePrints.length <= 1) return tapePrints;
+      const first = tapePrints[0];
+      const last = tapePrints[tapePrints.length - 1];
+      if (first && last && first.tsMs < last.tsMs) {
+        return [...tapePrints].reverse();
+      }
+      return tapePrints;
+    }, [tapePrints]);
+
+    // Telemetry values
+    const netPosValue =
+      mode === 'option'
+        ? position
+          ? position.positionType === 'short'
+            ? -position.quantity
+            : position.quantity
+          : 0
+        : equityPosition?.quantity ?? 0;
+
+    const avgPriceText =
+      mode === 'option'
+        ? position && position.averageCostPerShareSubCents > 0
+          ? `$${formatSubCentsPlain(position.averageCostPerShareSubCents)}`
+          : 'N/A'
+        : equityPosition && equityPosition.averageCostSubCents > 0
+          ? `$${formatSubCentsPlain(equityPosition.averageCostSubCents)}`
+          : 'N/A';
+
+    const pnlOpenCents =
+      mode === 'option'
+        ? position?.unrealizedPnlCents ?? null
+        : equityPosition?.totalPnlCents ?? null;
+
+    const secondaryTelemetryLabel = mode === 'equity' ? 'P/L Day' : 'Val';
+    const secondaryTelemetryCents =
+      mode === 'equity'
+        ? equityPosition?.dayPnlCents ?? null
+        : position?.marketValueCents ?? null;
+
+    const qtyPresets = mode === 'equity' ? EQUITY_QTY_PRESETS : OPTION_QTY_PRESETS;
+    const qtyStep = mode === 'equity' ? 100 : 1;
+
+    const linkedSym = mode === 'option' ? quote?.symbol ?? '' : equitySymbol;
+    const headerBidText =
+      mode === 'option'
+        ? safeBidSubCents > 0
+          ? formatSubCentsPlain(safeBidSubCents)
+          : '—'
+        : equityBestBid > 0
+          ? formatSubCentsPlain(equityBestBid)
+          : '—';
+    const headerAskText =
+      mode === 'option'
+        ? safeAskSubCents > 0
+          ? formatSubCentsPlain(safeAskSubCents)
+          : '—'
+        : equityBestAsk > 0
+          ? formatSubCentsPlain(equityBestAsk)
+          : '—';
+
+    return (
+      <div
+        data-testid={`tos-at-cell-${slotId}`}
+        className="@container h-full w-full min-w-0 flex flex-col overflow-hidden bg-[#141517] border border-white/[0.075] text-[#D8DDE6] select-none"
+      >
+        {/* 1. Top Header Bar — locked to exact h-[28px] px-2 matching TosChartTile */}
+        <div className="shrink-0 h-[28px] px-2 flex items-center justify-between gap-1.5 bg-[#181A1E] border-b border-white/[0.075] min-w-0 overflow-hidden">
+          <div className="flex items-center gap-1 flex-1 min-w-0 overflow-hidden">
+            {/* Link Workspace Button */}
+            {onLinkSymbol && linkedSym && (
+              <button
+                type="button"
+                title={`Link workspace to ${linkedSym}`}
+                onClick={() => onLinkSymbol(linkedSym)}
+                className="h-[20px] px-1.5 shrink-0 rounded-[4px] bg-[#3B1E1C] hover:bg-[#4C2623] text-[#F2BCB6] border border-[#D1594D]/35 font-mono-num text-2xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+              >
+                <Link2 className="w-2.5 h-2.5 shrink-0" strokeWidth={1.6} />
+                <span>Link</span>
+              </button>
+            )}
+
+            {mode === 'option' ? (
+              <div className="flex items-center gap-1 flex-1 min-w-0 overflow-hidden">
+                <TickerLogo symbol={quote?.symbol ?? equitySymbol} size={13} />
+                <select
+                  aria-label={`Select option contract for ${slotId}`}
+                  value={quote?.optionId ?? ''}
+                  onChange={(e) => {
+                    if (e.target.value) onSelectOptionId?.(e.target.value);
+                  }}
+                  className="flex-1 min-w-0 h-[20px] pl-1.5 pr-5 rounded-[4px] bg-[#1E2025] border border-white/[0.09] font-mono-num text-compact font-semibold text-[#E8EAEE] focus:outline-none focus:border-[#26A69A]/55"
+                >
+                  {selectorOptions.length === 0 ? (
+                    <option value="">No contract</option>
+                  ) : (
+                    selectorOptions.map((opt) => (
+                      <option key={opt.optionId} value={opt.optionId}>
+                        {formatContractLabel(opt)}
+                      </option>
+                    ))
+                  )}
+                </select>
+                {is0Dte && (
+                  <span className="hidden @[440px]:inline-flex shrink-0 px-1 py-px rounded-[4px] bg-[#D4A14B]/14 border border-[#D4A14B]/35 font-mono-num text-2xs font-semibold text-[#E6C27D] whitespace-nowrap">
+                    {formatDteBadge(dte)}
+                  </span>
+                )}
+              </div>
+            ) : (
+              <div className="flex items-center gap-1 min-w-0 overflow-hidden">
+                {editingSymbol && onChangeEquitySymbol ? (
+                  <form onSubmit={handleSubmitSymbolEdit} className="inline-flex items-center gap-1 shrink-0">
+                    <TickerLogo symbol={equitySymbol} size={13} />
+                    <input
+                      ref={symbolInputRef}
+                      type="text"
+                      value={symbolDraft}
+                      onChange={(e) => setSymbolDraft(e.target.value.toUpperCase())}
+                      onBlur={() => {
+                        setEditingSymbol(false);
+                        setSymbolDraft(equitySymbol);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') {
+                          e.stopPropagation();
+                          setEditingSymbol(false);
+                          setSymbolDraft(equitySymbol);
+                        }
+                      }}
+                      maxLength={12}
+                      aria-label="Equity symbol"
+                      className="w-[62px] h-[20px] px-1.5 rounded-[4px] bg-[#1E2025] border border-[#26A69A]/55 font-mono-num text-compact font-bold text-[#E8EAEE] uppercase focus:outline-none"
+                    />
+                  </form>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={!onChangeEquitySymbol}
+                    title={onChangeEquitySymbol ? 'Click to change symbol' : equitySymbol}
+                    onClick={() => {
+                      if (onChangeEquitySymbol) {
+                        setSymbolDraft(equitySymbol);
+                        setEditingSymbol(true);
+                      }
+                    }}
+                    className={`shrink-0 h-[20px] px-1.5 rounded-[4px] bg-[#1E2025] border border-white/[0.09] font-mono-num text-compact font-bold text-[#E8EAEE] whitespace-nowrap inline-flex items-center gap-1 ${
+                      onChangeEquitySymbol ? 'hover:border-white/25 cursor-pointer' : ''
+                    }`}
+                  >
+                    <TickerLogo symbol={equitySymbol} size={13} />
+                    <span>{equitySymbol}</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Right Header Telemetry: Price, %chg, optional B/A on wider cells, Net Pos */}
+          <div className="flex items-center gap-1.5 shrink-0 font-mono-num text-compact tabular-nums whitespace-nowrap">
+            {mode === 'option' ? (
+              <span className="font-semibold text-[#E8EAEE] whitespace-nowrap">
+                {liveMarkSubCents > 0 ? `$${formatSubCentsPlain(liveMarkSubCents)}` : '—'}
+              </span>
+            ) : (
+              <div className="flex items-center gap-1 shrink-0">
+                <span className="font-semibold text-[#E8EAEE] whitespace-nowrap">
+                  {equityLivePrice > 0 ? formatSubCentsPlain(equityLivePrice) : '—'}
+                </span>
+                {equityChangePct != null && Number.isFinite(equityChangePct) && (
+                  <span
+                    className={`text-compact font-medium whitespace-nowrap ${
+                      equityChangePct > 0
+                        ? 'text-[#33B8AB]'
+                        : equityChangePct < 0
+                          ? 'text-[#DE6E62]'
+                          : 'text-[#858C98]'
+                    }`}
+                  >
+                    {formatPct(equityChangePct, true, 2)}
+                  </span>
+                )}
+              </div>
+            )}
+
+            {mode === 'option' && quote?.overnightMarkOnly ? (
+              <span
+                title="Overnight GTH live 15s mark only — NBBO bid/ask paused until RTH"
+                className="px-1 py-px rounded-[4px] bg-[#D4A14B]/14 border border-[#D4A14B]/35 text-2xs font-semibold text-[#E6C27D] whitespace-nowrap"
+              >
+                GTH 15s
+              </span>
+            ) : (
+              <span className="hidden @[480px]:inline text-2xs text-[#858C98] whitespace-nowrap">
+                B:<span className="text-[#33B8AB] ml-0.5">{headerBidText}</span> A:
+                <span className="text-[#DE6E62] ml-0.5">{headerAskText}</span>
+              </span>
+            )}
+
+            <span
+              className={`px-1 py-px rounded-[4px] text-2xs font-semibold border whitespace-nowrap ${
+                netPosValue > 0
+                  ? 'bg-[#26A69A]/14 border-[#26A69A]/35 text-[#64CFC4]'
+                  : netPosValue < 0
+                    ? 'bg-[#D1594D]/14 border-[#D1594D]/35 text-[#EDA199]'
+                    : 'bg-white/[0.04] border-white/[0.08] text-[#858C98]'
+              }`}
+            >
+              Pos:{' '}
+              {mode === 'equity'
+                ? formatEquityQty(netPosValue)
+                : netPosValue > 0
+                  ? `+${netPosValue}`
+                  : String(netPosValue)}
+            </span>
+          </div>
+        </div>
+
+        {/* 2. ToS Order Action Bar — aligned on consistent px-2 grid */}
+        <div
+          onMouseEnter={handleHoverWarmQuote}
+          className="shrink-0 px-2 py-1.5 bg-[#181A1E] border-b border-white/[0.075] flex flex-col gap-1.5"
+        >
+          {/* Primary 4 Matte OpenMarket Action Buttons */}
+          <div className="grid grid-cols-4 gap-1">
+            <button
+              type="button"
+              disabled={busy}
+              onPointerDown={handleIntentWarmQuote}
+              onClick={() => handleMarketButtonClick('buy')}
+              className="h-[22px] px-1 rounded-[4px] bg-[#163834] hover:bg-[#1D4943] active:bg-[#122D2A] border border-[#26A69A]/45 text-[#A7E6DF] font-display text-compact font-semibold tracking-tight whitespace-nowrap disabled:opacity-45 transition-colors"
+            >
+              {template === 'SMART' && mode === 'option' ? 'Buy SMRT' : 'Buy MKT'}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onPointerDown={handleIntentWarmQuote}
+              onClick={() => handleMarketButtonClick('sell')}
+              className="h-[22px] px-1 rounded-[4px] bg-[#3B1E1C] hover:bg-[#4C2623] active:bg-[#2F1715] border border-[#D1594D]/45 text-[#F2BCB6] font-display text-compact font-semibold tracking-tight whitespace-nowrap disabled:opacity-45 transition-colors"
+            >
+              {template === 'SMART' && mode === 'option' ? 'Sell SMRT' : 'Sell MKT'}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleCancelAllClick()}
+              className="h-[22px] px-1 rounded-[4px] bg-[#1E2025] hover:bg-[#262930] border border-white/[0.09] text-[#CFD4DC] font-display text-compact font-medium tracking-tight whitespace-nowrap disabled:opacity-45 transition-colors"
+            >
+              Cancel{contractWorkingOrders.length > 0 ? ` (${contractWorkingOrders.length})` : ''}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onPointerDown={handleIntentWarmQuote}
+              onClick={handleFlattenClick}
+              className="h-[22px] px-1 rounded-[4px] bg-[#332714] hover:bg-[#43331A] border border-[#D4A14B]/40 text-[#E6C27D] font-display text-compact font-semibold tracking-tight whitespace-nowrap disabled:opacity-45 transition-colors"
+            >
+              Flatten
+            </button>
+          </div>
+
+          {/* Qty Row + Quick Presets */}
+          <div className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1 min-w-0">
+            <div className="flex items-center gap-1 shrink-0">
+              <span className="text-compact font-medium text-[#858C98]">Qty</span>
+              <button
+                type="button"
+                aria-label={`Decrease quantity by ${qtyStep}`}
+                onClick={() => applyQty(qty - qtyStep)}
+                className="h-[20px] px-1.5 rounded-[4px] bg-[#1E2025] hover:bg-[#262930] border border-white/[0.09] font-mono-num text-2xs font-medium text-[#CFD4DC] inline-flex items-center justify-center whitespace-nowrap"
+              >
+                -{qtyStep}
+              </button>
+              <input
+                type="text"
+                inputMode="numeric"
+                aria-label="Order quantity"
+                value={qtyDraft}
+                onChange={(e) => {
+                  const cleaned = e.target.value.replace(/[^0-9]/g, '');
+                  setQtyDraft(cleaned);
+                  const parsed = Number.parseInt(cleaned, 10);
+                  if (Number.isFinite(parsed) && parsed > 0) {
+                    setQty(Math.min(99_999, parsed));
+                  }
+                }}
+                onBlur={() => setQtyDraft(String(qty))}
+                className="w-10 h-[20px] px-1 text-center rounded-[4px] bg-[#141517] border border-white/[0.1] font-mono-num text-compact font-semibold text-[#E8EAEE] focus:outline-none focus:border-[#26A69A]/50"
+              />
+              <button
+                type="button"
+                aria-label={`Increase quantity by ${qtyStep}`}
+                onClick={() => applyQty(qty + qtyStep)}
+                className="h-[20px] px-1.5 rounded-[4px] bg-[#1E2025] hover:bg-[#262930] border border-white/[0.09] font-mono-num text-2xs font-medium text-[#CFD4DC] inline-flex items-center justify-center whitespace-nowrap"
+              >
+                +{qtyStep}
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0">
+              {qtyPresets.map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  onClick={() => applyQty(preset)}
+                  className={`h-[20px] px-1.5 rounded-[4px] font-mono-num text-compact font-medium border whitespace-nowrap transition-colors ${
+                    qty === preset
+                      ? 'bg-[#E8EAEE] border-[#E8EAEE] text-[#141517] font-semibold'
+                      : 'bg-[#1E2025] border-white/[0.075] text-[#9AA1AC] hover:text-[#E8EAEE] hover:bg-[#262930]'
+                  }`}
+                >
+                  {preset}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Mode, Template & Auto-Send Row */}
+          <div className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1 min-w-0 text-compact">
+            <div className="flex items-center gap-1.5 min-w-0">
+              {onChangeMode && (
+                <div
+                  role="group"
+                  aria-label={`Active Trader mode for ${slotId}`}
+                  className="inline-flex items-center shrink-0 rounded-[4px] bg-[#141517] border border-white/[0.09] p-px font-mono-num text-2xs"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={mode === 'option'}
+                    onClick={() => {
+                      if (mode !== 'option') onChangeMode('option');
+                    }}
+                    className={`h-[18px] px-1.5 rounded-[3px] font-semibold whitespace-nowrap transition-colors ${
+                      mode === 'option'
+                        ? 'bg-[#E8EAEE] text-[#141517]'
+                        : 'text-[#858C98] hover:text-[#E8EAEE]'
+                    }`}
+                  >
+                    Option
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={mode === 'equity'}
+                    onClick={() => {
+                      if (mode !== 'equity') onChangeMode('equity');
+                    }}
+                    className={`h-[18px] px-1.5 rounded-[3px] font-semibold whitespace-nowrap transition-colors ${
+                      mode === 'equity'
+                        ? 'bg-[#E8EAEE] text-[#141517]'
+                        : 'text-[#858C98] hover:text-[#E8EAEE]'
+                    }`}
+                  >
+                    Stock
+                  </button>
+                </div>
+              )}
+              <select
+                aria-label="Order template"
+                value={template}
+                onChange={(e) => setTemplate(e.target.value as OrderTemplate)}
+                className="h-[20px] pl-1.5 pr-5 rounded-[4px] bg-[#141517] border border-white/[0.09] font-mono-num text-compact font-medium text-[#D8DDE6] focus:outline-none focus:border-[#26A69A]/50"
+              >
+                <option value="Single">Single</option>
+                <option value="SMART">SMART</option>
+              </select>
+
+              {mode === 'option' && is0Dte && requires0DteAckForOpen && (
+                <label className="inline-flex items-center gap-1 cursor-pointer text-2xs font-medium text-[#E6C27D] shrink-0 whitespace-nowrap">
+                  <input
+                    type="checkbox"
+                    checked={ack0dte}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setAck0dte(next);
+                      writeSession0DteAck(todayDate, next);
+                    }}
+                    className="w-3 h-3 shrink-0"
+                  />
+                  <span>0DTE</span>
+                </label>
+              )}
+
+              {mode === 'option' && isWideSpread && (
+                <label
+                  title={
+                    quote?.overnightMarkOnly
+                      ? 'Overnight GTH live 15s mark only (NBBO paused) — acknowledge to open'
+                      : `Wide bid/ask spread (${(spreadBps / 100).toFixed(1)}%) — acknowledge to open`
+                  }
+                  className="inline-flex items-center gap-1 cursor-pointer text-2xs font-medium text-[#E6C27D] shrink-0 whitespace-nowrap"
+                >
+                  <input
+                    type="checkbox"
+                    checked={ackWideSpread}
+                    onChange={(e) => setAckWideSpread(e.target.checked)}
+                    className="w-3 h-3 shrink-0"
+                  />
+                  <span>{quote?.overnightMarkOnly ? 'Ack GTH' : 'Ack spread'}</span>
+                </label>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {mode === 'equity' ? (
+                <span className="px-1.5 py-px rounded-[4px] bg-white/[0.04] border border-white/[0.08] font-mono-num text-2xs text-[#858C98] whitespace-nowrap">
+                  View Only
+                </span>
+              ) : !isLiveMode ? (
+                <span className="px-1.5 py-px rounded-[4px] bg-[#D4A14B]/14 border border-[#D4A14B]/35 font-mono-num text-2xs font-semibold text-[#E6C27D] whitespace-nowrap">
+                  READ-ONLY
+                </span>
+              ) : isFrozenQuotes ? (
+                <span className="px-1.5 py-px rounded-[4px] bg-[#D1594D]/14 border border-[#D1594D]/35 font-mono-num text-2xs font-semibold text-[#EDA199] whitespace-nowrap">
+                  FROZEN
+                </span>
+              ) : !isAccountTradable ? (
+                <span className="px-1.5 py-px rounded-[4px] bg-[#D4A14B]/14 border border-[#D4A14B]/35 font-mono-num text-2xs font-semibold text-[#E6C27D] whitespace-nowrap">
+                  Primary RO
+                </span>
+              ) : null}
+
+              {mode === 'option' && (
+                <label
+                  title={
+                    safetyMode !== 'ARMED_ONE_CLICK'
+                      ? 'Direct send requires ARMED 1-CLICK & LIVE (STO & opening MKT always confirm)'
+                      : 'Auto-send single click for limits & closes (STO & opening MKT always confirm)'
+                  }
+                  className="inline-flex items-center gap-1 cursor-pointer text-[#B4BAC4] hover:text-[#E8EAEE] whitespace-nowrap"
+                >
+                  <input
+                    type="checkbox"
+                    checked={autoSend}
+                    disabled={!isLiveMode || safetyMode !== 'ARMED_ONE_CLICK'}
+                    onChange={(e) => setAutoSend(e.target.checked)}
+                    className="w-3 h-3 shrink-0 disabled:opacity-40"
+                  />
+                  <span className="text-compact font-medium">Auto send</span>
+                </label>
+              )}
+            </div>
+          </div>
+
+          {/* Inline 2-Step Confirmation Bar */}
+          {pendingConfirm && (
+            <div
+              data-testid={`tos-at-confirm-${slotId}`}
+              className="mt-0.5 px-1.5 py-1 rounded-[4px] bg-[#1E2025] border border-[#D4A14B]/45 flex items-center justify-between gap-1.5"
+            >
+              <span className="font-mono-num text-compact font-semibold text-[#E6C27D] truncate">
+                Confirm {pendingConfirm.label}
+              </span>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleConfirmPending()}
+                  className={`h-[19px] px-2 rounded-[4px] font-display text-compact font-semibold border transition-colors ${
+                    pendingConfirm.kind === 'ORDER' && pendingConfirm.tone === 'buy'
+                      ? 'bg-[#163834] hover:bg-[#1D4943] border-[#26A69A]/45 text-[#A7E6DF]'
+                      : 'bg-[#3B1E1C] hover:bg-[#4C2623] border-[#D1594D]/45 text-[#F2BCB6]'
+                  }`}
+                >
+                  Confirm
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingConfirm(null)}
+                  aria-label="Cancel staged order"
+                  className="h-[19px] px-1.5 rounded-[4px] bg-white/[0.07] hover:bg-white/[0.13] text-[#CFD4DC] font-display text-compact font-medium"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Inline Status / Safety Pill */}
+          {statusPill && (
+            <div
+              role="status"
+              className={`px-1.5 py-0.5 rounded-[4px] border flex items-center justify-between gap-1 font-mono-num text-2xs font-medium ${
+                statusPill.tone === 'error'
+                  ? 'bg-[#D1594D]/14 border-[#D1594D]/35 text-[#EDA199]'
+                  : statusPill.tone === 'warn'
+                    ? 'bg-[#D4A14B]/14 border-[#D4A14B]/35 text-[#E6C27D]'
+                    : statusPill.tone === 'ok'
+                      ? 'bg-[#26A69A]/14 border-[#26A69A]/35 text-[#64CFC4]'
+                      : 'bg-white/[0.06] border-white/[0.12] text-[#CFD4DC]'
+              }`}
+            >
+              <span className="truncate">{statusPill.text}</span>
+              <div className="flex items-center gap-1 shrink-0">
+                {statusPill.offer0dteAck && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAck0dte(true);
+                      writeSession0DteAck(todayDate, true);
+                      setStatusPill(null);
+                    }}
+                    className="px-1.5 py-px rounded-[4px] bg-[#332714] border border-[#D4A14B]/45 text-[#E6C27D] font-semibold text-2xs"
+                  >
+                    Ack 0DTE
+                  </button>
+                )}
+                {statusPill.offerWideSpreadAck && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAckWideSpread(true);
+                      setStatusPill(null);
+                    }}
+                    className="px-1.5 py-px rounded-[4px] bg-[#332714] border border-[#D4A14B]/45 text-[#E6C27D] font-semibold text-2xs"
+                  >
+                    {quote?.overnightMarkOnly ? 'Ack GTH' : 'Ack Spread'}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setStatusPill(null)}
+                  className="px-1 py-px rounded-[4px] bg-white/[0.06] hover:bg-white/[0.12] text-2xs text-current"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* 3. Position Telemetry Row — compact non-truncating metrics */}
+        <div className="shrink-0 h-[22px] px-2 bg-[#141517] border-b border-white/[0.075] flex items-center justify-between gap-1.5 font-mono-num text-compact tabular-nums overflow-hidden">
+          <span className="text-[#858C98] whitespace-nowrap">
+            B/S:{' '}
+            <span className="text-[#33B8AB] font-semibold">{workingBuyCount}</span>/
+            <span className="text-[#DE6E62] font-semibold">{workingSellCount}</span>
+          </span>
+          <span className="text-[#858C98] whitespace-nowrap">
+            Avg: <span className="text-[#E8EAEE] font-semibold">{avgPriceText}</span>
+          </span>
+          <span
+            title={pnlOpenCents != null ? `P/L Open: ${formatCompactDollars(pnlOpenCents, true)}` : 'P/L Open'}
+            className="text-[#858C98] whitespace-nowrap"
+          >
+            P/L:{' '}
+            <span
+              className={`font-semibold ${
+                pnlOpenCents == null || pnlOpenCents === 0
+                  ? 'text-[#858C98]'
+                  : pnlOpenCents > 0
+                    ? 'text-[#33B8AB]'
+                    : 'text-[#DE6E62]'
+              }`}
+            >
+              {pnlOpenCents != null ? formatCompactTelemetryDollars(pnlOpenCents, true) : '—'}
+            </span>
+          </span>
+          <span
+            title={
+              secondaryTelemetryCents != null
+                ? `${secondaryTelemetryLabel}: ${formatCompactDollars(secondaryTelemetryCents, mode === 'equity')}`
+                : secondaryTelemetryLabel
+            }
+            className="hidden @[300px]:inline text-[#858C98] whitespace-nowrap"
+          >
+            {secondaryTelemetryLabel}:{' '}
+            <span
+              className={`font-semibold ${
+                secondaryTelemetryCents == null
+                  ? 'text-[#858C98]'
+                  : mode === 'equity'
+                    ? secondaryTelemetryCents > 0
+                      ? 'text-[#33B8AB]'
+                      : secondaryTelemetryCents < 0
+                        ? 'text-[#DE6E62]'
+                        : 'text-[#858C98]'
+                    : 'text-[#C6CCD5]'
+              }`}
+            >
+              {secondaryTelemetryCents != null
+                ? formatCompactTelemetryDollars(secondaryTelemetryCents, mode === 'equity')
+                : '—'}
+            </span>
+          </span>
+        </div>
+
+        {/* Clear Horizontal View Toggle Bar with consistent thin iconography */}
+        <div className="shrink-0 h-[24px] px-2 bg-[#181A1E] border-b border-white/[0.075] flex items-center justify-between gap-1 overflow-hidden">
+          <div className="flex items-center gap-1 min-w-0">
+            <button
+              type="button"
+              aria-pressed={showAt && mainView === 'AT'}
+              onClick={() => {
+                if (showAt && mainView === 'AT') {
+                  if (showTs) setShowAt(false);
+                } else {
+                  setMainView('AT');
+                  setShowAt(true);
+                }
+              }}
+              className={`h-[18px] px-1.5 rounded-[4px] border font-mono-num text-2xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition-colors ${
+                showAt && mainView === 'AT'
+                  ? 'bg-[#E8EAEE] border-[#E8EAEE] text-[#141517]'
+                  : 'bg-transparent border-white/[0.08] text-[#858C98] hover:text-[#E8EAEE] hover:bg-white/[0.05]'
+              }`}
+            >
+              <List className="hidden @[380px]:inline-block w-2.5 h-2.5 shrink-0" strokeWidth={1.6} />
+              <span>Ladder</span>
+            </button>
+            <button
+              type="button"
+              aria-pressed={showTs}
+              onClick={() => {
+                if (showTs && !showAt) {
+                  setShowAt(true);
+                  setShowTs(false);
+                } else {
+                  setShowTs((v) => !v);
+                }
+              }}
+              className={`h-[18px] px-1.5 rounded-[4px] border font-mono-num text-2xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition-colors ${
+                showTs
+                  ? 'bg-[#E8EAEE] border-[#E8EAEE] text-[#141517]'
+                  : 'bg-transparent border-white/[0.08] text-[#858C98] hover:text-[#E8EAEE] hover:bg-white/[0.05]'
+              }`}
+            >
+              <Activity className="hidden @[380px]:inline-block w-2.5 h-2.5 shrink-0" strokeWidth={1.6} />
+              <span>Tape</span>
+            </button>
+            <button
+              type="button"
+              aria-pressed={showAt && mainView === 'L2'}
+              onClick={() => {
+                if (showAt && mainView === 'L2') {
+                  setMainView('AT');
+                } else {
+                  setMainView('L2');
+                  setShowAt(true);
+                }
+              }}
+              className={`h-[18px] px-1.5 rounded-[4px] border font-mono-num text-2xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition-colors ${
+                showAt && mainView === 'L2'
+                  ? 'bg-[#E8EAEE] border-[#E8EAEE] text-[#141517]'
+                  : 'bg-transparent border-white/[0.08] text-[#858C98] hover:text-[#E8EAEE] hover:bg-white/[0.05]'
+              }`}
+            >
+              <Layers className="hidden @[380px]:inline-block w-2.5 h-2.5 shrink-0" strokeWidth={1.6} />
+              <span>{mode === 'option' ? 'L2 Book' : 'Depth'}</span>
+            </button>
+            {mode === 'option' && (
+              <button
+                type="button"
+                aria-pressed={showAt && mainView === 'GREEKS'}
+                onClick={() => {
+                  if (showAt && mainView === 'GREEKS') {
+                    setMainView('AT');
+                  } else {
+                    setMainView('GREEKS');
+                    setShowAt(true);
+                  }
+                }}
+                className={`h-[18px] px-1.5 rounded-[4px] border font-mono-num text-2xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition-colors ${
+                  showAt && mainView === 'GREEKS'
+                    ? 'bg-[#E8EAEE] border-[#E8EAEE] text-[#141517]'
+                    : 'bg-transparent border-white/[0.08] text-[#858C98] hover:text-[#E8EAEE] hover:bg-white/[0.05]'
+                }`}
+              >
+                <SlidersHorizontal className="hidden @[380px]:inline-block w-2.5 h-2.5 shrink-0" strokeWidth={1.6} />
+                <span>Greeks</span>
+              </button>
+            )}
+          </div>
+
+          {showAt && mainView === 'AT' && (
+            <button
+              type="button"
+              title="Center ladder on live price"
+              onClick={() => {
+                if (mode === 'option' && roundedMarkSubCents > 0) {
+                  setAnchorSubCents(roundedMarkSubCents);
+                }
+                window.requestAnimationFrame(() => scrollDomToCenter());
+              }}
+              className="h-[18px] px-1.5 shrink-0 rounded-[4px] bg-[#1E2025] hover:bg-[#262930] border border-white/[0.09] font-mono-num text-2xs font-medium text-[#CFD4DC] inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+            >
+              <Crosshair className="w-2.5 h-2.5 shrink-0" strokeWidth={1.6} />
+              <span>Center</span>
+            </button>
+          )}
+        </div>
+
+        {/* 4. Split Body: DOM Price Ladder / L2 + Draggable Split + Collapsible Tape */}
+        <div className="flex-1 min-h-0 flex overflow-hidden">
+          <div ref={splitContainerRef} className="flex-1 min-w-0 flex overflow-hidden">
+            {/* Primary DOM / L2 Pane */}
+            {showAt && (
+              <div
+                style={showTs ? { width: `${domSplitPct}%` } : undefined}
+                className={`${
+                  showTs ? 'shrink-0' : 'flex-1'
+                } min-w-0 flex flex-col overflow-hidden bg-[#141517]`}
+                onMouseEnter={() => {
+                  setIsHoveringDom(true);
+                  handleHoverWarmQuote();
+                }}
+                onMouseLeave={() => setIsHoveringDom(false)}
+              >
+                {mainView === 'AT' ? (
+                  <>
+                    {/* DOM Header — balanced tracks (compact 5-col when Tape split is open so BUY/SELL never collapse) */}
+                    <div
+                      className={`shrink-0 grid ${
+                        showTs
+                          ? 'grid-cols-[minmax(28px,1fr)_36px_46px_36px_minmax(28px,1fr)]'
+                          : 'grid-cols-[44px_minmax(0,1fr)_52px_54px_52px_minmax(0,1fr)]'
+                      } h-[20px] items-center bg-[#181A1E] border-b border-white/[0.075] font-mono-num text-2xs font-semibold uppercase tracking-tight text-[#858C98]`}
+                    >
+                      {!showTs && <span className="text-right pr-1.5 whitespace-nowrap">VOL</span>}
+                      <span className="text-center whitespace-nowrap text-[#33B8AB]/90">BUY</span>
+                      <span className="text-right pr-1 whitespace-nowrap">{showTs ? 'BID' : 'BID SZ'}</span>
+                      <span className="text-center whitespace-nowrap text-[#C6CCD5]">{showTs ? 'PX' : 'PRICE'}</span>
+                      <span className="text-left pl-1 whitespace-nowrap">{showTs ? 'ASK' : 'ASK SZ'}</span>
+                      <span className="text-center whitespace-nowrap text-[#DE6E62]/90">SELL</span>
+                    </div>
+
+                    {/* DOM Rows (relative so centerRowRef.offsetTop is relative to this scroller) */}
+                    <div
+                      ref={domScrollRef}
+                      className="relative flex-1 min-h-0 overflow-y-auto cockpit-scroll divide-y divide-white/[0.04]"
+                    >
+                      {mode === 'option' ? (
+                        !quote ? (
+                          <div className="h-full flex items-center justify-center p-3 text-center text-compact text-[#686F7B]">
+                            Select an option contract to load DOM ladder
+                          </div>
+                        ) : (
+                          optionLadderPrices.map((rowPrice) => {
+                            const isBid =
+                              !quote.overnightMarkOnly &&
+                              safeBidSubCents > 0 &&
+                              rowPrice === safeBidSubCents;
+                            const isAsk =
+                              !quote.overnightMarkOnly &&
+                              safeAskSubCents > 0 &&
+                              rowPrice === safeAskSubCents;
+                            const isMark =
+                              roundedMarkSubCents > 0 && rowPrice === roundedMarkSubCents;
+                            const isLast =
+                              roundedLastSubCents > 0 && rowPrice === roundedLastSubCents;
+                            const isAvg =
+                              roundedAvgCostSubCents > 0 && rowPrice === roundedAvgCostSubCents;
+                            const isCenterTarget = rowPrice === optionCenterPrice;
+                            const rowBuyOrders = buyOrdersByPrice.get(rowPrice);
+                            const rowSellOrders = sellOrdersByPrice.get(rowPrice);
+                            const bidSize = isBid ? (quote.bidSize ?? 0) : 0;
+                            const askSize = isAsk ? (quote.askSize ?? 0) : 0;
+                            const bidPct =
+                              bidSize > 0 ? Math.min(100, (bidSize / optionMaxBookSize) * 100) : 0;
+                            const askPct =
+                              askSize > 0 ? Math.min(100, (askSize / optionMaxBookSize) * 100) : 0;
+
+                            return (
+                              <div
+                                key={rowPrice}
+                                ref={isCenterTarget ? centerRowRef : undefined}
+                                className={`grid ${
+                                  showTs
+                                    ? 'grid-cols-[minmax(28px,1fr)_36px_46px_36px_minmax(28px,1fr)]'
+                                    : 'grid-cols-[44px_minmax(0,1fr)_52px_54px_52px_minmax(0,1fr)]'
+                                } h-[20px] items-stretch font-mono-num text-compact tabular-nums transition-colors ${
+                                  isAvg
+                                    ? 'bg-[#D4A14B]/12 ring-1 ring-inset ring-[#D4A14B]/35'
+                                    : isMark
+                                      ? 'bg-white/[0.06]'
+                                      : 'hover:bg-white/[0.025]'
+                                }`}
+                              >
+                                {/* Volume / Marker (omitted in compact Tape-split layout to preserve BUY/SELL width) */}
+                                {!showTs && (
+                                  <div className="flex items-center justify-end pr-1.5 text-2xs text-[#686F7B] whitespace-nowrap">
+                                    {isLast && quote.volume ? (
+                                      <span className="text-[#858C98]">
+                                        {formatCompactSize(quote.volume)}
+                                      </span>
+                                    ) : isAvg ? (
+                                      <span className="text-[#E6C27D] font-semibold">AVG</span>
+                                    ) : null}
+                                  </div>
+                                )}
+
+                                {/* Buy Order Click Cell */}
+                                <div className="relative flex items-center justify-center border-l border-white/[0.045]">
+                                  {rowBuyOrders && rowBuyOrders.length > 0 ? (
+                                    <button
+                                      type="button"
+                                      title="Click to cancel working buy order"
+                                      onClick={(e) =>
+                                        void handleCancelSingleOrder(
+                                          e,
+                                          rowBuyOrders[0]!.brokerOrderId,
+                                        )
+                                      }
+                                      className="w-[92%] h-[16px] rounded-[3px] bg-[#163834] hover:bg-[#4C2623] border border-[#26A69A]/45 text-[#A7E6DF] text-2xs font-semibold inline-flex items-center justify-center transition-colors whitespace-nowrap"
+                                    >
+                                      B
+                                      {rowBuyOrders.reduce(
+                                        (acc, o) => acc + (o.remainingQuantity || o.quantity),
+                                        0,
+                                      )}
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      aria-label={`Buy limit at ${formatSubCentsPlain(rowPrice)}`}
+                                      onPointerDown={handleIntentWarmQuote}
+                                      onClick={(e) => handleDomCellClick(e, rowPrice, 'buy')}
+                                      className="w-full h-full hover:bg-[#26A69A]/18 text-transparent hover:text-[#64CFC4] text-2xs font-semibold transition-colors"
+                                    >
+                                      BUY
+                                    </button>
+                                  )}
+                                </div>
+
+                                {/* Bid Size + Translucent Teal Depth Bar */}
+                                <div className="relative flex items-center justify-end pr-1.5 border-l border-white/[0.045] overflow-hidden">
+                                  {bidPct > 0 && (
+                                    <span
+                                      aria-hidden="true"
+                                      style={{
+                                        width: `${bidPct}%`,
+                                        backgroundColor: 'rgba(38, 166, 154, 0.22)',
+                                      }}
+                                      className="pointer-events-none absolute inset-y-0 right-0"
+                                    />
+                                  )}
+                                  <span
+                                    className={`relative z-10 text-2xs whitespace-nowrap ${
+                                      isBid ? 'text-[#64CFC4] font-semibold' : 'text-[#858C98]'
+                                    }`}
+                                  >
+                                    {bidSize > 0 ? formatCompactSize(bidSize) : ''}
+                                  </span>
+                                </div>
+
+                                {/* Center Price */}
+                                <div
+                                  className={`flex items-center justify-center border-x border-white/[0.07] font-semibold whitespace-nowrap ${
+                                    isMark
+                                      ? 'bg-[#22252C] text-[#E8EAEE]'
+                                      : isBid
+                                        ? 'text-[#33B8AB]'
+                                        : isAsk
+                                          ? 'text-[#DE6E62]'
+                                          : 'text-[#B8BFC9]'
+                                  }`}
+                                >
+                                  {formatSubCentsPlain(rowPrice)}
+                                </div>
+
+                                {/* Ask Size + Translucent Coral Depth Bar */}
+                                <div className="relative flex items-center justify-start pl-1.5 border-r border-white/[0.045] overflow-hidden">
+                                  {askPct > 0 && (
+                                    <span
+                                      aria-hidden="true"
+                                      style={{
+                                        width: `${askPct}%`,
+                                        backgroundColor: 'rgba(209, 89, 77, 0.22)',
+                                      }}
+                                      className="pointer-events-none absolute inset-y-0 left-0"
+                                    />
+                                  )}
+                                  <span
+                                    className={`relative z-10 text-2xs whitespace-nowrap ${
+                                      isAsk ? 'text-[#EDA199] font-semibold' : 'text-[#858C98]'
+                                    }`}
+                                  >
+                                    {askSize > 0 ? formatCompactSize(askSize) : ''}
+                                  </span>
+                                </div>
+
+                                {/* Sell Order Click Cell */}
+                                <div className="relative flex items-center justify-center">
+                                  {rowSellOrders && rowSellOrders.length > 0 ? (
+                                    <button
+                                      type="button"
+                                      title="Click to cancel working sell order"
+                                      onClick={(e) =>
+                                        void handleCancelSingleOrder(
+                                          e,
+                                          rowSellOrders[0]!.brokerOrderId,
+                                        )
+                                      }
+                                      className="w-[92%] h-[16px] rounded-[3px] bg-[#3B1E1C] hover:bg-[#4C2623] border border-[#D1594D]/45 text-[#F2BCB6] text-2xs font-semibold inline-flex items-center justify-center transition-colors whitespace-nowrap"
+                                    >
+                                      S
+                                      {rowSellOrders.reduce(
+                                        (acc, o) => acc + (o.remainingQuantity || o.quantity),
+                                        0,
+                                      )}
+                                    </button>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      aria-label={`Sell limit at ${formatSubCentsPlain(rowPrice)}`}
+                                      onPointerDown={handleIntentWarmQuote}
+                                      onClick={(e) => handleDomCellClick(e, rowPrice, 'sell')}
+                                      className="w-full h-full hover:bg-[#D1594D]/18 text-transparent hover:text-[#EDA199] text-2xs font-semibold transition-colors"
+                                    >
+                                      SELL
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })
+                        )
+                      ) : equityLadderRows.length === 0 ? (
+                        <div className="h-full flex items-center justify-center p-3 text-center text-compact text-[#686F7B]">
+                          Waiting for {equitySymbol} L2 / quote ticks…
+                        </div>
+                      ) : (
+                        <>
+                          {equityLadderRows.map((row) => {
+                            const bidPct =
+                              row.bidQty > 0
+                                ? Math.min(100, (row.bidQty / equityMaxDepthQty) * 100)
+                                : 0;
+                            const askPct =
+                              row.askQty > 0
+                                ? Math.min(100, (row.askQty / equityMaxDepthQty) * 100)
+                                : 0;
+                            const isCenterTarget = row.key === equityCenterKey;
+
+                            return (
+                              <div
+                                key={row.key}
+                                ref={isCenterTarget ? centerRowRef : undefined}
+                                className={`grid ${
+                                  showTs
+                                    ? 'grid-cols-[minmax(28px,1fr)_36px_46px_36px_minmax(28px,1fr)]'
+                                    : 'grid-cols-[44px_minmax(0,1fr)_52px_54px_52px_minmax(0,1fr)]'
+                                } h-[20px] items-stretch font-mono-num text-compact tabular-nums transition-colors ${
+                                  row.isAvg
+                                    ? 'bg-[#D4A14B]/12 ring-1 ring-inset ring-[#D4A14B]/35'
+                                    : row.isLast
+                                      ? 'bg-white/[0.055]'
+                                      : 'hover:bg-white/[0.025]'
+                                }`}
+                              >
+                                {!showTs && (
+                                  <div className="flex items-center justify-end pr-1.5 text-2xs text-[#686F7B] whitespace-nowrap">
+                                    {row.isAvg ? (
+                                      <span className="text-[#E6C27D] font-semibold">AVG</span>
+                                    ) : row.isLast ? (
+                                      <span className="text-[#E8EAEE] font-semibold">LAST</span>
+                                    ) : null}
+                                  </div>
+                                )}
+
+                                <div className="flex items-center justify-center border-l border-white/[0.045]">
+                                  <button
+                                    type="button"
+                                    aria-label={`Equity buy cell ${formatSubCentsPlain(row.priceSubCents)}`}
+                                    onClick={(e) => handleDomCellClick(e, row.priceSubCents, 'buy')}
+                                    className="w-full h-full hover:bg-[#26A69A]/14 text-transparent hover:text-[#64CFC4]/85 text-2xs font-semibold transition-colors"
+                                  >
+                                    VIEW
+                                  </button>
+                                </div>
+
+                                <div className="relative flex items-center justify-end pr-1.5 border-l border-white/[0.045] overflow-hidden">
+                                  {bidPct > 0 && (
+                                    <span
+                                      aria-hidden="true"
+                                      style={{
+                                        width: `${bidPct}%`,
+                                        backgroundColor: 'rgba(38, 166, 154, 0.22)',
+                                      }}
+                                      className="pointer-events-none absolute inset-y-0 right-0"
+                                    />
+                                  )}
+                                  <span
+                                    className={`relative z-10 text-2xs whitespace-nowrap ${
+                                      row.isBid ? 'text-[#64CFC4] font-semibold' : 'text-[#64CFC4]/75'
+                                    }`}
+                                  >
+                                    {row.bidQty > 0 ? formatCompactSize(row.bidQty) : ''}
+                                  </span>
+                                </div>
+
+                                <div
+                                  className={`flex items-center justify-center border-x border-white/[0.07] font-semibold whitespace-nowrap ${
+                                    row.isLast
+                                      ? 'bg-[#22252C] text-[#E8EAEE]'
+                                      : row.isBid
+                                        ? 'text-[#33B8AB]'
+                                        : row.isAsk
+                                          ? 'text-[#DE6E62]'
+                                          : 'text-[#B8BFC9]'
+                                  }`}
+                                >
+                                  {formatSubCentsPlain(row.priceSubCents)}
+                                </div>
+
+                                <div className="relative flex items-center justify-start pl-1.5 border-r border-white/[0.045] overflow-hidden">
+                                  {askPct > 0 && (
+                                    <span
+                                      aria-hidden="true"
+                                      style={{
+                                        width: `${askPct}%`,
+                                        backgroundColor: 'rgba(209, 89, 77, 0.22)',
+                                      }}
+                                      className="pointer-events-none absolute inset-y-0 left-0"
+                                    />
+                                  )}
+                                  <span
+                                    className={`relative z-10 text-2xs whitespace-nowrap ${
+                                      row.isAsk ? 'text-[#EDA199] font-semibold' : 'text-[#EDA199]/75'
+                                    }`}
+                                  >
+                                    {row.askQty > 0 ? formatCompactSize(row.askQty) : ''}
+                                  </span>
+                                </div>
+
+                                <div className="flex items-center justify-center">
+                                  <button
+                                    type="button"
+                                    aria-label={`Equity sell cell ${formatSubCentsPlain(row.priceSubCents)}`}
+                                    onClick={(e) => handleDomCellClick(e, row.priceSubCents, 'sell')}
+                                    className="w-full h-full hover:bg-[#D1594D]/14 text-transparent hover:text-[#EDA199]/85 text-2xs font-semibold transition-colors"
+                                  >
+                                    VIEW
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                          {!hasRealEquityBook && (
+                            <div className="px-2 py-1 text-center font-mono-num text-2xs text-[#686F7B] bg-[#111214]">
+                              L2 Depth Unavailable · Centered on Last
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+
+                    {/* Subtle Footer Strip for Option Center when drifted */}
+                    {mode === 'option' &&
+                      quote &&
+                      roundedMarkSubCents > 0 &&
+                      anchorSubCents !== roundedMarkSubCents && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAnchorSubCents(roundedMarkSubCents);
+                            window.requestAnimationFrame(() => scrollDomToCenter());
+                          }}
+                          className="shrink-0 h-[18px] px-2 bg-[#181A1E] hover:bg-[#22252C] border-t border-white/[0.075] flex items-center justify-center font-mono-num text-2xs font-medium text-[#64CFC4]"
+                        >
+                          Center @ ${formatSubCentsPlain(roundedMarkSubCents)}
+                        </button>
+                      )}
+                  </>
+                ) : mainView === 'L2' ? (
+                  /* Real-Time Underlying Equity Level 2 Order Book (shared by Option L2 Book & Equity Depth) */
+                  <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-[#141517]">
+                    {/* Imbalance summary strip when L2 levels are present */}
+                    {l2TotalBidQty + l2TotalAskQty > 0 && (
+                      <div className="shrink-0 px-1.5 py-1 bg-[#181A1E] border-b border-white/[0.065] space-y-1">
+                        <div className="flex items-center justify-between font-mono-num text-2xs tabular-nums">
+                          <span className="text-[#33B8AB] font-semibold">
+                            Bid {l2BidImbalancePct}% ({formatCompactSize(l2TotalBidQty)})
+                          </span>
+                          <span className="text-[#DE6E62] font-semibold">
+                            Ask {100 - l2BidImbalancePct}% ({formatCompactSize(l2TotalAskQty)})
+                          </span>
+                        </div>
+                        <div className="h-[3px] w-full rounded-full overflow-hidden bg-[#262930] flex">
+                          <div
+                            style={{ width: `${l2BidImbalancePct}%` }}
+                            className="h-full bg-[#26A69A]"
+                          />
+                          <div
+                            style={{ width: `${100 - l2BidImbalancePct}%` }}
+                            className="h-full bg-[#D1594D]"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="shrink-0 grid grid-cols-4 h-[19px] px-1 items-center bg-[#181A1E] border-b border-white/[0.075] font-mono-num text-2xs font-semibold uppercase text-[#858C98]">
+                      <span>Bid Sz</span>
+                      <span className="text-right pr-1 text-[#33B8AB]">Bid</span>
+                      <span className="pl-1 text-[#DE6E62]">Ask</span>
+                      <span className="text-right">Ask Sz</span>
+                    </div>
+
+                    <div className="flex-1 min-h-0 overflow-y-auto cockpit-scroll divide-y divide-white/[0.04]">
+                      {Math.max(sortedEquityBids.length, sortedEquityAsks.length) === 0 ? (
+                        <div className="h-full flex items-center justify-center p-3 text-center font-mono-num text-compact text-[#686F7B]">
+                          Level 2 order book unavailable for {l2DisplaySymbol || equitySymbol}
+                        </div>
+                      ) : (
+                        Array.from({
+                          length: Math.max(sortedEquityBids.length, sortedEquityAsks.length),
+                        }).map((_, idx) => {
+                          const bid = sortedEquityBids[idx];
+                          const ask = sortedEquityAsks[idx];
+                          const bidW = bid
+                            ? Math.min(100, (bid.quantity / l2MaxDepthQty) * 100)
+                            : 0;
+                          const askW = ask
+                            ? Math.min(100, (ask.quantity / l2MaxDepthQty) * 100)
+                            : 0;
+                          return (
+                            <div
+                              key={idx}
+                              className="grid grid-cols-4 h-[20px] items-center font-mono-num text-compact tabular-nums"
+                            >
+                              <div className="relative h-full flex items-center pl-1 overflow-hidden">
+                                {bidW > 0 && (
+                                  <span
+                                    aria-hidden="true"
+                                    style={{
+                                      width: `${bidW}%`,
+                                      backgroundColor: 'rgba(38, 166, 154, 0.22)',
+                                    }}
+                                    className="pointer-events-none absolute inset-y-0 left-0"
+                                  />
+                                )}
+                                <span className="relative z-10 text-[#9AA1AC]">
+                                  {bid ? formatCompactSize(bid.quantity) : ''}
+                                </span>
+                              </div>
+                              <span className="text-right pr-1 font-semibold text-[#33B8AB] border-r border-white/[0.07]">
+                                {bid ? formatSubCentsPlain(bid.priceSubCents) : ''}
+                              </span>
+                              <span className="pl-1 font-semibold text-[#DE6E62]">
+                                {ask ? formatSubCentsPlain(ask.priceSubCents) : ''}
+                              </span>
+                              <div className="relative h-full flex items-center justify-end pr-1 overflow-hidden">
+                                {askW > 0 && (
+                                  <span
+                                    aria-hidden="true"
+                                    style={{
+                                      width: `${askW}%`,
+                                      backgroundColor: 'rgba(209, 89, 77, 0.22)',
+                                    }}
+                                    className="pointer-events-none absolute inset-y-0 right-0"
+                                  />
+                                )}
+                                <span className="relative z-10 text-[#9AA1AC]">
+                                  {ask ? formatCompactSize(ask.quantity) : ''}
+                                </span>
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+
+                    {mode === 'option' && (
+                      <div className="shrink-0 px-1.5 py-1 bg-[#181A1E] border-t border-white/[0.075] font-mono-num text-2xs text-[#858C98] truncate text-center">
+                        {l2DisplaySymbol || equitySymbol} Equity L2 · Options provide NBBO top-of-book
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  /* Contract NBBO & Greeks View */
+                  <div className="flex-1 min-h-0 flex flex-col overflow-hidden bg-[#141517]">
+                    <div className="flex-1 min-h-0 overflow-y-auto cockpit-scroll p-2 font-mono-num text-compact space-y-2">
+                      <div className="text-2xs uppercase tracking-wider font-semibold text-[#858C98]">
+                        NBBO &amp; Contract Greeks
+                      </div>
+                      {!quote ? (
+                        <div className="text-[#686F7B]">No contract selected</div>
+                      ) : (
+                        <div className="grid grid-cols-2 gap-1.5">
+                          {quote.overnightMarkOnly ? (
+                            <div className="col-span-2 p-1.5 rounded-[4px] bg-[#181A1E] border border-[#D4A14B]/30 flex items-center justify-between gap-2">
+                              <div>
+                                <div className="text-2xs text-[#858C98]">
+                                  OVERNIGHT MARK (NBBO PAUSED)
+                                </div>
+                                <div className="text-[#E8EAEE] font-semibold">
+                                  ${formatSubCentsPlain(quote.markSubCents)}
+                                </div>
+                              </div>
+                              <span
+                                title="Overnight GTH live 15s mark only — NBBO bid/ask paused until RTH"
+                                className="px-1.5 py-0.5 rounded-[4px] bg-[#D4A14B]/14 border border-[#D4A14B]/35 text-2xs font-semibold text-[#E6C27D] whitespace-nowrap"
+                              >
+                                GTH 15s
+                              </span>
+                            </div>
+                          ) : (
+                            <>
+                              <div className="p-1.5 rounded-[4px] bg-[#181A1E] border border-white/[0.075]">
+                                <div className="text-2xs text-[#858C98]">BID × SZ</div>
+                                <div className="text-[#33B8AB] font-semibold">
+                                  ${formatSubCentsPlain(quote.bidSubCents)} × {quote.bidSize ?? 0}
+                                </div>
+                              </div>
+                              <div className="p-1.5 rounded-[4px] bg-[#181A1E] border border-white/[0.075]">
+                                <div className="text-2xs text-[#858C98]">ASK × SZ</div>
+                                <div className="text-[#DE6E62] font-semibold">
+                                  ${formatSubCentsPlain(quote.askSubCents)} × {quote.askSize ?? 0}
+                                </div>
+                              </div>
+                            </>
+                          )}
+                          <div className="p-1.5 rounded-[4px] bg-[#181A1E] border border-white/[0.075]">
+                            <div className="text-2xs text-[#858C98]">DELTA / GAMMA</div>
+                            <div className="text-[#E8EAEE] font-medium">
+                              {quote.delta != null ? quote.delta.toFixed(3) : '—'} /{' '}
+                              {quote.gamma != null ? quote.gamma.toFixed(3) : '—'}
+                            </div>
+                          </div>
+                          <div className="p-1.5 rounded-[4px] bg-[#181A1E] border border-white/[0.075]">
+                            <div className="text-2xs text-[#858C98]">THETA / IV</div>
+                            <div className="text-[#E8EAEE] font-medium">
+                              {quote.theta != null ? quote.theta.toFixed(3) : '—'} /{' '}
+                              {quote.impliedVolatility != null
+                                ? `${(quote.impliedVolatility * 100).toFixed(1)}%`
+                                : '—'}
+                            </div>
+                          </div>
+                          <div className="p-1.5 rounded-[4px] bg-[#181A1E] border border-white/[0.075]">
+                            <div className="text-2xs text-[#858C98]">VOLUME</div>
+                            <div className="text-[#C6CCD5] font-medium">
+                              {quote.volume != null ? quote.volume.toLocaleString('en-US') : '—'}
+                            </div>
+                          </div>
+                          <div className="p-1.5 rounded-[4px] bg-[#181A1E] border border-white/[0.075]">
+                            <div className="text-2xs text-[#858C98]">OPEN INT</div>
+                            <div className="text-[#C6CCD5] font-medium">
+                              {quote.openInterest != null
+                                ? quote.openInterest.toLocaleString('en-US')
+                                : '—'}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Draggable Vertical Resize Handle between DOM (AT) and Time & Sales (TS) */}
+            {showAt && showTs && (
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize DOM and Time & Sales"
+                aria-valuenow={Math.round(domSplitPct)}
+                aria-valuemin={MIN_DOM_SPLIT_PCT}
+                aria-valuemax={MAX_DOM_SPLIT_PCT}
+                tabIndex={0}
+                data-testid={`tos-at-split-${slotId}`}
+                title="Drag to resize Ladder / Tape · Double-click to reset"
+                onPointerDown={handleStartSplitDrag}
+                onDoubleClick={() => setDomSplitPct(DEFAULT_DOM_SPLIT_PCT)}
+                onKeyDown={(e) => {
+                  if (e.key === 'ArrowLeft') {
+                    e.preventDefault();
+                    setDomSplitPct((p) => Math.max(MIN_DOM_SPLIT_PCT, p - 3));
+                  } else if (e.key === 'ArrowRight') {
+                    e.preventDefault();
+                    setDomSplitPct((p) => Math.min(MAX_DOM_SPLIT_PCT, p + 3));
+                  }
+                }}
+                className="w-[5px] -mx-[2px] z-10 shrink-0 cursor-col-resize group flex items-center justify-center touch-none focus:outline-none"
+              >
+                <div
+                  className={`h-full transition-all ${
+                    isDraggingSplit
+                      ? 'w-[2px] bg-[#26A69A]/75'
+                      : 'w-[1px] bg-white/[0.075] group-hover:w-[2px] group-hover:bg-[#26A69A]/55 group-focus-visible:w-[2px] group-focus-visible:bg-[#26A69A]/70'
+                  }`}
+                />
+              </div>
+            )}
+
+            {/* Collapsible Time & Sales (TS) Pane */}
+            {showTs && (
+              <div
+                data-testid={`tos-at-ts-${slotId}`}
+                className="flex-1 min-w-0 flex flex-col overflow-hidden bg-[#111214]"
+              >
+                <div className="shrink-0 grid grid-cols-[50px_minmax(0,1fr)_minmax(0,0.75fr)] h-[19px] px-1 items-center bg-[#181A1E] border-b border-white/[0.075] font-mono-num text-2xs font-semibold uppercase text-[#858C98]">
+                  <span className="whitespace-nowrap">Time</span>
+                  <span className="text-right truncate">Price</span>
+                  <span className="text-right truncate">Size</span>
+                </div>
+                <div className="flex-1 min-h-0 overflow-y-auto cockpit-scroll divide-y divide-white/[0.035]">
+                  {newestTapePrints.length === 0 ? (
+                    <div className="px-1.5 py-3 text-center font-mono-num text-2xs text-[#686F7B]">
+                      Waiting for ticks…
+                    </div>
+                  ) : (
+                    newestTapePrints.slice(0, 60).map((print) => (
+                      <div
+                        key={print.id}
+                        className={`grid grid-cols-[50px_minmax(0,1fr)_minmax(0,0.75fr)] h-[18px] px-1 items-center font-mono-num text-2xs tabular-nums ${
+                          print.side === 'up'
+                            ? 'text-[#33B8AB]'
+                            : print.side === 'down'
+                              ? 'text-[#DE6E62]'
+                              : 'text-[#B8BFC9]'
+                        }`}
+                      >
+                        <span className="text-[#7A818E] whitespace-nowrap">
+                          {formatClockTime(print.tsMs)}
+                        </span>
+                        <span className="text-right font-medium truncate">
+                          {formatSubCentsPlain(print.priceSubCents)}
+                        </span>
+                        <span className="text-right truncate">
+                          {formatCompactSize(print.size) || '0'}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  },
+  (prev, next) => {
+    if (
+      prev.slotId !== next.slotId ||
+      prev.mode !== next.mode ||
+      prev.quote !== next.quote ||
+      prev.position !== next.position ||
+      prev.availableOptions !== next.availableOptions ||
+      prev.onSelectOptionId !== next.onSelectOptionId ||
+      prev.equitySymbol !== next.equitySymbol ||
+      prev.equityPriceSubCents !== next.equityPriceSubCents ||
+      prev.equityChangePct !== next.equityChangePct ||
+      prev.equityPosition !== next.equityPosition ||
+      prev.equityBook !== next.equityBook ||
+      prev.onChangeEquitySymbol !== next.onChangeEquitySymbol ||
+      prev.onChangeMode !== next.onChangeMode ||
+      prev.tapePrints !== next.tapePrints ||
+      prev.safetyMode !== next.safetyMode ||
+      prev.isLiveMode !== next.isLiveMode ||
+      prev.isFrozenQuotes !== next.isFrozenQuotes ||
+      prev.smartFastPace !== next.smartFastPace ||
+      prev.smartFallbackToMarket !== next.smartFallbackToMarket ||
+      prev.onSubmitOrder !== next.onSubmitOrder ||
+      prev.onCancelOrder !== next.onCancelOrder ||
+      prev.onFlattenPosition !== next.onFlattenPosition ||
+      prev.onCreatePriceTrigger !== next.onCreatePriceTrigger ||
+      prev.onLinkSymbol !== next.onLinkSymbol
+    ) {
+      return false;
+    }
+    if (prev.snapshot === next.snapshot) return true;
+    if (!prev.snapshot || !next.snapshot) return false;
+    // Ignore snapshot.localOrders mutations and sub-minute serverNowMs ticks
+    return (
+      prev.snapshot.policy === next.snapshot.policy &&
+      prev.snapshot.activeAccountNumber === next.snapshot.activeAccountNumber &&
+      prev.snapshot.accounts === next.snapshot.accounts &&
+      prev.snapshot.brokerOrders === next.snapshot.brokerOrders &&
+      Math.floor((prev.snapshot.serverNowMs ?? 0) / 60_000) ===
+        Math.floor((next.snapshot.serverNowMs ?? 0) / 60_000)
+    );
+  },
+);
+
+TosActiveTraderCell.displayName = 'TosActiveTraderCell';

@@ -1,0 +1,2859 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  computeDte,
+  computeMidSubCents,
+  computeSpreadBps,
+  formatCentsDisplay,
+  getEasternParts,
+  getMarketSessionStatus,
+  getTickForPrice,
+  isAllHoursIndexOrderEligible,
+  roundToTick,
+  stepPriceByTicks,
+  WORKING_ORDER_STATE_SET,
+  type BrokerOrder,
+  type CockpitSnapshot,
+  type CreatePriceTriggerRequest,
+  type OptionAction,
+  type OptionContractQuote,
+  type OptionPosition,
+  type SingleLegOrderIntent,
+  type TriggerCondition,
+} from '@better-robinhood/shared';
+import {
+  ArrowDown,
+  ArrowUp,
+  Crosshair,
+  Lock,
+  Minus,
+  MoveVertical,
+  Plus,
+  ShieldAlert,
+  X,
+  Zap,
+} from 'lucide-react';
+import { cockpitApi } from '../api/client';
+import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
+import {
+  formatDteBadge,
+  formatExpNumeric,
+  formatPct,
+  formatStrikeCompact,
+  formatSubCentsPlain,
+  generateUuidV4,
+} from '../utils/format';
+import { TickerLogo } from './TickerLogo';
+import {
+  computeLadderHoverBadges,
+  computeTickOpenPnlDollars,
+  formatTrailBps,
+  getTriggerColumnSide,
+  isPassiveLadderPrice,
+  LADDER_HALF_TICKS,
+  LADDER_TOTAL_ROWS,
+  QTY_PRESETS,
+  TRAIL_DOLLAR_PRESETS,
+  TRAIL_PERCENT_PRESETS,
+  type ExtendedCreatePriceTriggerRequest,
+  type ExtendedPriceTrigger,
+  type LadderClickMode,
+  type LadderSide,
+  type LadderTriggerRole,
+  type MovingLadderItem,
+  type ResolvedLadderClick,
+  type TrailUnit,
+} from './tradeLadderLogic';
+import { TradeLadderRow } from './TradeLadderRow';
+
+export interface TradeLadderProps {
+  snapshot: CockpitSnapshot | null;
+  quote: OptionContractQuote | null;
+  siblingQuote?: OptionContractQuote | null;
+  position: OptionPosition | null;
+  quantity: number;
+  safetyMode?: ExecutionSafetyMode;
+  isFrozenQuotes: boolean;
+  isLiveMode: boolean;
+  smartFastPace?: boolean;
+  smartFallbackToMarket?: boolean;
+  onChangeQuantity: (qty: number) => void;
+  onFlipCallPut?: (target: 'call' | 'put') => void;
+  onSubmitOrder: (refId: string, intent: SingleLegOrderIntent) => Promise<boolean>;
+  onWalkOrder: (
+    order: BrokerOrder,
+    newLimitSubCents: number,
+    ackCollarOverride?: boolean,
+  ) => Promise<void>;
+  onCancelOrder: (brokerOrderId: string) => Promise<void>;
+  onFlattenPosition: (pos: OptionPosition) => Promise<void>;
+  onCreatePriceTrigger: (req: CreatePriceTriggerRequest) => Promise<void>;
+  onCancelPriceTrigger: (triggerId: string, cancelGroup?: boolean) => Promise<void>;
+  onMovePriceTrigger?: (triggerId: string, newTargetSubCents: number) => Promise<void>;
+  onToggleTradingMode: (nextMode: 'READ_ONLY' | 'LIVE') => Promise<void>;
+  onSwitchToChain?: () => void;
+  onCloseBlade?: () => void;
+}
+
+function readSession0DteAck(todayDate: string): boolean {
+  try {
+    return window.sessionStorage.getItem(`rh_cockpit_0dte_ack_${todayDate}`) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function writeSession0DteAck(todayDate: string, value: boolean): void {
+  try {
+    window.sessionStorage.setItem(`rh_cockpit_0dte_ack_${todayDate}`, value ? 'true' : 'false');
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
+  ({
+    snapshot,
+    quote,
+    siblingQuote = null,
+    position,
+    quantity,
+    safetyMode,
+    isFrozenQuotes,
+    isLiveMode,
+    smartFastPace = false,
+    smartFallbackToMarket = false,
+    onChangeQuantity,
+    onFlipCallPut,
+    onSubmitOrder,
+    onWalkOrder,
+    onCancelOrder,
+    onFlattenPosition,
+    onCreatePriceTrigger,
+    onCancelPriceTrigger,
+    onMovePriceTrigger,
+    onToggleTradingMode,
+    onSwitchToChain,
+    onCloseBlade,
+  }) => {
+    const policy = snapshot?.policy ?? null;
+    const activeAccountNumber = snapshot?.activeAccountNumber ?? position?.accountNumber ?? '';
+    const activeAccount = useMemo(
+      () => snapshot?.accounts.find((a) => a.accountNumber === activeAccountNumber) ?? null,
+      [snapshot?.accounts, activeAccountNumber],
+    );
+    const isAccountTradable = activeAccount ? activeAccount.agenticAllowed : true;
+    const isSim = Boolean(snapshot?.isSimServer);
+
+    const todayDate = useMemo(
+      () => getEasternParts(snapshot?.serverNowMs ?? Date.now()).dateStr,
+      [snapshot?.serverNowMs],
+    );
+
+    const [clickMode, setClickMode] = useState<LadderClickMode>('AUTO');
+    const [ocoTpOffsetSubCents, setOcoTpOffsetSubCents] = useState<number>(2000); // +$0.20
+    const [ocoSlOffsetSubCents, setOcoSlOffsetSubCents] = useState<number>(1500); // -$0.15
+    const [trailUnit, setTrailUnit] = useState<TrailUnit>('dollar');
+    const [trailDollarSubCents, setTrailDollarSubCents] = useState<number>(1500); // $0.15
+    const [trailPercentBps, setTrailPercentBps] = useState<number>(1000); // 10%
+    const [qtyInputText, setQtyInputText] = useState<string>(() => String(quantity));
+    const [isEditingQty, setIsEditingQty] = useState<boolean>(false);
+    const [ack0dte, setAck0dte] = useState<boolean>(() => readSession0DteAck(todayDate));
+    const [ackWideSpread, setAckWideSpread] = useState<boolean>(false);
+    const [confirmEnableLive, setConfirmEnableLive] = useState<boolean>(false);
+
+    // Anchor price for the 41-tick vertical ladder; kept stable while hovering
+    const [anchorSubCents, setAnchorSubCents] = useState<number>(0);
+    const [isHoveringLadder, setIsHoveringLadder] = useState<boolean>(false);
+
+    // Move mode, Drag-and-Drop, and busy/notice states
+    const [movingItem, setMovingItem] = useState<MovingLadderItem | null>(null);
+    const [draggingItem, setDraggingItem] = useState<MovingLadderItem | null>(null);
+    const [dragOverPrice, setDragOverPrice] = useState<number | null>(null);
+    const [busy, setBusy] = useState<boolean>(false);
+    const [notice, setNotice] = useState<{ tone: 'warn' | 'info' | 'error'; text: string } | null>(
+      null,
+    );
+
+    const busyRef = useRef(false);
+    const movingItemRef = useRef<MovingLadderItem | null>(null);
+    movingItemRef.current = movingItem;
+    const draggingItemRef = useRef<MovingLadderItem | null>(null);
+    draggingItemRef.current = draggingItem;
+    const dragOverPriceRef = useRef<number | null>(null);
+    dragOverPriceRef.current = dragOverPrice;
+    const ladderScrollRef = useRef<HTMLDivElement | null>(null);
+    const centerRowRef = useRef<HTMLDivElement | null>(null);
+    const isHoveringLadderRef = useRef<boolean>(false);
+    isHoveringLadderRef.current = isHoveringLadder;
+    const lastOptionIdRef = useRef<string | null>(null);
+    const manualAnchorRef = useRef<boolean>(false);
+    const pendingScrollBehaviorRef = useRef<ScrollBehavior | null>(null);
+    const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    const showNotice = useCallback((tone: 'warn' | 'info' | 'error', text: string) => {
+      if (noticeTimerRef.current !== null) {
+        clearTimeout(noticeTimerRef.current);
+      }
+      setNotice({ tone, text });
+      noticeTimerRef.current = setTimeout(() => {
+        noticeTimerRef.current = null;
+        setNotice(null);
+      }, 3600);
+    }, []);
+
+    useEffect(() => {
+      return () => {
+        if (noticeTimerRef.current !== null) {
+          clearTimeout(noticeTimerRef.current);
+        }
+      };
+    }, []);
+
+    // Keep qty text synced when external quantity changes
+    useEffect(() => {
+      if (!isEditingQty) {
+        setQtyInputText(String(quantity));
+      }
+    }, [quantity, isEditingQty]);
+
+    // Refresh session 0DTE ack if trading date rolls over
+    useEffect(() => {
+      setAck0dte(readSession0DteAck(todayDate));
+    }, [todayDate]);
+
+    const minTicks = quote?.minTicks ?? {
+      belowTickSubCents: 100,
+      aboveTickSubCents: 100,
+      cutoffPriceSubCents: 0,
+    };
+    const minTickFloor = Math.max(100, minTicks.belowTickSubCents);
+
+    const safeBidSubCents =
+      quote && quote.bidSubCents > 0 ? roundToTick(quote.bidSubCents, quote.minTicks, 'down') : 0;
+    const safeAskSubCents =
+      quote && quote.askSubCents > 0 ? roundToTick(quote.askSubCents, quote.minTicks, 'up') : 0;
+
+    const liveMidSubCents = quote
+      ? computeMidSubCents(quote.bidSubCents, quote.askSubCents, quote.minTicks)
+      : 0;
+
+    const liveMarkSubCents = quote
+      ? quote.markSubCents > 0
+        ? quote.markSubCents
+        : liveMidSubCents
+      : 0;
+
+    const roundedMarkSubCents =
+      quote && liveMarkSubCents > 0
+        ? roundToTick(liveMarkSubCents, quote.minTicks, 'nearest')
+        : 0;
+
+    const roundedLastSubCents =
+      quote && quote.lastTradeSubCents > 0
+        ? roundToTick(quote.lastTradeSubCents, quote.minTicks, 'nearest')
+        : 0;
+
+    const roundedAvgCostSubCents =
+      quote && position && position.averageCostPerShareSubCents > 0
+        ? roundToTick(position.averageCostPerShareSubCents, quote.minTicks, 'nearest')
+        : 0;
+
+    const dte = quote ? computeDte(quote.expirationDate, snapshot?.serverNowMs ?? Date.now()) : 1;
+    const is0Dte = dte <= 0;
+    const requires0DteAckForOpen = is0Dte && (policy?.require0dteAck ?? true);
+
+    const spreadBps = quote ? computeSpreadBps(quote.bidSubCents, quote.askSubCents) : 0;
+    const isOvernightMarkOnly = Boolean(quote?.overnightMarkOnly);
+    const isWideSpread = isOvernightMarkOnly || spreadBps >= (policy?.spreadWarningBps ?? 500);
+
+    const heldLongQty = position && position.positionType === 'long' ? position.availableQty : 0;
+    const heldShortQty = position && position.positionType === 'short' ? position.availableQty : 0;
+    const totalLongQty = position && position.positionType === 'long' ? position.quantity : 0;
+    const totalShortQty = position && position.positionType === 'short' ? position.quantity : 0;
+    const allowShortOptions = policy?.allowShortOptions ?? true;
+    const allowMarketOrders = policy?.allowMarketOrders ?? true;
+    const ladderNowMs = snapshot?.serverNowMs ?? Date.now();
+    const ladderQuoteSession = quote
+      ? getMarketSessionStatus(
+          ladderNowMs,
+          quote.symbol,
+          quote.expirationDate,
+          quote.settleOnOpen ?? position?.settleOnOpen,
+        )
+      : null;
+    const isExtendedCurb =
+      ladderQuoteSession?.state === 'EXTENDED_CURB' ||
+      Boolean(
+        quote &&
+          ladderQuoteSession?.state === 'CLOSED' &&
+          isAllHoursIndexOrderEligible(
+            ladderNowMs,
+            quote.symbol,
+            quote.expirationDate,
+            quote.settleOnOpen ?? position?.settleOnOpen,
+          ),
+      );
+    const refAskSubCents = safeAskSubCents > 0 ? safeAskSubCents : roundedMarkSubCents;
+    const refBidSubCents = safeBidSubCents > 0 ? safeBidSubCents : roundedMarkSubCents;
+
+    // Scroll helper — centers the target anchor row inside the ladder scroll viewport
+    const scrollToCenterRow = useCallback((behavior: ScrollBehavior = 'smooth') => {
+      const container = ladderScrollRef.current;
+      const row = centerRowRef.current;
+      if (!container || !row) return;
+      const targetTop = Math.max(
+        0,
+        row.offsetTop - container.clientHeight / 2 + row.clientHeight / 2,
+      );
+      container.scrollTo({ top: targetTop, behavior });
+    }, []);
+
+    // Re-anchor & auto-center when contract changes or first quote arrives
+    useEffect(() => {
+      const nextOptionId = quote?.optionId ?? null;
+      if (nextOptionId !== lastOptionIdRef.current) {
+        lastOptionIdRef.current = nextOptionId;
+        manualAnchorRef.current = false;
+        setMovingItem(null);
+        setDraggingItem(null);
+        setDragOverPrice(null);
+        setConfirmEnableLive(false);
+        setAckWideSpread(false);
+        if (roundedMarkSubCents > 0) {
+          setAnchorSubCents(roundedMarkSubCents);
+          pendingScrollBehaviorRef.current = 'auto';
+        } else {
+          setAnchorSubCents(0);
+        }
+        return;
+      }
+      if (anchorSubCents <= 0 && roundedMarkSubCents > 0 && !isHoveringLadder && !manualAnchorRef.current) {
+        setAnchorSubCents(roundedMarkSubCents);
+        pendingScrollBehaviorRef.current = 'auto';
+      }
+    }, [quote?.optionId, roundedMarkSubCents, anchorSubCents, isHoveringLadder]);
+
+    // Execute queued scroll-to-center right after anchor rows render
+    useEffect(() => {
+      const behavior = pendingScrollBehaviorRef.current;
+      if (!behavior || anchorSubCents <= 0) return;
+      pendingScrollBehaviorRef.current = null;
+      const raf = window.requestAnimationFrame(() => {
+        scrollToCenterRow(behavior);
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }, [anchorSubCents, scrollToCenterRow]);
+
+    // Escape key cancels Move Mode
+    useEffect(() => {
+      if (!movingItem) return;
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setMovingItem(null);
+        }
+      };
+      window.addEventListener('keydown', onKeyDown);
+      return () => window.removeEventListener('keydown', onKeyDown);
+    }, [movingItem]);
+
+    // Filter working single-leg orders for this contract
+    const workingOrders = useMemo<BrokerOrder[]>(() => {
+      if (!quote || !snapshot?.brokerOrders) return [];
+      return snapshot.brokerOrders.filter((order) => {
+        if (order.isMultiLeg || order.legs.length !== 1) return false;
+        const leg = order.legs[0];
+        if (!leg || leg.optionId !== quote.optionId) return false;
+        if (activeAccountNumber && order.accountNumber !== activeAccountNumber) return false;
+        if (!WORKING_ORDER_STATE_SET.has(order.state.toLowerCase())) return false;
+        return order.remainingQuantity > 0;
+      });
+    }, [quote, snapshot?.brokerOrders, activeAccountNumber]);
+
+    // Filter armed OPTION_MARK triggers for this contract
+    const armedOptionTriggers = useMemo<ExtendedPriceTrigger[]>(() => {
+      if (!quote || !snapshot?.priceTriggers) return [];
+      return (snapshot.priceTriggers as ExtendedPriceTrigger[]).filter((t) => {
+        if (t.optionId !== quote.optionId) return false;
+        if (activeAccountNumber && t.accountNumber !== activeAccountNumber) return false;
+        if (t.status !== 'ARMED' && t.status !== 'TRIGGERED') return false;
+        return t.priceBasis === 'OPTION_MARK';
+      });
+    }, [quote, snapshot?.priceTriggers, activeAccountNumber]);
+
+    const totalActiveCount = workingOrders.length + armedOptionTriggers.length;
+
+    // Effective anchor always guaranteed to be present in priceRows
+    const effectiveAnchorSubCents = useMemo<number>(() => {
+      if (!quote) return 0;
+      if (anchorSubCents > 0) return roundToTick(anchorSubCents, quote.minTicks, 'nearest');
+      if (roundedMarkSubCents > 0) return roundedMarkSubCents;
+      return minTickFloor;
+    }, [quote, anchorSubCents, roundedMarkSubCents, minTickFloor]);
+
+    // Generate 41 unique tick-aligned descending prices around effectiveAnchorSubCents
+    const priceRows = useMemo<number[]>(() => {
+      if (!quote || effectiveAnchorSubCents <= 0) return [];
+      const effectiveAnchor = effectiveAnchorSubCents;
+
+      const below: number[] = [];
+      let cursorDown = effectiveAnchor;
+      for (let i = 0; i < LADDER_HALF_TICKS; i++) {
+        const next = stepPriceByTicks(cursorDown, -1, quote.minTicks);
+        if (next >= cursorDown) break;
+        below.push(next);
+        cursorDown = next;
+      }
+
+      const neededAbove = LADDER_TOTAL_ROWS - 1 - below.length;
+      const above: number[] = [];
+      let cursorUp = effectiveAnchor;
+      for (let i = 0; i < neededAbove; i++) {
+        const next = stepPriceByTicks(cursorUp, 1, quote.minTicks);
+        if (next <= cursorUp) break;
+        above.push(next);
+        cursorUp = next;
+      }
+
+      const unique = new Set<number>([...above, effectiveAnchor, ...below]);
+      return Array.from(unique).sort((a, b) => b - a);
+    }, [quote, effectiveAnchorSubCents]);
+
+    const maxLadderPrice = priceRows[0] ?? 0;
+    const minLadderPrice = priceRows[priceRows.length - 1] ?? 0;
+
+    // Precompute open P&L per tick price so quote/hover ticks don't recompute across all rows
+    const tickOpenPnlByPrice = useMemo<Map<number, number | null>>(() => {
+      const map = new Map<number, number | null>();
+      if (!position || position.quantity <= 0) return map;
+      for (const rowPrice of priceRows) {
+        map.set(rowPrice, computeTickOpenPnlDollars(rowPrice, position));
+      }
+      return map;
+    }, [priceRows, position]);
+
+    // Keep live mark row dead-center when viewport resizes or TRAIL/OCO mode strip changes height
+    const hasLadderViewport = Boolean(quote) && effectiveAnchorSubCents > 0;
+    useEffect(() => {
+      const container = ladderScrollRef.current;
+      if (!hasLadderViewport || !container) return;
+
+      let rafId: number | null = null;
+      const recenterIfUnpinned = () => {
+        if (isHoveringLadderRef.current || manualAnchorRef.current) return;
+        if (rafId !== null) window.cancelAnimationFrame(rafId);
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null;
+          if (!isHoveringLadderRef.current && !manualAnchorRef.current) {
+            scrollToCenterRow('auto');
+          }
+        });
+      };
+
+      recenterIfUnpinned();
+
+      if (typeof ResizeObserver === 'undefined') {
+        return () => {
+          if (rafId !== null) window.cancelAnimationFrame(rafId);
+        };
+      }
+
+      const observer = new ResizeObserver(() => {
+        recenterIfUnpinned();
+      });
+      observer.observe(container);
+
+      return () => {
+        observer.disconnect();
+        if (rafId !== null) window.cancelAnimationFrame(rafId);
+      };
+    }, [hasLadderViewport, clickMode, scrollToCenterRow]);
+
+    // Follow live mark when not hovering and not manually jumped: re-anchor if mark leaves priceRows
+    // (including across $3.00 tick-size cutoffs) or scrolls out of the visible viewport.
+    const hasQuote = Boolean(quote);
+    useEffect(() => {
+      if (
+        !hasQuote ||
+        roundedMarkSubCents <= 0 ||
+        anchorSubCents <= 0 ||
+        isHoveringLadder ||
+        manualAnchorRef.current ||
+        priceRows.length === 0
+      ) {
+        return;
+      }
+      const markRowIdx = priceRows.indexOf(roundedMarkSubCents);
+      if (markRowIdx === -1) {
+        setAnchorSubCents(roundedMarkSubCents);
+        pendingScrollBehaviorRef.current = 'smooth';
+        return;
+      }
+      const container = ladderScrollRef.current;
+      if (container && container.clientHeight > 0) {
+        const markEl = container.querySelector<HTMLElement>(
+          `[data-ladder-price="${roundedMarkSubCents}"]`,
+        );
+        if (markEl) {
+          const rowTop = markEl.offsetTop;
+          const rowBottom = rowTop + markEl.offsetHeight;
+          const viewTop = container.scrollTop;
+          const viewBottom = viewTop + container.clientHeight;
+          if (rowTop < viewTop + 16 || rowBottom > viewBottom - 16) {
+            if (roundedMarkSubCents === anchorSubCents) {
+              scrollToCenterRow('smooth');
+            } else {
+              setAnchorSubCents(roundedMarkSubCents);
+              pendingScrollBehaviorRef.current = 'smooth';
+            }
+          }
+        }
+      }
+    }, [hasQuote, roundedMarkSubCents, anchorSubCents, isHoveringLadder, priceRows, scrollToCenterRow]);
+
+    // Index working orders & armed option triggers by snapped tick row
+    const {
+      buyOrdersByPrice,
+      sellOrdersByPrice,
+      buyTriggersByPrice,
+      sellTriggersByPrice,
+      offscreenAboveCount,
+      offscreenBelowCount,
+      nearestOffscreenAbovePrice,
+      nearestOffscreenBelowPrice,
+    } = useMemo(() => {
+      const buyOrders = new Map<number, BrokerOrder[]>();
+      const sellOrders = new Map<number, BrokerOrder[]>();
+      const buyTriggers = new Map<number, ExtendedPriceTrigger[]>();
+      const sellTriggers = new Map<number, ExtendedPriceTrigger[]>();
+      let aboveCount = 0;
+      let belowCount = 0;
+      let nearestAbove = 0;
+      let nearestBelow = 0;
+
+      if (!quote) {
+        return {
+          buyOrdersByPrice: buyOrders,
+          sellOrdersByPrice: sellOrders,
+          buyTriggersByPrice: buyTriggers,
+          sellTriggersByPrice: sellTriggers,
+          offscreenAboveCount: 0,
+          offscreenBelowCount: 0,
+          nearestOffscreenAbovePrice: 0,
+          nearestOffscreenBelowPrice: 0,
+        };
+      }
+
+      const recordOffscreen = (snapped: number) => {
+        if (maxLadderPrice > 0 && snapped > maxLadderPrice) {
+          aboveCount += 1;
+          if (nearestAbove === 0 || snapped < nearestAbove) nearestAbove = snapped;
+          return true;
+        }
+        if (minLadderPrice > 0 && snapped < minLadderPrice) {
+          belowCount += 1;
+          if (nearestBelow === 0 || snapped > nearestBelow) nearestBelow = snapped;
+          return true;
+        }
+        return false;
+      };
+
+      for (const order of workingOrders) {
+        const leg = order.legs[0];
+        if (!leg) continue;
+        const snapped = roundToTick(order.limitPriceSubCents, quote.minTicks, 'nearest');
+        if (recordOffscreen(snapped)) continue;
+        const map = leg.side === 'buy' ? buyOrders : sellOrders;
+        const bucket = map.get(snapped);
+        if (bucket) {
+          bucket.push(order);
+        } else {
+          map.set(snapped, [order]);
+        }
+      }
+
+      for (const trigger of armedOptionTriggers) {
+        const snapped = roundToTick(trigger.targetUnderlyingSubCents, quote.minTicks, 'nearest');
+        if (recordOffscreen(snapped)) continue;
+        const side = getTriggerColumnSide(trigger);
+        const map = side === 'buy' ? buyTriggers : sellTriggers;
+        const bucket = map.get(snapped);
+        if (bucket) {
+          bucket.push(trigger);
+        } else {
+          map.set(snapped, [trigger]);
+        }
+      }
+
+      return {
+        buyOrdersByPrice: buyOrders,
+        sellOrdersByPrice: sellOrders,
+        buyTriggersByPrice: buyTriggers,
+        sellTriggersByPrice: sellTriggers,
+        offscreenAboveCount: aboveCount,
+        offscreenBelowCount: belowCount,
+        nearestOffscreenAbovePrice: nearestAbove,
+        nearestOffscreenBelowPrice: nearestBelow,
+      };
+    }, [quote, workingOrders, armedOptionTriggers, maxLadderPrice, minLadderPrice]);
+
+    const handleJumpToPrice = useCallback(
+      (targetPriceSubCents: number) => {
+        if (!quote || targetPriceSubCents <= 0) return;
+        manualAnchorRef.current = true;
+        const snapped = roundToTick(targetPriceSubCents, quote.minTicks, 'nearest');
+        if (snapped === effectiveAnchorSubCents) {
+          scrollToCenterRow('smooth');
+        } else {
+          setAnchorSubCents(snapped);
+          pendingScrollBehaviorRef.current = 'smooth';
+        }
+      },
+      [quote, effectiveAnchorSubCents, scrollToCenterRow],
+    );
+
+    const handleCenterLadder = useCallback(() => {
+      if (!quote) return;
+      manualAnchorRef.current = false;
+      const target =
+        roundedMarkSubCents > 0
+          ? roundedMarkSubCents
+          : safeBidSubCents > 0
+            ? safeBidSubCents
+            : safeAskSubCents > 0
+              ? safeAskSubCents
+              : minTickFloor;
+      if (target === anchorSubCents) {
+        scrollToCenterRow('smooth');
+      } else {
+        setAnchorSubCents(target);
+        pendingScrollBehaviorRef.current = 'smooth';
+      }
+    }, [
+      quote,
+      roundedMarkSubCents,
+      safeBidSubCents,
+      safeAskSubCents,
+      minTickFloor,
+      anchorSubCents,
+      scrollToCenterRow,
+    ]);
+
+    // Build a SingleLegOrderIntent with consistent cockpit defaults
+    const buildOrderIntent = useCallback(
+      (params: {
+        action: OptionAction;
+        orderType: 'limit' | 'market';
+        limitPriceSubCents: number;
+        qty?: number;
+        accountNumber?: string;
+        ackCollarOverride?: boolean;
+      }): SingleLegOrderIntent | null => {
+        const acct = params.accountNumber ?? activeAccountNumber;
+        if (!quote || !acct) return null;
+        const isClose = params.action === 'STC' || params.action === 'BTC';
+        const effectiveQty = Math.max(1, Math.trunc(params.qty ?? quantity));
+        return {
+          accountNumber: acct,
+          optionId: quote.optionId,
+          symbol: quote.symbol,
+          strikeSubCents: quote.strikeSubCents,
+          expirationDate: quote.expirationDate,
+          optionType: quote.optionType,
+          action: params.action,
+          orderType: params.orderType,
+          quantity: effectiveQty,
+          limitPriceSubCents: Math.max(minTickFloor, params.limitPriceSubCents),
+          timeInForce: 'gfd',
+          marketHours: 'regular_hours',
+          skipBrokerReview: true,
+          ack0dte: isClose ? true : ack0dte,
+          ackWideSpread: isClose ? true : ackWideSpread,
+          ackCollarOverride: params.ackCollarOverride ?? false,
+          smartFastPace,
+          smartFallbackToMarket,
+        };
+      },
+      [
+        quote,
+        activeAccountNumber,
+        quantity,
+        minTickFloor,
+        ack0dte,
+        ackWideSpread,
+        smartFastPace,
+        smartFallbackToMarket,
+      ],
+    );
+
+    const resolveLimitAction = useCallback(
+      (side: LadderSide): { action: OptionAction; blockedReason?: string } => {
+        if (side === 'buy') {
+          if (position?.positionType === 'short') {
+            if (quantity <= heldShortQty) {
+              return { action: 'BTC' };
+            }
+            return {
+              action: 'BTC',
+              blockedReason:
+                heldShortQty > 0
+                  ? `Only ${heldShortQty} short available to cover`
+                  : 'All short contracts are locked by working orders',
+            };
+          }
+          return { action: 'BTO' };
+        }
+        // sell side
+        if (position?.positionType === 'long') {
+          if (quantity <= heldLongQty) {
+            return { action: 'STC' };
+          }
+          return {
+            action: 'STC',
+            blockedReason:
+              heldLongQty > 0
+                ? `Only ${heldLongQty} long available to sell`
+                : 'All long contracts are locked by working orders',
+          };
+        }
+        if (!allowShortOptions) {
+          return {
+            action: 'STO',
+            blockedReason: 'Short options (STO) disabled in Risk Settings',
+          };
+        }
+        return { action: 'STO' };
+      },
+      [position?.positionType, quantity, heldShortQty, heldLongQty, allowShortOptions],
+    );
+
+    // Resolve what clicking (priceSubCents, side) in the ladder means under the active clickMode
+    const resolveLadderClick = useCallback(
+      (priceSubCents: number, side: LadderSide): ResolvedLadderClick => {
+        const refAsk = refAskSubCents;
+        const refBid = refBidSubCents;
+        const priceStr = `$${formatSubCentsPlain(priceSubCents)}`;
+        const snapQty = quantity;
+        const snapAcct = activeAccountNumber ?? '';
+        const snapOptionId = quote?.optionId ?? '';
+
+        // 1. Trailing Stop Mode (TRAIL)
+        if (clickMode === 'TRAIL') {
+          const markRef = liveMarkSubCents > 0 ? liveMarkSubCents : roundedMarkSubCents;
+          if (!position || position.quantity <= 0) {
+            return {
+              kind: 'TRAIL',
+              side,
+              priceSubCents,
+              quantity: snapQty,
+              accountNumber: snapAcct,
+              optionId: snapOptionId,
+              triggerRole: 'EXIT',
+              shortTag: 'TRL',
+              summary: `TRL ${snapQty}× @ ${priceStr}`,
+              tone: 'amber',
+              blockedReason: 'Trailing stop requires an open position',
+            };
+          }
+
+          if (position.positionType === 'long') {
+            if (snapQty > totalLongQty) {
+              return {
+                kind: 'TRAIL',
+                side: 'sell',
+                priceSubCents,
+                quantity: snapQty,
+                accountNumber: snapAcct,
+                optionId: snapOptionId,
+                triggerRole: 'EXIT',
+                condition: 'LTE',
+                shortTag: 'TRL',
+                summary: `TRL Sell ${snapQty}× @ ${priceStr}`,
+                tone: 'amber',
+                blockedReason: `Trail qty (${snapQty}) exceeds held long position (${totalLongQty})`,
+              };
+            }
+            if (side !== 'sell') {
+              return {
+                kind: 'TRAIL',
+                side,
+                priceSubCents,
+                quantity: snapQty,
+                accountNumber: snapAcct,
+                optionId: snapOptionId,
+                triggerRole: 'EXIT',
+                shortTag: 'TRL',
+                summary: `TRL ${snapQty}× @ ${priceStr}`,
+                tone: 'amber',
+                blockedReason: 'Click a Sell price below Mark to arm LONG trailing stop',
+              };
+            }
+            if (markRef <= 0 || priceSubCents >= markRef) {
+              return {
+                kind: 'TRAIL',
+                side: 'sell',
+                priceSubCents,
+                quantity: snapQty,
+                accountNumber: snapAcct,
+                optionId: snapOptionId,
+                triggerRole: 'EXIT',
+                condition: 'LTE',
+                shortTag: 'TRL',
+                summary: `TRL Sell ${snapQty}× @ ${priceStr}`,
+                tone: 'amber',
+                blockedReason: 'Click a price below live Mark to arm LONG trailing stop',
+              };
+            }
+            const trailOffsetSubCents = Math.max(100, Math.abs(markRef - priceSubCents));
+            return {
+              kind: 'TRAIL',
+              side: 'sell',
+              priceSubCents,
+              quantity: snapQty,
+              accountNumber: snapAcct,
+              optionId: snapOptionId,
+              triggerRole: 'EXIT',
+              condition: 'LTE',
+              trailOffsetSubCents,
+              shortTag: 'TRL',
+              summary: `TRL Sell ${snapQty}× @ ${priceStr} (-$${formatSubCentsPlain(trailOffsetSubCents)} trail)`,
+              tone: 'amber',
+            };
+          }
+
+          // SHORT position: trailing stop sits above Mark on the Buy side
+          if (snapQty > totalShortQty) {
+            return {
+              kind: 'TRAIL',
+              side: 'buy',
+              priceSubCents,
+              quantity: snapQty,
+              accountNumber: snapAcct,
+              optionId: snapOptionId,
+              triggerRole: 'EXIT',
+              condition: 'GTE',
+              shortTag: 'TRL',
+              summary: `TRL Cover ${snapQty}× @ ${priceStr}`,
+              tone: 'amber',
+              blockedReason: `Trail qty (${snapQty}) exceeds held short position (${totalShortQty})`,
+            };
+          }
+          if (side !== 'buy') {
+            return {
+              kind: 'TRAIL',
+              side,
+              priceSubCents,
+              quantity: snapQty,
+              accountNumber: snapAcct,
+              optionId: snapOptionId,
+              triggerRole: 'EXIT',
+              shortTag: 'TRL',
+              summary: `TRL ${snapQty}× @ ${priceStr}`,
+              tone: 'amber',
+              blockedReason: 'Click a Buy price above Mark to arm SHORT trailing stop',
+            };
+          }
+          if (markRef <= 0 || priceSubCents <= markRef) {
+            return {
+              kind: 'TRAIL',
+              side: 'buy',
+              priceSubCents,
+              quantity: snapQty,
+              accountNumber: snapAcct,
+              optionId: snapOptionId,
+              triggerRole: 'EXIT',
+              condition: 'GTE',
+              shortTag: 'TRL',
+              summary: `TRL Cover ${snapQty}× @ ${priceStr}`,
+              tone: 'amber',
+              blockedReason: 'Click a price above live Mark to arm SHORT trailing stop',
+            };
+          }
+          const trailOffsetSubCents = Math.max(100, Math.abs(markRef - priceSubCents));
+          return {
+            kind: 'TRAIL',
+            side: 'buy',
+            priceSubCents,
+            quantity: snapQty,
+            accountNumber: snapAcct,
+            optionId: snapOptionId,
+            triggerRole: 'EXIT',
+            condition: 'GTE',
+            trailOffsetSubCents,
+            shortTag: 'TRL',
+            summary: `TRL Cover ${snapQty}× @ ${priceStr} (+$${formatSubCentsPlain(trailOffsetSubCents)} trail)`,
+            tone: 'amber',
+          };
+        }
+
+        // 2. OCO Bracket Mode (open positions only — server triggers require a filled position)
+        if (clickMode === 'OCO') {
+          const isExitLong = position?.positionType === 'long' && side === 'sell';
+          const isExitShort = position?.positionType === 'short' && side === 'buy';
+
+          if (!isExitLong && !isExitShort) {
+            return {
+              kind: 'OCO_EXIT',
+              side,
+              priceSubCents,
+              quantity: snapQty,
+              accountNumber: snapAcct,
+              optionId: snapOptionId,
+              triggerRole: 'EXIT',
+              shortTag: 'OCO',
+              summary: `OCO ${snapQty}× @ ${priceStr}`,
+              tone: 'amber',
+              blockedReason: position && position.quantity > 0
+                ? `Click the ${position.positionType === 'long' ? 'Sell' : 'Buy'} side to arm OCO exit bracket`
+                : 'OCO brackets require an open position — enter first, then arm TP + SL',
+            };
+          }
+
+          if (isExitLong && snapQty > totalLongQty) {
+            return {
+              kind: 'OCO_EXIT',
+              side,
+              priceSubCents,
+              quantity: snapQty,
+              accountNumber: snapAcct,
+              optionId: snapOptionId,
+              triggerRole: 'EXIT',
+              shortTag: 'OCO',
+              summary: `OCO ${snapQty}× @ ${priceStr}`,
+              tone: 'amber',
+              blockedReason: `OCO qty (${snapQty}) exceeds held long position (${totalLongQty})`,
+            };
+          }
+          if (isExitShort && snapQty > totalShortQty) {
+            return {
+              kind: 'OCO_EXIT',
+              side,
+              priceSubCents,
+              quantity: snapQty,
+              accountNumber: snapAcct,
+              optionId: snapOptionId,
+              triggerRole: 'EXIT',
+              shortTag: 'OCO',
+              summary: `OCO ${snapQty}× @ ${priceStr}`,
+              tone: 'amber',
+              blockedReason: `OCO qty (${snapQty}) exceeds held short position (${totalShortQty})`,
+            };
+          }
+
+          const markRef = roundedMarkSubCents > 0 ? roundedMarkSubCents : priceSubCents;
+          let tpSubCents: number;
+          let slSubCents: number;
+          const tpCondition: TriggerCondition = isExitLong ? 'GTE' : 'LTE';
+          const slCondition: TriggerCondition = isExitLong ? 'LTE' : 'GTE';
+
+          if (isExitLong) {
+            if (priceSubCents > markRef) {
+              tpSubCents = priceSubCents;
+              slSubCents = roundToTick(
+                Math.max(minTickFloor, markRef - ocoSlOffsetSubCents),
+                minTicks,
+                'down',
+              );
+            } else if (priceSubCents < markRef) {
+              slSubCents = priceSubCents;
+              tpSubCents = roundToTick(markRef + ocoTpOffsetSubCents, minTicks, 'up');
+            } else {
+              tpSubCents = roundToTick(priceSubCents + ocoTpOffsetSubCents, minTicks, 'up');
+              slSubCents = roundToTick(
+                Math.max(minTickFloor, priceSubCents - ocoSlOffsetSubCents),
+                minTicks,
+                'down',
+              );
+            }
+          } else {
+            // Closing a short position
+            if (priceSubCents < markRef) {
+              tpSubCents = priceSubCents;
+              slSubCents = roundToTick(markRef + ocoSlOffsetSubCents, minTicks, 'up');
+            } else if (priceSubCents > markRef) {
+              slSubCents = priceSubCents;
+              tpSubCents = roundToTick(
+                Math.max(minTickFloor, markRef - ocoTpOffsetSubCents),
+                minTicks,
+                'down',
+              );
+            } else {
+              tpSubCents = roundToTick(
+                Math.max(minTickFloor, priceSubCents - ocoTpOffsetSubCents),
+                minTicks,
+                'down',
+              );
+              slSubCents = roundToTick(priceSubCents + ocoSlOffsetSubCents, minTicks, 'up');
+            }
+          }
+
+          const ocoInvalid =
+            isExitLong ? tpSubCents <= slSubCents : tpSubCents >= slSubCents;
+
+          return {
+            kind: 'OCO_EXIT',
+            side,
+            priceSubCents,
+            quantity: snapQty,
+            accountNumber: snapAcct,
+            optionId: snapOptionId,
+            triggerRole: 'EXIT',
+            tpSubCents,
+            tpCondition,
+            slSubCents,
+            slCondition,
+            shortTag: 'OCO',
+            summary: `OCO ${snapQty}× · TP $${formatSubCentsPlain(tpSubCents)} / SL $${formatSubCentsPlain(slSubCents)}`,
+            tone: 'amber',
+            blockedReason: ocoInvalid
+              ? 'OCO TP and SL prices must be distinct on opposite sides'
+              : undefined,
+          };
+        }
+
+        // 3. Explicit STP mode, or AUTO stop zones
+        const isAutoBuyStop = clickMode === 'AUTO' && side === 'buy' && refAsk > 0 && priceSubCents > refAsk;
+        const isAutoSellStop = clickMode === 'AUTO' && side === 'sell' && refBid > 0 && priceSubCents < refBid;
+
+        if (clickMode === 'STP' || isAutoBuyStop || isAutoSellStop) {
+          if (side === 'buy') {
+            if (position?.positionType === 'short' && totalShortQty > 0) {
+              return {
+                kind: 'STOP',
+                side: 'buy',
+                priceSubCents,
+                quantity: snapQty,
+                accountNumber: snapAcct,
+                optionId: snapOptionId,
+                triggerRole: 'EXIT',
+                condition: 'GTE',
+                shortTag: 'STP',
+                summary: `Cover STP ${snapQty}× @ ≥ ${priceStr}`,
+                tone: 'amber',
+                blockedReason:
+                  snapQty > totalShortQty
+                    ? `Cover stop qty (${snapQty}) exceeds held short (${totalShortQty})`
+                    : undefined,
+              };
+            }
+            return {
+              kind: 'STOP',
+              side: 'buy',
+              priceSubCents,
+              quantity: snapQty,
+              accountNumber: snapAcct,
+              optionId: snapOptionId,
+              triggerRole: 'ENTRY_BUY',
+              condition: 'GTE',
+              shortTag: 'STP',
+              summary: `Buy STP ${snapQty}× @ ≥ ${priceStr}`,
+              tone: 'amber',
+            };
+          }
+          if (position?.positionType === 'long' && totalLongQty > 0) {
+            return {
+              kind: 'STOP',
+              side: 'sell',
+              priceSubCents,
+              quantity: snapQty,
+              accountNumber: snapAcct,
+              optionId: snapOptionId,
+              triggerRole: 'EXIT',
+              condition: 'LTE',
+              shortTag: 'STP',
+              summary: `Stop-Loss ${snapQty}× @ ≤ ${priceStr}`,
+              tone: 'amber',
+              blockedReason:
+                snapQty > totalLongQty
+                  ? `Stop-loss qty (${snapQty}) exceeds held long (${totalLongQty})`
+                  : undefined,
+            };
+          }
+          if (!allowShortOptions) {
+            return {
+              kind: 'STOP',
+              side: 'sell',
+              priceSubCents,
+              quantity: snapQty,
+              accountNumber: snapAcct,
+              optionId: snapOptionId,
+              triggerRole: 'ENTRY_SELL',
+              condition: 'LTE',
+              shortTag: 'STP',
+              summary: `Sell STP ${snapQty}× @ ≤ ${priceStr}`,
+              tone: 'amber',
+              blockedReason: 'Short options (STO) disabled in Risk Settings',
+            };
+          }
+          return {
+            kind: 'STOP',
+            side: 'sell',
+            priceSubCents,
+            quantity: snapQty,
+            accountNumber: snapAcct,
+            optionId: snapOptionId,
+            triggerRole: 'ENTRY_SELL',
+            condition: 'LTE',
+            shortTag: 'STP',
+            summary: `Short STP ${snapQty}× @ ≤ ${priceStr}`,
+            tone: 'amber',
+          };
+        }
+
+        // 4. Limit order (LMT mode or AUTO limit zone)
+        const { action, blockedReason } = resolveLimitAction(side);
+        return {
+          kind: 'LIMIT',
+          side,
+          action,
+          priceSubCents,
+          quantity: snapQty,
+          accountNumber: snapAcct,
+          optionId: snapOptionId,
+          shortTag: 'LMT',
+          summary: `${action} LMT ${snapQty}× @ ${priceStr}`,
+          tone: side === 'buy' ? 'emerald' : 'crimson',
+          blockedReason,
+        };
+      },
+      [
+        quote,
+        activeAccountNumber,
+        refAskSubCents,
+        refBidSubCents,
+        liveMarkSubCents,
+        roundedMarkSubCents,
+        clickMode,
+        position,
+        minTickFloor,
+        minTicks,
+        ocoSlOffsetSubCents,
+        ocoTpOffsetSubCents,
+        quantity,
+        resolveLimitAction,
+        totalShortQty,
+        totalLongQty,
+        allowShortOptions,
+      ],
+    );
+
+    const checkExecutionGate = useCallback(
+      (resolved: ResolvedLadderClick): string | null => {
+        if (!quote) return 'Select an option contract first';
+        if (!isAccountTradable) return 'Active account is read-only — switch to Agentic account';
+        if (!isLiveMode) return 'READ-ONLY mode active — enable LIVE trading to execute';
+        if (isFrozenQuotes) return 'Quotes are FROZEN — execution paused';
+        if (resolved.blockedReason) return resolved.blockedReason;
+        const isOpeningOrder =
+          resolved.action === 'BTO' ||
+          resolved.action === 'STO' ||
+          resolved.triggerRole === 'ENTRY_BUY' ||
+          resolved.triggerRole === 'ENTRY_SELL';
+        if (isOpeningOrder && requires0DteAckForOpen && !ack0dte) {
+          return 'Acknowledge 0DTE risk first';
+        }
+        if (isOpeningOrder && isWideSpread && !ackWideSpread) {
+          return 'Wide spread — acknowledge spread warning first';
+        }
+        if (resolved.kind === 'MARKET') {
+          if (!allowMarketOrders) return 'Market orders disabled in Risk Settings';
+          if (isExtendedCurb) return 'Market orders disabled in Curb/GTH — use LMT';
+          if (resolved.side === 'buy' && quote.askSubCents <= 0) {
+            return 'Cannot Buy MKT with $0.00 ask';
+          }
+          if (resolved.side === 'sell' && quote.bidSubCents <= 0) {
+            return 'Cannot Sell MKT with $0.00 bid';
+          }
+        }
+        return null;
+      },
+      [
+        quote,
+        isAccountTradable,
+        isLiveMode,
+        isFrozenQuotes,
+        requires0DteAckForOpen,
+        ack0dte,
+        isWideSpread,
+        ackWideSpread,
+        allowMarketOrders,
+        isExtendedCurb,
+      ],
+    );
+
+    // Execute a resolved ladder action immediately (using snapshotted qty/account/optionId)
+    const executeResolvedAction = useCallback(
+      async (resolved: ResolvedLadderClick) => {
+        if (!quote || !activeAccountNumber || busyRef.current) return;
+        if (
+          resolved.optionId !== quote.optionId ||
+          resolved.accountNumber !== activeAccountNumber
+        ) {
+          showNotice('warn', 'Contract or account changed — action cancelled');
+          return;
+        }
+        const gateErr = checkExecutionGate(resolved);
+        if (gateErr) {
+          showNotice('warn', gateErr);
+          return;
+        }
+        const execQty = resolved.quantity;
+        const execAcct = resolved.accountNumber;
+        busyRef.current = true;
+        setBusy(true);
+        try {
+          if (resolved.kind === 'LIMIT' || resolved.kind === 'MARKET') {
+            if (!resolved.action) return;
+            const isPassiveLimit =
+              resolved.kind === 'LIMIT' &&
+              isPassiveLadderPrice(
+                resolved.side,
+                resolved.priceSubCents,
+                quote.bidSubCents,
+                quote.askSubCents,
+              );
+            const intent = buildOrderIntent({
+              action: resolved.action,
+              orderType: resolved.kind === 'MARKET' ? 'market' : 'limit',
+              limitPriceSubCents: resolved.priceSubCents,
+              qty: execQty,
+              accountNumber: execAcct,
+              ackCollarOverride: isPassiveLimit,
+            });
+            if (!intent) return;
+            await onSubmitOrder(generateUuidV4(), intent);
+            return;
+          }
+
+          if (resolved.kind === 'TRAIL') {
+            const exitPct =
+              position && position.quantity > 0
+                ? Math.max(1, Math.min(100, Math.round((execQty / position.quantity) * 100)))
+                : 100;
+            const req: ExtendedCreatePriceTriggerRequest = {
+              accountNumber: execAcct,
+              optionId: resolved.optionId,
+              priceBasis: 'OPTION_MARK',
+              triggerRole: 'EXIT',
+              quantity: execQty,
+              exitPercent: exitPct,
+              exitStyle: 'SMART',
+              confirmTicks: 1,
+              condition: resolved.condition ?? (resolved.side === 'buy' ? 'GTE' : 'LTE'),
+              targetUnderlyingSubCents: resolved.priceSubCents,
+              ...(resolved.trailOffsetSubCents != null
+                ? { trailOffsetSubCents: resolved.trailOffsetSubCents }
+                : {}),
+              ...(resolved.trailPercentBps != null
+                ? { trailPercentBps: resolved.trailPercentBps }
+                : {}),
+              allowImmediateTrigger: false,
+            };
+            await onCreatePriceTrigger(req as CreatePriceTriggerRequest);
+            return;
+          }
+
+          if (resolved.kind === 'STOP') {
+            const exitPct =
+              resolved.triggerRole === 'EXIT' && position && position.quantity > 0
+                ? Math.max(1, Math.min(100, Math.round((execQty / position.quantity) * 100)))
+                : 100;
+            const req: ExtendedCreatePriceTriggerRequest = {
+              accountNumber: execAcct,
+              optionId: resolved.optionId,
+              priceBasis: 'OPTION_MARK',
+              triggerRole: resolved.triggerRole ?? 'EXIT',
+              quantity: execQty,
+              exitPercent: exitPct,
+              exitStyle: 'SMART',
+              confirmTicks: 1,
+              condition: resolved.condition ?? (resolved.side === 'buy' ? 'GTE' : 'LTE'),
+              targetUnderlyingSubCents: resolved.priceSubCents,
+              allowImmediateTrigger: false,
+            };
+            await onCreatePriceTrigger(req as CreatePriceTriggerRequest);
+            return;
+          }
+
+          if (resolved.kind === 'OCO_EXIT') {
+            const exitPct =
+              position && position.quantity > 0
+                ? Math.max(1, Math.min(100, Math.round((execQty / position.quantity) * 100)))
+                : 100;
+            const req: ExtendedCreatePriceTriggerRequest = {
+              accountNumber: execAcct,
+              optionId: resolved.optionId,
+              priceBasis: 'OPTION_MARK',
+              triggerRole: 'EXIT',
+              quantity: execQty,
+              exitPercent: exitPct,
+              exitStyle: 'SMART',
+              confirmTicks: 1,
+              takeProfitUnderlyingSubCents: resolved.tpSubCents ?? null,
+              takeProfitCondition: resolved.tpCondition,
+              stopLossUnderlyingSubCents: resolved.slSubCents ?? null,
+              stopLossCondition: resolved.slCondition,
+              allowImmediateTrigger: false,
+            };
+            await onCreatePriceTrigger(req as CreatePriceTriggerRequest);
+            return;
+          }
+        } catch (err) {
+          showNotice('error', err instanceof Error ? err.message : 'Ladder action failed');
+        } finally {
+          busyRef.current = false;
+          setBusy(false);
+        }
+      },
+      [
+        quote,
+        activeAccountNumber,
+        checkExecutionGate,
+        showNotice,
+        buildOrderIntent,
+        onSubmitOrder,
+        onWalkOrder,
+        position,
+        onCreatePriceTrigger,
+      ],
+    );
+
+    const dispatchWithSafety = useCallback(
+      (resolved: ResolvedLadderClick) => {
+        const gateErr = checkExecutionGate(resolved);
+        if (gateErr) {
+          showNotice('warn', gateErr);
+          return;
+        }
+        // Thinkorswim Active Trader 1-Click Auto-Send: execute directly on 1 click with no confirm gate
+        setMovingItem(null);
+        void executeResolvedAction(resolved);
+      },
+      [checkExecutionGate, showNotice, executeResolvedAction],
+    );
+
+    // Move an existing working order or armed option trigger to a new tick price
+    const executeMoveToPrice = useCallback(
+      async (item: MovingLadderItem, targetPriceSubCents: number) => {
+        if (!quote || !activeAccountNumber || busyRef.current) return;
+        if (!isLiveMode || isFrozenQuotes) {
+          showNotice('warn', !isLiveMode ? 'Enable LIVE mode to modify orders' : 'Quotes FROZEN');
+          return;
+        }
+        const snappedTarget = roundToTick(targetPriceSubCents, quote.minTicks, 'nearest');
+        if (snappedTarget === item.fromPriceSubCents) {
+          setMovingItem(null);
+          return;
+        }
+        busyRef.current = true;
+        setBusy(true);
+        try {
+          if (item.kind === 'order' && item.order) {
+            const isPassiveWalk = isPassiveLadderPrice(
+              item.side,
+              snappedTarget,
+              quote.bidSubCents,
+              quote.askSubCents,
+            );
+            await onWalkOrder(item.order, snappedTarget, isPassiveWalk);
+          } else if (item.kind === 'trigger' && item.trigger) {
+            if (onMovePriceTrigger) {
+              await onMovePriceTrigger(item.trigger.id, snappedTarget);
+            } else {
+              // Fallback: cancel & re-create at the new option-mark price
+              await onCancelPriceTrigger(item.trigger.id, false);
+              const req: ExtendedCreatePriceTriggerRequest = {
+                accountNumber: item.trigger.accountNumber || activeAccountNumber,
+                optionId: item.trigger.optionId,
+                priceBasis: 'OPTION_MARK',
+                triggerRole: item.trigger.triggerRole ?? 'EXIT',
+                quantity: item.trigger.quantity ?? quantity,
+                exitPercent: item.trigger.exitPercent,
+                exitStyle: item.trigger.exitStyle,
+                confirmTicks: item.trigger.confirmTicks,
+                condition: item.trigger.condition,
+                targetUnderlyingSubCents: snappedTarget,
+                ...(item.trigger.trailOffsetSubCents != null
+                  ? { trailOffsetSubCents: item.trigger.trailOffsetSubCents }
+                  : {}),
+                ...(item.trigger.trailPercentBps != null
+                  ? { trailPercentBps: item.trigger.trailPercentBps }
+                  : {}),
+                allowImmediateTrigger: false,
+              };
+              await onCreatePriceTrigger(req as CreatePriceTriggerRequest);
+            }
+          }
+          setMovingItem(null);
+        } catch (err) {
+          showNotice('error', err instanceof Error ? err.message : 'Failed to move order');
+        } finally {
+          busyRef.current = false;
+          setBusy(false);
+        }
+      },
+      [
+        quote,
+        activeAccountNumber,
+        isLiveMode,
+        isFrozenQuotes,
+        showNotice,
+        onWalkOrder,
+        onMovePriceTrigger,
+        onCancelPriceTrigger,
+        onCreatePriceTrigger,
+        quantity,
+      ],
+    );
+
+    // Quick Action Strip Handlers
+    const handleBuyMkt = useCallback(() => {
+      if (!quote || !activeAccountNumber) return;
+      const { action, blockedReason } = resolveLimitAction('buy');
+      const price = safeAskSubCents > 0 ? safeAskSubCents : roundedMarkSubCents || minTickFloor;
+      dispatchWithSafety({
+        kind: 'MARKET',
+        side: 'buy',
+        action,
+        priceSubCents: price,
+        quantity,
+        accountNumber: activeAccountNumber,
+        optionId: quote.optionId,
+        shortTag: 'MKT',
+        summary: `${action} MKT ${quantity}× (est $${formatSubCentsPlain(price)})`,
+        tone: 'emerald',
+        blockedReason,
+      });
+    }, [
+      quote,
+      activeAccountNumber,
+      resolveLimitAction,
+      safeAskSubCents,
+      roundedMarkSubCents,
+      minTickFloor,
+      dispatchWithSafety,
+      quantity,
+    ]);
+
+    const handleSellMkt = useCallback(() => {
+      if (!quote || !activeAccountNumber) return;
+      const { action, blockedReason } = resolveLimitAction('sell');
+      const price = safeBidSubCents > 0 ? safeBidSubCents : roundedMarkSubCents || minTickFloor;
+      dispatchWithSafety({
+        kind: 'MARKET',
+        side: 'sell',
+        action,
+        priceSubCents: price,
+        quantity,
+        accountNumber: activeAccountNumber,
+        optionId: quote.optionId,
+        shortTag: 'MKT',
+        summary: `${action} MKT ${quantity}× (est $${formatSubCentsPlain(price)})`,
+        tone: 'crimson',
+        blockedReason,
+      });
+    }, [
+      quote,
+      activeAccountNumber,
+      resolveLimitAction,
+      safeBidSubCents,
+      roundedMarkSubCents,
+      minTickFloor,
+      dispatchWithSafety,
+      quantity,
+    ]);
+
+    const handleJoinBid = useCallback(() => {
+      if (!quote || !activeAccountNumber || safeBidSubCents <= 0) {
+        showNotice('warn', 'No live Bid price to join');
+        return;
+      }
+      const { action, blockedReason } = resolveLimitAction('buy');
+      dispatchWithSafety({
+        kind: 'LIMIT',
+        side: 'buy',
+        action,
+        priceSubCents: safeBidSubCents,
+        quantity,
+        accountNumber: activeAccountNumber,
+        optionId: quote.optionId,
+        shortTag: 'LMT',
+        summary: `${action} LMT ${quantity}× @ Bid $${formatSubCentsPlain(safeBidSubCents)}`,
+        tone: 'emerald',
+        blockedReason,
+      });
+    }, [
+      quote,
+      activeAccountNumber,
+      safeBidSubCents,
+      showNotice,
+      resolveLimitAction,
+      dispatchWithSafety,
+      quantity,
+    ]);
+
+    const handleJoinAsk = useCallback(() => {
+      if (!quote || !activeAccountNumber || safeAskSubCents <= 0) {
+        showNotice('warn', 'No live Ask price to join');
+        return;
+      }
+      const { action, blockedReason } = resolveLimitAction('sell');
+      dispatchWithSafety({
+        kind: 'LIMIT',
+        side: 'sell',
+        action,
+        priceSubCents: safeAskSubCents,
+        quantity,
+        accountNumber: activeAccountNumber,
+        optionId: quote.optionId,
+        shortTag: 'LMT',
+        summary: `${action} LMT ${quantity}× @ Ask $${formatSubCentsPlain(safeAskSubCents)}`,
+        tone: 'crimson',
+        blockedReason,
+      });
+    }, [
+      quote,
+      activeAccountNumber,
+      safeAskSubCents,
+      showNotice,
+      resolveLimitAction,
+      dispatchWithSafety,
+      quantity,
+    ]);
+
+    const cancelAllOnContract = useCallback(async () => {
+      const orderIds = workingOrders.map((o) => o.brokerOrderId);
+      const triggerIds = armedOptionTriggers.map((t) => t.id);
+      if (orderIds.length === 0 && triggerIds.length === 0) return;
+      await Promise.allSettled([
+        ...orderIds.map((id) => onCancelOrder(id)),
+        ...triggerIds.map((id) => onCancelPriceTrigger(id, false)),
+      ]);
+    }, [workingOrders, armedOptionTriggers, onCancelOrder, onCancelPriceTrigger]);
+
+    const handleCancelAll = useCallback(async () => {
+      if (busyRef.current || totalActiveCount === 0) return;
+      if (!isLiveMode) {
+        showNotice('warn', 'Enable LIVE mode to cancel resting orders/triggers');
+        return;
+      }
+      busyRef.current = true;
+      setBusy(true);
+      setMovingItem(null);
+      try {
+        await cancelAllOnContract();
+      } finally {
+        busyRef.current = false;
+        setBusy(false);
+      }
+    }, [totalActiveCount, isLiveMode, showNotice, cancelAllOnContract]);
+
+    const handleFlatten = useCallback(async () => {
+      if (!position || position.quantity <= 0 || busyRef.current) return;
+      busyRef.current = true;
+      setBusy(true);
+      setMovingItem(null);
+      try {
+        // Call flatten FIRST so exit stops/trails remain intact if flatten fails or aborts;
+        // the server automatically cancels working broker orders and disarms exit triggers once flat.
+        await onFlattenPosition(position);
+      } finally {
+        busyRef.current = false;
+        setBusy(false);
+      }
+    }, [position, onFlattenPosition]);
+
+    const handleCancelSingleOrder = useCallback(
+      async (e: React.MouseEvent, brokerOrderId: string) => {
+        e.stopPropagation();
+        if (busyRef.current) return;
+        if (!isLiveMode) {
+          showNotice('warn', 'Enable LIVE mode to cancel orders');
+          return;
+        }
+        busyRef.current = true;
+        setBusy(true);
+        try {
+          if (movingItem?.id === brokerOrderId) setMovingItem(null);
+          await onCancelOrder(brokerOrderId);
+        } finally {
+          busyRef.current = false;
+          setBusy(false);
+        }
+      },
+      [isLiveMode, showNotice, movingItem?.id, onCancelOrder],
+    );
+
+    const handleCancelSingleTrigger = useCallback(
+      async (e: React.MouseEvent, triggerId: string) => {
+        e.stopPropagation();
+        if (busyRef.current) return;
+        if (!isLiveMode) {
+          showNotice('warn', 'Enable LIVE mode to cancel triggers');
+          return;
+        }
+        busyRef.current = true;
+        setBusy(true);
+        try {
+          if (movingItem?.id === triggerId) setMovingItem(null);
+          await onCancelPriceTrigger(triggerId, false);
+        } finally {
+          busyRef.current = false;
+          setBusy(false);
+        }
+      },
+      [isLiveMode, showNotice, movingItem?.id, onCancelPriceTrigger],
+    );
+
+    const handleHoverWarmQuote = useCallback(() => {
+      if (quote?.optionId && isLiveMode) {
+        void cockpitApi.warmQuote(quote.optionId, { source: 'hover' });
+      }
+    }, [quote?.optionId, isLiveMode]);
+
+    const handleIntentWarmQuote = useCallback(() => {
+      if (quote?.optionId && isLiveMode) {
+        void cockpitApi.warmQuote(quote.optionId, { source: 'intent' });
+      }
+    }, [quote?.optionId, isLiveMode]);
+
+    const handleStepQty = useCallback(
+      (delta: number) => {
+        const next = Math.max(1, Math.min(500, quantity + delta));
+        onChangeQuantity(next);
+      },
+      [quantity, onChangeQuantity],
+    );
+
+    const flushManualQty = useCallback(() => {
+      setIsEditingQty(false);
+      const trimmed = qtyInputText.trim();
+      const parsed = /^\d+$/.test(trimmed) ? Math.trunc(Number(trimmed)) : NaN;
+      if (Number.isFinite(parsed) && parsed >= 1) {
+        const clamped = Math.min(500, parsed);
+        onChangeQuantity(clamped);
+        setQtyInputText(String(clamped));
+      } else {
+        setQtyInputText(String(quantity));
+      }
+    }, [qtyInputText, quantity, onChangeQuantity]);
+
+    const handleToggle0DteAck = useCallback(
+      (checked: boolean) => {
+        setAck0dte(checked);
+        writeSession0DteAck(todayDate, checked);
+      },
+      [todayDate],
+    );
+
+    const handleInlineEnableLive = useCallback(() => {
+      if (isSim || confirmEnableLive) {
+        setConfirmEnableLive(false);
+        void onToggleTradingMode('LIVE');
+      } else {
+        setConfirmEnableLive(true);
+      }
+    }, [isSim, confirmEnableLive, onToggleTradingMode]);
+
+    const handleArmConfiguredTrail = useCallback(() => {
+      if (!quote || !position || position.quantity <= 0) {
+        showNotice('warn', 'Open a position to arm a trailing stop');
+        return;
+      }
+      const markRef = liveMarkSubCents > 0 ? liveMarkSubCents : roundedMarkSubCents;
+      if (markRef <= 0) {
+        showNotice('warn', 'Waiting for live option Mark quote');
+        return;
+      }
+      const isLong = position.positionType === 'long';
+      const offsetSubCents =
+        trailUnit === 'dollar'
+          ? trailDollarSubCents
+          : Math.max(minTickFloor, Math.round((markRef * trailPercentBps) / 10_000));
+      const targetSubCents = isLong
+        ? roundToTick(Math.max(minTickFloor, markRef - offsetSubCents), quote.minTicks, 'down')
+        : roundToTick(markRef + offsetSubCents, quote.minTicks, 'up');
+
+      if (isLong && targetSubCents >= markRef) {
+        showNotice('warn', 'Option mark is too low for a trailing stop below Mark');
+        return;
+      }
+
+      const trailDesc =
+        trailUnit === 'dollar'
+          ? `${isLong ? '-' : '+'}$${formatSubCentsPlain(trailDollarSubCents)}`
+          : formatTrailBps(trailPercentBps);
+
+      dispatchWithSafety({
+        kind: 'TRAIL',
+        side: isLong ? 'sell' : 'buy',
+        priceSubCents: targetSubCents,
+        quantity,
+        accountNumber: activeAccountNumber ?? '',
+        optionId: quote.optionId,
+        triggerRole: 'EXIT',
+        condition: isLong ? 'LTE' : 'GTE',
+        ...(trailUnit === 'dollar'
+          ? { trailOffsetSubCents: trailDollarSubCents }
+          : { trailPercentBps }),
+        shortTag: 'TRL',
+        summary: `TRL ${isLong ? 'Sell' : 'Cover'} ${quantity}× (${trailDesc} · stop $${formatSubCentsPlain(targetSubCents)})`,
+        tone: 'amber',
+        blockedReason:
+          quantity > position.quantity
+            ? `Trail qty (${quantity}) exceeds held position (${position.quantity})`
+            : undefined,
+      });
+    }, [
+      quote,
+      activeAccountNumber,
+      position,
+      showNotice,
+      liveMarkSubCents,
+      roundedMarkSubCents,
+      trailUnit,
+      trailDollarSubCents,
+      trailPercentBps,
+      minTickFloor,
+      dispatchWithSafety,
+      quantity,
+    ]);
+
+    // Keep latest mutable handlers in refs so TradeLadderRow memo callbacks keep stable identity across quote ticks
+    const executeMoveToPriceRef = useRef(executeMoveToPrice);
+    executeMoveToPriceRef.current = executeMoveToPrice;
+    const resolveLadderClickRef = useRef(resolveLadderClick);
+    resolveLadderClickRef.current = resolveLadderClick;
+    const dispatchWithSafetyRef = useRef(dispatchWithSafety);
+    dispatchWithSafetyRef.current = dispatchWithSafety;
+    const cancelSingleOrderRef = useRef(handleCancelSingleOrder);
+    cancelSingleOrderRef.current = handleCancelSingleOrder;
+    const cancelSingleTriggerRef = useRef(handleCancelSingleTrigger);
+    cancelSingleTriggerRef.current = handleCancelSingleTrigger;
+
+    const handleRowDragOver = useCallback(
+      (e: React.DragEvent<HTMLDivElement>, rowPrice: number) => {
+        if (!draggingItemRef.current) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'move';
+        if (dragOverPriceRef.current !== rowPrice) setDragOverPrice(rowPrice);
+      },
+      [],
+    );
+
+    const handleRowDragLeave = useCallback(
+      (e: React.DragEvent<HTMLDivElement>, rowPrice: number) => {
+        if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+        if (dragOverPriceRef.current === rowPrice) setDragOverPrice(null);
+      },
+      [],
+    );
+
+    const handleRowDrop = useCallback((e: React.DragEvent<HTMLDivElement>, rowPrice: number) => {
+      e.preventDefault();
+      const item = draggingItemRef.current;
+      setDraggingItem(null);
+      setDragOverPrice(null);
+      if (item) {
+        void executeMoveToPriceRef.current(item, rowPrice);
+      }
+    }, []);
+
+    const handleRowMoveClick = useCallback((rowPrice: number) => {
+      const item = movingItemRef.current;
+      if (item) {
+        void executeMoveToPriceRef.current(item, rowPrice);
+      }
+    }, []);
+
+    const handleRowCellClick = useCallback(
+      (e: React.MouseEvent<HTMLButtonElement>, rowPrice: number, side: LadderSide) => {
+        e.stopPropagation();
+        const item = movingItemRef.current;
+        if (item) {
+          void executeMoveToPriceRef.current(item, rowPrice);
+          return;
+        }
+        const resolved = resolveLadderClickRef.current(rowPrice, side);
+        if (resolved.kind === 'TRAIL' && resolved.trailOffsetSubCents != null) {
+          setTrailUnit('dollar');
+          setTrailDollarSubCents(resolved.trailOffsetSubCents);
+        }
+        dispatchWithSafetyRef.current(resolved);
+      },
+      [],
+    );
+
+    const handleStableCancelOrder = useCallback(
+      (e: React.MouseEvent<HTMLButtonElement>, brokerOrderId: string) => {
+        void cancelSingleOrderRef.current(e, brokerOrderId);
+      },
+      [],
+    );
+
+    const handleStableCancelTrigger = useCallback(
+      (e: React.MouseEvent<HTMLButtonElement>, triggerId: string) => {
+        void cancelSingleTriggerRef.current(e, triggerId);
+      },
+      [],
+    );
+
+    const handleStartDragItem = useCallback(
+      (e: React.DragEvent<HTMLDivElement>, item: MovingLadderItem) => {
+        e.stopPropagation();
+        setDraggingItem(item);
+        setMovingItem(null);
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', item.id);
+      },
+      [],
+    );
+
+    const handleEndDragItem = useCallback(() => {
+      setDraggingItem(null);
+      setDragOverPrice(null);
+    }, []);
+
+    const handleToggleMoveItem = useCallback(
+      (e: React.MouseEvent<HTMLDivElement>, item: MovingLadderItem) => {
+        e.stopPropagation();
+        setMovingItem((cur) => (cur?.id === item.id ? null : item));
+      },
+      [],
+    );
+
+    // Stepper tick size for OCO TP/SL & TRAIL dollar offset controls
+    const ocoStepSubCents = quote
+      ? Math.max(500, getTickForPrice(Math.max(minTickFloor, roundedMarkSubCents), quote.minTicks))
+      : 500;
+    const trailDollarStepSubCents = quote
+      ? Math.max(minTickFloor, getTickForPrice(Math.max(minTickFloor, roundedMarkSubCents), quote.minTicks))
+      : 500;
+
+    // Empty state when no contract is selected
+    if (!quote) {
+      return (
+        <section
+          aria-label="Active Trader Price Ladder"
+          data-trade-ladder="true"
+          className="h-full w-full flex flex-col rounded-[6px] cockpit-panel bg-[#141517] border border-white/[0.075] overflow-hidden"
+        >
+          <div className="shrink-0 px-3 py-2.5 bg-[#181A1E] border-b border-white/[0.075] flex items-center justify-between gap-2">
+            <span className="font-display text-sm font-bold text-[#E8EAEE] tracking-tight">
+              Active Trader
+            </span>
+            <div className="flex items-center gap-1.5">
+              {onSwitchToChain && (
+                <div
+                  role="group"
+                  aria-label="Left pane view mode"
+                  className="inline-flex items-center bg-[#141517] border border-white/[0.075] rounded-[4px] p-0.5 font-display text-compact"
+                >
+                  <button
+                    type="button"
+                    data-testid="left-pane-chain"
+                    aria-pressed={false}
+                    onClick={onSwitchToChain}
+                    className="h-5 px-2 rounded-[3px] text-[#858C98] hover:text-[#E8EAEE] hover:bg-white/[0.06] font-semibold transition-colors"
+                  >
+                    Chain
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="left-pane-ladder"
+                    aria-pressed={true}
+                    className="h-5 px-2 rounded-[3px] bg-[#E8EAEE] text-[#141517] font-bold"
+                  >
+                    Ladder
+                  </button>
+                </div>
+              )}
+              {onCloseBlade && (
+                <button
+                  type="button"
+                  onClick={onCloseBlade}
+                  aria-label="Close order blade"
+                  className="h-6 w-6 rounded-[4px] text-[#858C98] hover:text-[#E8EAEE] hover:bg-white/[0.07] inline-flex items-center justify-center transition-colors"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="flex-1 flex flex-col items-center justify-center px-5 text-center">
+            <div className="font-display text-xs font-semibold text-[#E8EAEE]">
+              Active Trader Ladder Ready
+            </div>
+            <p className="text-data text-[#858C98] mt-1.5 leading-relaxed">
+              Select any option contract from the Chain or Holdings to open the 1-click vertical
+              price ladder, drag-to-walk orders, and live OCO brackets.
+            </p>
+          </div>
+        </section>
+      );
+    }
+
+    const heroContractName = `${quote.symbol} ${formatStrikeCompact(quote.strikeSubCents)}${
+      quote.optionType === 'call' ? 'C' : 'P'
+    }`;
+    const expNumeric = formatExpNumeric(quote.expirationDate);
+    const siblingPrice = siblingQuote
+      ? siblingQuote.markSubCents > 0
+        ? siblingQuote.markSubCents
+        : computeMidSubCents(
+            siblingQuote.bidSubCents,
+            siblingQuote.askSubCents,
+            siblingQuote.minTicks,
+          )
+      : 0;
+    const callPrice = quote.optionType === 'call' ? liveMarkSubCents : siblingPrice;
+    const putPrice = quote.optionType === 'put' ? liveMarkSubCents : siblingPrice;
+
+    const maxBookSize = Math.max(1, quote.bidSize ?? 0, quote.askSize ?? 0);
+    const hasPosition = Boolean(position && position.quantity > 0);
+    const isLongPos = position?.positionType === 'long';
+    const show0DteAckPill = requires0DteAckForOpen && ack0dte;
+    const show0DteAckGate = requires0DteAckForOpen && !ack0dte;
+
+    const marketButtonsDisabled =
+      busy ||
+      !isLiveMode ||
+      !isAccountTradable ||
+      isFrozenQuotes ||
+      !allowMarketOrders ||
+      isExtendedCurb;
+
+    const isLadderLockedRo = !isLiveMode || !isAccountTradable;
+    const executionBadge = isLadderLockedRo
+      ? {
+          label: 'Locked (RO)',
+          className: 'text-[#D4A14B]',
+          title: !isAccountTradable
+            ? 'Active account is read-only — switch to Agentic account to trade'
+            : 'READ-ONLY mode active — enable LIVE trading for 1-Click Auto',
+        }
+      : isFrozenQuotes
+        ? {
+            label: 'Frozen',
+            className: 'text-[#DE6E62]',
+            title: 'Quotes are frozen — execution paused until live quotes resume',
+          }
+        : {
+            label: '1-Click Auto',
+            className: 'text-[#33B8AB]',
+            title: 'LIVE 1-Click Auto-Send armed on ladder rows',
+          };
+    const showTopFloatingGates =
+      !isLadderLockedRo && (show0DteAckGate || (isWideSpread && !ackWideSpread));
+
+    return (
+      <section
+        aria-label="Active Trader Price Ladder"
+        data-trade-ladder="true"
+        className="h-full w-full flex flex-col rounded-[6px] cockpit-panel bg-[#141517] border border-white/[0.075] overflow-hidden select-none"
+      >
+        {/* 1. HEADER BAR */}
+        <div className="shrink-0 px-3 pt-2.5 pb-2 border-b border-white/[0.075] bg-[#181A1E]">
+          {/* Row 1: Chain|Ladder Toggle + Logo + Contract + Exp + DTE + Live Mark + Close */}
+          <div className="flex items-center justify-between gap-1.5">
+            <div className="flex items-center gap-1.5 min-w-0">
+              {onSwitchToChain && (
+                <div
+                  role="group"
+                  aria-label="Left pane view mode"
+                  className="inline-flex items-center bg-[#141517] border border-white/[0.075] rounded-[4px] p-0.5 font-display text-compact shrink-0"
+                >
+                  <button
+                    type="button"
+                    data-testid="left-pane-chain"
+                    aria-pressed={false}
+                    onClick={onSwitchToChain}
+                    className="h-5 px-2 rounded-[3px] text-[#858C98] hover:text-[#E8EAEE] hover:bg-white/[0.06] font-semibold transition-colors"
+                  >
+                    Chain
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="left-pane-ladder"
+                    aria-pressed={true}
+                    className="h-5 px-2 rounded-[3px] bg-[#E8EAEE] text-[#141517] font-bold"
+                  >
+                    Ladder
+                  </button>
+                </div>
+              )}
+              <TickerLogo symbol={quote.symbol} size={18} />
+              <span className="font-display font-bold text-sm text-[#E8EAEE] tracking-tight truncate">
+                {heroContractName}
+              </span>
+              <span className="font-mono-num text-data text-[#858C98] font-medium shrink-0">
+                {expNumeric}
+              </span>
+              {show0DteAckPill ? (
+                <span
+                  title="0DTE same-day expiration risk acknowledged for today's session"
+                  className="px-1.5 py-px rounded-[4px] font-mono-num text-2xs font-bold bg-[#26A69A]/14 text-[#A7E6DF] border border-[#26A69A]/35 shrink-0"
+                >
+                  0DTE ✓
+                </span>
+              ) : is0Dte ? (
+                <span className="px-1.5 py-px rounded-[4px] font-mono-num text-2xs font-bold bg-[#D4A14B]/14 text-[#E8C684] border border-[#D4A14B]/35 shrink-0">
+                  {formatDteBadge(dte)}
+                </span>
+              ) : (
+                <span className="font-mono-num text-compact text-[#686F7B] font-medium shrink-0">
+                  {formatDteBadge(dte)}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0">
+              <span className="font-mono-num text-sm font-bold text-[#E8EAEE] tracking-tight">
+                ${formatSubCentsPlain(liveMarkSubCents)}
+              </span>
+              {onCloseBlade && (
+                <button
+                  type="button"
+                  onClick={onCloseBlade}
+                  aria-label="Close order blade"
+                  title="Close Order Blade"
+                  className="h-6 w-6 -mr-1 rounded-[4px] text-[#858C98] hover:text-[#E8EAEE] hover:bg-white/[0.07] inline-flex items-center justify-center transition-colors"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Row 2: Call/Put Quick Flip + Ticket | Ladder Toggle */}
+          <div className="mt-1.5 flex items-center justify-between gap-1.5">
+            <div
+              role="group"
+              aria-label="Contract type Call or Put"
+              className="inline-flex items-center gap-0.5 bg-[#141517] border border-white/[0.075] rounded-[4px] p-0.5 font-mono-num text-compact"
+            >
+              <button
+                type="button"
+                disabled={quote.optionType !== 'call' && (!siblingQuote || !onFlipCallPut)}
+                onClick={() => {
+                  if (quote.optionType !== 'call' && onFlipCallPut) onFlipCallPut('call');
+                }}
+                className={`px-1.5 py-0.5 rounded-[3px] transition-colors disabled:opacity-40 ${
+                  quote.optionType === 'call'
+                    ? 'bg-[#163834] text-[#A7E6DF] border border-[#26A69A]/35 font-bold'
+                    : 'text-[#858C98] hover:text-[#E8EAEE]'
+                }`}
+              >
+                C{callPrice > 0 ? ` ${formatSubCentsPlain(callPrice)}` : ''}
+              </button>
+              <button
+                type="button"
+                disabled={quote.optionType !== 'put' && (!siblingQuote || !onFlipCallPut)}
+                onClick={() => {
+                  if (quote.optionType !== 'put' && onFlipCallPut) onFlipCallPut('put');
+                }}
+                className={`px-1.5 py-0.5 rounded-[3px] transition-colors disabled:opacity-40 ${
+                  quote.optionType === 'put'
+                    ? 'bg-[#3B1E1C] text-[#F2BCB6] border border-[#D1594D]/35 font-bold'
+                    : 'text-[#858C98] hover:text-[#E8EAEE]'
+                }`}
+              >
+                P{putPrice > 0 ? ` ${formatSubCentsPlain(putPrice)}` : ''}
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {isWideSpread && (
+                <span
+                  title={
+                    isOvernightMarkOnly
+                      ? 'Live 15s overnight mark (Robinhood MCP option NBBO pauses outside RTH)'
+                      : `Bid/Ask spread is ${(spreadBps / 100).toFixed(1)}%`
+                  }
+                  className={
+                    isOvernightMarkOnly
+                      ? 'px-1 py-px rounded-[4px] font-mono-num text-2xs font-semibold bg-[#26A69A]/14 text-[#64CFC4] border border-[#26A69A]/35'
+                      : 'px-1 py-px rounded-[4px] font-mono-num text-2xs font-semibold bg-[#D4A14B]/14 text-[#E8C684] border border-[#D4A14B]/35'
+                  }
+                >
+                  {isOvernightMarkOnly ? 'GTH 15s' : `${(spreadBps / 100).toFixed(0)}% sp`}
+                </span>
+              )}
+              <span
+                title={executionBadge.title}
+                className={`font-mono-num text-compact font-semibold ${executionBadge.className}`}
+              >
+                {executionBadge.label}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* 2. TOS ACTIVE TRADER ACTION STRIP */}
+        <div
+          onMouseEnter={handleHoverWarmQuote}
+          className="shrink-0 px-2.5 py-2 border-b border-white/[0.075] bg-[#141517] space-y-1.5"
+        >
+          {/* Row 1: Buy MKT | Sell MKT | Join Bid | Join Ask */}
+          <div className="grid grid-cols-4 gap-1">
+            <button
+              type="button"
+              disabled={marketButtonsDisabled || quote.askSubCents <= 0}
+              onPointerDown={handleIntentWarmQuote}
+              onClick={handleBuyMkt}
+              title="Market Buy (uses Ask/Mark touch)"
+              className="h-6 rounded-[4px] border font-semibold text-data tracking-tight transition-colors bg-[#163834] border-[#26A69A]/45 text-[#A7E6DF] hover:bg-[#1D4943] hover:border-[#26A69A]/65 disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              Buy MKT
+            </button>
+            <button
+              type="button"
+              disabled={marketButtonsDisabled || quote.bidSubCents <= 0}
+              onPointerDown={handleIntentWarmQuote}
+              onClick={handleSellMkt}
+              title="Market Sell (uses Bid/Mark touch)"
+              className="h-6 rounded-[4px] border font-semibold text-data tracking-tight transition-colors bg-[#3B1E1C] border-[#D1594D]/45 text-[#F2BCB6] hover:bg-[#4C2623] hover:border-[#D1594D]/65 disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              Sell MKT
+            </button>
+            <button
+              type="button"
+              disabled={
+                busy || !isLiveMode || !isAccountTradable || isFrozenQuotes || isOvernightMarkOnly || safeBidSubCents <= 0
+              }
+              onPointerDown={handleIntentWarmQuote}
+              onClick={handleJoinBid}
+              title={
+                isOvernightMarkOnly
+                  ? 'NBBO paused overnight — click any price row to place a limit order'
+                  : `Join Bid @ $${formatSubCentsPlain(safeBidSubCents)}`
+              }
+              className="h-6 rounded-[4px] border font-medium text-data tracking-tight transition-colors bg-[#26A69A]/10 border-[#26A69A]/30 text-[#A7E6DF] hover:bg-[#163834] hover:border-[#26A69A]/50 disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              Join Bid
+            </button>
+            <button
+              type="button"
+              disabled={
+                busy || !isLiveMode || !isAccountTradable || isFrozenQuotes || isOvernightMarkOnly || safeAskSubCents <= 0
+              }
+              onPointerDown={handleIntentWarmQuote}
+              onClick={handleJoinAsk}
+              title={
+                isOvernightMarkOnly
+                  ? 'NBBO paused overnight — click any price row to place a limit order'
+                  : `Join Ask @ $${formatSubCentsPlain(safeAskSubCents)}`
+              }
+              className="h-6 rounded-[4px] border font-medium text-data tracking-tight transition-colors bg-[#D1594D]/10 border-[#D1594D]/30 text-[#F2BCB6] hover:bg-[#3B1E1C] hover:border-[#D1594D]/50 disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              Join Ask
+            </button>
+          </div>
+
+          {/* Row 2: Cancel (with badge) | Flatten | Center */}
+          <div className="grid grid-cols-3 gap-1">
+            <button
+              type="button"
+              disabled={busy || totalActiveCount === 0 || !isLiveMode}
+              onClick={() => void handleCancelAll()}
+              title="Cancel all working orders & armed option-price triggers on this contract"
+              className="h-6 rounded-[4px] border text-data font-medium inline-flex items-center justify-center gap-1 transition-colors bg-[#1E2025] border-white/[0.09] text-[#CFD4DC] hover:bg-[#262930] hover:border-white/[0.18] hover:text-[#E8EAEE] disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              <span>Cancel</span>
+              {totalActiveCount > 0 && (
+                <span className="font-mono-num text-compact font-bold px-1 py-px rounded-[3px] bg-[#352814] text-[#E8C684] border border-[#D4A14B]/35 leading-none">
+                  {totalActiveCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              data-testid="ladder-flatten-btn"
+              disabled={busy || !hasPosition || !isLiveMode || !isAccountTradable || isFrozenQuotes}
+              onPointerDown={handleIntentWarmQuote}
+              onClick={() => void handleFlatten()}
+              title={
+                !hasPosition
+                  ? 'No open position to flatten'
+                  : !isLiveMode
+                    ? 'Enable LIVE mode to flatten'
+                    : isFrozenQuotes
+                      ? 'Unavailable while quotes are frozen'
+                      : '1-Click Flatten full position & disarm open orders'
+              }
+              className="h-6 w-full rounded-[4px] border font-semibold text-data tracking-tight inline-flex items-center justify-center transition-colors bg-[#352814] border-[#D4A14B]/40 text-[#E8C684] hover:bg-[#43331A] hover:border-[#D4A14B]/60 disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              {busy ? 'Closing…' : 'Flatten'}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleCenterLadder}
+              title="Re-center price ladder on live Mark"
+              className="h-6 rounded-[4px] border text-data font-medium inline-flex items-center justify-center gap-1 transition-colors bg-[#1E2025] border-white/[0.09] text-[#9AA1AC] hover:bg-[#262930] hover:border-white/[0.18] hover:text-[#E8EAEE]"
+            >
+              <Crosshair className="w-3 h-3" />
+              <span>Center</span>
+            </button>
+          </div>
+        </div>
+
+        {/* 3. TOS QTY + TEMPLATE / ORDER-MODE STRIP */}
+        <div className="shrink-0 px-2.5 py-1.5 border-b border-white/[0.075] bg-[#181A1E] space-y-1.5">
+          {/* Qty stepper + presets */}
+          <div className="flex items-center justify-between gap-1.5">
+            <div className="inline-flex items-center bg-[#141517] border border-white/[0.09] rounded-[4px] overflow-hidden h-6">
+              <button
+                type="button"
+                onClick={() => handleStepQty(-1)}
+                disabled={quantity <= 1}
+                aria-label="Decrease quantity"
+                className="w-5 h-full inline-flex items-center justify-center text-[#9AA1AC] hover:text-[#E8EAEE] hover:bg-white/[0.07] disabled:opacity-35 transition-colors"
+              >
+                <Minus className="w-3 h-3" />
+              </button>
+              <input
+                type="text"
+                inputMode="numeric"
+                aria-label="Order quantity"
+                value={qtyInputText}
+                onFocus={(e) => {
+                  setIsEditingQty(true);
+                  e.currentTarget.select();
+                }}
+                onChange={(e) => setQtyInputText(e.target.value.replace(/[^\d]/g, ''))}
+                onBlur={flushManualQty}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    flushManualQty();
+                    e.currentTarget.blur();
+                  } else if (e.key === 'Escape') {
+                    setQtyInputText(String(quantity));
+                    setIsEditingQty(false);
+                    e.currentTarget.blur();
+                  }
+                }}
+                className="w-9 h-full bg-transparent text-center font-mono-num text-data font-bold text-[#E8EAEE] focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => handleStepQty(1)}
+                disabled={quantity >= 500}
+                aria-label="Increase quantity"
+                className="w-5 h-full inline-flex items-center justify-center text-[#9AA1AC] hover:text-[#E8EAEE] hover:bg-white/[0.07] disabled:opacity-35 transition-colors"
+              >
+                <Plus className="w-3 h-3" />
+              </button>
+            </div>
+
+            <div className="flex items-center gap-0.5">
+              {QTY_PRESETS.map((preset) => {
+                const active = quantity === preset;
+                return (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => onChangeQuantity(preset)}
+                    className={`h-6 min-w-[26px] px-1 rounded-[4px] font-mono-num text-compact font-semibold border transition-colors ${
+                      active
+                        ? 'bg-[#E8EAEE] border-[#E8EAEE] text-[#141517]'
+                        : 'bg-[#1E2025] border-white/[0.075] text-[#9AA1AC] hover:text-[#E8EAEE] hover:border-white/[0.16]'
+                    }`}
+                  >
+                    {preset}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Click Mode Segmented Toggle: AUTO | LMT | STP | TRAIL | OCO */}
+          <div
+            role="group"
+            aria-label="Ladder click order mode"
+            className="grid grid-cols-5 gap-0.5 bg-[#141517] border border-white/[0.075] rounded-[4px] p-0.5"
+          >
+            {(['AUTO', 'LMT', 'STP', 'TRAIL', 'OCO'] as const).map((mode) => {
+              const active = clickMode === mode;
+              const activeStyle =
+                mode === 'OCO' || mode === 'STP' || mode === 'TRAIL'
+                  ? 'bg-[#352814] text-[#E8C684] font-bold border border-[#D4A14B]/45'
+                  : 'bg-[#E8EAEE] text-[#141517] font-bold';
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setClickMode(mode)}
+                  title={
+                    mode === 'AUTO'
+                      ? 'TOS Auto: Limit at/better than touch, Stop beyond touch'
+                      : mode === 'LMT'
+                        ? 'Always place Limit orders at clicked tick'
+                        : mode === 'STP'
+                          ? 'Always place Option-Price Stop triggers at clicked tick'
+                          : mode === 'TRAIL'
+                            ? 'Programmatic Trailing Stop: ratchets automatically with live option Mark'
+                            : 'OCO Bracket: attach Take-Profit & Stop-Loss option-mark triggers'
+                  }
+                  className={`h-5 rounded-[3px] text-compact tracking-wide transition-colors ${
+                    active ? activeStyle : 'text-[#858C98] hover:text-[#E8EAEE]'
+                  }`}
+                >
+                  {mode}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* TRAIL Inline Trailing Stop Control Bar */}
+          {clickMode === 'TRAIL' && (
+            <div className="pt-0.5 space-y-1">
+              <div className="flex items-center justify-between gap-1">
+                {/* Unit toggle: $ | % */}
+                <div
+                  role="group"
+                  aria-label="Trailing stop unit"
+                  className="inline-flex items-center bg-[#141517] border border-white/[0.08] rounded-[4px] p-0.5 h-6 shrink-0"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setTrailUnit('dollar')}
+                    className={`px-1.5 h-full rounded-[3px] text-compact font-mono-num font-bold transition-colors ${
+                      trailUnit === 'dollar'
+                        ? 'bg-[#352814] text-[#E8C684]'
+                        : 'text-[#858C98] hover:text-[#E8EAEE]'
+                    }`}
+                  >
+                    $
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTrailUnit('percent')}
+                    className={`px-1.5 h-full rounded-[3px] text-compact font-mono-num font-bold transition-colors ${
+                      trailUnit === 'percent'
+                        ? 'bg-[#352814] text-[#E8C684]'
+                        : 'text-[#858C98] hover:text-[#E8EAEE]'
+                    }`}
+                  >
+                    %
+                  </button>
+                </div>
+
+                {/* Custom − / + stepper */}
+                <div className="flex-1 flex items-center justify-between bg-[#352814]/70 border border-[#D4A14B]/35 rounded-[4px] px-1.5 h-6 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (trailUnit === 'dollar') {
+                        setTrailDollarSubCents((v) =>
+                          Math.max(minTickFloor, v - trailDollarStepSubCents),
+                        );
+                      } else {
+                        setTrailPercentBps((v) => Math.max(100, v - 100));
+                      }
+                    }}
+                    aria-label="Decrease trail offset"
+                    className="w-4 h-4 rounded-[3px] inline-flex items-center justify-center text-[#E8C684] hover:bg-[#D4A14B]/20 shrink-0"
+                  >
+                    <Minus className="w-2.5 h-2.5" />
+                  </button>
+                  <span className="font-mono-num text-compact font-bold text-[#E8C684] truncate px-1">
+                    {trailUnit === 'dollar'
+                      ? `$${formatSubCentsPlain(trailDollarSubCents)}`
+                      : formatTrailBps(trailPercentBps)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (trailUnit === 'dollar') {
+                        setTrailDollarSubCents((v) => v + trailDollarStepSubCents);
+                      } else {
+                        setTrailPercentBps((v) => Math.min(9000, v + 100));
+                      }
+                    }}
+                    aria-label="Increase trail offset"
+                    className="w-4 h-4 rounded-[3px] inline-flex items-center justify-center text-[#E8C684] hover:bg-[#D4A14B]/20 shrink-0"
+                  >
+                    <Plus className="w-2.5 h-2.5" />
+                  </button>
+                </div>
+
+                {/* One-click Arm Trail button */}
+                <button
+                  type="button"
+                  disabled={
+                    busy || !hasPosition || !isLiveMode || !isAccountTradable || isFrozenQuotes
+                  }
+                  onClick={handleArmConfiguredTrail}
+                  title={
+                    hasPosition
+                      ? `Arm server-side OPTION_MARK trailing stop (${
+                          trailUnit === 'dollar'
+                            ? `$${formatSubCentsPlain(trailDollarSubCents)}`
+                            : formatTrailBps(trailPercentBps)
+                        })`
+                      : 'Open a position to arm a trailing stop'
+                  }
+                  className="h-6 px-2 rounded-[4px] border font-semibold text-compact tracking-tight shrink-0 transition-colors bg-[#352814] border-[#D4A14B]/45 text-[#E8C684] hover:bg-[#43331A] hover:border-[#D4A14B]/65 disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  Arm Trail
+                </button>
+              </div>
+
+              {/* Quick trail presets */}
+              <div className="grid grid-cols-5 gap-0.5">
+                {trailUnit === 'dollar'
+                  ? TRAIL_DOLLAR_PRESETS.map((preset) => {
+                      const active = trailDollarSubCents === preset;
+                      return (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => setTrailDollarSubCents(preset)}
+                          className={`h-5 rounded-[4px] font-mono-num text-compact font-semibold border transition-colors ${
+                            active
+                              ? 'bg-[#352814] border-[#D4A14B]/45 text-[#E8C684]'
+                              : 'bg-[#1E2025] border-white/[0.075] text-[#858C98] hover:text-[#E8EAEE] hover:border-white/[0.16]'
+                          }`}
+                        >
+                          ${formatSubCentsPlain(preset)}
+                        </button>
+                      );
+                    })
+                  : TRAIL_PERCENT_PRESETS.map((presetBps) => {
+                      const active = trailPercentBps === presetBps;
+                      return (
+                        <button
+                          key={presetBps}
+                          type="button"
+                          onClick={() => setTrailPercentBps(presetBps)}
+                          className={`h-5 rounded-[4px] font-mono-num text-compact font-semibold border transition-colors ${
+                            active
+                              ? 'bg-[#352814] border-[#D4A14B]/45 text-[#E8C684]'
+                              : 'bg-[#1E2025] border-white/[0.075] text-[#858C98] hover:text-[#E8EAEE] hover:border-white/[0.16]'
+                          }`}
+                        >
+                          {formatTrailBps(presetBps)}
+                        </button>
+                      );
+                    })}
+              </div>
+            </div>
+          )}
+
+          {/* OCO Inline TP / SL Offset Steppers */}
+          {clickMode === 'OCO' && (
+            <div className="flex items-center justify-between gap-1.5 pt-0.5">
+              <div className="flex-1 flex items-center justify-between bg-[#163834]/65 border border-[#26A69A]/35 rounded-[4px] px-1.5 h-6">
+                <span className="font-mono-num text-compact font-bold text-[#A7E6DF]">
+                  TP +${formatSubCentsPlain(ocoTpOffsetSubCents)}
+                </span>
+                <div className="inline-flex items-center gap-0.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setOcoTpOffsetSubCents((v) => Math.max(minTickFloor, v - ocoStepSubCents))
+                    }
+                    aria-label="Decrease TP offset"
+                    className="w-4 h-4 rounded-[3px] inline-flex items-center justify-center text-[#A7E6DF] hover:bg-[#26A69A]/20"
+                  >
+                    <Minus className="w-2.5 h-2.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOcoTpOffsetSubCents((v) => v + ocoStepSubCents)}
+                    aria-label="Increase TP offset"
+                    className="w-4 h-4 rounded-[3px] inline-flex items-center justify-center text-[#A7E6DF] hover:bg-[#26A69A]/20"
+                  >
+                    <Plus className="w-2.5 h-2.5" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex-1 flex items-center justify-between bg-[#3B1E1C]/65 border border-[#D1594D]/35 rounded-[4px] px-1.5 h-6">
+                <span className="font-mono-num text-compact font-bold text-[#F2BCB6]">
+                  SL -${formatSubCentsPlain(ocoSlOffsetSubCents)}
+                </span>
+                <div className="inline-flex items-center gap-0.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setOcoSlOffsetSubCents((v) => Math.max(minTickFloor, v - ocoStepSubCents))
+                    }
+                    aria-label="Decrease SL offset"
+                    className="w-4 h-4 rounded-[3px] inline-flex items-center justify-center text-[#F2BCB6] hover:bg-[#D1594D]/20"
+                  >
+                    <Minus className="w-2.5 h-2.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOcoSlOffsetSubCents((v) => v + ocoStepSubCents)}
+                    aria-label="Increase SL offset"
+                    className="w-4 h-4 rounded-[3px] inline-flex items-center justify-center text-[#F2BCB6] hover:bg-[#D1594D]/20"
+                  >
+                    <Plus className="w-2.5 h-2.5" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* 4. TOS LIVE POSITION & P&L TELEMETRY BAR */}
+        <div className="shrink-0 px-2.5 py-1.5 border-b border-white/[0.075] bg-[#141517] flex items-center justify-between gap-1.5 min-h-[28px]">
+          <div className="flex items-center gap-1.5 min-w-0">
+            {hasPosition && position ? (
+              <>
+                <span
+                  className={`px-1.5 py-px rounded-[4px] font-mono-num text-compact font-bold shrink-0 ${
+                    isLongPos
+                      ? 'bg-[#163834] text-[#A7E6DF] border border-[#26A69A]/40'
+                      : 'bg-[#3B1E1C] text-[#F2BCB6] border border-[#D1594D]/40'
+                  }`}
+                >
+                  POS: {isLongPos ? `+${position.quantity} LONG` : `-${position.quantity} SHORT`}
+                </span>
+                <span className="font-mono-num text-compact text-[#9AA1AC] shrink-0">
+                  AVG ${formatSubCentsPlain(position.averageCostPerShareSubCents)}
+                </span>
+              </>
+            ) : (
+              <span className="font-mono-num text-compact text-[#686F7B] font-medium">
+                POS: FLAT
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {isHoveringLadder ? (
+              <span
+                title="Ladder center stays locked while hovering so prices never jump under your cursor"
+                className="inline-flex items-center gap-1 px-1.5 py-px rounded-[4px] font-mono-num text-compact font-medium bg-[#352814] text-[#E8C684] border border-[#D4A14B]/35"
+              >
+                <Lock className="w-2.5 h-2.5" />
+                <span>Scroll Locked</span>
+              </span>
+            ) : hasPosition && position ? (
+              <span
+                className={`font-mono-num text-data font-bold ${
+                  position.unrealizedPnlCents >= 0 ? 'text-[#33B8AB]' : 'text-[#DE6E62]'
+                }`}
+              >
+                {formatCentsDisplay(position.unrealizedPnlCents, true)} (
+                {formatPct(position.unrealizedPnlPct, true, 1)})
+              </span>
+            ) : isLadderLockedRo ? (
+              <span className="font-mono-num text-compact text-[#9AA1AC] font-medium">
+                Locked (RO)
+              </span>
+            ) : isFrozenQuotes ? (
+              <span className="font-mono-num text-compact text-[#DE6E62] font-medium">
+                Frozen
+              </span>
+            ) : (
+              <span className="font-mono-num text-compact text-[#33B8AB] font-medium">
+                1-Click Auto-Send
+              </span>
+            )}
+          </div>
+        </div>
+
+        {/* 5. DOCKED READ-ONLY / ACCOUNT LOCK STRIP (static above column header — never occludes price rows) */}
+        {isLadderLockedRo && (
+          <div className="shrink-0 px-2.5 py-1 border-b border-[#D4A14B]/30 bg-[#181A1E] flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-compact text-[#C6CCD5] min-w-0 truncate">
+              <ShieldAlert className="w-3 h-3 text-[#D4A14B] shrink-0" />
+              <span className="truncate">
+                {!isAccountTradable
+                  ? 'Primary account RO · Ladder locked'
+                  : 'READ-ONLY · Ladder locked'}
+              </span>
+            </span>
+            {isAccountTradable && !isLiveMode && (
+              <button
+                type="button"
+                onClick={handleInlineEnableLive}
+                className={`shrink-0 px-2 py-0.5 rounded-[4px] text-compact font-bold transition-colors ${
+                  confirmEnableLive
+                    ? 'bg-[#D4A14B] text-[#141517]'
+                    : 'bg-[#1E2025] border border-white/[0.1] text-[#E8EAEE] hover:bg-[#262930]'
+                }`}
+              >
+                {confirmEnableLive ? 'Confirm LIVE?' : 'Enable LIVE'}
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* 6. 5-COLUMN VERTICAL PRICE LADDER HEADER */}
+        <div
+          className="shrink-0 grid items-center border-b border-white/[0.075] bg-[#181A1E] text-compact font-semibold tracking-wider uppercase text-[#858C98] h-6"
+          style={{ gridTemplateColumns: '64px 1fr 80px 1fr 64px' }}
+        >
+          <div className="text-center text-[#33B8AB]/90">BUY</div>
+          <div className="text-right pr-2 text-[#33B8AB]/90">BID</div>
+          <div className="text-center text-[#C6CCD5]">PRICE</div>
+          <div className="text-left pl-2 text-[#DE6E62]/90">ASK</div>
+          <div className="text-center text-[#DE6E62]/90">SELL</div>
+        </div>
+
+        {/* ZERO-SHIFT LADDER STAGE: transient banners/gates/offscreen indicators float as absolute overlays so price rows NEVER shift under a stationary cursor */}
+        <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
+          {(showTopFloatingGates || movingItem || notice || offscreenAboveCount > 0) && (
+            <div className="pointer-events-none absolute top-0 inset-x-0 z-20 flex flex-col">
+              {showTopFloatingGates &&
+                (show0DteAckGate ? (
+                  <div className="pointer-events-auto px-2.5 py-1.5 border-b border-[#D4A14B]/35 bg-[#241E14]/95 backdrop-blur-sm flex items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-1.5 text-data text-[#E8C684] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={ack0dte}
+                        onChange={(e) => handleToggle0DteAck(e.target.checked)}
+                        className="shrink-0"
+                      />
+                      <span>Acknowledge 0DTE expiration risk to open</span>
+                    </label>
+                  </div>
+                ) : isWideSpread && !ackWideSpread ? (
+                  <div className="pointer-events-auto px-2.5 py-1.5 border-b border-[#D4A14B]/35 bg-[#241E14]/95 backdrop-blur-sm flex items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-1.5 text-data text-[#E8C684] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={ackWideSpread}
+                        onChange={(e) => setAckWideSpread(e.target.checked)}
+                        className="shrink-0"
+                      />
+                      <span>
+                        {isOvernightMarkOnly
+                          ? 'Acknowledge GTH overnight (NBBO paused) to open'
+                          : `Acknowledge wide spread (${(spreadBps / 100).toFixed(1)}%) to open`}
+                      </span>
+                    </label>
+                  </div>
+                ) : null)}
+
+              {movingItem ? (
+                <div
+                  role="status"
+                  className="pointer-events-auto px-2.5 py-1.5 border-b border-[#D4A14B]/40 bg-[#241E14]/95 backdrop-blur-sm flex items-center justify-between gap-2"
+                >
+                  <div className="flex items-center gap-1.5 min-w-0 text-data text-[#E8C684]">
+                    <MoveVertical className="w-3.5 h-3.5 text-[#D4A14B] shrink-0" />
+                    <span className="truncate">
+                      Moving <strong className="font-mono-num text-[#E8EAEE]">{movingItem.label}</strong> from{' '}
+                      <strong className="font-mono-num text-[#E8EAEE]">
+                        ${formatSubCentsPlain(movingItem.fromPriceSubCents)}
+                      </strong>{' '}
+                      — click any price row · Esc
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setMovingItem(null)}
+                    className="shrink-0 px-1.5 py-0.5 rounded-[4px] bg-[#1E2025] border border-white/[0.12] text-compact font-semibold text-[#E8EAEE] hover:bg-[#262930]"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : notice ? (
+                <div
+                  role="status"
+                  className={`pointer-events-auto px-2.5 py-1 border-b text-compact font-medium flex items-center justify-between gap-2 backdrop-blur-sm ${
+                    notice.tone === 'error'
+                      ? 'bg-[#3B1E1C]/95 border-[#D1594D]/40 text-[#F2BCB6]'
+                      : 'bg-[#241E14]/95 border-[#D4A14B]/35 text-[#E8C684]'
+                  }`}
+                >
+                  <span className="truncate">{notice.text}</span>
+                  <button
+                    type="button"
+                    onClick={() => setNotice(null)}
+                    aria-label="Dismiss notice"
+                    className="text-[#E8EAEE]/70 hover:text-[#E8EAEE] shrink-0"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              ) : null}
+
+              {offscreenAboveCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => handleJumpToPrice(nearestOffscreenAbovePrice)}
+                  className="pointer-events-auto w-full py-0.5 px-2 bg-[#241E14]/95 backdrop-blur-sm border-b border-[#D4A14B]/35 text-compact font-mono-num text-[#E8C684] hover:bg-[#352814] flex items-center justify-center gap-1"
+                >
+                  <ArrowUp className="w-2.5 h-2.5" />
+                  <span>
+                    {offscreenAboveCount} active above (${formatSubCentsPlain(nearestOffscreenAbovePrice)})
+                  </span>
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* 5-COLUMN SCROLLABLE PRICE LADDER BODY */}
+          <div
+            ref={ladderScrollRef}
+            onMouseEnter={() => {
+              setIsHoveringLadder(true);
+              handleHoverWarmQuote();
+            }}
+            onMouseLeave={() => setIsHoveringLadder(false)}
+            className="relative flex-1 min-h-0 overflow-y-auto overflow-x-hidden cockpit-scroll bg-[#141517] divide-y divide-white/[0.04]"
+          >
+            {priceRows.map((rowPrice) => {
+              const isMarkRow = roundedMarkSubCents > 0 && rowPrice === roundedMarkSubCents;
+              const isAnchorRow = effectiveAnchorSubCents > 0 && rowPrice === effectiveAnchorSubCents;
+              const isBidRow = !isOvernightMarkOnly && safeBidSubCents > 0 && rowPrice === safeBidSubCents;
+              const isAskRow = !isOvernightMarkOnly && safeAskSubCents > 0 && rowPrice === safeAskSubCents;
+              const isLastRow = roundedLastSubCents > 0 && rowPrice === roundedLastSubCents;
+              const isAvgRow = hasPosition && roundedAvgCostSubCents > 0 && rowPrice === roundedAvgCostSubCents;
+
+              const { bidHoverPreview, askHoverPreview } = computeLadderHoverBadges({
+                rowPrice,
+                clickMode,
+                isMoving: movingItem !== null,
+                positionType: position?.positionType ?? null,
+                quantity,
+                heldLongQty,
+                heldShortQty,
+                totalLongQty,
+                totalShortQty,
+                allowShortOptions,
+                roundedMarkSubCents,
+                refAskSubCents,
+                refBidSubCents,
+              });
+
+              const bidDepthPct =
+                isBidRow && quote.bidSize && quote.bidSize > 0
+                  ? Math.max(18, Math.min(100, Math.round((quote.bidSize / maxBookSize) * 100)))
+                  : 0;
+              const askDepthPct =
+                isAskRow && quote.askSize && quote.askSize > 0
+                  ? Math.max(18, Math.min(100, Math.round((quote.askSize / maxBookSize) * 100)))
+                  : 0;
+
+              return (
+                <TradeLadderRow
+                  key={rowPrice}
+                  rowPrice={rowPrice}
+                  centerRowRef={isAnchorRow ? centerRowRef : undefined}
+                  isMarkRow={isMarkRow}
+                  isBidRow={isBidRow}
+                  isAskRow={isAskRow}
+                  isLastRow={isLastRow}
+                  isAvgRow={isAvgRow}
+                  avgCostSubCents={position?.averageCostPerShareSubCents ?? 0}
+                  bidSize={isBidRow ? quote.bidSize : null}
+                  askSize={isAskRow ? quote.askSize : null}
+                  bidDepthPct={bidDepthPct}
+                  askDepthPct={askDepthPct}
+                  tickOpenPnlDollars={tickOpenPnlByPrice.get(rowPrice) ?? null}
+                  bidHoverPreview={bidHoverPreview}
+                  askHoverPreview={askHoverPreview}
+                  rowBuyOrders={buyOrdersByPrice.get(rowPrice)}
+                  rowSellOrders={sellOrdersByPrice.get(rowPrice)}
+                  rowBuyTriggers={buyTriggersByPrice.get(rowPrice)}
+                  rowSellTriggers={sellTriggersByPrice.get(rowPrice)}
+                  positionQty={position?.quantity ?? 0}
+                  isDragTarget={draggingItem !== null && dragOverPrice === rowPrice}
+                  isMoveSourceRow={movingItem !== null && movingItem.fromPriceSubCents === rowPrice}
+                  isMovingActive={movingItem !== null}
+                  movingItemId={movingItem?.id ?? null}
+                  isDraggingActive={draggingItem !== null}
+                  isLiveMode={isLiveMode}
+                  isFrozenQuotes={isFrozenQuotes}
+                  busy={busy}
+                  onRowDragOver={handleRowDragOver}
+                  onRowDragLeave={handleRowDragLeave}
+                  onRowDrop={handleRowDrop}
+                  onRowMoveClick={handleRowMoveClick}
+                  onCellClick={handleRowCellClick}
+                  onStartDragItem={handleStartDragItem}
+                  onEndDragItem={handleEndDragItem}
+                  onToggleMoveItem={handleToggleMoveItem}
+                  onCancelSingleOrder={handleStableCancelOrder}
+                  onCancelSingleTrigger={handleStableCancelTrigger}
+                  onIntentWarm={handleIntentWarmQuote}
+                />
+              );
+            })}
+          </div>
+
+          {/* Off-screen orders/triggers indicator BELOW viewport (floating overlay — zero row shift) */}
+          {offscreenBelowCount > 0 && (
+            <button
+              type="button"
+              onClick={() => handleJumpToPrice(nearestOffscreenBelowPrice)}
+              className="absolute bottom-0 inset-x-0 z-20 w-full py-0.5 px-2 bg-[#241E14]/95 backdrop-blur-sm border-t border-[#D4A14B]/35 text-compact font-mono-num text-[#E8C684] hover:bg-[#352814] flex items-center justify-center gap-1"
+            >
+              <ArrowDown className="w-2.5 h-2.5" />
+              <span>
+                {offscreenBelowCount} active below (${formatSubCentsPlain(nearestOffscreenBelowPrice)})
+              </span>
+            </button>
+          )}
+        </div>
+
+        {/* COMPACT FOOTER STATUS LINE */}
+        <div className="shrink-0 px-2.5 py-1 border-t border-white/[0.075] bg-[#181A1E] flex items-center justify-between text-compact font-mono-num text-[#858C98]">
+          <span className="inline-flex items-center gap-1">
+            <Zap className="w-2.5 h-2.5 text-[#D4A14B]" />
+            <span>
+              {isOvernightMarkOnly
+                ? `GTH 15s Mark $${formatSubCentsPlain(roundedMarkSubCents)} · NBBO paused`
+                : `Bid $${formatSubCentsPlain(safeBidSubCents)} · Ask $${formatSubCentsPlain(safeAskSubCents)}`}
+            </span>
+          </span>
+          <span>
+            Tick ${formatSubCentsPlain(getTickForPrice(Math.max(minTickFloor, roundedMarkSubCents), minTicks))}
+          </span>
+        </div>
+      </section>
+    );
+  },
+  (prev, next) => {
+    if (
+      prev.quote !== next.quote ||
+      prev.siblingQuote !== next.siblingQuote ||
+      prev.position !== next.position ||
+      prev.quantity !== next.quantity ||
+      prev.safetyMode !== next.safetyMode ||
+      prev.isLiveMode !== next.isLiveMode ||
+      prev.isFrozenQuotes !== next.isFrozenQuotes ||
+      prev.smartFastPace !== next.smartFastPace ||
+      prev.smartFallbackToMarket !== next.smartFallbackToMarket ||
+      prev.onChangeQuantity !== next.onChangeQuantity ||
+      prev.onFlipCallPut !== next.onFlipCallPut ||
+      prev.onSubmitOrder !== next.onSubmitOrder ||
+      prev.onWalkOrder !== next.onWalkOrder ||
+      prev.onCancelOrder !== next.onCancelOrder ||
+      prev.onFlattenPosition !== next.onFlattenPosition ||
+      prev.onCreatePriceTrigger !== next.onCreatePriceTrigger ||
+      prev.onCancelPriceTrigger !== next.onCancelPriceTrigger ||
+      prev.onMovePriceTrigger !== next.onMovePriceTrigger ||
+      prev.onToggleTradingMode !== next.onToggleTradingMode ||
+      prev.onSwitchToChain !== next.onSwitchToChain ||
+      prev.onCloseBlade !== next.onCloseBlade
+    ) {
+      return false;
+    }
+    if (prev.snapshot === next.snapshot) return true;
+    if (!prev.snapshot || !next.snapshot) return false;
+    // Ignore snapshot.localOrders mutations and sub-minute serverNowMs ticks
+    return (
+      prev.snapshot.policy === next.snapshot.policy &&
+      prev.snapshot.activeAccountNumber === next.snapshot.activeAccountNumber &&
+      prev.snapshot.accounts === next.snapshot.accounts &&
+      prev.snapshot.isSimServer === next.snapshot.isSimServer &&
+      prev.snapshot.brokerOrders === next.snapshot.brokerOrders &&
+      prev.snapshot.priceTriggers === next.snapshot.priceTriggers &&
+      Math.floor((prev.snapshot.serverNowMs ?? 0) / 60_000) ===
+        Math.floor((next.snapshot.serverNowMs ?? 0) / 60_000)
+    );
+  },
+);
+
+TradeLadder.displayName = 'TradeLadder';

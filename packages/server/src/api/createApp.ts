@@ -1,0 +1,4203 @@
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { existsSync, readFileSync, unlinkSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import fastifyCookie from '@fastify/cookie';
+import fastifyStatic from '@fastify/static';
+import fastifyWebsocket from '@fastify/websocket';
+import {
+  RiskPolicySchema,
+  TERMINAL_ORDER_STATES,
+  WORKING_ORDER_STATE_SET,
+  computeDte,
+  getEasternParts,
+  getMarketSessionStatus,
+  isGthCurbEligibleSymbol,
+  resolveEffectiveRiskCaps,
+  resolveIndexQuoteSymbol,
+  type Account,
+  type BrokerOrder,
+  type CandleBar,
+  type ChainSnapshot,
+  type CockpitSnapshot,
+  type EarningsAlertInfo,
+  type EquityPosition,
+  type EquityPriceBookSnapshot,
+  type ExecutionScorecard,
+  type IndexQuotePulse,
+  type LocalOrderRecord,
+  type OptionContractQuote,
+  type OptionPosition,
+  type PortfolioSummary,
+  type QuoteDeltaPayload,
+  type RealizedPnlSummary,
+  type RiskPolicy,
+  type ServerWatchdogGap,
+  type StrikeRow,
+  type SymbolCandles,
+  type TransportState,
+  type WsServerMessage,
+} from '@better-robinhood/shared';
+import Fastify, {
+  type FastifyInstance,
+  type FastifyListenOptions,
+  type FastifyReply,
+  type FastifyRequest,
+} from 'fastify';
+import { registerAuthRoutes } from './routes/authRoutes.js';
+import { registerEntitlementRoutes } from './routes/entitlementRoutes.js';
+import { registerLogoProxyRoutes } from './routes/logoProxyRoutes.js';
+import { registerMarketDataRoutes } from './routes/marketDataRoutes.js';
+import { registerOrderRoutes } from './routes/orderRoutes.js';
+import { registerPolicyRoutes } from './routes/policyRoutes.js';
+import { registerPreferencesRoutes } from './routes/preferencesRoutes.js';
+import { registerTriggerRoutes } from './routes/triggerRoutes.js';
+import { registerWatchlistRoutes } from './routes/watchlistRoutes.js';
+interface WsSocketLike {
+  readonly readyState: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  on(event: string, listener: (...args: unknown[]) => void): void;
+}
+import { z } from 'zod';
+import { AuthRequiredError, OAuthFlowError, OAuthManager } from '../auth/oauthManager.js';
+import {
+  EntitlementError,
+  EntitlementManager,
+  type EntitlementManagerOptions,
+} from '../auth/entitlementManager.js';
+import {
+  TemporaryTokenStoreError,
+  createDefaultTokenStore,
+  type TokenStore,
+} from '../auth/tokenStore.js';
+import { AbortError, defaultClock, type Clock, type TimerHandle } from '../clock.js';
+import {
+  ExecutionEngine,
+  ExecutionError,
+  GuardRejectedError,
+  IdempotencyConflictError,
+  type BrokerStateProvider,
+  type ToastPayload,
+} from '../execution/executionEngine.js';
+import { TriggerEngine } from '../execution/triggerEngine.js';
+import { SqliteLedger } from '../ledger/sqliteLedger.js';
+import {
+  McpSchemaMismatchError,
+  McpToolError,
+  OfficialRobinhoodMcpClient,
+  isConfirmedUnknownSymbolError,
+  type EquityQuoteInfo,
+  type OptionChainMetadata,
+  type OptionInstrumentInfo,
+} from '../mcp/officialMcpClient.js';
+import { RateGovernor, RateLimitError, RequestLane } from '../mcp/rateGovernor.js';
+import { PgCandleCache } from '../storage/pgCandleCache.js';
+import { atomicWriteFile0600 } from '../storage/atomicFile.js';
+import { PgSettingsStore } from '../storage/pgSettingsStore.js';
+
+export const DEFAULT_BFF_HOST = '127.0.0.1';
+export const DEFAULT_BFF_PORT = 41973;
+export const SESSION_COOKIE_NAME = 'rh_cockpit_session';
+
+export interface CreateAppOptions {
+  host?: string;
+  port?: number;
+  mcpUrl?: string;
+  redirectUri?: string;
+  isSimServer?: boolean;
+  dbPath?: string;
+  dataDir?: string;
+  tokenStore?: TokenStore;
+  clock?: Clock;
+  fetchFn?: typeof fetch;
+  staticDir?: string | null;
+  allowedDevPorts?: number[];
+  /** Optional explicit local reverse-proxy Host:port allowlist (strictly *.localhost only, e.g. cockpit.localhost:8080) */
+  allowedHosts?: string[];
+  /** Optional public URL (e.g. http://better-rh.localhost) used for safe OAuth callback messaging */
+  publicUrl?: string;
+  /** Optional open-core Discord membership entitlement configuration (disabled by default in source builds). */
+  entitlement?: EntitlementManagerOptions;
+  /** Optional random IPC secret passed by Electron main process for loopback auto-updater token lookup. */
+  desktopIpcSecret?: string;
+  /**
+   * When true (used in sim mode or when explicitly opted-in via `RH_ALLOW_LOOPBACK_SESSION=1`
+   * on a loopback bind), allows loopback browser sessions to auto-initialize on `GET /api/v1/session`
+   * (requiring `Sec-Fetch-Site: same-origin` outside sim mode) while still enforcing Host, Origin,
+   * Sec-Fetch-Site, HttpOnly SameSite=Strict cookies, and X-CSRF-Token on all mutations.
+   * Defaults to false so strict bootstrap-code auth is enforced unless explicitly enabled.
+   */
+  allowLoopbackAutoSession?: boolean;
+  disableBackgroundPolling?: boolean;
+  pollIntervalMs?: number;
+  ignoreMarketClosed?: boolean;
+  logLevel?: string;
+  pgUrl?: string;
+  disablePg?: boolean;
+}
+
+export interface CockpitAppContext {
+  app: FastifyInstance;
+  ledger: SqliteLedger;
+  pgStore: PgSettingsStore;
+  tokenStore: TokenStore;
+  entitlementManager: EntitlementManager;
+  oauthManager: OAuthManager;
+  rateGovernor: RateGovernor;
+  mcpClient: OfficialRobinhoodMcpClient;
+  executionEngine: ExecutionEngine;
+  triggerEngine: TriggerEngine;
+  /** Initial single-use bootstrap code valid for POST /api/v1/bootstrap or GET /bootstrap?code=... */
+  getInitialBootCode(): string;
+  /** Issues an additional single-use bootstrap code (for tests / launchers). */
+  issueBootCode(): string;
+  /** Initializes optional PostgreSQL settings persistence and hydrates/seeds settings. */
+  initPersistence(): Promise<boolean>;
+  /** Connects to MCP if tokens exist and runs startup crash reconciliation + initial poll. */
+  initializeConnection(): Promise<void>;
+  /** Triggers an immediate poll refresh on the requested lane. */
+  refreshAll(lane?: RequestLane): Promise<CockpitSnapshot>;
+  /** Builds current CockpitSnapshot. */
+  buildSnapshot(): CockpitSnapshot;
+  /** Starts listening on strict 127.0.0.1 with exclusive port binding. */
+  listen(port?: number): Promise<{ host: string; port: number; url: string; bootstrapUrl: string }>;
+  /** Cleanly stops timers, WebSockets, Fastify, MCP client, and SQLite. */
+  close(): Promise<void>;
+}
+
+interface SessionRecord {
+  id: string;
+  csrfToken: string;
+  createdAtMs: number;
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
+
+function startOfTodayEtMs(nowMs: number): number {
+  const { dateStr } = getEasternParts(nowMs);
+  const parts = dateStr.split('-').map(Number);
+  const utcBase = Date.UTC(parts[0] ?? 2026, (parts[1] ?? 1) - 1, parts[2] ?? 1, 5, 0, 0);
+  const check = getEasternParts(utcBase);
+  return utcBase - check.minutesFromMidnight * 60_000;
+}
+
+function lruSet<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > maxSize) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function safeUnlink(filePath: string | null): void {
+  if (!filePath) return;
+  try {
+    if (existsSync(filePath)) {
+      unlinkSync(filePath);
+    }
+  } catch {
+    // ignore ENOENT/permission races
+  }
+}
+
+function redactRequestUrl(rawUrl: string): string {
+  const qIdx = rawUrl.indexOf('?');
+  const pathOnly = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+  const normalizedPath = pathOnly.replace(/\/+$/, '') || '/';
+  if (
+    normalizedPath === '/oauth/callback' ||
+    normalizedPath === '/auth/control-plane/callback' ||
+    normalizedPath === '/bootstrap'
+  ) {
+    return `${pathOnly}${qIdx >= 0 ? '?[REDACTED]' : ''}`;
+  }
+  if (qIdx < 0) return rawUrl;
+  const query = rawUrl.slice(qIdx + 1);
+  const redactedParts = query.split('&').map((segment) => {
+    const eqIdx = segment.indexOf('=');
+    const rawKey = eqIdx >= 0 ? segment.slice(0, eqIdx) : segment;
+    let decodedKey = rawKey;
+    try {
+      decodedKey = decodeURIComponent(rawKey);
+    } catch {
+      // keep rawKey
+    }
+    if (/^(code|token|state|access_token|refresh_token|csrf_token)$/i.test(decodedKey.trim())) {
+      return `${rawKey}=[REDACTED]`;
+    }
+    return segment;
+  });
+  return `${pathOnly}?${redactedParts.join('&')}`;
+}
+
+function normalizeHttpHost(hostHeader: string): string {
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (trimmed.endsWith(':80')) {
+    return trimmed.slice(0, -3);
+  }
+  if (trimmed.endsWith(':443')) {
+    return trimmed.slice(0, -4);
+  }
+  return trimmed;
+}
+
+function decodeRequestPath(rawUrl: string): string | null {
+  const rawPath = rawUrl.split('?')[0] ?? '/';
+  try {
+    const decoded = decodeURIComponent(rawPath);
+    if (decoded.includes('\0')) return null;
+    return decoded.replace(/\/{2,}/g, '/');
+  } catch {
+    return null;
+  }
+}
+
+const VALID_SYMBOL_RE = /^[A-Z0-9.\-^]{1,12}$/;
+const MAX_UI_PREFERENCES_BYTES = 32_768;
+const FORBIDDEN_PREF_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const UiPreferencesPatchSchema = z.record(
+  z
+    .string()
+    .min(1)
+    .max(64)
+    .refine((k) => !FORBIDDEN_PREF_KEYS.has(k), 'Forbidden preference key'),
+  z.unknown(),
+);
+const WatchlistOverridesSchema = z.object({
+  added: z.array(z.string()),
+  removed: z.array(z.string()),
+});
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+const MAX_ARMED_TRIGGERS_PER_ACCOUNT = 50;
+const MAX_WS_CLIENTS = 32;
+const BOOT_CODE_TTL_MS = 10 * 60_000;
+const MAX_QUOTE_CACHE = 2_000;
+const MAX_INSTRUMENT_CACHE = 2_000;
+const MAX_CHAIN_META_CACHE = 200;
+const MAX_CHAIN_INSTRUMENTS_CACHE = 200;
+const MAX_EARNINGS_CACHE = 500;
+const MAX_UNDERLYING_QUOTES_CACHE = 500;
+const MAX_ACCOUNT_DATA_CACHE = 20;
+
+export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
+  const host = opts.host ?? DEFAULT_BFF_HOST;
+  const configuredPort = opts.port ?? DEFAULT_BFF_PORT;
+  const clock = opts.clock ?? defaultClock;
+  const isSimServer = opts.isSimServer ?? false;
+  const allowLoopbackAutoSession = opts.allowLoopbackAutoSession ?? false;
+  const allowedDevPorts = new Set<number>(opts.allowedDevPorts ?? (isSimServer ? [41974] : []));
+  const allowedHostSet = new Set<string>(
+    (opts.allowedHosts ?? [])
+      .map((h) => h.trim().toLowerCase())
+      .filter((h) => /^[a-z0-9-]+\.localhost(?::\d{1,5})?$/.test(h))
+      .map((h) => normalizeHttpHost(h)),
+  );
+
+  const mcpUrl = opts.mcpUrl ?? process.env['RH_MCP_URL'] ?? 'https://agent.robinhood.com/mcp/trading';
+  const redirectUri = opts.redirectUri ?? `http://127.0.0.1:${configuredPort}/oauth/callback`;
+
+  const ledger = new SqliteLedger(opts.dbPath);
+  const tokenStore = opts.tokenStore ?? createDefaultTokenStore({ dataDir: opts.dataDir });
+  let triggerEngineRef: TriggerEngine | null = null;
+  const entitlementManager = new EntitlementManager({
+    ...(opts.entitlement ?? {
+      required: false,
+      dataDir: opts.dataDir,
+      clock,
+      fetchFn: opts.fetchFn,
+    }),
+    onStatusChanged: (status) => {
+      opts.entitlement?.onStatusChanged?.(status);
+      if (status.mode === 'exit_only' || status.mode === 'unauthenticated') {
+        triggerEngineRef?.disarmEntryTriggersOnRestriction();
+      }
+    },
+  });
+
+  // Dynamic bound port tracking (especially when port === 0 in tests)
+  let actualBoundPort = configuredPort;
+
+  // Public URL for cross-host OAuth callback messaging (e.g. http://better-rh.localhost)
+  const configuredPublicUrl = (opts.publicUrl ?? process.env['RH_PUBLIC_URL'] ?? '').trim().replace(/\/+$/, '');
+
+  // Session & single-use boot codes (10-minute TTL)
+  const launchUrlFilePath =
+    opts.dbPath && opts.dbPath !== ':memory:' ? join(dirname(opts.dbPath), 'launch-url.txt') : null;
+  const validBootCodes = new Map<string, number>();
+  const initialBootCode = randomBytes(24).toString('base64url');
+  validBootCodes.set(initialBootCode, clock.now() + BOOT_CODE_TTL_MS);
+
+  function pruneExpiredBootCodes(): void {
+    const nowMs = clock.now();
+    let expiredAny = false;
+    for (const [code, expiresAtMs] of validBootCodes.entries()) {
+      if (nowMs > expiresAtMs) {
+        validBootCodes.delete(code);
+        expiredAny = true;
+      }
+    }
+    if (expiredAny && !validBootCodes.has(initialBootCode)) {
+      safeUnlink(launchUrlFilePath);
+    }
+  }
+
+  function consumeBootCode(code: string): boolean {
+    pruneExpiredBootCodes();
+    if (!code) return false;
+    const expiresAtMs = validBootCodes.get(code);
+    if (expiresAtMs === undefined) return false;
+    validBootCodes.delete(code);
+    safeUnlink(launchUrlFilePath);
+    return clock.now() <= expiresAtMs;
+  }
+
+  const MAX_SESSIONS = 24;
+  const SESSION_TTL_MS = 7 * 24 * 60 * 60_000;
+  const sessionsFilePath =
+    opts.dbPath && opts.dbPath !== ':memory:' ? join(dirname(opts.dbPath), 'sessions.json') : null;
+  const sessions = new Map<string, SessionRecord>();
+
+  if (sessionsFilePath && existsSync(sessionsFilePath)) {
+    try {
+      const raw = JSON.parse(readFileSync(sessionsFilePath, 'utf8')) as unknown;
+      const nowMs = clock.now();
+      if (Array.isArray(raw)) {
+        for (const item of raw) {
+          if (!item || typeof item !== 'object') continue;
+          const r = item as Partial<SessionRecord>;
+          if (
+            typeof r.id === 'string' &&
+            r.id.length >= 16 &&
+            typeof r.csrfToken === 'string' &&
+            r.csrfToken.length >= 16 &&
+            typeof r.createdAtMs === 'number' &&
+            nowMs - r.createdAtMs < SESSION_TTL_MS
+          ) {
+            sessions.set(r.id, { id: r.id, csrfToken: r.csrfToken, createdAtMs: r.createdAtMs });
+          }
+        }
+      }
+    } catch {
+      // ignore corrupted sessions file
+    }
+  }
+
+  function persistSessionsToDisk(): void {
+    if (!sessionsFilePath) return;
+    try {
+      atomicWriteFile0600(sessionsFilePath, JSON.stringify([...sessions.values()]));
+    } catch {
+      // ignore disk errors
+    }
+  }
+
+  function purgeSessionsOnDisk(): void {
+    safeUnlink(sessionsFilePath);
+  }
+
+  // Connected WebSocket clients
+  const wsClients = new Set<WsSocketLike>();
+
+  // Live in-memory broker cache
+  let snapshotSeq = 0;
+  let lastPollSuccessMs = 0;
+  let accounts: Account[] = [];
+  let activeAccountNumber: string | null = null;
+  let loadedPositionsAccountNumber: string | null = null;
+  let portfolio: PortfolioSummary | null = null;
+  let portfolioSparkline: number[] = [];
+  let optionPositions: OptionPosition[] = [];
+  let equityPositions: EquityPosition[] = [];
+  let brokerOrders: BrokerOrder[] = [];
+  const accountDataCache = new Map<
+    string,
+    {
+      portfolio: PortfolioSummary | null;
+      portfolioSparkline: number[];
+      optionPositions: OptionPosition[];
+      equityPositions: EquityPosition[];
+      brokerOrders: BrokerOrder[];
+      positionsLoaded: boolean;
+    }
+  >();
+  let accountSwitchSeq = 0;
+  let authSessionEpoch = 0;
+
+  function saveActiveAccountCache(): void {
+    if (!activeAccountNumber || loadedPositionsAccountNumber !== activeAccountNumber) return;
+    lruSet(
+      accountDataCache,
+      activeAccountNumber,
+      {
+        portfolio,
+        portfolioSparkline: [...portfolioSparkline],
+        optionPositions: [...optionPositions],
+        equityPositions: [...equityPositions],
+        brokerOrders: [...brokerOrders],
+        positionsLoaded: true,
+      },
+      MAX_ACCOUNT_DATA_CACHE,
+    );
+  }
+  const quoteCache = new Map<string, OptionContractQuote>();
+  const instrumentCache = new Map<string, OptionInstrumentInfo>();
+  const underlyingQuotesCache = new Map<string, number>();
+  const underlyingQuoteAsOfCache = new Map<string, number>();
+  const equityQuoteCache = new Map<string, EquityQuoteInfo>();
+
+  /**
+   * Preserves cached `priorCloseSubCents` from the same ET trading date when a >20-contract batch quote
+   * omits `closes` (Robinhood MCP omits `closes` with `closes_error` whenever `instrument_ids.length > 20`).
+   */
+  function mergeQuotePreservingPriorClose(fresh: OptionContractQuote): OptionContractQuote {
+    const prev = quoteCache.get(fresh.optionId);
+    const preservedSettle =
+      fresh.settleOnOpen !== undefined ? fresh.settleOnOpen : prev?.settleOnOpen;
+    const needsPriorClose =
+      fresh.priorCloseSubCents <= 0 &&
+      prev !== undefined &&
+      prev.priorCloseSubCents > 0 &&
+      getEasternParts(prev.quoteAsOfMs).dateStr === getEasternParts(fresh.quoteAsOfMs).dateStr;
+    if (!needsPriorClose && preservedSettle === fresh.settleOnOpen) {
+      return fresh;
+    }
+    return {
+      ...fresh,
+      ...(needsPriorClose ? { priorCloseSubCents: prev!.priorCloseSubCents } : {}),
+      ...(preservedSettle !== undefined ? { settleOnOpen: preservedSettle } : {}),
+    };
+  }
+
+  /**
+   * Merges an incoming option quote into `quoteCache` without allowing an older response to clobber
+   * newer bid/ask/mark/greeks, while still adopting a newly discovered `priorCloseSubCents`.
+   */
+  function upsertQuoteRaceSafe(incoming: OptionContractQuote): OptionContractQuote {
+    const prev = quoteCache.get(incoming.optionId);
+    let result: OptionContractQuote;
+    const isStaleRthRegression =
+      Boolean(prev?.overnightMarkOnly) &&
+      !incoming.overnightMarkOnly &&
+      (prev?.quoteUpdatedAtMs ?? 0) > 0 &&
+      (incoming.quoteUpdatedAtMs ?? 0) > 0 &&
+      prev!.quoteUpdatedAtMs! > incoming.quoteUpdatedAtMs!;
+
+    if (isStaleRthRegression && prev) {
+      // Never clobber a fresher 24/5 overnight mark with a 7-hour-old RTH close quote on transient
+      // historicals failure or >10-ID batch overflow; do not advance prev.quoteAsOfMs so staleness
+      // guards still trip if overnight marks stop updating.
+      result = prev;
+    } else if (prev && prev.quoteAsOfMs > incoming.quoteAsOfMs) {
+      const sameEtDay =
+        getEasternParts(prev.quoteAsOfMs).dateStr === getEasternParts(incoming.quoteAsOfMs).dateStr;
+      result =
+        sameEtDay && incoming.priorCloseSubCents > 0 && prev.priorCloseSubCents <= 0
+          ? { ...prev, priorCloseSubCents: incoming.priorCloseSubCents }
+          : prev;
+    } else {
+      result = mergeQuotePreservingPriorClose(incoming);
+    }
+    lruSet(quoteCache, result.optionId, result, MAX_QUOTE_CACHE);
+    return result;
+  }
+
+  function recordEquityQuotes(eqMap: ReadonlyMap<string, EquityQuoteInfo>): void {
+    for (const [sym, eqVal] of eqMap.entries()) {
+      const upperSym = sym.toUpperCase();
+      if (eqVal.lastPriceSubCents > 0) {
+        if ((underlyingQuoteAsOfCache.get(upperSym) ?? 0) > eqVal.quoteAsOfMs) {
+          continue;
+        }
+        lruSet(underlyingQuotesCache, upperSym, eqVal.lastPriceSubCents, MAX_UNDERLYING_QUOTES_CACHE);
+        lruSet(underlyingQuoteAsOfCache, upperSym, eqVal.quoteAsOfMs, MAX_UNDERLYING_QUOTES_CACHE);
+        lruSet(equityQuoteCache, upperSym, eqVal, MAX_UNDERLYING_QUOTES_CACHE);
+      }
+    }
+  }
+
+  function mergeQuotesIntoEquityPositions(rawPositions: EquityPosition[]): EquityPosition[] {
+    if (rawPositions.length === 0) return rawPositions;
+    return rawPositions.map((p) => {
+      const upperSym = p.symbol.toUpperCase();
+      const eq = equityQuoteCache.get(upperSym);
+      const spotSubCents = eq?.lastPriceSubCents ?? underlyingQuotesCache.get(upperSym) ?? 0;
+      if (spotSubCents <= 0) return p;
+      const lastPriceSubCents = spotSubCents;
+      const bidSubCents = eq && eq.bidSubCents > 0 ? eq.bidSubCents : lastPriceSubCents;
+      const askSubCents = eq && eq.askSubCents > 0 ? eq.askSubCents : lastPriceSubCents;
+      const marketValueCents = Math.round((lastPriceSubCents * p.quantity) / 100);
+      const costBasisCents = Math.round((p.averageCostSubCents * p.quantity) / 100);
+      const totalPnlCents = marketValueCents - costBasisCents;
+      const totalPnlPct =
+        costBasisCents > 0 ? Number(((totalPnlCents / costBasisCents) * 100).toFixed(2)) : 0;
+      const dayPnlCents =
+        eq && eq.priorCloseSubCents > 0
+          ? Math.round(((lastPriceSubCents - eq.priorCloseSubCents) * p.quantity) / 100)
+          : p.dayPnlCents;
+      return {
+        ...p,
+        lastPriceSubCents,
+        bidSubCents,
+        askSubCents,
+        marketValueCents,
+        totalPnlCents,
+        totalPnlPct,
+        dayPnlCents,
+      };
+    });
+  }
+
+  const MAX_CHART_CACHE_ENTRIES = 200;
+  let chartCacheEpoch = 0;
+  const chartCandlesCache = new Map<string, { data: SymbolCandles; fetchedAtMs: number }>();
+  const chartCandlesInFlight = new Map<string, Promise<SymbolCandles | null>>();
+
+  // Enriched Robinhood MCP caches (strict TTLs to prevent rate-limit bloat)
+  const DEFAULT_WATCHLIST_SYMBOLS = ['SPY', 'QQQ', 'NVDA', 'TSLA', 'AAPL', 'IWM'] as const;
+  const MARKET_PULSE_TTL_MS = 20_000;
+  const WATCHLISTS_TTL_MS = 5 * 60_000;
+  const EARNINGS_TTL_MS = 15 * 60_000;
+  const REALIZED_PNL_TTL_MS = 60_000;
+  const PENDING_APPROVALS_TTL_MS = 15_000;
+  const L2_BOOK_TTL_MS = 3_000;
+  const OPTION_CANDLES_TTL_MS = 10_000;
+  const ENRICHMENT_ERROR_RETRY_MS = 10_000;
+  const MAX_PRICE_BOOK_CACHE = 64;
+  const MAX_OPTION_CANDLES_CACHE = 128;
+  const SAFE_OPTION_ID_RE = /^[a-zA-Z0-9_-]{4,128}$/;
+
+  function setPriceBookCacheEntry(key: string, book: EquityPriceBookSnapshot | null, fetchedAtMs: number): void {
+    priceBookCache.delete(key);
+    priceBookCache.set(key, { book, fetchedAtMs });
+    while (priceBookCache.size > MAX_PRICE_BOOK_CACHE) {
+      const oldest = priceBookCache.keys().next().value;
+      if (oldest === undefined) break;
+      priceBookCache.delete(oldest);
+    }
+  }
+
+  function setOptionCandlesCacheEntry(key: string, bars: CandleBar[], fetchedAtMs: number): void {
+    optionCandlesCache.delete(key);
+    optionCandlesCache.set(key, { bars, fetchedAtMs });
+    while (optionCandlesCache.size > MAX_OPTION_CANDLES_CACHE) {
+      const oldest = optionCandlesCache.keys().next().value;
+      if (oldest === undefined) break;
+      optionCandlesCache.delete(oldest);
+    }
+  }
+
+  let enrichmentEpoch = 0;
+  let watchlistsEpoch = 0;
+  let isClosing = false;
+  let marketPulse: IndexQuotePulse[] = [];
+  let lastMarketPulsePollMs = 0;
+  let marketPulseInFlight = false;
+  let liveWatchlistSymbols: string[] = [];
+  let optionWatchlistIds: string[] = [];
+  let lastWatchlistsPollMs = 0;
+  let watchlistsInFlight = false;
+  const earningsCache = new Map<string, { info: EarningsAlertInfo | null; fetchedAtMs: number }>();
+  const earningsInFlight = new Set<string>();
+  const realizedPnlCache = new Map<string, { summary: RealizedPnlSummary; fetchedAtMs: number }>();
+  const realizedPnlInFlight = new Set<string>();
+  const pendingApprovalsCache = new Map<string, { count: number; fetchedAtMs: number }>();
+  const pendingApprovalsInFlight = new Set<string>();
+  const priceBookCache = new Map<string, { book: EquityPriceBookSnapshot | null; fetchedAtMs: number }>();
+  const priceBookInFlight = new Map<string, Promise<EquityPriceBookSnapshot | null>>();
+  const optionCandlesCache = new Map<string, { bars: CandleBar[]; fetchedAtMs: number }>();
+  const optionCandlesInFlight = new Map<string, Promise<CandleBar[]>>();
+
+  function getMergedWatchlistSymbols(): string[] {
+    const overrides = ledger.getWatchlistOverrides();
+    const removedSet = new Set(overrides.removed.map((s) => s.trim().toUpperCase()));
+    const merged: string[] = [];
+    const seen = new Set<string>();
+    const defaultSet = new Set<string>(DEFAULT_WATCHLIST_SYMBOLS);
+    for (const sym of DEFAULT_WATCHLIST_SYMBOLS) {
+      if (!removedSet.has(sym) && !seen.has(sym)) {
+        seen.add(sym);
+        merged.push(sym);
+      }
+    }
+    for (const raw of overrides.added) {
+      const sym = raw.trim().toUpperCase();
+      if (!sym) continue;
+      if (!removedSet.has(sym) && !seen.has(sym)) {
+        seen.add(sym);
+        merged.push(sym);
+      }
+    }
+    // Cap imported Robinhood watchlist symbols BEFORE applying removedSet or user-added overlap so
+    // deleting or re-adding a ticker never backfills a previously hidden broker watchlist symbol.
+    let liveSlotsConsidered = 0;
+    const liveSeen = new Set<string>();
+    for (const raw of liveWatchlistSymbols) {
+      const sym = raw.trim().toUpperCase();
+      if (!sym || defaultSet.has(sym) || liveSeen.has(sym)) continue;
+      liveSeen.add(sym);
+      if (liveSlotsConsidered >= 16) break;
+      liveSlotsConsidered += 1;
+      if (!removedSet.has(sym) && !seen.has(sym) && merged.length < 32) {
+        seen.add(sym);
+        merged.push(sym);
+      }
+    }
+    return merged.slice(0, 32);
+  }
+
+  function clearEnrichmentCaches(): void {
+    enrichmentEpoch += 1;
+    marketPulse = [];
+    lastMarketPulsePollMs = 0;
+    liveWatchlistSymbols = [];
+    optionWatchlistIds = [];
+    lastWatchlistsPollMs = 0;
+    earningsCache.clear();
+    realizedPnlCache.clear();
+    pendingApprovalsCache.clear();
+    priceBookCache.clear();
+    priceBookInFlight.clear();
+    optionCandlesCache.clear();
+    optionCandlesInFlight.clear();
+  }
+
+  function setChartCandlesCacheEntry(key: string, data: SymbolCandles, fetchedAtMs: number): void {
+    chartCandlesCache.delete(key);
+    chartCandlesCache.set(key, { data, fetchedAtMs });
+    while (chartCandlesCache.size > MAX_CHART_CACHE_ENTRIES) {
+      const oldestKey = chartCandlesCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      chartCandlesCache.delete(oldestKey);
+    }
+  }
+
+  let selectedChainSymbol = 'SPY';
+  let selectedChainExpiration: string | null = null;
+  let selectedChainSettlement: 'pm' | 'am' | null = null;
+  let selectedStrikeRadius = 12;
+  let chainRequestSeq = 0;
+  let activeChainLoadAbort: AbortController | null = null;
+  let chainPrefetchAbort: AbortController | null = null;
+  const shutdownAbortController = new AbortController();
+  let activeChain: ChainSnapshot | null = null;
+  let chainQuoteCursor = 0;
+  let heldQuoteCursor = 0;
+  let focusedOptionIds: string[] = [];
+  function setFocusedOptionIdsList(ids: readonly string[]): void {
+    const seen = new Set<string>();
+    const next: string[] = [];
+    for (const raw of ids) {
+      const trimmed = raw.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      next.push(trimmed);
+      if (next.length >= 8) break;
+    }
+    focusedOptionIds = next;
+  }
+  const MAX_CONCURRENT_QUOTE_WARMS = 8;
+  const quoteWarmInFlight = new Map<string, Promise<OptionContractQuote | null>>();
+  const chainMetaCache = new Map<string, { meta: OptionChainMetadata; fetchedAtMs: number }>();
+  const chainInstrumentsCache = new Map<
+    string,
+    {
+      instruments: OptionInstrumentInfo[];
+      nextCursor: string | null;
+      complete: boolean;
+      ascendingOrdered: boolean;
+      fetchedAtMs: number;
+    }
+  >();
+  const chainPrefetchInFlight = new Set<string>();
+  const MAX_PRIOR_CLOSE_BACKFILL_KEYS = 2_000;
+  const priorCloseBackfilledKeys = new Map<string, true>();
+  const priorCloseBackfillInFlight = new Set<string>();
+  let lastEquityPositionsPollMs = 0;
+  let lastOrdersPositionsPollMs = 0;
+  let fastQuoteTickCount = 0;
+
+  function syncHeldQtyOntoActiveChain(): void {
+    if (!activeChain) return;
+    const heldByOptionId = new Map<string, number>();
+    for (const pos of optionPositions) {
+      if (activeAccountNumber && pos.accountNumber !== activeAccountNumber) continue;
+      const signed = pos.positionType === 'long' ? pos.quantity : -pos.quantity;
+      heldByOptionId.set(pos.optionId, (heldByOptionId.get(pos.optionId) ?? 0) + signed);
+    }
+    activeChain = {
+      ...activeChain,
+      strikes: activeChain.strikes.map((row) => ({
+        ...row,
+        heldCallQty: row.call ? (heldByOptionId.get(row.call.optionId) ?? 0) : 0,
+        heldPutQty: row.put ? (heldByOptionId.get(row.put.optionId) ?? 0) : 0,
+      })),
+    };
+  }
+
+  const broadcastWs = (msg: WsServerMessage): void => {
+    if (wsClients.size === 0) return;
+    const serialized = JSON.stringify(msg);
+    for (const sock of [...wsClients]) {
+      if (sock.readyState !== 1) {
+        wsClients.delete(sock);
+        continue;
+      }
+      try {
+        sock.send(serialized);
+      } catch {
+        wsClients.delete(sock);
+      }
+    }
+  };
+
+  const broadcastToast = (toast: ToastPayload): void => {
+    broadcastWs({ type: 'TOAST', data: toast });
+  };
+
+  const rateGovernor = new RateGovernor({
+    clock,
+    backgroundRatePerSec: 2.0,
+    backgroundBurst: 3,
+    onRateLimitChange: () => {
+      broadcastSnapshot();
+    },
+  });
+
+  const oauthManager = new OAuthManager({
+    mcpUrl,
+    redirectUri,
+    tokenStore,
+    clock,
+    fetchFn: opts.fetchFn,
+    onAuthRequired: (reason) => {
+      broadcastToast({
+        id: randomUUID(),
+        level: 'warning',
+        title: 'Robinhood Sign-In Required',
+        detail: `Session requires authentication (${reason}).`,
+        tsMs: clock.now(),
+      });
+      broadcastSnapshot();
+    },
+    onWarning: (warning) => {
+      broadcastToast({
+        id: randomUUID(),
+        level: 'warning',
+        title: 'Keychain Warning',
+        detail: warning,
+        tsMs: clock.now(),
+      });
+    },
+  });
+
+  const mcpClient = new OfficialRobinhoodMcpClient({
+    mcpUrl,
+    oauthManager,
+    rateGovernor,
+    clock,
+    fetchFn: opts.fetchFn,
+    onTransportStateChange: (_state: TransportState) => {
+      broadcastSnapshot();
+    },
+    onSchemaDrift: (details) => {
+      ledger.appendAuditEvent({
+        tsMs: clock.now(),
+        eventType: 'SCHEMA_DRIFT',
+        correlationId: randomUUID(),
+        refId: null,
+        orderId: null,
+        payload: details,
+      });
+      broadcastToast({
+        id: randomUUID(),
+        level: 'error',
+        title: 'MCP Schema Drift Detected',
+        detail: `${details.reason}. Order mutations are hard-locked.`,
+        tsMs: clock.now(),
+      });
+      broadcastSnapshot();
+    },
+  });
+
+  const stateProvider: BrokerStateProvider = {
+    getAccounts: () => accounts,
+    getActiveAccountNumber: () => activeAccountNumber,
+    getPortfolio: () => portfolio,
+    getOptionPositions: (accountNumber?: string) => {
+      if (accountNumber && accountNumber !== activeAccountNumber) {
+        return accountDataCache.get(accountNumber)?.optionPositions ?? [];
+      }
+      return optionPositions;
+    },
+    getBrokerOrders: (accountNumber?: string) => {
+      if (accountNumber && accountNumber !== activeAccountNumber) {
+        return accountDataCache.get(accountNumber)?.brokerOrders ?? [];
+      }
+      return brokerOrders;
+    },
+    getQuote: (optionId) => quoteCache.get(optionId) ?? null,
+    getInstrumentHint: (optionId) => instrumentCache.get(optionId),
+    upsertQuote: (quote) => {
+      upsertQuoteRaceSafe(quote);
+    },
+    updateBrokerOrders: (orders, accountNumber?: string) => {
+      if (accountNumber && accountNumber !== activeAccountNumber) {
+        const existing = accountDataCache.get(accountNumber);
+        if (existing) {
+          lruSet(
+            accountDataCache,
+            accountNumber,
+            { ...existing, brokerOrders: [...orders] },
+            MAX_ACCOUNT_DATA_CACHE,
+          );
+        }
+        return;
+      }
+      brokerOrders = orders;
+      saveActiveAccountCache();
+    },
+    updateOptionPositions: (positions, accountNumber?: string) => {
+      const merged = mergeQuotesIntoOptionPositions(positions);
+      if (accountNumber && accountNumber !== activeAccountNumber) {
+        const existing = accountDataCache.get(accountNumber);
+        if (existing) {
+          lruSet(
+            accountDataCache,
+            accountNumber,
+            { ...existing, optionPositions: [...merged], positionsLoaded: true },
+            MAX_ACCOUNT_DATA_CACHE,
+          );
+        }
+        return;
+      }
+      optionPositions = merged;
+      if (activeAccountNumber) {
+        loadedPositionsAccountNumber = activeAccountNumber;
+      }
+      syncHeldQtyOntoActiveChain();
+      saveActiveAccountCache();
+    },
+  };
+
+  let serverWatchdogGap: ServerWatchdogGap | null = null;
+  let scorecardVersion = 0;
+  let cachedScorecard: { accountNumber: string | null; version: number; data: ExecutionScorecard } | null = null;
+
+  function getCachedExecutionScorecard(): ExecutionScorecard {
+    if (
+      cachedScorecard &&
+      cachedScorecard.accountNumber === activeAccountNumber &&
+      cachedScorecard.version === scorecardVersion
+    ) {
+      return cachedScorecard.data;
+    }
+    const data = ledger.computeExecutionScorecard(activeAccountNumber ?? undefined);
+    cachedScorecard = { accountNumber: activeAccountNumber, version: scorecardVersion, data };
+    return data;
+  }
+
+  const executionEngine = new ExecutionEngine({
+    ledger,
+    mcpClient,
+    stateProvider,
+    entitlementManager,
+    rateGovernor,
+    clock,
+    ignoreMarketClosed: opts.ignoreMarketClosed ?? isSimServer,
+    onOrderUpdate: (order: LocalOrderRecord) => {
+      if (order.state === 'FILLED') {
+        scorecardVersion += 1;
+      }
+      broadcastWs({ type: 'ORDER_UPDATE', data: order });
+    },
+    onToast: (toast) => {
+      broadcastToast(toast);
+    },
+    onOptimisticStateChanged: () => {
+      broadcastOrderStateDelta();
+    },
+    onStateMutated: () => {
+      scorecardVersion += 1;
+      const mutatedAcct = activeAccountNumber;
+      void refreshAfterTrade(mutatedAcct ?? undefined).catch(() => {
+        broadcastSnapshot();
+      });
+    },
+  });
+
+  const triggerEngine = new TriggerEngine({
+    ledger,
+    executionEngine,
+    entitlementManager,
+    clock,
+    ignoreMarketClosed: opts.ignoreMarketClosed ?? isSimServer,
+    getPositions: (accountNumber?: string) => {
+      if (accountNumber && accountNumber !== activeAccountNumber) {
+        const cached = accountDataCache.get(accountNumber);
+        return cached?.positionsLoaded ? cached.optionPositions : null;
+      }
+      return activeAccountNumber && loadedPositionsAccountNumber === activeAccountNumber
+        ? optionPositions
+        : null;
+    },
+    getQuote: (optionId: string) => stateProvider.getQuote(optionId),
+    getAccount: (accountNumber: string) =>
+      accounts.find((a) => a.accountNumber === accountNumber) ?? null,
+    onToast: (toast) => {
+      broadcastToast(toast);
+    },
+    onTriggersChanged: () => {
+      broadcastSnapshot();
+    },
+  });
+  triggerEngineRef = triggerEngine;
+
+  function buildSnapshot(): CockpitSnapshot {
+    snapshotSeq += 1;
+    const nowMs = clock.now();
+    const policy = ledger.getRiskPolicy();
+    const effectiveCaps = resolveEffectiveRiskCaps(policy, portfolio);
+    const market = getMarketSessionStatus(nowMs, activeChain?.symbol ?? selectedChainSymbol);
+    const dailyOpenNotionalUsedCents = 0;
+
+    const activeChainSym = (activeChain?.symbol ?? selectedChainSymbol).trim().toUpperCase();
+    const activeAcctObj = accounts.find((a) => a.accountNumber === activeAccountNumber) ?? null;
+    const activeEarnings = earningsCache.get(activeChainSym)?.info ?? null;
+    const realizedPnl = activeAccountNumber
+      ? (realizedPnlCache.get(activeAccountNumber)?.summary ?? null)
+      : null;
+    const pendingApprovalsCount =
+      activeAcctObj?.agenticAllowed && activeAccountNumber
+        ? (pendingApprovalsCache.get(activeAccountNumber)?.count ?? 0)
+        : 0;
+
+    return {
+      snapshotSeq,
+      serverNowMs: nowMs,
+      lastPollSuccessMs,
+      isSimServer,
+      transportState: mcpClient.getTransportState(),
+      transportMessage: mcpClient.getTransportMessage(),
+      rateLimitedUntilMs: rateGovernor.getRateLimitedUntilMs(),
+      marketSession: market.state,
+      marketSessionLabel: market.label,
+      policy,
+      effectiveCaps,
+      accounts,
+      activeAccountNumber,
+      portfolio,
+      portfolioSparkline,
+      optionPositions,
+      equityPositions,
+      brokerOrders,
+      localOrders: ledger.listRecentOrders(100, activeAccountNumber ?? undefined),
+      activeChain,
+      dailyOpenNotionalUsedCents,
+      priceTriggers: triggerEngine.listTriggers(100, activeAccountNumber),
+      underlyingQuotes: Object.fromEntries(underlyingQuotesCache.entries()),
+      marketPulse,
+      watchlistSymbols: getMergedWatchlistSymbols(),
+      optionWatchlistIds: [...optionWatchlistIds],
+      activeEarnings,
+      realizedPnl,
+      pendingApprovalsCount,
+      serverWatchdogGap,
+      executionScorecard: getCachedExecutionScorecard(),
+    };
+  }
+
+  let hasEverHadWsClient = false;
+  let lastIdleBackgroundTickMs = 0;
+
+  function broadcastSnapshot(): void {
+    if (wsClients.size === 0) return;
+    broadcastWs({ type: 'SNAPSHOT', data: buildSnapshot() });
+  }
+
+  function broadcastOrderStateDelta(): void {
+    if (wsClients.size === 0) return;
+    broadcastWs({
+      type: 'ORDER_STATE_DELTA',
+      data: {
+        serverNowMs: clock.now(),
+        activeAccountNumber,
+        brokerOrders,
+        optionPositions,
+      },
+    });
+  }
+
+  function broadcastQuoteDelta(params: {
+    optionIds: Iterable<string>;
+    underlyingSymbols: Iterable<string>;
+    includeOptionPositions?: boolean;
+    includeEquityPositions?: boolean;
+    includeTriggers?: boolean;
+    touchedChain?: boolean;
+  }): void {
+    if (wsClients.size === 0) return;
+    // Read latest quotes & activeChain at send time (after any awaited triggerEngine.evaluateTick)
+    // and filter out placeholder UNKNOWN quotes that lack instrument metadata.
+    const latestOptionQuotes: OptionContractQuote[] = [];
+    const seenOptionIds = new Set<string>();
+    for (const id of params.optionIds) {
+      if (seenOptionIds.has(id)) continue;
+      seenOptionIds.add(id);
+      const q = quoteCache.get(id);
+      if (q && q.symbol && q.symbol !== 'UNKNOWN' && q.strikeSubCents > 0) {
+        latestOptionQuotes.push(q);
+      }
+    }
+    const latestUnderlyingQuotes: Record<string, number> = {};
+    for (const rawSym of params.underlyingSymbols) {
+      const sym = rawSym.toUpperCase();
+      const px = underlyingQuotesCache.get(sym);
+      if (px !== undefined && px > 0) {
+        latestUnderlyingQuotes[sym] = px;
+      }
+    }
+    const chainMeta: QuoteDeltaPayload['activeChainUpdate'] | undefined =
+      params.touchedChain && activeChain
+        ? {
+            symbol: activeChain.symbol,
+            selectedExpiration: activeChain.selectedExpiration,
+            asOfMs: activeChain.asOfMs,
+            underlyingPriceSubCents: activeChain.underlyingPriceSubCents,
+            underlyingChangePct: activeChain.underlyingChangePct,
+            underlyingSparkline: activeChain.underlyingSparkline,
+          }
+        : undefined;
+
+    const data: QuoteDeltaPayload = {
+      serverNowMs: clock.now(),
+      lastPollSuccessMs,
+      activeAccountNumber,
+      optionQuotes: latestOptionQuotes,
+      underlyingQuotes: latestUnderlyingQuotes,
+      ...(chainMeta ? { activeChainUpdate: chainMeta } : {}),
+      ...(params.includeOptionPositions ? { optionPositions } : {}),
+      ...(params.includeEquityPositions ? { equityPositions } : {}),
+      ...(params.includeTriggers
+        ? { priceTriggers: triggerEngine.listTriggers(100, activeAccountNumber) }
+        : {}),
+    };
+    broadcastWs({ type: 'QUOTE_DELTA', data });
+  }
+
+  /**
+   * Non-blocking background enrichment for secondary Robinhood MCP data (market pulse, watchlists,
+   * earnings, realized P&L, and agentic trade approvals). Strictly respects per-resource TTLs so
+   * it never bloats rate limits or blocks the refreshAll / trading critical path.
+   */
+  function scheduleBackgroundEnrichment(): void {
+    if (
+      opts.disableBackgroundPolling ||
+      isClosing ||
+      mcpClient.getTransportState() !== 'READY' ||
+      rateGovernor.getRateLimitedUntilMs() !== null
+    ) {
+      return;
+    }
+    const epoch = enrichmentEpoch;
+    const now = clock.now();
+
+    const maybeBroadcast = () => {
+      if (!isClosing && epoch === enrichmentEpoch && mcpClient.getTransportState() === 'READY') {
+        broadcastSnapshot();
+      }
+    };
+
+    // 1. Index Pulse (VIX, SPX, NDX) — TTL 20s
+    if (!marketPulseInFlight && (lastMarketPulsePollMs === 0 || now - lastMarketPulsePollMs >= MARKET_PULSE_TTL_MS)) {
+      marketPulseInFlight = true;
+      lastMarketPulsePollMs = now;
+      const pollStartedMs = now;
+      void mcpClient
+        .getIndexQuotes(['VIX', 'SPX', 'NDX'], RequestLane.BACKGROUND, shutdownAbortController.signal)
+        .then((quotes) => {
+          if (epoch === enrichmentEpoch && !isClosing) {
+            if (quotes.length > 0) {
+              marketPulse = quotes;
+              const mirrorAsOfMs = clock.now();
+              for (const pulse of quotes) {
+                const sym = pulse.symbol.trim().toUpperCase();
+                if (!sym || pulse.priceSubCents <= 0) continue;
+                const existingAsOfMs = underlyingQuoteAsOfCache.get(sym);
+                const existingEq = equityQuoteCache.get(sym);
+                const pulseUpdatedAtMs = pulse.updatedAtMs ?? 0;
+                const existingLastTradeMs = existingEq?.lastTradeAtMs ?? 0;
+                const isBrokerOlder =
+                  pulseUpdatedAtMs > 0 &&
+                  existingLastTradeMs > 0 &&
+                  pulseUpdatedAtMs < existingLastTradeMs;
+                const isBrokerNewer =
+                  pulseUpdatedAtMs > 0 &&
+                  existingLastTradeMs > 0 &&
+                  pulseUpdatedAtMs > existingLastTradeMs;
+                const shouldMirror =
+                  !isBrokerOlder &&
+                  (existingAsOfMs === undefined || existingAsOfMs < pollStartedMs || isBrokerNewer);
+                if (shouldMirror) {
+                  lruSet(underlyingQuotesCache, sym, pulse.priceSubCents, MAX_UNDERLYING_QUOTES_CACHE);
+                  lruSet(underlyingQuoteAsOfCache, sym, mirrorAsOfMs, MAX_UNDERLYING_QUOTES_CACHE);
+                  lruSet(
+                    equityQuoteCache,
+                    sym,
+                    {
+                      symbol: sym,
+                      lastPriceSubCents: pulse.priceSubCents,
+                      bidSubCents: pulse.priceSubCents,
+                      askSubCents: pulse.priceSubCents,
+                      priorCloseSubCents:
+                        pulse.prevCloseSubCents > 0 ? pulse.prevCloseSubCents : pulse.priceSubCents,
+                      changePct: pulse.changePct,
+                      sparkline: existingEq?.sparkline ?? [],
+                      quoteAsOfMs: mirrorAsOfMs,
+                      lastTradeAtMs: pulse.updatedAtMs ?? 0,
+                    },
+                    MAX_UNDERLYING_QUOTES_CACHE,
+                  );
+                }
+              }
+              maybeBroadcast();
+            }
+          }
+        })
+        .catch(() => {
+          if (epoch === enrichmentEpoch && !isClosing) {
+            lastMarketPulsePollMs = clock.now() - MARKET_PULSE_TTL_MS + ENRICHMENT_ERROR_RETRY_MS;
+          }
+        })
+        .finally(() => {
+          marketPulseInFlight = false;
+        });
+    }
+
+    // 2. Equity & Option Watchlists — TTL 5 minutes (invalidated on star/unstar)
+    if (!watchlistsInFlight && (lastWatchlistsPollMs === 0 || now - lastWatchlistsPollMs >= WATCHLISTS_TTL_MS)) {
+      watchlistsInFlight = true;
+      lastWatchlistsPollMs = now;
+      const wlEpoch = watchlistsEpoch;
+      void Promise.all([
+        mcpClient.getWatchlistSymbols(RequestLane.BACKGROUND),
+        mcpClient.getOptionWatchlist(RequestLane.BACKGROUND),
+      ])
+        .then(([eqSyms, optIds]) => {
+          if (epoch === enrichmentEpoch && !isClosing) {
+            liveWatchlistSymbols = eqSyms;
+            if (wlEpoch === watchlistsEpoch) {
+              optionWatchlistIds = optIds;
+            }
+            maybeBroadcast();
+          }
+        })
+        .catch(() => {
+          if (epoch === enrichmentEpoch && !isClosing) {
+            lastWatchlistsPollMs = clock.now() - WATCHLISTS_TTL_MS + ENRICHMENT_ERROR_RETRY_MS;
+          }
+        })
+        .finally(() => {
+          watchlistsInFlight = false;
+        });
+    }
+
+    // 3. Active Chain Earnings Alert — cached per symbol with 15 minute TTL (skip market indexes which have no earnings)
+    const activeSym = (activeChain?.symbol ?? selectedChainSymbol).trim().toUpperCase();
+    const cachedEarn = activeSym ? earningsCache.get(activeSym) : undefined;
+    if (
+      activeSym &&
+      !mcpClient.isKnownIndexSymbol(activeSym) &&
+      !earningsInFlight.has(activeSym) &&
+      (!cachedEarn || now - cachedEarn.fetchedAtMs >= EARNINGS_TTL_MS)
+    ) {
+      earningsInFlight.add(activeSym);
+      void mcpClient
+        .getEarningsResults(activeSym, RequestLane.BACKGROUND)
+        .then((info) => {
+          if (epoch === enrichmentEpoch && !isClosing) {
+            lruSet(earningsCache, activeSym, { info, fetchedAtMs: clock.now() }, MAX_EARNINGS_CACHE);
+            maybeBroadcast();
+          }
+        })
+        .catch((err) => {
+          if (epoch === enrichmentEpoch && !isClosing) {
+            // Deterministic ETF / symbol-without-earnings rejection: cache empty for full TTL
+            const isDeterministicNotFound =
+              err instanceof McpToolError && err.isDeterministicReject;
+            lruSet(
+              earningsCache,
+              activeSym,
+              {
+                info: isDeterministicNotFound
+                  ? {
+                      symbol: activeSym,
+                      nextReportDate: null,
+                      timing: null,
+                      epsEstimate: null,
+                      daysUntil: null,
+                    }
+                  : (cachedEarn?.info ?? null),
+                fetchedAtMs: isDeterministicNotFound
+                  ? clock.now()
+                  : clock.now() - EARNINGS_TTL_MS + ENRICHMENT_ERROR_RETRY_MS,
+              },
+              MAX_EARNINGS_CACHE,
+            );
+          }
+        })
+        .finally(() => {
+          earningsInFlight.delete(activeSym);
+        });
+    }
+
+    // 4. Realized P&L (day, ytd) — cached per account with 60s TTL
+    const acct = activeAccountNumber;
+    const cachedPnl = acct ? realizedPnlCache.get(acct) : undefined;
+    if (
+      acct &&
+      !realizedPnlInFlight.has(acct) &&
+      (!cachedPnl || now - cachedPnl.fetchedAtMs >= REALIZED_PNL_TTL_MS)
+    ) {
+      realizedPnlInFlight.add(acct);
+      void Promise.all([
+        mcpClient.getRealizedPnl(acct, 'day', RequestLane.BACKGROUND),
+        mcpClient.getRealizedPnl(acct, 'ytd', RequestLane.BACKGROUND),
+      ])
+        .then(([dayCents, ytdCents]) => {
+          if (epoch === enrichmentEpoch && !isClosing) {
+            const summary: RealizedPnlSummary = {
+              dayCents,
+              monthCents: cachedPnl?.summary.monthCents ?? null,
+              ytdCents,
+            };
+            lruSet(realizedPnlCache, acct, { summary, fetchedAtMs: clock.now() }, MAX_ACCOUNT_DATA_CACHE);
+            maybeBroadcast();
+          }
+        })
+        .catch(() => {
+          if (epoch === enrichmentEpoch && !isClosing) {
+            lruSet(
+              realizedPnlCache,
+              acct,
+              {
+                summary: cachedPnl?.summary ?? { dayCents: null, monthCents: null, ytdCents: null },
+                fetchedAtMs: clock.now() - REALIZED_PNL_TTL_MS + ENRICHMENT_ERROR_RETRY_MS,
+              },
+              MAX_ACCOUNT_DATA_CACHE,
+            );
+          }
+        })
+        .finally(() => {
+          realizedPnlInFlight.delete(acct);
+        });
+    }
+
+    // 5. Pending Trade Approvals — ONLY when activeAccount.agenticAllowed === true, TTL 15s
+    const activeAcctObj = acct ? accounts.find((a) => a.accountNumber === acct) : null;
+    const cachedApprovals = acct ? pendingApprovalsCache.get(acct) : undefined;
+    if (
+      acct &&
+      activeAcctObj?.agenticAllowed === true &&
+      !pendingApprovalsInFlight.has(acct) &&
+      (!cachedApprovals || now - cachedApprovals.fetchedAtMs >= PENDING_APPROVALS_TTL_MS)
+    ) {
+      pendingApprovalsInFlight.add(acct);
+      void mcpClient
+        .getPendingTradeApprovalsCount(acct, RequestLane.BACKGROUND)
+        .then((count) => {
+          if (epoch === enrichmentEpoch && !isClosing) {
+            lruSet(pendingApprovalsCache, acct, { count, fetchedAtMs: clock.now() }, MAX_ACCOUNT_DATA_CACHE);
+            maybeBroadcast();
+          }
+        })
+        .catch(() => {
+          if (epoch === enrichmentEpoch && !isClosing) {
+            lruSet(
+              pendingApprovalsCache,
+              acct,
+              {
+                count: cachedApprovals?.count ?? 0,
+                fetchedAtMs: clock.now() - PENDING_APPROVALS_TTL_MS + ENRICHMENT_ERROR_RETRY_MS,
+              },
+              MAX_ACCOUNT_DATA_CACHE,
+            );
+          }
+        })
+        .finally(() => {
+          pendingApprovalsInFlight.delete(acct);
+        });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Chain Loader & Polling Coordinator
+  // -------------------------------------------------------------------------
+
+  async function getCachedChainMeta(
+    symbol: string,
+    lane: RequestLane,
+    signal?: AbortSignal,
+  ): Promise<OptionChainMetadata | null> {
+    const upper = symbol.trim().toUpperCase();
+    const cached = chainMetaCache.get(upper);
+    if (cached && clock.now() - cached.fetchedAtMs < 10 * 60_000) {
+      return cached.meta;
+    }
+    const fetched = await mcpClient.getOptionChains(upper, lane, signal);
+    if (fetched) {
+      lruSet(chainMetaCache, upper, { meta: fetched, fetchedAtMs: clock.now() }, MAX_CHAIN_META_CACHE);
+    }
+    return fetched;
+  }
+
+  async function getCachedInstruments(
+    symbol: string,
+    chainId: string,
+    expirationDate: string,
+    lane: RequestLane,
+    signal?: AbortSignal,
+    optsHint?: { underlyingPriceSubCents?: number; strikeRadius?: number },
+  ): Promise<OptionInstrumentInfo[]> {
+    const key = `${symbol.toUpperCase()}:${chainId}:${expirationDate}`;
+    const cached = chainInstrumentsCache.get(key);
+    const spot = optsHint?.underlyingPriceSubCents ?? 0;
+    const radius = optsHint?.strikeRadius ?? selectedStrikeRadius;
+    const wantsAll = radius >= 50 || spot <= 0;
+    const minAbove = wantsAll ? 0 : Math.max(radius + 8, 20);
+
+    const hasEnoughAboveSpot = (list: OptionInstrumentInfo[]): boolean => {
+      if (wantsAll) return false;
+      const above = new Set<number>();
+      for (const inst of list) {
+        if (inst.strikeSubCents > spot) above.add(inst.strikeSubCents);
+      }
+      return above.size >= minAbove;
+    };
+
+    const cacheFresh = Boolean(cached && clock.now() - cached.fetchedAtMs < 5 * 60_000);
+    if (
+      cacheFresh &&
+      cached &&
+      (cached.complete || (cached.ascendingOrdered && hasEnoughAboveSpot(cached.instruments)))
+    ) {
+      return cached.instruments;
+    }
+
+    const startCursor = cacheFresh && cached && !cached.complete ? cached.nextCursor : null;
+    const baseList = startCursor && cached ? cached.instruments : [];
+    const baseAscendingOrdered = startCursor && cached ? cached.ascendingOrdered : true;
+    const existingAboveCount = (() => {
+      if (wantsAll || !baseAscendingOrdered || baseList.length === 0) return 0;
+      const above = new Set<number>();
+      for (const inst of baseList) {
+        if (inst.strikeSubCents > spot) above.add(inst.strikeSubCents);
+      }
+      return above.size;
+    })();
+    const remainingAboveNeeded = wantsAll ? 0 : Math.max(1, minAbove - existingAboveCount);
+    const startEpoch = authSessionEpoch;
+
+    const persistInstrumentsProgress = (pageState: {
+      instruments: OptionInstrumentInfo[];
+      nextCursor: string | null;
+      complete: boolean;
+      ascendingOrdered: boolean;
+    }): OptionInstrumentInfo[] => {
+      const merged: OptionInstrumentInfo[] = [...baseList];
+      const seen = new Set(baseList.map((i) => i.optionId));
+      for (const inst of pageState.instruments) {
+        if (!seen.has(inst.optionId)) {
+          seen.add(inst.optionId);
+          merged.push(inst);
+        }
+      }
+      if (merged.length > 0 && startEpoch === authSessionEpoch && !isClosing) {
+        const lastBaseStrike = baseList.length > 0 ? baseList[baseList.length - 1]!.strikeSubCents : 0;
+        const firstNewStrike =
+          pageState.instruments.length > 0 ? pageState.instruments[0]!.strikeSubCents : lastBaseStrike;
+        const combinedAscending =
+          baseAscendingOrdered &&
+          pageState.ascendingOrdered &&
+          (lastBaseStrike <= 0 || firstNewStrike >= lastBaseStrike);
+        lruSet(
+          chainInstrumentsCache,
+          key,
+          {
+            instruments: merged,
+            nextCursor: pageState.nextCursor,
+            complete: pageState.complete,
+            ascendingOrdered: combinedAscending,
+            fetchedAtMs: clock.now(),
+          },
+          MAX_CHAIN_INSTRUMENTS_CACHE,
+        );
+        for (const inst of pageState.instruments) {
+          lruSet(instrumentCache, inst.optionId, inst, MAX_INSTRUMENT_CACHE);
+        }
+      }
+      return merged;
+    };
+
+    const paged = await mcpClient.getOptionInstrumentsPaged(
+      {
+        symbol: symbol.toUpperCase(),
+        chainId,
+        expirationDate,
+        stopAboveStrikeSubCents: wantsAll || !baseAscendingOrdered ? 0 : spot,
+        minStrikesAboveSpot: remainingAboveNeeded,
+        startCursor,
+        onPage: (pageState) => {
+          persistInstrumentsProgress(pageState);
+        },
+      },
+      lane,
+      signal,
+    );
+
+    return persistInstrumentsProgress(paged);
+  }
+
+  /**
+   * Opportunistically schedules non-blocking background follow-ups after `loadChain`:
+   * 1. One-time ATM `priorCloseSubCents` cold-start backfill (single <=20-ID `getOptionQuotes` call
+   *    when the initial >20-contract chain batch omitted `closes`), tracked per `${optionId}:${etDate}`.
+   * 2. Prefetch of option instruments for the next 2 upcoming expirations so switching 0DTE <-> 1DTE
+   *    <-> 2DTE is near-instant.
+   * Both share `chainPrefetchAbort`, respect `disableBackgroundPolling` and urgent saga pauses, and
+   * cancel immediately on symbol/expiration switch, logout, or shutdown.
+   */
+  function scheduleChainFollowUps(
+    meta: OptionChainMetadata,
+    currentExp: string,
+    spotSubCents: number,
+    orderedOutwardQuoteIds: string[],
+  ): void {
+    if (
+      opts.disableBackgroundPolling ||
+      isClosing ||
+      mcpClient.getTransportState() !== 'READY' ||
+      rateGovernor.isUrgentSagaActive() ||
+      rateGovernor.getRateLimitedUntilMs() !== null
+    ) {
+      return;
+    }
+
+    const todayEt = getEasternParts(clock.now()).dateStr;
+    const atmBackfillIds =
+      orderedOutwardQuoteIds.length > 20
+        ? orderedOutwardQuoteIds.slice(0, 20).filter((id) => {
+            const q = quoteCache.get(id);
+            if (q && q.priorCloseSubCents > 0) return false;
+            if (priorCloseBackfilledKeys.has(`${id}:${todayEt}`)) return false;
+            if (priorCloseBackfillInFlight.has(id)) return false;
+            return true;
+          })
+        : [];
+
+    const upcoming = meta.expirations
+      .slice(0, 3)
+      .filter((exp) => exp !== currentExp)
+      .slice(0, 2);
+
+    if (atmBackfillIds.length === 0 && upcoming.length === 0) return;
+
+    if (chainPrefetchAbort) {
+      chainPrefetchAbort.abort();
+    }
+    const prefetchAbort = new AbortController();
+    chainPrefetchAbort = prefetchAbort;
+    const combinedSignal = AbortSignal.any([prefetchAbort.signal, shutdownAbortController.signal]);
+    const startEpoch = authSessionEpoch;
+    let activeTasks = 0;
+    const releaseTask = () => {
+      activeTasks -= 1;
+      if (activeTasks <= 0 && chainPrefetchAbort === prefetchAbort) {
+        chainPrefetchAbort = null;
+      }
+    };
+
+    // 1. One-time ATM priorCloseSubCents cold-start backfill (single <=20-ID BACKGROUND call)
+    if (atmBackfillIds.length > 0) {
+      activeTasks += 1;
+      for (const id of atmBackfillIds) {
+        priorCloseBackfillInFlight.add(id);
+      }
+      void (async () => {
+        try {
+          if (
+            isClosing ||
+            combinedSignal.aborted ||
+            startEpoch !== authSessionEpoch ||
+            mcpClient.getTransportState() !== 'READY' ||
+            rateGovernor.isUrgentSagaActive() ||
+            rateGovernor.getRateLimitedUntilMs() !== null
+          ) {
+            return;
+          }
+          const fetched = await mcpClient.getOptionQuotes(
+            atmBackfillIds,
+            RequestLane.BACKGROUND,
+            instrumentCache,
+            combinedSignal,
+            20,
+          );
+          if (isClosing || combinedSignal.aborted || startEpoch !== authSessionEpoch) {
+            return;
+          }
+          for (const id of atmBackfillIds) {
+            lruSet(priorCloseBackfilledKeys, `${id}:${todayEt}`, true, MAX_PRIOR_CLOSE_BACKFILL_KEYS);
+          }
+          const updatedById = new Map<string, OptionContractQuote>();
+          for (const q of fetched.values()) {
+            const merged = upsertQuoteRaceSafe(q);
+            updatedById.set(merged.optionId, merged);
+          }
+          if (updatedById.size === 0) return;
+
+          let touchedPositions = false;
+          let touchedChain = false;
+          if (optionPositions.some((p) => updatedById.has(p.optionId))) {
+            optionPositions = mergeQuotesIntoOptionPositions(optionPositions);
+            touchedPositions = true;
+          }
+          if (activeChain) {
+            const nextStrikes = activeChain.strikes.map((row) => {
+              let nextCall = row.call;
+              let nextPut = row.put;
+              if (row.call) {
+                const u = updatedById.get(row.call.optionId);
+                if (u) {
+                  if (row.call.quoteAsOfMs > u.quoteAsOfMs) {
+                    if (u.priorCloseSubCents > 0 && row.call.priorCloseSubCents <= 0) {
+                      nextCall = { ...row.call, priorCloseSubCents: u.priorCloseSubCents };
+                      touchedChain = true;
+                    }
+                  } else {
+                    nextCall = u;
+                    touchedChain = true;
+                  }
+                }
+              }
+              if (row.put) {
+                const u = updatedById.get(row.put.optionId);
+                if (u) {
+                  if (row.put.quoteAsOfMs > u.quoteAsOfMs) {
+                    if (u.priorCloseSubCents > 0 && row.put.priorCloseSubCents <= 0) {
+                      nextPut = { ...row.put, priorCloseSubCents: u.priorCloseSubCents };
+                      touchedChain = true;
+                    }
+                  } else {
+                    nextPut = u;
+                    touchedChain = true;
+                  }
+                }
+              }
+              return nextCall === row.call && nextPut === row.put
+                ? row
+                : { ...row, call: nextCall, put: nextPut };
+            });
+            if (touchedChain) {
+              activeChain = { ...activeChain, strikes: nextStrikes };
+            }
+          }
+          if (
+            (touchedPositions || touchedChain) &&
+            !isClosing &&
+            startEpoch === authSessionEpoch &&
+            mcpClient.getTransportState() === 'READY'
+          ) {
+            broadcastQuoteDelta({
+              optionIds: updatedById.keys(),
+              underlyingSymbols: [],
+              includeOptionPositions: touchedPositions,
+              touchedChain,
+            });
+          }
+        } catch {
+          // Best-effort opportunistic cold-start backfill
+        } finally {
+          for (const id of atmBackfillIds) {
+            priorCloseBackfillInFlight.delete(id);
+          }
+          releaseTask();
+        }
+      })();
+    }
+
+    // 2. Upcoming expiration instrument prefetch (next 2 expirations)
+    if (upcoming.length > 0) {
+      activeTasks += 1;
+      const upper = meta.symbol.trim().toUpperCase();
+      const minAboveTarget =
+        selectedStrikeRadius >= 50 || spotSubCents <= 0 ? 0 : Math.max(selectedStrikeRadius + 8, 20);
+
+      void (async () => {
+        try {
+          for (const exp of upcoming) {
+            if (
+              isClosing ||
+              combinedSignal.aborted ||
+              startEpoch !== authSessionEpoch ||
+              mcpClient.getTransportState() !== 'READY' ||
+              rateGovernor.isUrgentSagaActive() ||
+              rateGovernor.getRateLimitedUntilMs() !== null
+            ) {
+              return;
+            }
+            const chosenChainId = meta.chainIdByExpiration?.[exp] ?? meta.chainId;
+            const cacheKey = `${upper}:${chosenChainId}:${exp}`;
+            const existing = chainInstrumentsCache.get(cacheKey);
+            const isFresh = Boolean(existing && clock.now() - existing.fetchedAtMs < 5 * 60_000);
+            if (isFresh && existing) {
+              if (existing.complete) continue;
+              if (existing.ascendingOrdered && minAboveTarget > 0) {
+                const above = new Set<number>();
+                for (const inst of existing.instruments) {
+                  if (inst.strikeSubCents > spotSubCents) above.add(inst.strikeSubCents);
+                }
+                if (above.size >= minAboveTarget) continue;
+              }
+            }
+            if (chainPrefetchInFlight.has(cacheKey)) continue;
+            chainPrefetchInFlight.add(cacheKey);
+            try {
+              await getCachedInstruments(upper, chosenChainId, exp, RequestLane.BACKGROUND, combinedSignal, {
+                underlyingPriceSubCents: spotSubCents,
+                strikeRadius: selectedStrikeRadius,
+              });
+            } catch {
+              // Best-effort opportunistic background prefetch
+            } finally {
+              chainPrefetchInFlight.delete(cacheKey);
+            }
+          }
+        } finally {
+          releaseTask();
+        }
+      })();
+    }
+  }
+
+  const verifiedInstrumentIds = new Set<string>();
+
+  function seedInstrumentCacheFromPositions(positions: OptionPosition[]): void {
+    for (const p of positions) {
+      if (
+        !instrumentCache.has(p.optionId) &&
+        p.symbol &&
+        p.symbol !== 'UNKNOWN' &&
+        p.expirationDate !== '2099-01-01'
+      ) {
+        lruSet(
+          instrumentCache,
+          p.optionId,
+          {
+            optionId: p.optionId,
+            chainId: p.chainId,
+            symbol: p.symbol,
+            expirationDate: p.expirationDate,
+            strikeSubCents: p.strikeSubCents,
+            optionType: p.optionType,
+            multiplier: p.multiplier,
+            minTicks: p.minTicks,
+            tradable: p.tradable,
+            state: 'active',
+            ...(p.settleOnOpen !== undefined ? { settleOnOpen: p.settleOnOpen } : {}),
+          },
+          MAX_INSTRUMENT_CACHE,
+        );
+      }
+    }
+  }
+
+  async function ensurePositionInstruments(
+    positions: OptionPosition[],
+    lane: RequestLane,
+    extraOptionIds: readonly string[] = [],
+  ): Promise<void> {
+    const missing = [
+      ...new Set([
+        ...positions.map((p) => p.optionId),
+        ...extraOptionIds,
+      ]),
+    ].filter((id) => Boolean(id) && (!verifiedInstrumentIds.has(id) || !instrumentCache.has(id)));
+    if (missing.length > 0) {
+      try {
+        // Pre-warm chain metadata for any held index symbols so chainSettleOnOpenById is populated
+        // before getOptionInstrumentsByIds parses instruments (e.g. held AM-settled SPX while SPY is active).
+        const heldIndexSyms = new Set<string>();
+        for (const p of positions) {
+          if (!missing.includes(p.optionId)) continue;
+          const canonical = resolveIndexQuoteSymbol(p.symbol);
+          if (canonical && canonical !== 'UNKNOWN' && mcpClient.isKnownIndexSymbol(canonical)) {
+            heldIndexSyms.add(canonical);
+          }
+        }
+        if (heldIndexSyms.size > 0) {
+          await Promise.allSettled([...heldIndexSyms].map((sym) => getCachedChainMeta(sym, lane)));
+        }
+
+        const fetched = await mcpClient.getOptionInstrumentsByIds(missing, lane);
+
+        // If any fetched index instrument still lacks settleOnOpen (e.g. symbol was UNKNOWN before lookup),
+        // fetch its chain metadata and attach settleOnOpen directly from the chain record.
+        const missingSettleIndexSyms = new Set<string>();
+        for (const inst of fetched) {
+          const canonical = resolveIndexQuoteSymbol(inst.symbol);
+          if (mcpClient.isKnownIndexSymbol(canonical) && inst.settleOnOpen === undefined) {
+            missingSettleIndexSyms.add(canonical);
+          }
+        }
+        const metaByCanonical = new Map<string, OptionChainMetadata>();
+        if (missingSettleIndexSyms.size > 0) {
+          const settled = await Promise.allSettled(
+            [...missingSettleIndexSyms].map(async (sym) => ({ sym, meta: await getCachedChainMeta(sym, lane) })),
+          );
+          for (const entry of settled) {
+            if (entry.status === 'fulfilled' && entry.value.meta) {
+              metaByCanonical.set(entry.value.sym, entry.value.meta);
+            }
+          }
+        }
+
+        for (const rawInst of fetched) {
+          let inst = rawInst;
+          const canonical = resolveIndexQuoteSymbol(inst.symbol);
+          const isIdx = mcpClient.isKnownIndexSymbol(canonical);
+          if (isIdx && inst.settleOnOpen === undefined) {
+            const meta = metaByCanonical.get(canonical) ?? chainMetaCache.get(canonical)?.meta;
+            const optsForExp = meta?.chainIdsByExpiration?.[inst.expirationDate];
+            const matchByChain = optsForExp?.find((c) => c.chainId === inst.chainId);
+            if (matchByChain) {
+              inst = { ...inst, settleOnOpen: matchByChain.settleOnOpen };
+            }
+          }
+          lruSet(instrumentCache, inst.optionId, inst, MAX_INSTRUMENT_CACHE);
+          if (!isIdx || inst.settleOnOpen !== undefined) {
+            verifiedInstrumentIds.add(inst.optionId);
+            if (verifiedInstrumentIds.size > MAX_INSTRUMENT_CACHE) {
+              const oldest = verifiedInstrumentIds.values().next().value;
+              if (oldest !== undefined) verifiedInstrumentIds.delete(oldest);
+            }
+          }
+        }
+      } catch (err) {
+        app.log.warn({ err: err instanceof Error ? err.message : String(err) }, 'getOptionInstrumentsByIds failed');
+      }
+    }
+    seedInstrumentCacheFromPositions(positions);
+  }
+
+  function applyActiveChainOptionQuotes(
+    mergedFreshQuotes: ReadonlyMap<string, OptionContractQuote>,
+    rehydrateHeldQty: boolean,
+  ): boolean {
+    if (!activeChain || mergedFreshQuotes.size === 0) return false;
+    let heldByOptionId: Map<string, number> | null = null;
+    if (rehydrateHeldQty) {
+      heldByOptionId = new Map<string, number>();
+      for (const pos of optionPositions) {
+        if (activeAccountNumber && pos.accountNumber !== activeAccountNumber) continue;
+        const signed = pos.positionType === 'long' ? pos.quantity : -pos.quantity;
+        heldByOptionId.set(pos.optionId, (heldByOptionId.get(pos.optionId) ?? 0) + signed);
+      }
+    }
+    let touchedActiveChain = false;
+    const nextStrikes = activeChain.strikes.map((row) => {
+      const freshCall = row.call ? mergedFreshQuotes.get(row.call.optionId) : undefined;
+      const freshPut = row.put ? mergedFreshQuotes.get(row.put.optionId) : undefined;
+      if (freshCall || freshPut) touchedActiveChain = true;
+      return heldByOptionId
+        ? {
+            ...row,
+            call: freshCall ?? row.call,
+            put: freshPut ?? row.put,
+            heldCallQty: row.call ? (heldByOptionId.get(row.call.optionId) ?? 0) : 0,
+            heldPutQty: row.put ? (heldByOptionId.get(row.put.optionId) ?? 0) : 0,
+          }
+        : {
+            ...row,
+            call: freshCall ?? row.call,
+            put: freshPut ?? row.put,
+          };
+    });
+    if (!touchedActiveChain) return false;
+    activeChain = {
+      ...activeChain,
+      strikes: nextStrikes,
+      asOfMs: clock.now(),
+    };
+    return true;
+  }
+
+  function applyEquityQuotesUpdate(
+    eqMap: Map<string, EquityQuoteInfo>,
+    deltaUnderlyingSymbols: string[],
+  ): { touchedChain: boolean; touchedEquityPositions: boolean } {
+    recordEquityQuotes(eqMap);
+    for (const sym of eqMap.keys()) {
+      deltaUnderlyingSymbols.push(sym);
+    }
+    equityPositions = mergeQuotesIntoEquityPositions(equityPositions);
+    let touchedChain = false;
+    if (activeChain) {
+      const chainSymUpper = activeChain.symbol.toUpperCase();
+      const canonicalUpper = resolveIndexQuoteSymbol(activeChain.symbol).toUpperCase();
+      const touchedChainSym = eqMap.has(activeChain.symbol) || eqMap.has(canonicalUpper);
+      const eq = touchedChainSym
+        ? equityQuoteCache.get(chainSymUpper) ?? equityQuoteCache.get(canonicalUpper)
+        : undefined;
+      if (eq) {
+        const nextSparkline = eq.sparkline.length > 0 ? eq.sparkline : activeChain.underlyingSparkline;
+        activeChain = {
+          ...activeChain,
+          underlyingPriceSubCents: eq.lastPriceSubCents,
+          underlyingChangePct: eq.changePct,
+          underlyingSparkline: nextSparkline,
+        };
+        touchedChain = true;
+      }
+    }
+    return { touchedChain, touchedEquityPositions: equityPositions.length > 0 };
+  }
+
+  function mergeQuotesIntoOptionPositions(rawPositions: OptionPosition[]): OptionPosition[] {
+    seedInstrumentCacheFromPositions(rawPositions);
+    const activeAcct = accounts.find((a) => a.accountNumber === activeAccountNumber) ?? null;
+    const acctByNum = new Map(accounts.map((a) => [a.accountNumber, a]));
+    const nowMs = clock.now();
+    return rawPositions.map((p) => {
+      const posAcct = acctByNum.get(p.accountNumber) ?? activeAcct;
+      const tradable = Boolean(posAcct?.agenticAllowed && p.tradable);
+      const inst = instrumentCache.get(p.optionId);
+      const expirationDate = inst?.expirationDate || p.expirationDate;
+      const enrichedBase: OptionPosition = inst
+        ? {
+            ...p,
+            symbol: inst.symbol && inst.symbol !== 'UNKNOWN' ? inst.symbol : p.symbol,
+            strikeSubCents: inst.strikeSubCents > 0 ? inst.strikeSubCents : p.strikeSubCents,
+            optionType: inst.optionType,
+            expirationDate,
+            dte: computeDte(expirationDate, nowMs),
+            minTicks: inst.minTicks,
+            multiplier: inst.multiplier || p.multiplier,
+            tradable,
+            ...(inst.settleOnOpen !== undefined
+              ? { settleOnOpen: inst.settleOnOpen }
+              : p.settleOnOpen !== undefined
+                ? { settleOnOpen: p.settleOnOpen }
+                : {}),
+          }
+        : { ...p, tradable };
+      const q = quoteCache.get(p.optionId);
+      if (!q) return enrichedBase;
+      if (q.settleOnOpen !== undefined && enrichedBase.settleOnOpen === undefined) {
+        enrichedBase.settleOnOpen = q.settleOnOpen;
+      }
+      const grossMv = Math.round((q.markSubCents * enrichedBase.quantity * enrichedBase.multiplier) / 100);
+      const signedMv = enrichedBase.positionType === 'long' ? grossMv : -grossMv;
+      const costTotal = Math.round(
+        (enrichedBase.averageCostPerShareSubCents * enrichedBase.quantity * enrichedBase.multiplier) / 100,
+      );
+      const unrealizedPnlCents =
+        enrichedBase.positionType === 'long' ? grossMv - costTotal : costTotal - grossMv;
+      const unrealizedPnlPct =
+        costTotal > 0 ? Number(((unrealizedPnlCents / costTotal) * 100).toFixed(2)) : 0;
+      return {
+        ...enrichedBase,
+        bidSubCents: q.bidSubCents,
+        askSubCents: q.askSubCents,
+        markSubCents: q.markSubCents,
+        lastTradeSubCents: q.lastTradeSubCents,
+        priorCloseSubCents: q.priorCloseSubCents > 0 ? q.priorCloseSubCents : enrichedBase.priorCloseSubCents,
+        delta: q.delta,
+        gamma: q.gamma,
+        theta: q.theta,
+        vega: q.vega,
+        impliedVolatility: q.impliedVolatility,
+        openInterest: q.openInterest,
+        volume: q.volume,
+        marketValueCents: signedMv,
+        unrealizedPnlCents,
+        unrealizedPnlPct,
+        quoteAsOfMs: q.quoteAsOfMs,
+        ...(q.overnightMarkOnly ? { overnightMarkOnly: true } : { overnightMarkOnly: undefined }),
+      };
+    });
+  }
+
+  async function loadChain(
+    symbol: string,
+    expiration?: string | null,
+    strikeRadius = selectedStrikeRadius,
+    lane: RequestLane = RequestLane.INTERACTIVE,
+    callerSignal?: AbortSignal,
+    settlement?: 'pm' | 'am' | null,
+  ): Promise<ChainSnapshot | null> {
+    if (mcpClient.getTransportState() !== 'READY') return activeChain;
+    if (callerSignal?.aborted) {
+      throw new AbortError('Chain load aborted');
+    }
+    const upper = symbol.trim().toUpperCase();
+    const clampedRadius = Math.max(3, Math.min(60, strikeRadius));
+    const reqSeq = ++chainRequestSeq;
+    const startEpoch = authSessionEpoch;
+
+    // Supersede any in-flight chain load or background prefetch immediately so stale fetches stop consuming quota
+    if (activeChainLoadAbort) {
+      activeChainLoadAbort.abort();
+    }
+    if (chainPrefetchAbort) {
+      chainPrefetchAbort.abort();
+      chainPrefetchAbort = null;
+    }
+    const myAbort = new AbortController();
+    activeChainLoadAbort = myAbort;
+    const onCallerAbort = () => myAbort.abort();
+    if (callerSignal) {
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+
+    try {
+      const nowForEq = clock.now();
+      const canonicalUpper = resolveIndexQuoteSymbol(upper);
+      const cachedEq = equityQuoteCache.get(upper) ?? equityQuoteCache.get(canonicalUpper);
+      const hasFreshCachedEq =
+        cachedEq !== undefined &&
+        cachedEq.lastPriceSubCents > 0 &&
+        nowForEq - cachedEq.quoteAsOfMs < 1_000;
+      const [chainMeta, eqQuotes] = await Promise.all([
+        getCachedChainMeta(upper, lane, myAbort.signal),
+        hasFreshCachedEq
+          ? Promise.resolve(new Map<string, EquityQuoteInfo>([[upper, cachedEq]]))
+          : mcpClient.getEquityQuotes([upper], lane, myAbort.signal),
+      ]);
+      if (myAbort.signal.aborted || startEpoch !== authSessionEpoch || isClosing) {
+        throw new AbortError('Chain load aborted');
+      }
+      if (!chainMeta || chainMeta.expirations.length === 0) {
+        return null;
+      }
+
+      if (!hasFreshCachedEq) {
+        recordEquityQuotes(eqQuotes);
+        equityPositions = mergeQuotesIntoEquityPositions(equityPositions);
+      }
+
+      const eq = eqQuotes.get(upper) ?? eqQuotes.get(resolveIndexQuoteSymbol(upper));
+      const underlyingPriceSubCents =
+        eq?.lastPriceSubCents ??
+        underlyingQuotesCache.get(upper) ??
+        underlyingQuotesCache.get(resolveIndexQuoteSymbol(upper)) ??
+        0;
+      const chosenExp =
+        expiration && chainMeta.expirations.includes(expiration)
+          ? expiration
+          : upper === selectedChainSymbol && selectedChainExpiration && chainMeta.expirations.includes(selectedChainExpiration)
+            ? selectedChainExpiration
+            : chainMeta.expirations[0]!;
+      const expChainOptions = chainMeta.chainIdsByExpiration?.[chosenExp] ?? [];
+      let chosenChainId = chainMeta.chainIdByExpiration?.[chosenExp] ?? chainMeta.chainId;
+      if (settlement === 'am') {
+        const amOpt = expChainOptions.find((c) => c.settleOnOpen);
+        if (amOpt) chosenChainId = amOpt.chainId;
+      } else if (settlement === 'pm') {
+        const pmOpt = expChainOptions.find((c) => !c.settleOnOpen);
+        if (pmOpt) chosenChainId = pmOpt.chainId;
+      } else if (upper === 'SPXW' || upper === 'NDXP' || upper === 'RUTW' || upper === 'VIXW') {
+        const exactSymOpt = expChainOptions.find((c) => c.chainSymbol === upper);
+        if (exactSymOpt) chosenChainId = exactSymOpt.chainId;
+      }
+
+      const instruments = await getCachedInstruments(upper, chosenChainId, chosenExp, lane, myAbort.signal, {
+        underlyingPriceSubCents,
+        strikeRadius: clampedRadius,
+      });
+      if (myAbort.signal.aborted) {
+        throw new AbortError('Chain load aborted');
+      }
+
+      // Group by strike and pick strikes centered around ATM within radius
+      const byStrike = new Map<number, { call: OptionInstrumentInfo | null; put: OptionInstrumentInfo | null }>();
+      for (const inst of instruments) {
+        const pair = byStrike.get(inst.strikeSubCents) ?? { call: null, put: null };
+        if (inst.optionType === 'call') pair.call = inst;
+        else pair.put = inst;
+        byStrike.set(inst.strikeSubCents, pair);
+      }
+
+      const sortedStrikes = [...byStrike.keys()].sort((a, b) => a - b);
+      let selectedStrikes = sortedStrikes;
+      if (sortedStrikes.length > clampedRadius * 2 + 1) {
+        let atmIdx = Math.floor(sortedStrikes.length / 2);
+        if (underlyingPriceSubCents > 0) {
+          let bestDiff = Number.MAX_SAFE_INTEGER;
+          for (let i = 0; i < sortedStrikes.length; i++) {
+            const diff = Math.abs(sortedStrikes[i]! - underlyingPriceSubCents);
+            if (diff < bestDiff) {
+              bestDiff = diff;
+              atmIdx = i;
+            }
+          }
+        }
+        const start = Math.max(0, atmIdx - clampedRadius);
+        const end = Math.min(sortedStrikes.length, start + clampedRadius * 2 + 1);
+        selectedStrikes = sortedStrikes.slice(start, end);
+      }
+
+      // Order quoteIds outward from ATM so ATM contracts load in chunk 1
+      const strikesOutward = [...selectedStrikes].sort((a, b) => {
+        if (underlyingPriceSubCents > 0) {
+          return Math.abs(a - underlyingPriceSubCents) - Math.abs(b - underlyingPriceSubCents);
+        }
+        const mid = selectedStrikes[Math.floor(selectedStrikes.length / 2)] ?? 0;
+        return Math.abs(a - mid) - Math.abs(b - mid);
+      });
+      const quoteIds: string[] = [];
+      for (const strike of strikesOutward) {
+        const pair = byStrike.get(strike)!;
+        if (pair.call) quoteIds.push(pair.call.optionId);
+        if (pair.put) quoteIds.push(pair.put.optionId);
+      }
+
+      // Fetch up to 50 chain contract quotes in ONE MCP call (~60ms vs 3 sequential calls)
+      const quotes = await mcpClient.getOptionQuotes(quoteIds, lane, instrumentCache, myAbort.signal, 50);
+      if (myAbort.signal.aborted || startEpoch !== authSessionEpoch || isClosing) {
+        throw new AbortError('Chain load aborted');
+      }
+      const mergedQuotes = new Map<string, OptionContractQuote>();
+      for (const q of quotes.values()) {
+        const mergedQuote = upsertQuoteRaceSafe(q);
+        mergedQuotes.set(mergedQuote.optionId, mergedQuote);
+      }
+
+      // Build held quantities lookup from active positions
+      const heldByOptionId = new Map<string, number>();
+      for (const pos of optionPositions) {
+        if (activeAccountNumber && pos.accountNumber !== activeAccountNumber) continue;
+        const signed = pos.positionType === 'long' ? pos.quantity : -pos.quantity;
+        heldByOptionId.set(pos.optionId, (heldByOptionId.get(pos.optionId) ?? 0) + signed);
+      }
+
+      const strikes: StrikeRow[] = selectedStrikes.map((strikeSubCents) => {
+        const pair = byStrike.get(strikeSubCents)!;
+        const callQuote = pair.call ? (mergedQuotes.get(pair.call.optionId) ?? quoteCache.get(pair.call.optionId) ?? null) : null;
+        const putQuote = pair.put ? (mergedQuotes.get(pair.put.optionId) ?? quoteCache.get(pair.put.optionId) ?? null) : null;
+        return {
+          strikeSubCents,
+          call: callQuote,
+          put: putQuote,
+          heldCallQty: pair.call ? (heldByOptionId.get(pair.call.optionId) ?? 0) : 0,
+          heldPutQty: pair.put ? (heldByOptionId.get(pair.put.optionId) ?? 0) : 0,
+        };
+      });
+
+      const built: ChainSnapshot = {
+        symbol: chainMeta.symbol,
+        chainId: chosenChainId,
+        underlyingPriceSubCents,
+        underlyingChangePct: eq?.changePct ?? 0,
+        underlyingSparkline: eq?.sparkline ?? [],
+        expirations: chainMeta.expirations,
+        selectedExpiration: chosenExp,
+        strikes,
+        asOfMs: clock.now(),
+      };
+      if (reqSeq === chainRequestSeq && startEpoch === authSessionEpoch && !isClosing) {
+        if (
+          selectedChainSymbol !== upper ||
+          selectedChainExpiration !== chosenExp ||
+          selectedChainSettlement !== (settlement ?? null) ||
+          activeChain?.chainId !== chosenChainId
+        ) {
+          chainQuoteCursor = 0;
+        }
+        selectedChainSymbol = upper;
+        selectedStrikeRadius = clampedRadius;
+        selectedChainExpiration = chosenExp;
+        selectedChainSettlement = settlement ?? null;
+        activeChain = built;
+        scheduleChainFollowUps(chainMeta, chosenExp, underlyingPriceSubCents, quoteIds);
+        scheduleBackgroundEnrichment();
+      }
+      return built;
+    } finally {
+      if (callerSignal) {
+        callerSignal.removeEventListener('abort', onCallerAbort);
+      }
+      if (activeChainLoadAbort === myAbort) {
+        activeChainLoadAbort = null;
+      }
+    }
+  }
+
+  /**
+   * Ultra-fast post-trade sync: fetches ONLY orders, option positions, and portfolio in parallel
+   * on Lane 1 so UI reflects fills/cancels/BP in ~150-250ms without redundant chain/equity calls.
+   * Single-flight with 1 trailing re-run coalesce if another mutation arrives while in flight.
+   */
+  let refreshAfterTradeInFlight: Promise<CockpitSnapshot> | null = null;
+  let refreshAfterTradeTrailingPending = false;
+  let refreshAfterTradeTrailingAcct: string | undefined = undefined;
+
+  async function executeRefreshAfterTradeOnce(targetAcct?: string): Promise<CockpitSnapshot> {
+    const acct = targetAcct ?? activeAccountNumber;
+    if (!acct || mcpClient.getTransportState() !== 'READY') {
+      return buildSnapshot();
+    }
+    const startEpoch = authSessionEpoch;
+    try {
+      const [portRes, rawOptPos, page1Orders] = await Promise.all([
+        mcpClient.getPortfolioWithSparkline(acct, RequestLane.INTERACTIVE),
+        mcpClient.getOptionPositions(acct, RequestLane.INTERACTIVE, quoteCache),
+        mcpClient.getOptionOrders(acct, RequestLane.INTERACTIVE, { maxPages: 1 }),
+      ]);
+      if (startEpoch !== authSessionEpoch || isClosing) {
+        return buildSnapshot();
+      }
+      const uncachedPositions = rawOptPos.filter(
+        (p) => Boolean(p.optionId) && !instrumentCache.has(p.optionId),
+      );
+      if (uncachedPositions.length > 0) {
+        await ensurePositionInstruments(uncachedPositions, RequestLane.INTERACTIVE);
+        if (startEpoch !== authSessionEpoch || isClosing) {
+          return buildSnapshot();
+        }
+      }
+      executionEngine.syncBrokerOrdersToLedger(page1Orders);
+      const priorOrdersForAcct =
+        acct === activeAccountNumber
+          ? brokerOrders
+          : (accountDataCache.get(acct)?.brokerOrders ?? []);
+      const page1Ids = new Set(page1Orders.map((o) => o.brokerOrderId));
+      const terminalLocalBrokerIds = new Set<string>();
+      for (const lo of ledger.listRecentOrders(100, acct)) {
+        if (
+          lo.brokerOrderId &&
+          TERMINAL_ORDER_STATES.has(lo.state) &&
+          lo.state !== 'NOT_FOUND_EXPIRED'
+        ) {
+          terminalLocalBrokerIds.add(lo.brokerOrderId);
+        }
+      }
+      const preservedOpenOrders = priorOrdersForAcct.filter(
+        (o) =>
+          !page1Ids.has(o.brokerOrderId) &&
+          WORKING_ORDER_STATE_SET.has(o.state.toLowerCase()) &&
+          o.remainingQuantity > 0 &&
+          !terminalLocalBrokerIds.has(o.brokerOrderId),
+      );
+      const orders =
+        preservedOpenOrders.length > 0 ? [...page1Orders, ...preservedOpenOrders] : page1Orders;
+      const mergedPositions = mergeQuotesIntoOptionPositions(rawOptPos);
+      // Guard: if the user switched accounts mid-flight, update ONLY that account's cache
+      if (acct !== activeAccountNumber) {
+        const existing = accountDataCache.get(acct);
+        lruSet(
+          accountDataCache,
+          acct,
+          {
+            portfolio: portRes.portfolio,
+            portfolioSparkline:
+              portRes.sparkline.length > 0 ? portRes.sparkline : (existing?.portfolioSparkline ?? []),
+            optionPositions: mergedPositions,
+            equityPositions: existing?.equityPositions ?? [],
+            brokerOrders: orders,
+            positionsLoaded: true,
+          },
+          MAX_ACCOUNT_DATA_CACHE,
+        );
+        return buildSnapshot();
+      }
+      portfolio = portRes.portfolio;
+      if (portRes.sparkline.length > 0) {
+        portfolioSparkline = portRes.sparkline;
+      }
+      brokerOrders = orders;
+      optionPositions = mergedPositions;
+      loadedPositionsAccountNumber = acct;
+      syncHeldQtyOntoActiveChain();
+      lastOrdersPositionsPollMs = clock.now();
+      lastPollSuccessMs = clock.now();
+      saveActiveAccountCache();
+    } catch {
+      // Keep last known good state
+    }
+    const snap = buildSnapshot();
+    broadcastWs({ type: 'SNAPSHOT', data: snap });
+    return snap;
+  }
+
+  function refreshAfterTrade(targetAcct?: string): Promise<CockpitSnapshot> {
+    if (refreshAfterTradeInFlight) {
+      refreshAfterTradeTrailingPending = true;
+      refreshAfterTradeTrailingAcct = targetAcct ?? activeAccountNumber ?? undefined;
+      return refreshAfterTradeInFlight;
+    }
+
+    const runner = (async (): Promise<CockpitSnapshot> => {
+      let nextAcct = targetAcct;
+      let lastSnap: CockpitSnapshot;
+      try {
+        while (true) {
+          refreshAfterTradeTrailingPending = false;
+          refreshAfterTradeTrailingAcct = undefined;
+          lastSnap = await executeRefreshAfterTradeOnce(nextAcct);
+          if (!refreshAfterTradeTrailingPending || isClosing) {
+            return lastSnap;
+          }
+          nextAcct = refreshAfterTradeTrailingAcct;
+        }
+      } finally {
+        refreshAfterTradeInFlight = null;
+        refreshAfterTradeTrailingPending = false;
+        refreshAfterTradeTrailingAcct = undefined;
+      }
+    })();
+
+    refreshAfterTradeInFlight = runner;
+    return runner;
+  }
+
+  /**
+   * Lightweight fast background tick (runs every 1.5s):
+   * - Single merged quote batch for held options + ATM chain window + round-robin outer strikes (<=20 IDs = 1 call!)
+   * - Equity underlying + equity position + watchlist quotes every 2nd tick (3s) or every tick when triggers armed
+   * - Orders + Option positions + Portfolio every 2.5s (working) or 4.5s (idle)
+   * - Equity positions every 15s
+   */
+  let fastTickInFlight = false;
+  async function runFastBackgroundTick(): Promise<void> {
+    if (fastTickInFlight || pollInFlight || mcpClient.getTransportState() !== 'READY') return;
+    fastTickInFlight = true;
+    const startEpoch = authSessionEpoch;
+    try {
+      const now = clock.now();
+      fastQuoteTickCount += 1;
+
+      // 1. Collect held option IDs + active chain option IDs ordered outward from ATM
+      const heldIds = [...new Set(optionPositions.map((p) => p.optionId).filter(Boolean))];
+      const orderedChainIds: string[] = [];
+      if (activeChain && activeChain.strikes.length > 0) {
+        const spot = activeChain.underlyingPriceSubCents;
+        const midStrike = activeChain.strikes[Math.floor(activeChain.strikes.length / 2)]!.strikeSubCents;
+        const strikesOutward = [...activeChain.strikes].sort((a, b) => {
+          const ref = spot > 0 ? spot : midStrike;
+          return Math.abs(a.strikeSubCents - ref) - Math.abs(b.strikeSubCents - ref);
+        });
+        for (const s of strikesOutward) {
+          if (s.call) {
+            orderedChainIds.push(s.call.optionId);
+          }
+          if (s.put) {
+            orderedChainIds.push(s.put.optionId);
+          }
+        }
+      }
+
+      // Pin focused option contract as slot #1, then armed OPTION_MARK trigger contracts,
+      // then held positions (rotating if >25),
+      // then ALL visible activeChain contracts up to MAX_BATCH=50 in ONE single MCP call
+      // (so a full ±12 chain of 50 contracts refreshes 100% live every tick, and ±20 rotates in 2 ticks).
+      const polledAcct = activeAccountNumber;
+      const armedSymbols = triggerEngine.getArmedUnderlyingSymbols(polledAcct);
+      const armedOptionIds = triggerEngine.getArmedOptionIdsForWarmth(polledAcct);
+
+      const MAX_BATCH = 50;
+      const batchSet = new Set<string>();
+      for (const fId of focusedOptionIds) {
+        if (batchSet.size >= MAX_BATCH) break;
+        batchSet.add(fId);
+      }
+      for (const optId of armedOptionIds) {
+        if (batchSet.size >= MAX_BATCH) break;
+        batchSet.add(optId);
+      }
+      const heldExcludingFocused = heldIds.filter((id) => !batchSet.has(id));
+      const slotsLeftForHeld = Math.max(0, MAX_BATCH - batchSet.size);
+      const maxHeldPerTick =
+        orderedChainIds.length > 0
+          ? Math.min(heldExcludingFocused.length, Math.min(25, slotsLeftForHeld))
+          : Math.min(heldExcludingFocused.length, slotsLeftForHeld);
+      if (heldExcludingFocused.length > 0 && maxHeldPerTick > 0) {
+        if (heldQuoteCursor >= heldExcludingFocused.length) {
+          heldQuoteCursor = 0;
+        }
+        for (let i = 0; i < maxHeldPerTick; i++) {
+          const idx = (heldQuoteCursor + i) % heldExcludingFocused.length;
+          batchSet.add(heldExcludingFocused[idx]!);
+        }
+        heldQuoteCursor = (heldQuoteCursor + maxHeldPerTick) % heldExcludingFocused.length;
+      }
+      const nonHeldOrderedChain = orderedChainIds.filter((id) => !batchSet.has(id));
+      const slotsLeftAfterHeld = Math.max(0, MAX_BATCH - batchSet.size);
+      if (nonHeldOrderedChain.length <= slotsLeftAfterHeld) {
+        // Entire visible chain fits in ONE single tick!
+        for (const id of nonHeldOrderedChain) {
+          batchSet.add(id);
+        }
+      } else {
+        const atmWindowSize = Math.min(nonHeldOrderedChain.length, Math.min(20, slotsLeftAfterHeld));
+        for (let i = 0; i < atmWindowSize; i++) {
+          batchSet.add(nonHeldOrderedChain[i]!);
+        }
+        const outerChainIds = nonHeldOrderedChain.slice(atmWindowSize);
+        const outerSlots = Math.max(0, MAX_BATCH - batchSet.size);
+        if (outerChainIds.length > 0 && outerSlots > 0) {
+          if (chainQuoteCursor >= outerChainIds.length) {
+            chainQuoteCursor = 0;
+          }
+          const takeCount = Math.min(outerSlots, outerChainIds.length);
+          for (let i = 0; i < takeCount; i++) {
+            const idx = (chainQuoteCursor + i) % outerChainIds.length;
+            batchSet.add(outerChainIds[idx]!);
+          }
+          chainQuoteCursor = (chainQuoteCursor + takeCount) % outerChainIds.length;
+        }
+      }
+      const batchIds = [...batchSet];
+
+      // Check idle zero-tab conservation: once a browser tab has connected and later all tabs close,
+      // back off to 15s polling when no working orders or armed triggers exist (keeping 6-token burst primed).
+      const hasArmedTriggers = armedSymbols.length > 0 || armedOptionIds.length > 0;
+      const hasWorkingPre = brokerOrders.some((o) =>
+        ['queued', 'confirmed', 'partially_filled', 'unconfirmed', 'pending_approval'].includes(
+          o.state.toLowerCase(),
+        ),
+      );
+      if (
+        hasEverHadWsClient &&
+        wsClients.size === 0 &&
+        !hasWorkingPre &&
+        !hasArmedTriggers &&
+        now - lastIdleBackgroundTickMs < 15_000
+      ) {
+        return;
+      }
+      if (hasEverHadWsClient && wsClients.size === 0 && !hasWorkingPre && !hasArmedTriggers) {
+        lastIdleBackgroundTickMs = now;
+      }
+
+      // 1 & 2. Run 50-contract option quotes AND underlying equity/index quotes IN PARALLEL:
+      //        poll priority symbols (armed + activeChain + held option/equity positions) every tick,
+      //        and include off-screen watchlist symbols every 3rd tick so Lane 2 stays inside 2.0 req/s bgBucket.
+      const includeWatchlistThisTick = fastQuoteTickCount % 3 === 1;
+      const eqSymbolsToFetch = [
+        ...new Set([
+          ...armedSymbols,
+          ...(activeChain ? [activeChain.symbol] : []),
+          ...optionPositions.map((p) => p.symbol),
+          ...equityPositions.map((p) => p.symbol),
+          ...(includeWatchlistThisTick ? getMergedWatchlistSymbols() : []),
+        ]),
+      ].slice(0, 48);
+
+      const [optQuotesRes, eqQuotesRes] = await Promise.allSettled([
+        batchIds.length > 0
+          ? mcpClient.getOptionQuotes(
+              batchIds,
+              RequestLane.BACKGROUND,
+              instrumentCache,
+              shutdownAbortController.signal,
+              MAX_BATCH,
+            )
+          : Promise.resolve(null),
+        eqSymbolsToFetch.length > 0
+          ? mcpClient.getEquityQuotes(
+              eqSymbolsToFetch,
+              RequestLane.BACKGROUND,
+              shutdownAbortController.signal,
+            )
+          : Promise.resolve(null),
+      ]);
+      if (startEpoch !== authSessionEpoch || isClosing) return;
+
+      let quotesUpdatedForBroadcast = false;
+      const deltaOptionIds: string[] = [];
+      const deltaUnderlyingSymbols: string[] = [];
+      let deltaTouchedChain = false;
+      let deltaTouchedOptionPositions = false;
+      let deltaTouchedEquityPositions = false;
+
+      if (optQuotesRes.status === 'fulfilled' && optQuotesRes.value && optQuotesRes.value.size > 0) {
+        const freshQuotes = optQuotesRes.value;
+        const mergedFreshQuotes = new Map<string, OptionContractQuote>();
+        for (const q of freshQuotes.values()) {
+          const mergedQuote = upsertQuoteRaceSafe(q);
+          mergedFreshQuotes.set(mergedQuote.optionId, mergedQuote);
+          deltaOptionIds.push(mergedQuote.optionId);
+        }
+        optionPositions = mergeQuotesIntoOptionPositions(optionPositions);
+        deltaTouchedOptionPositions = optionPositions.length > 0;
+        if (applyActiveChainOptionQuotes(mergedFreshQuotes, true)) {
+          deltaTouchedChain = true;
+        }
+        lastPollSuccessMs = clock.now();
+        quotesUpdatedForBroadcast = true;
+      }
+
+      if (eqQuotesRes.status === 'fulfilled' && eqQuotesRes.value && eqQuotesRes.value.size > 0) {
+        const eqResult = applyEquityQuotesUpdate(eqQuotesRes.value, deltaUnderlyingSymbols);
+        deltaTouchedEquityPositions = eqResult.touchedEquityPositions;
+        if (eqResult.touchedChain) deltaTouchedChain = true;
+        quotesUpdatedForBroadcast = true;
+      }
+
+      // Evaluate armed UNDERLYING and OPTION_MARK triggers whenever option OR equity quotes updated,
+      // provided activeAccountNumber did not switch mid-await AND positions are freshly loaded for it.
+      let evaluatedTriggers = false;
+      if (
+        quotesUpdatedForBroadcast &&
+        polledAcct &&
+        polledAcct === activeAccountNumber &&
+        loadedPositionsAccountNumber === polledAcct
+      ) {
+        await triggerEngine.evaluateTick(
+          underlyingQuotesCache,
+          optionPositions,
+          ledger.getRiskPolicy(),
+          polledAcct,
+          underlyingQuoteAsOfCache,
+          underlyingQuoteAsOfCache,
+        );
+        evaluatedTriggers = true;
+        if (startEpoch !== authSessionEpoch || isClosing) return;
+      }
+
+      // Push lightweight QUOTE_DELTA frame immediately (~2KB vs ~50KB full snapshot) before Step 3 runs!
+      if (quotesUpdatedForBroadcast) {
+        broadcastQuoteDelta({
+          optionIds: deltaOptionIds,
+          underlyingSymbols: deltaUnderlyingSymbols,
+          includeOptionPositions: deltaTouchedOptionPositions,
+          includeEquityPositions: deltaTouchedEquityPositions,
+          includeTriggers: evaluatedTriggers,
+          touchedChain: deltaTouchedChain,
+        });
+      }
+
+      // 3. Refresh orders + option positions + portfolio every 2.5s (working) or 5s (idle)
+      const hasWorking = brokerOrders.some((o) =>
+        ['queued', 'confirmed', 'partially_filled', 'unconfirmed', 'pending_approval'].includes(
+          o.state.toLowerCase(),
+        ),
+      );
+      const ordersCadenceMs = hasWorking ? 2_500 : 5_000;
+      const acct = activeAccountNumber;
+      let accountStateUpdated = false;
+      if (acct && now - lastOrdersPositionsPollMs >= ordersCadenceMs) {
+        lastOrdersPositionsPollMs = now;
+        const [portRes, rawOptPos, orders] = await Promise.all([
+          mcpClient.getPortfolioWithSparkline(acct, RequestLane.BACKGROUND),
+          mcpClient.getOptionPositions(acct, RequestLane.BACKGROUND, quoteCache, undefined, shutdownAbortController.signal),
+          mcpClient.getOptionOrders(acct, RequestLane.BACKGROUND, {
+            maxPages: 2,
+            signal: shutdownAbortController.signal,
+          }),
+        ]);
+        if (startEpoch !== authSessionEpoch) return;
+        if (acct === activeAccountNumber) {
+          await ensurePositionInstruments(rawOptPos, RequestLane.BACKGROUND);
+          if (startEpoch !== authSessionEpoch) return;
+          if (acct === activeAccountNumber) {
+            portfolio = portRes.portfolio;
+            if (portRes.sparkline.length > 0) portfolioSparkline = portRes.sparkline;
+            brokerOrders = orders;
+            executionEngine.syncBrokerOrdersToLedger(orders);
+            optionPositions = mergeQuotesIntoOptionPositions(rawOptPos);
+            loadedPositionsAccountNumber = acct;
+            syncHeldQtyOntoActiveChain();
+            lastPollSuccessMs = clock.now();
+            saveActiveAccountCache();
+            accountStateUpdated = true;
+          }
+        }
+      }
+
+      // 4. Refresh equity positions every 15s
+      if (acct && acct === activeAccountNumber && now - lastEquityPositionsPollMs >= 15_000) {
+        lastEquityPositionsPollMs = now;
+        const fetchedEqPos = await mcpClient.getEquityPositions(
+          acct,
+          RequestLane.BACKGROUND,
+          shutdownAbortController.signal,
+        );
+        if (startEpoch !== authSessionEpoch) return;
+        if (acct === activeAccountNumber) {
+          equityPositions = mergeQuotesIntoEquityPositions(fetchedEqPos);
+          saveActiveAccountCache();
+          accountStateUpdated = true;
+        }
+      }
+
+      if (startEpoch !== authSessionEpoch) return;
+      // 5. Kick off non-blocking TTL-throttled secondary enrichment (index pulse, watchlists, earnings, realized P&L, approvals)
+      scheduleBackgroundEnrichment();
+
+      if (accountStateUpdated || !quotesUpdatedForBroadcast) {
+        broadcastSnapshot();
+      }
+    } catch {
+      // RateGovernor / mcpClient already updated transport state
+    } finally {
+      fastTickInFlight = false;
+    }
+  }
+
+  /**
+   * Dedicated 500ms fast trigger & focused-contract quote tick during live sessions:
+   * - Polls armed trigger underlying symbols AND armed optionIds (including UNDERLYING exit
+   *   contracts for NBBO warmth during RTH, and GTH/Curb-eligible OPTION_MARK contracts during
+   *   EXTENDED_CURB) on RequestLane.INTERACTIVE so stop-loss/take-profit/stop-entry triggers react
+   *   within <1s without starving behind background polling.
+   * - Also piggybacks `focusedOptionId` when a WS client is connected, `getAvailableTotalTokens() >= 3.5`
+   *   (protecting Lane 0's 3-token instant submit burst), and its cached quote is missing or >=350ms old
+   *   during RTH (eliminating Nyquist aliasing and 0DTE pre-submit quote-miss RTT; throttled to 4.5s during
+   *   EXTENDED_CURB / overnightMarkOnly).
+   * - In-flight guarded and skipped whenever an urgent trading saga or rate-limit cooldown is active.
+   */
+  let triggerTickInFlight = false;
+  async function runFastTriggerQuoteTick(): Promise<void> {
+    if (
+      triggerTickInFlight ||
+      isClosing ||
+      mcpClient.getTransportState() !== 'READY' ||
+      rateGovernor.isUrgentSagaActive() ||
+      rateGovernor.getRateLimitedUntilMs() !== null
+    ) {
+      return;
+    }
+    const polledAcct = activeAccountNumber;
+    const accountLoaded = Boolean(polledAcct && loadedPositionsAccountNumber === polledAcct);
+
+    const armedSymbols = accountLoaded ? triggerEngine.getArmedUnderlyingSymbols(polledAcct) : [];
+    const armedEvalOptionIds = accountLoaded
+      ? new Set(triggerEngine.getArmedOptionIds(polledAcct))
+      : new Set<string>();
+    const armedWarmOptionIds = accountLoaded
+      ? triggerEngine.getArmedOptionIdsForWarmth(polledAcct)
+      : [];
+    const hasArmedTriggers = armedSymbols.length > 0 || armedWarmOptionIds.length > 0;
+
+    const ignoreClosed = opts.ignoreMarketClosed ?? isSimServer;
+    const nowMs = clock.now();
+    const resolveContractMeta = (optId: string) => {
+      const q = quoteCache.get(optId);
+      const p = optionPositions.find((x) => x.optionId === optId);
+      const inst = instrumentCache.get(optId);
+      let sym = q?.symbol ?? p?.symbol ?? inst?.symbol;
+      let exp = q?.expirationDate ?? p?.expirationDate ?? inst?.expirationDate;
+      let settle = q?.settleOnOpen ?? p?.settleOnOpen ?? inst?.settleOnOpen;
+      if ((!sym || !exp || settle === undefined) && activeChain) {
+        const hitRow = activeChain.strikes.find(
+          (row) => row.call?.optionId === optId || row.put?.optionId === optId,
+        );
+        if (hitRow) {
+          const hitQuote =
+            hitRow.call?.optionId === optId ? hitRow.call : hitRow.put;
+          sym = sym ?? hitQuote?.symbol ?? activeChain.symbol;
+          exp = exp ?? hitQuote?.expirationDate ?? activeChain.selectedExpiration;
+          settle = settle ?? hitQuote?.settleOnOpen;
+        }
+      }
+      return { q, sym, exp, settle };
+    };
+
+    const rthSymbols = ignoreClosed
+      ? armedSymbols
+      : armedSymbols.filter((sym) => {
+          const st = getMarketSessionStatus(nowMs, sym).state;
+          return st === 'REGULAR_OPEN' || st === 'EARLY_CLOSE_SOON';
+        });
+
+    const rthOptionIdSet = new Set<string>();
+    for (const optId of armedWarmOptionIds) {
+      if (rthOptionIdSet.size >= 50) break;
+      if (ignoreClosed) {
+        rthOptionIdSet.add(optId);
+        continue;
+      }
+      const { sym, exp, settle } = resolveContractMeta(optId);
+      const st = getMarketSessionStatus(nowMs, sym, exp, settle).state;
+      const isRth = st === 'REGULAR_OPEN' || st === 'EARLY_CLOSE_SOON';
+      const isLiveGthCurb =
+        st === 'EXTENDED_CURB' && isGthCurbEligibleSymbol(sym) && armedEvalOptionIds.has(optId);
+      if (isRth || isLiveGthCurb) {
+        rthOptionIdSet.add(optId);
+      }
+    }
+
+    if (
+      wsClients.size > 0 &&
+      !rateGovernor.isUrgentSagaActive() &&
+      focusedOptionIds.length > 0 &&
+      rateGovernor.getAvailableTotalTokens() >= 3.5
+    ) {
+      for (const fId of focusedOptionIds) {
+        if (rthOptionIdSet.size >= 50) break;
+        const { q, sym, exp, settle } = resolveContractMeta(fId);
+        const st = getMarketSessionStatus(nowMs, sym, exp, settle).state;
+        const minFocusedAgeMs = st === 'EXTENDED_CURB' || q?.overnightMarkOnly ? 4_500 : 350;
+        if (!q || nowMs - q.quoteAsOfMs >= minFocusedAgeMs) {
+          const isFocusedLive =
+            ignoreClosed ||
+            st === 'REGULAR_OPEN' ||
+            st === 'EARLY_CLOSE_SOON' ||
+            (st === 'EXTENDED_CURB' && isGthCurbEligibleSymbol(sym));
+          if (isFocusedLive) {
+            rthOptionIdSet.add(fId);
+          }
+        }
+      }
+    }
+
+    const rthOptionIds = [...rthOptionIdSet];
+    if (rthSymbols.length === 0 && rthOptionIds.length === 0) return;
+
+    triggerTickInFlight = true;
+    const startEpoch = authSessionEpoch;
+    try {
+      const [eqQuotesRes, optQuotesRes] = await Promise.allSettled([
+        rthSymbols.length > 0
+          ? mcpClient.getEquityQuotes(
+              rthSymbols.slice(0, 20),
+              RequestLane.INTERACTIVE,
+              shutdownAbortController.signal,
+            )
+          : Promise.resolve(null),
+        rthOptionIds.length > 0
+          ? mcpClient.getOptionQuotes(
+              rthOptionIds.slice(0, 50),
+              RequestLane.INTERACTIVE,
+              instrumentCache,
+              shutdownAbortController.signal,
+              50,
+            )
+          : Promise.resolve(null),
+      ]);
+      if (startEpoch !== authSessionEpoch || isClosing) return;
+
+      let updatedSnapshotState = false;
+      const deltaOptionIds: string[] = [];
+      const deltaUnderlyingSymbols: string[] = [];
+      let deltaTouchedChain = false;
+      let deltaTouchedOptionPositions = false;
+      let deltaTouchedEquityPositions = false;
+
+      if (optQuotesRes.status === 'fulfilled' && optQuotesRes.value && optQuotesRes.value.size > 0) {
+        const mergedFreshQuotes = new Map<string, OptionContractQuote>();
+        for (const q of optQuotesRes.value.values()) {
+          const mergedQuote = upsertQuoteRaceSafe(q);
+          mergedFreshQuotes.set(mergedQuote.optionId, mergedQuote);
+          deltaOptionIds.push(mergedQuote.optionId);
+        }
+        if (optionPositions.some((p) => mergedFreshQuotes.has(p.optionId))) {
+          optionPositions = mergeQuotesIntoOptionPositions(optionPositions);
+          deltaTouchedOptionPositions = true;
+        }
+        if (applyActiveChainOptionQuotes(mergedFreshQuotes, false)) {
+          deltaTouchedChain = true;
+        }
+        updatedSnapshotState = true;
+      }
+
+      if (eqQuotesRes.status === 'fulfilled' && eqQuotesRes.value && eqQuotesRes.value.size > 0) {
+        const eqResult = applyEquityQuotesUpdate(eqQuotesRes.value, deltaUnderlyingSymbols);
+        deltaTouchedEquityPositions = eqResult.touchedEquityPositions;
+        if (eqResult.touchedChain) deltaTouchedChain = true;
+        updatedSnapshotState = true;
+      }
+
+      if (
+        hasArmedTriggers &&
+        polledAcct &&
+        polledAcct === activeAccountNumber &&
+        loadedPositionsAccountNumber === polledAcct
+      ) {
+        await triggerEngine.evaluateTick(
+          underlyingQuotesCache,
+          optionPositions,
+          ledger.getRiskPolicy(),
+          polledAcct,
+          underlyingQuoteAsOfCache,
+          underlyingQuoteAsOfCache,
+        );
+      }
+      if (updatedSnapshotState && startEpoch === authSessionEpoch && !isClosing) {
+        broadcastQuoteDelta({
+          optionIds: deltaOptionIds,
+          underlyingSymbols: deltaUnderlyingSymbols,
+          includeOptionPositions: deltaTouchedOptionPositions,
+          includeEquityPositions: deltaTouchedEquityPositions,
+          includeTriggers: hasArmedTriggers,
+          touchedChain: deltaTouchedChain,
+        });
+      }
+    } catch {
+      // Non-fatal; standard poll / next 750ms tick retries
+    } finally {
+      triggerTickInFlight = false;
+    }
+  }
+
+  let pollInFlight: Promise<CockpitSnapshot> | null = null;
+  let userSelectedAccount = false;
+
+  async function refreshAll(lane: RequestLane = RequestLane.BACKGROUND): Promise<CockpitSnapshot> {
+    if (pollInFlight && lane === RequestLane.BACKGROUND) {
+      return pollInFlight;
+    }
+
+    const run = (async (): Promise<CockpitSnapshot> => {
+      if (mcpClient.getTransportState() !== 'READY') {
+        return buildSnapshot();
+      }
+      const startEpoch = authSessionEpoch;
+
+      try {
+        if (accounts.length === 0 || lane === RequestLane.INTERACTIVE) {
+          const fetchedAccounts = await mcpClient.getAccounts(lane);
+          if (startEpoch !== authSessionEpoch) {
+            return buildSnapshot();
+          }
+          if (fetchedAccounts.length > 0) {
+            accounts = fetchedAccounts;
+            if (!activeAccountNumber || !accounts.some((a) => a.accountNumber === activeAccountNumber)) {
+              const preferred = accounts.find((a) => a.agenticAllowed) ?? accounts[0]!;
+              if (activeAccountNumber !== preferred.accountNumber) {
+                loadedPositionsAccountNumber = null;
+              }
+              activeAccountNumber = preferred.accountNumber;
+            }
+          }
+        }
+
+        let acct = activeAccountNumber;
+        if (acct) {
+          let [portRes, eqPos, rawOptPos, orders] = await Promise.all([
+            mcpClient.getPortfolioWithSparkline(acct, lane),
+            mcpClient.getEquityPositions(acct, lane),
+            mcpClient.getOptionPositions(acct, lane, quoteCache),
+            mcpClient.getOptionOrders(acct, lane),
+          ]);
+          if (startEpoch !== authSessionEpoch || acct !== activeAccountNumber) {
+            return buildSnapshot();
+          }
+
+          // If user has not explicitly picked an account and the auto-selected Agentic account is completely unfunded/empty,
+          // fetch Primary into locals first and only commit activeAccountNumber if Primary actually has holdings/value.
+          const currentAcctObj = accounts.find((a) => a.accountNumber === acct);
+          const fallbackPrimary = accounts.find((a) => a.accountNumber !== acct && !a.agenticAllowed);
+          if (
+            !userSelectedAccount &&
+            currentAcctObj?.agenticAllowed &&
+            fallbackPrimary &&
+            portRes.portfolio.totalValueCents === 0 &&
+            portRes.portfolio.cashCents === 0 &&
+            portRes.portfolio.buyingPowerCents === 0 &&
+            portRes.portfolio.optionsBuyingPowerCents === 0 &&
+            rawOptPos.length === 0 &&
+            eqPos.length === 0 &&
+            orders.length === 0
+          ) {
+            const prevAcct = acct;
+            const fbAcct = fallbackPrimary.accountNumber;
+            try {
+              const [fbPortRes, fbEqPos, fbOptPos, fbOrders] = await Promise.all([
+                mcpClient.getPortfolioWithSparkline(fbAcct, lane),
+                mcpClient.getEquityPositions(fbAcct, lane),
+                mcpClient.getOptionPositions(fbAcct, lane, quoteCache),
+                mcpClient.getOptionOrders(fbAcct, lane),
+              ]);
+              if (startEpoch !== authSessionEpoch) {
+                return buildSnapshot();
+              }
+              const fbHasActivity =
+                fbPortRes.portfolio.totalValueCents > 0 ||
+                fbPortRes.portfolio.cashCents > 0 ||
+                fbOptPos.length > 0 ||
+                fbEqPos.length > 0 ||
+                fbOrders.length > 0;
+              if (fbHasActivity && !userSelectedAccount && activeAccountNumber === prevAcct) {
+                acct = fbAcct;
+                activeAccountNumber = fbAcct;
+                loadedPositionsAccountNumber = null;
+                portRes = fbPortRes;
+                eqPos = fbEqPos;
+                rawOptPos = fbOptPos;
+                orders = fbOrders;
+              }
+            } catch (fbErr) {
+              app.log.warn(
+                { err: fbErr instanceof Error ? fbErr.message : String(fbErr) },
+                'Primary account fallback probe failed; staying on active account',
+              );
+            }
+            if (startEpoch !== authSessionEpoch || acct !== activeAccountNumber) {
+              return buildSnapshot();
+            }
+          }
+
+          portfolio = portRes.portfolio;
+          if (portRes.sparkline.length > 0) {
+            portfolioSparkline = portRes.sparkline;
+          }
+          equityPositions = mergeQuotesIntoEquityPositions(eqPos);
+          brokerOrders = orders;
+          executionEngine.syncBrokerOrdersToLedger(orders);
+
+          // Fetch missing live option instrument metadata (strike_price, call/put, min_ticks) BEFORE quoting!
+          const armedOptIds = triggerEngine.getArmedOptionIds(acct);
+          await ensurePositionInstruments(rawOptPos, lane, armedOptIds);
+          if (startEpoch !== authSessionEpoch || acct !== activeAccountNumber) {
+            return buildSnapshot();
+          }
+
+          // Enrich held option positions + armed contracts AND underlying/watchlist equity quotes IN PARALLEL
+          const posOptionIds = [
+            ...new Set([
+              ...rawOptPos.map((p) => p.optionId),
+              ...armedOptIds,
+            ]),
+          ];
+          const posSymbols = rawOptPos
+            .map((p) => {
+              const instSym = instrumentCache.get(p.optionId)?.symbol;
+              return instSym && instSym !== 'UNKNOWN' ? instSym : p.symbol;
+            })
+            .filter((s) => Boolean(s) && s !== 'UNKNOWN');
+          const heldSyms = [
+            ...new Set([
+              ...triggerEngine.getArmedUnderlyingSymbols(acct),
+              ...(activeChain ? [activeChain.symbol] : []),
+              ...posSymbols,
+              ...eqPos.map((p) => p.symbol),
+              ...getMergedWatchlistSymbols(),
+            ]),
+          ].slice(0, 48);
+
+          const [posQuotesRes, eqQuotesRes] = await Promise.allSettled([
+            posOptionIds.length > 0
+              ? mcpClient.getOptionQuotes(posOptionIds, lane, instrumentCache)
+              : Promise.resolve(null),
+            heldSyms.length > 0
+              ? mcpClient.getEquityQuotes(heldSyms, lane)
+              : Promise.resolve(null),
+          ]);
+          if (startEpoch !== authSessionEpoch || acct !== activeAccountNumber) {
+            return buildSnapshot();
+          }
+          if (posQuotesRes.status === 'rejected' && posQuotesRes.reason instanceof AuthRequiredError) {
+            throw posQuotesRes.reason;
+          }
+          if (eqQuotesRes.status === 'rejected' && eqQuotesRes.reason instanceof AuthRequiredError) {
+            throw eqQuotesRes.reason;
+          }
+          if (posQuotesRes.status === 'fulfilled' && posQuotesRes.value) {
+            for (const q of posQuotesRes.value.values()) {
+              upsertQuoteRaceSafe(q);
+            }
+          }
+          const refreshedPositions = mergeQuotesIntoOptionPositions(rawOptPos);
+          optionPositions = refreshedPositions;
+          loadedPositionsAccountNumber = acct;
+          syncHeldQtyOntoActiveChain();
+
+          if (eqQuotesRes.status === 'fulfilled' && eqQuotesRes.value) {
+            recordEquityQuotes(eqQuotesRes.value);
+            if (acct === activeAccountNumber) {
+              equityPositions = mergeQuotesIntoEquityPositions(equityPositions);
+            }
+          }
+          if (startEpoch !== authSessionEpoch) {
+            return buildSnapshot();
+          }
+          // Never abort an in-flight user-initiated ticker/expiration chain load
+          if (!activeChainLoadAbort) {
+            await loadChain(
+              selectedChainSymbol,
+              selectedChainExpiration,
+              selectedStrikeRadius,
+              lane,
+              undefined,
+              selectedChainSettlement,
+            );
+          }
+          if (startEpoch !== authSessionEpoch) {
+            return buildSnapshot();
+          }
+          if (acct === activeAccountNumber && loadedPositionsAccountNumber === acct) {
+            syncHeldQtyOntoActiveChain();
+            await triggerEngine.evaluateTick(
+              underlyingQuotesCache,
+              refreshedPositions,
+              ledger.getRiskPolicy(),
+              acct,
+              underlyingQuoteAsOfCache,
+              underlyingQuoteAsOfCache,
+            );
+            if (startEpoch !== authSessionEpoch) {
+              return buildSnapshot();
+            }
+            lastPollSuccessMs = clock.now();
+          }
+          scheduleBackgroundEnrichment();
+        }
+      } catch (err) {
+        if (!(err instanceof AuthRequiredError) && !(err instanceof RateLimitError) && !(err instanceof AbortError)) {
+          app.log.warn({ err: err instanceof Error ? err.message : String(err) }, 'refreshAll failed');
+        }
+      }
+
+      if (startEpoch !== authSessionEpoch) {
+        return buildSnapshot();
+      }
+      const snap = buildSnapshot();
+      saveActiveAccountCache();
+      broadcastWs({ type: 'SNAPSHOT', data: snap });
+      return snap;
+    })().finally(() => {
+      if (pollInFlight === run) {
+        pollInFlight = null;
+      }
+    });
+
+    if (lane === RequestLane.BACKGROUND) {
+      pollInFlight = run;
+    }
+    return run;
+  }
+
+  /**
+   * Fast account-only sync used by POST /api/v1/account/select (~300ms instead of 10-12s!):
+   * fetches ONLY portfolio, positions, and orders for the newly selected account without
+   * re-fetching accounts or the 50-contract option chain!
+   */
+  async function refreshAccountOnly(
+    targetAcct: string,
+    switchSeq: number,
+    lane: RequestLane = RequestLane.INTERACTIVE,
+  ): Promise<CockpitSnapshot> {
+    if (mcpClient.getTransportState() !== 'READY') {
+      return buildSnapshot();
+    }
+    const startEpoch = authSessionEpoch;
+    const isStale = () =>
+      startEpoch !== authSessionEpoch || switchSeq !== accountSwitchSeq || targetAcct !== activeAccountNumber;
+
+    const [portRes, eqPos, rawOptPos, orders] = await Promise.all([
+      mcpClient.getPortfolioWithSparkline(targetAcct, lane),
+      mcpClient.getEquityPositions(targetAcct, lane),
+      mcpClient.getOptionPositions(targetAcct, lane, quoteCache),
+      mcpClient.getOptionOrders(targetAcct, lane),
+    ]);
+    if (isStale()) {
+      return buildSnapshot();
+    }
+    await ensurePositionInstruments(rawOptPos, lane);
+    if (isStale()) {
+      return buildSnapshot();
+    }
+    const posIds = rawOptPos.map((p) => p.optionId).filter((id) => id && !quoteCache.has(id));
+    if (posIds.length > 0) {
+      const posQuotes = await mcpClient.getOptionQuotes(posIds, lane, instrumentCache);
+      if (isStale()) {
+        return buildSnapshot();
+      }
+      for (const q of posQuotes.values()) {
+        upsertQuoteRaceSafe(q);
+      }
+    }
+    const missingEqSyms = [
+      ...new Set(eqPos.map((p) => p.symbol.toUpperCase()).filter((s) => s && !equityQuoteCache.has(s))),
+    ].slice(0, 20);
+    if (missingEqSyms.length > 0) {
+      try {
+        const eqMap = await mcpClient.getEquityQuotes(missingEqSyms, lane);
+        if (isStale()) {
+          return buildSnapshot();
+        }
+        recordEquityQuotes(eqMap);
+      } catch {
+        // Best-effort quote enrichment on account switch
+      }
+    }
+    if (isStale()) {
+      return buildSnapshot();
+    }
+    portfolio = portRes.portfolio;
+    portfolioSparkline = portRes.sparkline.length > 0 ? portRes.sparkline : [];
+    equityPositions = mergeQuotesIntoEquityPositions(eqPos);
+    brokerOrders = orders;
+    executionEngine.syncBrokerOrdersToLedger(orders);
+    optionPositions = mergeQuotesIntoOptionPositions(rawOptPos);
+    loadedPositionsAccountNumber = targetAcct;
+    syncHeldQtyOntoActiveChain();
+    lastPollSuccessMs = clock.now();
+    lastOrdersPositionsPollMs = clock.now();
+    lastEquityPositionsPollMs = clock.now();
+    saveActiveAccountCache();
+    scheduleBackgroundEnrichment();
+    const snap = buildSnapshot();
+    broadcastWs({ type: 'SNAPSHOT', data: snap });
+    return snap;
+  }
+
+  let reconnectInFlight: Promise<void> | null = null;
+  let degradedReconnectAttempts = 0;
+  let nextDegradedReconnectMs = 0;
+
+  async function initializeConnection(): Promise<void> {
+    if (reconnectInFlight) return reconnectInFlight;
+    const run = (async () => {
+      if (entitlementManager.isRequired()) {
+        const entStatus = await entitlementManager.ensureFreshStatus();
+        if (entStatus.mode === 'exit_only' || entStatus.mode === 'unauthenticated') {
+          triggerEngine.disarmEntryTriggersOnRestriction();
+        }
+        if (entStatus.mode === 'unauthenticated') {
+          mcpClient.setTransportState('AUTH_REQUIRED', 'Sign in with Discord membership first');
+          return;
+        }
+      }
+      let hasSession = false;
+      try {
+        hasSession = await oauthManager.hasValidOrRefreshableSession();
+      } catch (err) {
+        if (err instanceof TemporaryTokenStoreError) {
+          mcpClient.setTransportState(
+            'DEGRADED',
+            'Keychain temporarily unavailable — will retry loading session automatically',
+          );
+          degradedReconnectAttempts += 1;
+          const delayMs = Math.min(30_000, 5_000 * Math.pow(2, Math.min(3, degradedReconnectAttempts - 1)));
+          nextDegradedReconnectMs = clock.now() + delayMs;
+          return;
+        }
+        throw err;
+      }
+      if (!hasSession) {
+        mcpClient.setTransportState('AUTH_REQUIRED', 'Sign in with Robinhood OAuth to connect');
+        degradedReconnectAttempts = 0;
+        nextDegradedReconnectMs = 0;
+        return;
+      }
+      try {
+        const schemaRes = await mcpClient.connect();
+        if (schemaRes.valid) {
+          degradedReconnectAttempts = 0;
+          nextDegradedReconnectMs = 0;
+          await executionEngine.reconcileOnStartup();
+          triggerEngine.reconcileOnStartup();
+          await refreshAll(RequestLane.INTERACTIVE);
+        }
+      } catch {
+        degradedReconnectAttempts += 1;
+        const delayMs = Math.min(30_000, 5_000 * Math.pow(2, Math.min(3, degradedReconnectAttempts - 1)));
+        nextDegradedReconnectMs = clock.now() + delayMs;
+      }
+    })().finally(() => {
+      reconnectInFlight = null;
+    });
+    reconnectInFlight = run;
+    return run;
+  }
+
+  // -------------------------------------------------------------------------
+  // Fastify App + Pino Secret Redaction
+  // -------------------------------------------------------------------------
+
+  const app = Fastify({
+    logger: {
+      level: opts.logLevel ?? (process.env['NODE_ENV'] === 'test' ? 'silent' : 'info'),
+      serializers: {
+        req(request) {
+          const safeUrl = redactRequestUrl(request.url ?? '');
+          return {
+            method: request.method,
+            url: safeUrl,
+            host: request.headers.host,
+            remoteAddress: request.ip,
+          };
+        },
+      },
+      redact: {
+        paths: [
+          'req.headers.authorization',
+          'req.headers.cookie',
+          'req.headers["x-csrf-token"]',
+          'res.headers["set-cookie"]',
+          '*.accessToken',
+          '*.refreshToken',
+          '*.access_token',
+          '*.refresh_token',
+          '*.codeVerifier',
+          '*.code_verifier',
+          '*.clientSecret',
+          '*.client_secret',
+          '*.csrfToken',
+        ],
+        censor: '[REDACTED]',
+      },
+    },
+  });
+
+  void app.register(fastifyCookie);
+  void app.register(fastifyWebsocket, {
+    options: {
+      maxPayload: 64 * 1024,
+    },
+  });
+
+  // Optional PostgreSQL settings persistence (write-through + startup hydration with SQLite fallback)
+  const isMemoryDb = opts.dbPath === ':memory:';
+  const pgEnabled = opts.disablePg
+    ? false
+    : Boolean(opts.pgUrl) || (!isSimServer && !isMemoryDb && process.env['RH_PG_DISABLED'] !== '1');
+  const pgStore = new PgSettingsStore({
+    connectionString: opts.pgUrl,
+    enabled: pgEnabled,
+    logger: {
+      warn: (msg) => app.log.warn(msg),
+    },
+  });
+  const pgCandleCache = new PgCandleCache(pgStore, {
+    logger: {
+      warn: (msg) => app.log.warn(msg),
+    },
+  });
+
+  app.addHook('onClose', async () => {
+    await pgStore.close();
+  });
+
+  let persistenceInitPromise: Promise<boolean> | null = null;
+  async function initPersistence(): Promise<boolean> {
+    if (persistenceInitPromise) return persistenceInitPromise;
+    persistenceInitPromise = (async (): Promise<boolean> => {
+      const ready = await pgStore.init();
+      if (!ready || isClosing) {
+        return false;
+      }
+      try {
+        // 1. Bidirectional timestamp-compared hydration for risk_policy
+        const pgRisk = await pgStore.getWithTimestamp<unknown>('risk_policy');
+        if (isClosing) return false;
+        const localRiskUpdatedAtMs = ledger.getRiskPolicyUpdatedAtMs();
+        if (pgRisk.status === 'missing') {
+          if (localRiskUpdatedAtMs > 0) {
+            await pgStore.set('risk_policy', ledger.getRiskPolicy(), localRiskUpdatedAtMs);
+          }
+        } else if (pgRisk.status === 'found') {
+          const pgRiskParsed = RiskPolicySchema.safeParse(pgRisk.value);
+          if (pgRiskParsed.success && pgRisk.updatedAtMs >= localRiskUpdatedAtMs) {
+            ledger.saveRiskPolicy(pgRiskParsed.data, pgRisk.updatedAtMs);
+          } else if (
+            localRiskUpdatedAtMs > 0 &&
+            (!pgRiskParsed.success || localRiskUpdatedAtMs > pgRisk.updatedAtMs)
+          ) {
+            await pgStore.set(
+              'risk_policy',
+              ledger.getRiskPolicy(),
+              Math.max(localRiskUpdatedAtMs, pgRisk.updatedAtMs),
+            );
+          }
+        }
+
+        // 2. Bidirectional timestamp-compared hydration for watchlist_overrides
+        const pgWatchlist = await pgStore.getWithTimestamp<unknown>('watchlist_overrides');
+        if (isClosing) return false;
+        const localWatchlist = ledger.getWatchlistOverridesWithMeta();
+        if (pgWatchlist.status === 'missing') {
+          if (
+            localWatchlist.updatedAtMs > 0 ||
+            localWatchlist.added.length > 0 ||
+            localWatchlist.removed.length > 0
+          ) {
+            await pgStore.set(
+              'watchlist_overrides',
+              {
+                added: localWatchlist.added,
+                removed: localWatchlist.removed,
+              },
+              localWatchlist.updatedAtMs || undefined,
+            );
+          }
+        } else if (pgWatchlist.status === 'found') {
+          const pgWatchlistParsed = WatchlistOverridesSchema.safeParse(pgWatchlist.value);
+          if (pgWatchlistParsed.success && pgWatchlist.updatedAtMs >= localWatchlist.updatedAtMs) {
+            ledger.setWatchlistOverrides(
+              pgWatchlistParsed.data.added,
+              pgWatchlistParsed.data.removed,
+              pgWatchlist.updatedAtMs,
+            );
+          } else if (
+            localWatchlist.updatedAtMs > 0 &&
+            (!pgWatchlistParsed.success || localWatchlist.updatedAtMs > pgWatchlist.updatedAtMs)
+          ) {
+            await pgStore.set(
+              'watchlist_overrides',
+              {
+                added: localWatchlist.added,
+                removed: localWatchlist.removed,
+              },
+              Math.max(localWatchlist.updatedAtMs, pgWatchlist.updatedAtMs),
+            );
+          }
+        }
+
+        // 3. Bidirectional timestamp-compared hydration for ui_preferences
+        const pgPrefs = await pgStore.getWithTimestamp<unknown>('ui_preferences');
+        if (isClosing) return false;
+        const localPrefsMeta = ledger.getUiPreferencesWithMeta();
+        if (pgPrefs.status === 'missing') {
+          if (localPrefsMeta.updatedAtMs > 0 && Object.keys(localPrefsMeta.preferences).length > 0) {
+            await pgStore.set('ui_preferences', localPrefsMeta.preferences, localPrefsMeta.updatedAtMs);
+          }
+        } else if (pgPrefs.status === 'found') {
+          if (isPlainRecord(pgPrefs.value) && pgPrefs.updatedAtMs >= localPrefsMeta.updatedAtMs) {
+            ledger.mergeUiPreferences(pgPrefs.value, pgPrefs.updatedAtMs);
+          } else if (
+            localPrefsMeta.updatedAtMs > 0 &&
+            (!isPlainRecord(pgPrefs.value) || localPrefsMeta.updatedAtMs > pgPrefs.updatedAtMs)
+          ) {
+            await pgStore.set(
+              'ui_preferences',
+              localPrefsMeta.preferences,
+              Math.max(localPrefsMeta.updatedAtMs, pgPrefs.updatedAtMs),
+            );
+          }
+        }
+      } catch (err) {
+        app.log.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          'PostgreSQL settings hydration warning; continuing with SQLite state',
+        );
+      }
+      return pgStore.isReady();
+    })();
+    return persistenceInitPromise;
+  }
+
+  if (pgEnabled) {
+    void initPersistence();
+  }
+
+  // Resolve built SPA dir (registered inside the guarded plugin below so onRequest protects static routes too!)
+  const defaultStaticDir = resolve(dirname(fileURLToPath(import.meta.url)), '../../../web/dist');
+  const resolvedStaticDir = opts.staticDir === null ? null : (opts.staticDir ?? defaultStaticDir);
+  const hasStaticSpa = Boolean(resolvedStaticDir && existsSync(resolve(resolvedStaticDir, 'index.html')));
+
+  // -------------------------------------------------------------------------
+  // Security Helpers (Host, Origin, Sec-Fetch-Site, Session Cookie, CSRF)
+  // -------------------------------------------------------------------------
+
+  function getAllowedPorts(): Set<number> {
+    const ports = new Set<number>([actualBoundPort, configuredPort]);
+    for (const p of allowedDevPorts) ports.add(p);
+    // Also allow Fastify inject default port 80 when host is localhost/127.0.0.1 in tests
+    return ports;
+  }
+
+  function isAllowedHostHeader(hostHeader: string | undefined): boolean {
+    if (!hostHeader) return false;
+    const trimmed = hostHeader.trim().toLowerCase();
+    if (allowedHostSet.has(normalizeHttpHost(trimmed))) {
+      return true;
+    }
+    // Fastify inject uses "localhost:80" by default when no Host header is explicitly set
+    if (trimmed === 'localhost:80' || trimmed === '127.0.0.1:80') {
+      return actualBoundPort === 0 || configuredPort === 0;
+    }
+    const match = /^(127\.0\.0\.1|localhost)(?::(\d+))?$/.exec(trimmed);
+    if (!match) return false;
+    const portNum = match[2] ? Number(match[2]) : 80;
+    if (actualBoundPort === 0 && configuredPort === 0) return true;
+    return getAllowedPorts().has(portNum);
+  }
+
+  function isAllowedOriginHeader(originHeader: string | undefined): boolean {
+    if (!originHeader) return true; // Non-CORS / same-origin GET or curl/inject without Origin
+    try {
+      const parsed = new URL(originHeader);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+      const hostWithPort = parsed.port
+        ? `${parsed.hostname.toLowerCase()}:${parsed.port}`
+        : parsed.hostname.toLowerCase();
+      if (allowedHostSet.has(normalizeHttpHost(hostWithPort))) return true;
+      if (parsed.protocol !== 'http:') return false;
+      const hostname = parsed.hostname.toLowerCase();
+      if (hostname !== '127.0.0.1' && hostname !== 'localhost') return false;
+      const portNum = parsed.port ? Number(parsed.port) : 80;
+      if (actualBoundPort === 0 && configuredPort === 0) return true;
+      return getAllowedPorts().has(portNum);
+    } catch {
+      return false;
+    }
+  }
+
+  function validateRequestOriginSecurity(
+    req: FastifyRequest,
+    optsCheck: { isExemptCrossSite: boolean; isWebSocket: boolean; isApiPath: boolean },
+  ): { ok: true } | { ok: false; reason: string } {
+    if (!isAllowedHostHeader(req.headers.host)) {
+      return { ok: false, reason: `Forbidden Host header: ${req.headers.host ?? 'missing'}` };
+    }
+
+    if (optsCheck.isExemptCrossSite) {
+      return { ok: true };
+    }
+
+    const origin = req.headers.origin;
+    const isMutating = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
+
+    if (optsCheck.isWebSocket) {
+      if (!origin) {
+        return { ok: false, reason: 'Missing Origin header on WebSocket upgrade' };
+      }
+      if (!isAllowedOriginHeader(origin)) {
+        return { ok: false, reason: `Forbidden WebSocket Origin header: ${origin}` };
+      }
+      try {
+        const originHost = normalizeHttpHost(new URL(origin).host);
+        const reqHost = normalizeHttpHost(req.headers.host ?? '');
+        if (originHost !== reqHost) {
+          return { ok: false, reason: `WebSocket Origin host (${originHost}) does not match Host (${reqHost})` };
+        }
+      } catch {
+        return { ok: false, reason: `Invalid WebSocket Origin header: ${origin}` };
+      }
+    } else if (origin) {
+      if (!isAllowedOriginHeader(origin)) {
+        return { ok: false, reason: `Forbidden Origin header: ${origin}` };
+      }
+      if (isMutating) {
+        try {
+          const originHost = normalizeHttpHost(new URL(origin).host);
+          const reqHost = normalizeHttpHost(req.headers.host ?? '');
+          if (originHost !== reqHost) {
+            return { ok: false, reason: `Origin host (${originHost}) does not match Host (${reqHost})` };
+          }
+        } catch {
+          return { ok: false, reason: `Invalid Origin header: ${origin}` };
+        }
+      }
+    }
+
+    const secFetchSite = req.headers['sec-fetch-site'];
+    if (typeof secFetchSite === 'string' && secFetchSite.length > 0) {
+      const normalized = secFetchSite.toLowerCase();
+      const allowedFetchSites = optsCheck.isWebSocket
+        ? new Set(['same-origin'])
+        : req.method === 'GET' && !optsCheck.isApiPath
+          ? new Set(['same-origin', 'none'])
+          : new Set(['same-origin']);
+      if (!allowedFetchSites.has(normalized)) {
+        return { ok: false, reason: `Forbidden Sec-Fetch-Site header: ${secFetchSite}` };
+      }
+    }
+
+    return { ok: true };
+  }
+
+  function createSessionAndSetCookie(reply: FastifyReply): SessionRecord {
+    const sid = randomBytes(24).toString('base64url');
+    const csrfToken = randomBytes(24).toString('base64url');
+    const nowMs = clock.now();
+    for (const [key, rec] of sessions) {
+      if (nowMs - rec.createdAtMs >= SESSION_TTL_MS) {
+        sessions.delete(key);
+      }
+    }
+    while (sessions.size >= MAX_SESSIONS) {
+      const oldestKey = sessions.keys().next().value;
+      if (oldestKey === undefined) break;
+      sessions.delete(oldestKey);
+    }
+    const record: SessionRecord = { id: sid, csrfToken, createdAtMs: nowMs };
+    sessions.set(sid, record);
+    persistSessionsToDisk();
+    reply.setCookie(SESSION_COOKIE_NAME, sid, {
+      httpOnly: true,
+      sameSite: 'strict',
+      path: '/',
+      maxAge: Math.floor(SESSION_TTL_MS / 1000),
+      secure: false, // Local 127.0.0.1 HTTP loopback
+    });
+    return record;
+  }
+
+  function parseCookieHeader(header: string | undefined, name: string): string | null {
+    if (!header) return null;
+    for (const part of header.split(';')) {
+      const eq = part.indexOf('=');
+      if (eq < 0) continue;
+      const k = part.slice(0, eq).trim();
+      if (k === name) {
+        try {
+          return decodeURIComponent(part.slice(eq + 1).trim());
+        } catch {
+          return part.slice(eq + 1).trim();
+        }
+      }
+    }
+    return null;
+  }
+
+  function getRequestSession(req: FastifyRequest): SessionRecord | null {
+    const sid = req.cookies?.[SESSION_COOKIE_NAME] ?? parseCookieHeader(req.headers.cookie, SESSION_COOKIE_NAME);
+    if (!sid || typeof sid !== 'string') return null;
+    const rec = sessions.get(sid) ?? null;
+    if (!rec) return null;
+    if (clock.now() - rec.createdAtMs >= SESSION_TTL_MS) {
+      sessions.delete(sid);
+      persistSessionsToDisk();
+      return null;
+    }
+    return rec;
+  }
+
+  // Register routes & hooks inside a queued plugin so @fastify/cookie and @fastify/websocket
+  // are guaranteed initialized before hooks and the /ws route register.
+  void app.register(async (app) => {
+  // Global security hook for EVERY HTTP request & WS upgrade request
+  app.addHook('onRequest', async (req, reply) => {
+    const decodedPath = decodeRequestPath(req.url);
+    if (decodedPath === null) {
+      return reply.code(400).send({ error: 'Invalid percent-encoded URI', code: 'INVALID_URI' });
+    }
+    const path = decodedPath.length > 1 ? decodedPath.replace(/\/+$/, '') : decodedPath;
+    const normPath = path.toLowerCase();
+    const routeUrl = typeof req.routeOptions?.url === 'string' ? req.routeOptions.url : '';
+    const isApiPath = normPath.startsWith('/api/') || routeUrl.startsWith('/api/');
+    const isWsPath = normPath === '/ws' || routeUrl === '/ws';
+    const isExempt =
+      (path === '/oauth/callback' ||
+        path === '/auth/control-plane/callback' ||
+        path === '/bootstrap' ||
+        path === '/healthz' ||
+        path === '/internal/entitlement-token') &&
+      (!routeUrl ||
+        routeUrl === '/oauth/callback' ||
+        routeUrl === '/auth/control-plane/callback' ||
+        routeUrl === '/bootstrap' ||
+        routeUrl === '/healthz' ||
+        routeUrl === '/internal/entitlement-token');
+    const isWs = isWsPath && Boolean((req as unknown as { ws?: boolean }).ws);
+
+    const sec = validateRequestOriginSecurity(req, {
+      isExemptCrossSite: isExempt,
+      isWebSocket: isWs || isWsPath,
+      isApiPath,
+    });
+    if (!sec.ok) {
+      return reply.code(403).send({ error: sec.reason, code: 'FORBIDDEN_ORIGIN' });
+    }
+
+    // Never allow Upgrade header on non-/ws routes (blocks Upgrade: websocket CSRF bypass!)
+    if (!isWsPath && req.headers.upgrade !== undefined) {
+      return reply.code(403).send({
+        error: 'Upgrade header not allowed on HTTP API routes',
+        code: 'UPGRADE_NOT_ALLOWED',
+      });
+    }
+
+    // Enforce session cookie on /ws (and NEVER early-return for /api/v1/*!)
+    if (isWs || isWsPath) {
+      const session = getRequestSession(req);
+      if (!session) {
+        return reply.code(401).send({ error: 'Unauthorized WebSocket connection', code: 'SESSION_REQUIRED' });
+      }
+      if (!isWs) {
+        return reply.code(426).send({ error: 'WebSocket upgrade required', code: 'UPGRADE_REQUIRED' });
+      }
+      return;
+    }
+
+    if (isApiPath) {
+      const isLogoGet =
+        req.method === 'GET' &&
+        (normPath.startsWith('/api/v1/logos/') || routeUrl === '/api/v1/logos/:symbol');
+      const isSessionExemptApi =
+        isLogoGet ||
+        ((path === '/api/v1/bootstrap' || path === '/api/v1/session') &&
+          (!routeUrl || routeUrl === '/api/v1/bootstrap' || routeUrl === '/api/v1/session'));
+      if (isSessionExemptApi) {
+        return;
+      }
+      const session = getRequestSession(req);
+      if (!session) {
+        return reply.code(401).send({ error: 'Local cockpit session required', code: 'SESSION_REQUIRED' });
+      }
+      if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+        const headerToken = req.headers['x-csrf-token'];
+        if (typeof headerToken !== 'string' || !safeEqual(headerToken, session.csrfToken)) {
+          return reply.code(403).send({ error: 'Invalid or missing X-CSRF-Token', code: 'INVALID_CSRF' });
+        }
+      }
+    }
+  });
+
+  // Security response headers on all HTTP responses
+  app.addHook('onSend', async (req, reply, payload) => {
+    const decodedPath = decodeRequestPath(req.url) ?? (req.url.split('?')[0] ?? '/');
+    const path = (decodedPath.length > 1 ? decodedPath.replace(/\/+$/, '') : decodedPath).toLowerCase();
+    const routeUrl = typeof req.routeOptions?.url === 'string' ? req.routeOptions.url : '';
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('X-Frame-Options', 'DENY');
+    if (!reply.getHeader('Content-Security-Policy')) {
+      const rawReqHost = typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
+      const cspHost = rawReqHost && isAllowedHostHeader(rawReqHost) ? normalizeHttpHost(rawReqHost) : '';
+      const connectSrc = cspHost ? `'self' ws://${cspHost} wss://${cspHost}` : "'self'";
+      reply.header(
+        'Content-Security-Policy',
+        `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data:; connect-src ${connectSrc}; font-src 'self' data: https://fonts.gstatic.com; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
+      );
+    }
+    const isLogoPath = path.startsWith('/api/v1/logos/') || routeUrl === '/api/v1/logos/:symbol';
+    if (
+      !isLogoPath &&
+      (path.startsWith('/api/') ||
+        path.startsWith('/oauth/') ||
+        path.startsWith('/auth/') ||
+        path === '/bootstrap' ||
+        routeUrl.startsWith('/api/') ||
+        routeUrl.startsWith('/oauth/') ||
+        routeUrl.startsWith('/auth/') ||
+        routeUrl === '/bootstrap')
+    ) {
+      reply.header('Cache-Control', 'no-store');
+    }
+    return payload;
+  });
+
+  if (hasStaticSpa && resolvedStaticDir) {
+    void app.register(fastifyStatic, {
+      root: resolvedStaticDir,
+      prefix: '/',
+      wildcard: true,
+    });
+  }
+
+  // Centralized domain error mapping
+  function sendDomainError(reply: FastifyReply, err: unknown): FastifyReply {
+    if (err instanceof IdempotencyConflictError) {
+      return reply.code(409).send({ error: err.message, code: err.code });
+    }
+    if (err instanceof GuardRejectedError) {
+      return reply.code(422).send({
+        error: err.message,
+        code: err.code,
+        evaluation: err.evaluation,
+      });
+    }
+    if (err instanceof McpSchemaMismatchError) {
+      return reply.code(503).send({ error: err.message, code: 'SCHEMA_MISMATCH' });
+    }
+    if (err instanceof AuthRequiredError) {
+      return reply.code(401).send({ error: err.message, code: err.code });
+    }
+    if (err instanceof RateLimitError) {
+      return reply.code(429).send({ error: err.message, code: 'RATE_LIMITED' });
+    }
+    if (err instanceof EntitlementError) {
+      return reply.code(err.statusCode).send({ error: err.message, code: err.code });
+    }
+    if (err instanceof OAuthFlowError) {
+      return reply.code(err.statusCode).send({ error: err.message, code: err.code });
+    }
+    if (err instanceof ExecutionError) {
+      return reply.code(err.statusCode).send({ error: err.message, code: err.code });
+    }
+    if (err instanceof McpToolError) {
+      return reply.code(err.isDeterministicReject ? 422 : 502).send({
+        error: err.message,
+        code: 'BROKER_TOOL_ERROR',
+      });
+    }
+    if (err instanceof z.ZodError) {
+      return reply.code(400).send({
+        error: 'Validation failed',
+        code: 'VALIDATION_ERROR',
+        issues: err.issues,
+      });
+    }
+    return reply.code(500).send({
+      error: err instanceof Error ? err.message : 'Internal server error',
+      code: 'INTERNAL_ERROR',
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Bootstrap, Session & OAuth 2.1 Routes
+  // -------------------------------------------------------------------------
+
+  app.get('/healthz', async (_req, reply) => {
+    return reply.code(200).send({ ok: true, port: actualBoundPort });
+  });
+
+  registerEntitlementRoutes(app, {
+    entitlementManager,
+    getBoundPort: () => actualBoundPort,
+    desktopIpcSecret: opts.desktopIpcSecret,
+    sendDomainError,
+  });
+
+  registerAuthRoutes(app, {
+    entitlementManager,
+    oauthManager,
+    mcpClient,
+    executionEngine,
+    triggerEngine,
+    clock,
+    isSimServer,
+    keepLocalSessionOnBrokerLogout: Boolean(opts.desktopIpcSecret),
+    allowLoopbackAutoSession,
+    configuredPublicUrl,
+    sessionCookieName: SESSION_COOKIE_NAME,
+    initPersistence,
+    consumeBootCode,
+    createSessionAndSetCookie,
+    getRequestSession,
+    normalizeHttpHost,
+    buildSnapshot,
+    refreshAll,
+    broadcastToast,
+    invalidateInFlightForLogout: () => {
+      authSessionEpoch += 1;
+      accountSwitchSeq += 1;
+      (executionEngine as { abortAllActiveChases?: () => void }).abortAllActiveChases?.();
+      if (activeChainLoadAbort) {
+        activeChainLoadAbort.abort();
+        activeChainLoadAbort = null;
+      }
+      if (chainPrefetchAbort) {
+        chainPrefetchAbort.abort();
+        chainPrefetchAbort = null;
+      }
+      validBootCodes.clear();
+      safeUnlink(launchUrlFilePath);
+      mcpClient.clearSessionState();
+    },
+    clearSessionsOnLogout: () => {
+      sessions.clear();
+      purgeSessionsOnDisk();
+    },
+    closeWsClientsAndClearCachesOnLogout: () => {
+      if (!opts.desktopIpcSecret) {
+        // Close and clear all WebSocket clients (4001 signals auth loss so open tabs stay logged out)
+        for (const sock of [...wsClients]) {
+          try {
+            sock.close(4001, 'Logged out');
+          } catch {
+            // ignore
+          }
+        }
+        wsClients.clear();
+      }
+
+      // Clear ALL account, broker, quote, chain, chart, and enrichment caches
+      accountDataCache.clear();
+      accounts = [];
+      activeAccountNumber = null;
+      loadedPositionsAccountNumber = null;
+      userSelectedAccount = false;
+      portfolio = null;
+      portfolioSparkline = [];
+      optionPositions = [];
+      equityPositions = [];
+      brokerOrders = [];
+      activeChain = null;
+      selectedChainSettlement = null;
+      chainQuoteCursor = 0;
+      heldQuoteCursor = 0;
+      focusedOptionIds = [];
+      quoteWarmInFlight.clear();
+      lastPollSuccessMs = 0;
+      lastEquityPositionsPollMs = 0;
+      lastOrdersPositionsPollMs = 0;
+      quoteCache.clear();
+      instrumentCache.clear();
+      verifiedInstrumentIds.clear();
+      underlyingQuotesCache.clear();
+      underlyingQuoteAsOfCache.clear();
+      equityQuoteCache.clear();
+      chainMetaCache.clear();
+      chainInstrumentsCache.clear();
+      chainPrefetchInFlight.clear();
+      priorCloseBackfilledKeys.clear();
+      priorCloseBackfillInFlight.clear();
+      chartCacheEpoch += 1;
+      chartCandlesCache.clear();
+      chartCandlesInFlight.clear();
+      watchlistsEpoch += 1;
+      clearEnrichmentCaches();
+      if (opts.desktopIpcSecret) {
+        broadcastSnapshot();
+      }
+    },
+    sendDomainError,
+  });
+
+  // -------------------------------------------------------------------------
+  // Snapshot, Refresh, Account, Chain, Policy Routes
+  // -------------------------------------------------------------------------
+
+  app.get('/api/v1/snapshot', async (_req, reply) => {
+    await initPersistence();
+    return reply.code(200).send(buildSnapshot());
+  });
+
+  app.post('/api/v1/refresh', async (_req, reply) => {
+    try {
+      serverWatchdogGap = null;
+      const state = mcpClient.getTransportState();
+      if (state === 'DEGRADED' || state === 'DISCONNECTED') {
+        await initializeConnection();
+      }
+      const snap = await refreshAll(RequestLane.INTERACTIVE);
+      return reply.code(200).send(snap);
+    } catch (err) {
+      return sendDomainError(reply, err);
+    }
+  });
+
+  app.post('/api/v1/account/select', async (req, reply) => {
+    try {
+      const body = z.object({ accountNumber: z.string().min(1).max(64) }).parse(req.body);
+      if (!accounts.some((a) => a.accountNumber === body.accountNumber)) {
+        return reply.code(404).send({ error: `Account ${body.accountNumber} not found`, code: 'ACCOUNT_NOT_FOUND' });
+      }
+      // Persist current account state before switching
+      saveActiveAccountCache();
+
+      activeAccountNumber = body.accountNumber;
+      userSelectedAccount = true;
+      const switchSeq = ++accountSwitchSeq;
+
+      // Immediately restore cached state (or clean empty state) for instant UI paint,
+      // but NEVER mark positions freshly loaded until refreshAccountOnly commits from broker!
+      const cached = accountDataCache.get(body.accountNumber);
+      if (cached) {
+        portfolio = cached.portfolio;
+        portfolioSparkline = [...cached.portfolioSparkline];
+        optionPositions = [...cached.optionPositions];
+        equityPositions = [...cached.equityPositions];
+        brokerOrders = [...cached.brokerOrders];
+      } else {
+        portfolio = null;
+        portfolioSparkline = [];
+        optionPositions = [];
+        equityPositions = [];
+        brokerOrders = [];
+      }
+      loadedPositionsAccountNumber = null;
+      syncHeldQtyOntoActiveChain();
+      broadcastSnapshot();
+
+      // Run fast account-only sync (no 50-contract chain re-fetch!)
+      // Transient upstream MCP error returns 200 with warning since switch already succeeded.
+      try {
+        const snap = await refreshAccountOnly(body.accountNumber, switchSeq, RequestLane.INTERACTIVE);
+        if (switchSeq !== accountSwitchSeq) {
+          return reply.code(200).send({ ok: true, snapshot: buildSnapshot() });
+        }
+        return reply.code(200).send({ ok: true, snapshot: snap });
+      } catch (refreshErr) {
+        const warning = refreshErr instanceof Error ? refreshErr.message : String(refreshErr);
+        return reply.code(200).send({ ok: true, snapshot: buildSnapshot(), warning });
+      }
+    } catch (err) {
+      return sendDomainError(reply, err);
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Market Data, Chain, Chart, L2 & Quote Routes
+  // -------------------------------------------------------------------------
+
+  registerMarketDataRoutes(app, {
+    mcpClient,
+    pgCandleCache,
+    initPersistence,
+    shutdownSignal: shutdownAbortController.signal,
+    clock,
+    isSimServer,
+    ignoreMarketClosed: opts.ignoreMarketClosed ?? isSimServer,
+    validSymbolRe: VALID_SYMBOL_RE,
+    safeOptionIdRe: SAFE_OPTION_ID_RE,
+    l2BookTtlMs: L2_BOOK_TTL_MS,
+    optionCandlesTtlMs: OPTION_CANDLES_TTL_MS,
+    maxConcurrentQuoteWarms: MAX_CONCURRENT_QUOTE_WARMS,
+    chartCandlesCache,
+    chartCandlesInFlight,
+    underlyingQuotesCache,
+    underlyingQuoteAsOfCache,
+    equityQuoteCache,
+    priceBookCache,
+    priceBookInFlight,
+    optionCandlesCache,
+    optionCandlesInFlight,
+    quoteCache,
+    instrumentCache,
+    quoteWarmInFlight,
+    getSelectedChainSymbol: () => selectedChainSymbol,
+    getSelectedStrikeRadius: () => selectedStrikeRadius,
+    getChartCacheEpoch: () => chartCacheEpoch,
+    getEnrichmentEpoch: () => enrichmentEpoch,
+    getAuthSessionEpoch: () => authSessionEpoch,
+    getIsClosing: () => isClosing,
+    getFocusedOptionId: () => focusedOptionIds[0] ?? null,
+    setFocusedOptionId: (optionId) => {
+      setFocusedOptionIdsList(optionId ? [optionId] : []);
+    },
+    getFocusedOptionIds: () => [...focusedOptionIds],
+    setFocusedOptionIds: (optionIds) => {
+      setFocusedOptionIdsList(optionIds);
+    },
+    getOptionPositions: () => optionPositions,
+    setOptionPositions: (positions) => {
+      optionPositions = positions;
+    },
+    getActiveChain: () => activeChain,
+    setActiveChain: (chain) => {
+      activeChain = chain;
+    },
+    loadChain,
+    setChartCandlesCacheEntry,
+    setPriceBookCacheEntry,
+    setOptionCandlesCacheEntry,
+    upsertQuoteRaceSafe,
+    mergeQuotesIntoOptionPositions,
+    broadcastSnapshot,
+    broadcastQuoteDelta,
+    sendDomainError,
+  });
+
+  registerWatchlistRoutes(app, {
+    ledger,
+    pgStore,
+    mcpClient,
+    clock,
+    shutdownSignal: shutdownAbortController.signal,
+    defaultWatchlistSymbols: DEFAULT_WATCHLIST_SYMBOLS,
+    validSymbolRe: VALID_SYMBOL_RE,
+    safeOptionIdRe: SAFE_OPTION_ID_RE,
+    initPersistence,
+    getMergedWatchlistSymbols,
+    recordEquityQuotes,
+    broadcastSnapshot,
+    getOptionWatchlistIds: () => optionWatchlistIds,
+    setOptionWatchlistIds: (next) => {
+      optionWatchlistIds = next;
+    },
+    bumpWatchlistsEpochAndResetPoll: () => {
+      watchlistsEpoch += 1;
+      lastWatchlistsPollMs = 0;
+    },
+    sendDomainError,
+  });
+
+  registerLogoProxyRoutes(app, { clock, isSimServer });
+
+  registerPolicyRoutes(app, {
+    ledger,
+    pgStore,
+    clock,
+    initPersistence,
+    getPortfolio: () => portfolio,
+    broadcastSnapshot,
+    sendDomainError,
+  });
+
+  // -------------------------------------------------------------------------
+  // Persistent UI Preferences Routes
+  // -------------------------------------------------------------------------
+
+  registerPreferencesRoutes(app, {
+    ledger,
+    pgStore,
+    clock,
+    initPersistence,
+    uiPreferencesPatchSchema: UiPreferencesPatchSchema,
+    maxUiPreferencesBytes: MAX_UI_PREFERENCES_BYTES,
+    sendDomainError,
+  });
+
+  // -------------------------------------------------------------------------
+  // Order Execution & Audit Routes
+  // -------------------------------------------------------------------------
+
+  registerOrderRoutes(app, {
+    ledger,
+    entitlementManager,
+    executionEngine,
+    triggerEngine,
+    safeOptionIdRe: SAFE_OPTION_ID_RE,
+    getActiveAccountNumber: () => activeAccountNumber,
+    sendDomainError,
+  });
+
+  // -------------------------------------------------------------------------
+  // Underlying Price Trigger & OCO Bracket Routes
+  // -------------------------------------------------------------------------
+
+  registerTriggerRoutes(app, {
+    ledger,
+    entitlementManager,
+    triggerEngine,
+    mcpClient,
+    instrumentCache,
+    underlyingQuotesCache,
+    maxArmedTriggersPerAccount: MAX_ARMED_TRIGGERS_PER_ACCOUNT,
+    getActiveAccountNumber: () => activeAccountNumber,
+    getOptionPositions: () => optionPositions,
+    getQuote: (optionId) => stateProvider.getQuote(optionId),
+    upsertQuoteRaceSafe,
+    ensurePositionInstruments,
+    recordEquityQuotes,
+    sendDomainError,
+  });
+
+  // -------------------------------------------------------------------------
+  // WebSocket /ws
+  // -------------------------------------------------------------------------
+
+  app.get('/ws', { websocket: true }, (socket) => {
+    if (wsClients.size >= MAX_WS_CLIENTS) {
+      try {
+        socket.close(1008, 'Maximum WebSocket client limit reached');
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    wsClients.add(socket);
+    hasEverHadWsClient = true;
+    // Send immediate snapshot on connect
+    try {
+      socket.send(JSON.stringify({ type: 'SNAPSHOT', data: buildSnapshot() } satisfies WsServerMessage));
+    } catch {
+      wsClients.delete(socket);
+    }
+    // If the server was idle while no tabs were open, trigger an immediate live refresh on reconnect
+    if (
+      !opts.disableBackgroundPolling &&
+      mcpClient.getTransportState() === 'READY' &&
+      clock.now() - lastPollSuccessMs >= 2_000
+    ) {
+      void runFastBackgroundTick();
+    }
+    socket.on('close', () => {
+      wsClients.delete(socket);
+    });
+    socket.on('error', () => {
+      wsClients.delete(socket);
+    });
+  });
+
+  // SPA fallback route when static build is present
+  if (hasStaticSpa) {
+    app.setNotFoundHandler((req, reply) => {
+      const notFoundPath = (decodeRequestPath(req.url) ?? (req.url.split('?')[0] ?? '/')).toLowerCase();
+      if (
+        req.method === 'GET' &&
+        !notFoundPath.startsWith('/api/') &&
+        !notFoundPath.startsWith('/ws') &&
+        !notFoundPath.startsWith('/oauth/') &&
+        !notFoundPath.startsWith('/assets/')
+      ) {
+        return reply.sendFile('index.html');
+      }
+      return reply.code(404).send({ error: 'Not Found', code: 'NOT_FOUND' });
+    });
+  }
+  }); // end queued app.register plugin
+
+  // -------------------------------------------------------------------------
+  // Background Polling & Heartbeat Timers
+  // -------------------------------------------------------------------------
+
+  let pollTimer: TimerHandle | null = null;
+  let triggerTimer: TimerHandle | null = null;
+  let heartbeatTimer: TimerHandle | null = null;
+  let entitlementRefreshTimer: TimerHandle | null = null;
+
+  if (!opts.disableBackgroundPolling && entitlementManager.isRequired()) {
+    entitlementRefreshTimer = clock.setInterval(() => {
+      if (entitlementManager.hasStoredBundle()) {
+        void entitlementManager.refresh({ force: true }).catch(() => {
+          // Best-effort periodic membership revalidation
+        });
+      }
+    }, 15 * 60_000);
+  }
+
+  if (!opts.disableBackgroundPolling) {
+    const pollMs = Math.max(1_200, opts.pollIntervalMs ?? 1_500);
+    let lastServerWatchdogTickMs = clock.now();
+    const serverWatchdogThresholdMs = Math.max(15_000, pollMs * 3);
+    pollTimer = clock.setInterval(() => {
+      const tickNowMs = clock.now();
+      const tickElapsedMs = tickNowMs - lastServerWatchdogTickMs;
+      lastServerWatchdogTickMs = tickNowMs;
+      if (tickElapsedMs > serverWatchdogThresholdMs) {
+        const armedCount = ledger
+          .findArmedPriceTriggers()
+          .filter((t) => !activeAccountNumber || t.accountNumber === activeAccountNumber).length;
+        if (armedCount > 0) {
+          serverWatchdogGap = {
+            detectedAtMs: tickNowMs,
+            gapSec: Math.max(1, Math.round(tickElapsedMs / 1000)),
+            armedCount,
+          };
+          broadcastSnapshot();
+        }
+      }
+      const state = mcpClient.getTransportState();
+      if (state === 'READY') {
+        void runFastBackgroundTick();
+        void (
+          executionEngine as { retryStuckReconcilingOrders?: () => Promise<void> }
+        )
+          .retryStuckReconcilingOrders?.()
+          ?.then(() => triggerEngine.reconcileOnStartup())
+          ?.catch(() => {
+            // Best-effort background reconciliation retry
+          });
+      } else if (state === 'DEGRADED' && !reconnectInFlight && clock.now() >= nextDegradedReconnectMs) {
+        void initializeConnection();
+      }
+    }, pollMs);
+
+    triggerTimer = clock.setInterval(() => {
+      void runFastTriggerQuoteTick();
+    }, 500);
+
+    heartbeatTimer = clock.setInterval(() => {
+      broadcastWs({ type: 'HEARTBEAT', serverNowMs: clock.now() });
+    }, 15_000);
+  }
+
+  async function listen(portOverride?: number): Promise<{
+    host: string;
+    port: number;
+    url: string;
+    bootstrapUrl: string;
+  }> {
+    const targetPort = portOverride ?? configuredPort;
+    const listenOpts: FastifyListenOptions = { host, port: targetPort, exclusive: true };
+    await app.listen(listenOpts);
+    const addr = app.server.address();
+    if (addr && typeof addr === 'object') {
+      actualBoundPort = addr.port;
+    } else {
+      actualBoundPort = targetPort;
+    }
+    const url = `http://${host}:${actualBoundPort}`;
+    return {
+      host,
+      port: actualBoundPort,
+      url,
+      bootstrapUrl: `${url}/#code=${initialBootCode}`,
+    };
+  }
+
+  async function close(): Promise<void> {
+    isClosing = true;
+    authSessionEpoch += 1;
+    enrichmentEpoch += 1;
+    chartCacheEpoch += 1;
+    safeUnlink(launchUrlFilePath);
+    (executionEngine as { abortAllActiveChases?: () => void }).abortAllActiveChases?.();
+    if (activeChainLoadAbort) {
+      activeChainLoadAbort.abort();
+      activeChainLoadAbort = null;
+    }
+    if (chainPrefetchAbort) {
+      chainPrefetchAbort.abort();
+      chainPrefetchAbort = null;
+    }
+    if (!shutdownAbortController.signal.aborted) {
+      shutdownAbortController.abort();
+    }
+    if (pollTimer) {
+      pollTimer.cancel();
+      pollTimer = null;
+    }
+    if (triggerTimer) {
+      triggerTimer.cancel();
+      triggerTimer = null;
+    }
+    if (heartbeatTimer) {
+      heartbeatTimer.cancel();
+      heartbeatTimer = null;
+    }
+    if (entitlementRefreshTimer) {
+      entitlementRefreshTimer.cancel();
+      entitlementRefreshTimer = null;
+    }
+    for (const sock of [...wsClients]) {
+      try {
+        sock.close(1001, 'Server shutting down');
+      } catch {
+        // ignore
+      }
+    }
+    wsClients.clear();
+    rateGovernor.dispose();
+    try {
+      await mcpClient.disconnect();
+    } finally {
+      try {
+        await app.close();
+      } finally {
+        if (persistenceInitPromise) {
+          try {
+            await persistenceInitPromise;
+          } catch {
+            // ignore shutdown hydration errors
+          }
+        }
+        ledger.close();
+      }
+    }
+  }
+
+  return {
+    app,
+    ledger,
+    pgStore,
+    tokenStore,
+    entitlementManager,
+    oauthManager,
+    rateGovernor,
+    mcpClient,
+    executionEngine,
+    triggerEngine,
+    getInitialBootCode: () => initialBootCode,
+    issueBootCode: () => {
+      pruneExpiredBootCodes();
+      const code = randomBytes(24).toString('base64url');
+      validBootCodes.set(code, clock.now() + BOOT_CODE_TTL_MS);
+      return code;
+    },
+    initPersistence,
+    initializeConnection,
+    refreshAll,
+    buildSnapshot,
+    listen,
+    close,
+  };
+}

@@ -1,0 +1,244 @@
+import { readFileSync } from 'node:fs';
+import { createServer as createNetServer } from 'node:net';
+import { dirname, join } from 'node:path';
+import { FakeRobinhoodMcpServer } from '@better-robinhood/fake-mcp';
+import { createApp, DEFAULT_BFF_HOST, DEFAULT_BFF_PORT } from './api/createApp.js';
+import { InMemoryTokenStore, createDefaultTokenStore, type TokenStore } from './auth/tokenStore.js';
+import { atomicWriteFile0600, DEFAULT_DATA_DIR } from './storage/atomicFile.js';
+
+export * from './clock.js';
+export * from './auth/tokenStore.js';
+export * from './auth/oauthManager.js';
+export * from './auth/entitlementManager.js';
+export * from './mcp/rateGovernor.js';
+export * from './mcp/officialMcpClient.js';
+export * from './ledger/sqliteLedger.js';
+export * from './storage/pgSettingsStore.js';
+export * from './execution/guardrails.js';
+export * from './execution/executionEngine.js';
+export * from './execution/triggerEngine.js';
+export * from './api/createApp.js';
+
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
+
+async function resolveAvailableLoopbackPort(host: string, preferredPort: number): Promise<number> {
+  const tryBind = (candidate: number): Promise<number | null> =>
+    new Promise((resolvePort) => {
+      const srv = createNetServer();
+      srv.once('error', () => resolvePort(null));
+      srv.listen({ host, port: candidate, exclusive: true }, () => {
+        const addr = srv.address();
+        const bound = addr && typeof addr === 'object' ? addr.port : candidate;
+        srv.close(() => resolvePort(bound));
+      });
+    });
+
+  if (preferredPort > 0) {
+    const direct = await tryBind(preferredPort);
+    if (direct !== null) return direct;
+  }
+  const fallback = await tryBind(0);
+  if (fallback === null) {
+    throw new Error(`Unable to allocate a free loopback port on ${host}`);
+  }
+  return fallback;
+}
+
+async function main(): Promise<void> {
+  const host = (process.env['RH_HOST'] ?? DEFAULT_BFF_HOST).trim();
+  const allowNonLoopback = process.env['RH_ALLOW_NON_LOOPBACK_DEV'] === '1';
+  if (!allowNonLoopback && !LOOPBACK_HOSTS.has(host.toLowerCase())) {
+    throw new Error(
+      `Refusing to bind non-loopback RH_HOST="${host}". Use 127.0.0.1, ::1, or localhost (or set RH_ALLOW_NON_LOOPBACK_DEV=1 for explicit dev override).`,
+    );
+  }
+  const requestedPort = Number(process.env['RH_PORT'] ?? DEFAULT_BFF_PORT);
+  if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) {
+    throw new Error(`Invalid RH_PORT="${process.env['RH_PORT']}": must be an integer between 0 and 65535.`);
+  }
+  const desktopIpc = process.env['RH_DESKTOP_IPC'] === '1';
+  const port = desktopIpc
+    ? await resolveAvailableLoopbackPort(host, requestedPort)
+    : requestedPort;
+  const simMode = process.env['RH_SIM_MODE'] === '1' || process.env['RH_SIM_MODE'] === 'true';
+  const dataDir = (process.env['RH_DATA_DIR'] ?? '').trim() || DEFAULT_DATA_DIR;
+
+  let simServer: FakeRobinhoodMcpServer | null = null;
+  let simTickInterval: ReturnType<typeof setInterval> | null = null;
+  let mcpUrl = process.env['RH_MCP_URL'] ?? 'https://agent.robinhood.com/mcp/trading';
+  let tokenStore: TokenStore = createDefaultTokenStore({ dataDir });
+  let dbPath = process.env['RH_DB_PATH'] ?? join(dataDir, 'cockpit.sqlite');
+
+  if (simMode) {
+    const devBypassToken = 'rh-dev-sim-bypass-token';
+    simServer = new FakeRobinhoodMcpServer({
+      host: '127.0.0.1',
+      port: Number(process.env['RH_SIM_MCP_PORT'] ?? 0),
+      devBypassToken,
+    });
+    const addr = await simServer.start();
+    mcpUrl = addr.mcpUrl;
+    dbPath = process.env['RH_DB_PATH'] ?? join(dataDir, 'cockpit-sim.sqlite');
+
+    tokenStore = new InMemoryTokenStore({
+      accessToken: devBypassToken,
+      refreshToken: null,
+      expiresAtMs: Date.now() + 24 * 60 * 60_000,
+      clientId: 'sim-cockpit-client',
+      redirectUri: `http://${host}:${port}/oauth/callback`,
+      issuer: addr.baseUrl,
+      scope: 'trading',
+      tokenType: 'Bearer',
+    });
+
+    // Periodic subtle simulated market ticks so the cockpit breathes live
+    simTickInterval = setInterval(() => {
+      simServer?.tickMarket(Date.now());
+    }, 2_500);
+  }
+
+  const allowedHosts = (process.env['RH_ALLOWED_HOSTS'] ?? '')
+    .split(',')
+    .map((h) => h.trim())
+    .filter(Boolean);
+  const publicUrl = (process.env['RH_PUBLIC_URL'] ?? '').trim().replace(/\/+$/, '');
+
+  const allowLoopbackAutoSession =
+    simMode ||
+    (process.env['RH_ALLOW_LOOPBACK_SESSION'] === '1' && LOOPBACK_HOSTS.has(host.toLowerCase()));
+
+  const entitlementRequired = process.env['RH_ENTITLEMENT_REQUIRED'] === '1' && !simMode;
+  const entitlementPubKeyFile = (process.env['RH_ENTITLEMENT_PUBLIC_KEY_FILE'] ?? '').trim();
+  const entitlementPubKeyPem = entitlementPubKeyFile
+    ? readFileSync(entitlementPubKeyFile, 'utf8')
+    : (process.env['RH_ENTITLEMENT_PUBLIC_KEY_PEM'] ?? '').replace(/\\n/g, '\n');
+
+  const ctx = createApp({
+    host,
+    port,
+    mcpUrl,
+    redirectUri: `http://${host}:${port}/oauth/callback`,
+    isSimServer: simMode,
+    dbPath,
+    dataDir,
+    tokenStore,
+    allowedDevPorts: simMode ? [41974] : [],
+    allowedHosts,
+    publicUrl: publicUrl || undefined,
+    allowLoopbackAutoSession,
+    ignoreMarketClosed: simMode,
+    desktopIpcSecret: (process.env['RH_DESKTOP_IPC_SECRET'] ?? '').trim() || undefined,
+    entitlement: {
+      required: entitlementRequired,
+      controlPlaneUrl: process.env['RH_CONTROL_PLANE_URL'],
+      publicKeyPem: entitlementPubKeyPem || undefined,
+      dataDir,
+    },
+  });
+
+  await ctx.initPersistence();
+  const bound = await ctx.listen(port);
+  await ctx.initializeConnection();
+
+  const displayBaseUrl = publicUrl || bound.url;
+  const effectiveBootstrapUrl = publicUrl
+    ? `${publicUrl}/#code=${ctx.getInitialBootCode()}`
+    : bound.bootstrapUrl;
+  let launchInfoLine = `  Bootstrap URL:  ${effectiveBootstrapUrl}`;
+  if (!simMode) {
+    try {
+      const launchPath = join(dirname(dbPath), 'launch-url.txt');
+      atomicWriteFile0600(launchPath, `${effectiveBootstrapUrl}\n`);
+      launchInfoLine = `  Launch URL:     saved to ${launchPath} (chmod 600)`;
+    } catch {
+      launchInfoLine = '  Bootstrap URL:  [redacted from log — issue fresh boot code locally]';
+    }
+  }
+
+  if (desktopIpc) {
+    process.stdout.write(
+      `${JSON.stringify({
+        type: 'BETTER_ROBINHOOD_READY',
+        url: bound.url,
+        port: bound.port,
+        bootstrapUrl: bound.bootstrapUrl,
+      })}\n`,
+    );
+  }
+
+  const banner = [
+    '',
+    '====================================================================',
+    `  Better Robinhood Local BFF (${simMode ? 'SIMULATION MODE' : 'LIVE ROBINHOOD MCP'})`,
+    `  BFF URL:        ${displayBaseUrl} (${bound.url})`,
+    launchInfoLine,
+    `  MCP Endpoint:   ${mcpUrl}`,
+    `  Transport:      ${ctx.mcpClient.getTransportState()}`,
+    `  Settings Store: ${ctx.pgStore.isReady() ? 'PostgreSQL + SQLite' : 'SQLite'}`,
+    '====================================================================',
+    '',
+  ].join('\n');
+  process.stdout.write(banner);
+
+  let shuttingDown = false;
+  const SHUTDOWN_TIMEOUT_MS = 10_000;
+  const shutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    process.stdout.write(`\nShutting down Better Robinhood (${signal})...\n`);
+    if (simTickInterval) clearInterval(simTickInterval);
+
+    const forceTimer = setTimeout(() => {
+      process.stderr.write(`Shutdown timed out after ${SHUTDOWN_TIMEOUT_MS}ms; forcing exit.\n`);
+      process.exit(1);
+    }, SHUTDOWN_TIMEOUT_MS);
+    forceTimer.unref();
+
+    let exitCode = 0;
+    try {
+      await Promise.race([
+        (async () => {
+          try {
+            await ctx.close();
+          } finally {
+            if (simServer) {
+              await simServer.stop();
+            }
+          }
+        })(),
+        new Promise<never>((_, reject) => {
+          const t = setTimeout(() => reject(new Error('Graceful drain timed out')), SHUTDOWN_TIMEOUT_MS - 500);
+          t.unref();
+        }),
+      ]);
+    } catch (err) {
+      exitCode = 1;
+      process.stderr.write(
+        `Error during shutdown: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+      try {
+        ctx.ledger.close();
+      } catch {
+        // ignore double-close
+      }
+    } finally {
+      clearTimeout(forceTimer);
+      process.exit(exitCode);
+    }
+  };
+
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+}
+
+// Only execute CLI server entrypoint when run directly (or explicitly via RH_START_SERVER=1)
+const isDirectRun =
+  process.env['RH_START_SERVER'] === '1' ||
+  (process.argv[1] !== undefined && /[/\\]index\.(ts|js)$/.test(process.argv[1]));
+
+if (isDirectRun) {
+  main().catch((err) => {
+    process.stderr.write(`Fatal startup error: ${err instanceof Error ? err.message : String(err)}\n`);
+    process.exit(1);
+  });
+}

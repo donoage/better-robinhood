@@ -1,0 +1,2476 @@
+import { describe, it, expect, vi } from 'vitest';
+import {
+  DEFAULT_RISK_POLICY,
+  PENNY_MIN_TICKS,
+  type OptionContractQuote,
+  type OptionPosition,
+  type RiskPolicy,
+} from '@better-robinhood/shared';
+import { FakeClock } from '../clock.js';
+import { SqliteLedger } from '../ledger/sqliteLedger.js';
+import { TriggerEngine } from './triggerEngine.js';
+import {
+  deriveDeterministicUuidV4,
+  ExecutionError,
+  GuardRejectedError,
+  type ExecutionEngine,
+} from './executionEngine.js';
+
+function makePosition(overrides: Partial<OptionPosition> = {}): OptionPosition {
+  return {
+    optionId: 'opt-spy-600c',
+    chainId: 'chain-spy',
+    accountNumber: 'RH-AG-4821',
+    symbol: 'SPY',
+    strikeSubCents: 6_000_000,
+    expirationDate: '2026-12-18',
+    optionType: 'call',
+    positionType: 'long',
+    quantity: 5,
+    availableQty: 5,
+    workingCloseQty: 0,
+    collateralHeldQty: 0,
+    pendingExerciseQty: 0,
+    averageCostPerShareSubCents: 21_000,
+    multiplier: 100,
+    minTicks: PENNY_MIN_TICKS,
+    bidSubCents: 26_000,
+    askSubCents: 26_400,
+    markSubCents: 26_200,
+    lastTradeSubCents: 26_200,
+    priorCloseSubCents: 22_000,
+    unrealizedPnlCents: 26_000,
+    unrealizedPnlPct: 24.8,
+    marketValueCents: 131_000,
+    quoteAsOfMs: 1_797_270_000_000,
+    dte: 4,
+    tradable: true,
+    ...overrides,
+  };
+}
+
+function makeMockExec() {
+  const submitOrder = vi.fn(async () => ({
+    order: { id: 'local-ord-1' },
+    evaluation: { allowed: true },
+    idempotentReplay: false,
+    latencyMs: 12,
+  }));
+  const flattenPosition = vi.fn(async () => ({
+    sagaId: 'saga-1',
+    alreadyFlat: false,
+    haltedForManual: false,
+    qtyClosed: 5,
+    order: { id: 'local-flat-1' },
+  }));
+  return {
+    engine: { submitOrder, flattenPosition } as unknown as ExecutionEngine,
+    submitOrder,
+    flattenPosition,
+  };
+}
+
+describe('TriggerEngine (Underlying Price Exits & OCO Brackets)', () => {
+  const livePolicy: RiskPolicy = { ...DEFAULT_RISK_POLICY, mode: 'LIVE' };
+
+  it('creates an OCO bracket, fires Take Profit atomically once, and auto-cancels Stop Loss sibling', async () => {
+    const clock = new FakeClock(1_797_270_000_000);
+    const ledger = new SqliteLedger(':memory:');
+    ledger.saveRiskPolicy(livePolicy, clock.now());
+    const mock = makeMockExec();
+    const te = new TriggerEngine({ ledger, executionEngine: mock.engine, clock });
+    const pos = makePosition();
+
+    const created = te.createTriggers(
+      {
+        accountNumber: 'RH-AG-4821',
+        optionId: pos.optionId,
+        exitPercent: 100,
+        exitStyle: 'SMART',
+        confirmTicks: 1,
+        takeProfitUnderlyingSubCents: 6_020_000, // $602.00
+        stopLossUnderlyingSubCents: 5_950_000,   // $595.00
+        allowImmediateTrigger: false,
+      },
+      [pos],
+      5_990_000, // SPY $599.00
+    );
+
+    expect(created).toHaveLength(2);
+    expect(created[0]!.ocoGroupId).toBeTruthy();
+    expect(created[0]!.ocoGroupId).toBe(created[1]!.ocoGroupId);
+    expect(created.find((t) => t.condition === 'GTE')?.targetUnderlyingSubCents).toBe(6_020_000);
+    expect(created.find((t) => t.condition === 'LTE')?.targetUnderlyingSubCents).toBe(5_950_000);
+
+    // Tick below TP & above SL -> no fire
+    await te.evaluateTick(new Map([['SPY', 6_005_000]]), [pos], livePolicy);
+    expect(mock.submitOrder).not.toHaveBeenCalled();
+
+    // Tick hits SPY $602.10 -> fires TP once and cancels SL OCO sibling
+    await te.evaluateTick(new Map([['SPY', 6_021_000]]), [pos], livePolicy);
+    expect(mock.submitOrder).toHaveBeenCalledTimes(1);
+    const callArg = (mock.submitOrder.mock.calls[0] as unknown as Array<{ intent: { action: string; orderType: string; quantity: number } }>)[0]!;
+    expect(callArg.intent.action).toBe('STC');
+    expect(callArg.intent.orderType).toBe('smart_chase');
+    expect(callArg.intent.quantity).toBe(5);
+
+    const all = te.listTriggers();
+    expect(all.find((t) => t.condition === 'GTE')?.status).toBe('EXECUTED');
+    expect(all.find((t) => t.condition === 'LTE')?.status).toBe('CANCELLED_OCO');
+
+    // Second tick at $603 cannot double-fire!
+    await te.evaluateTick(new Map([['SPY', 6_030_000]]), [pos], livePolicy);
+    expect(mock.submitOrder).toHaveBeenCalledTimes(1);
+    ledger.close();
+  });
+
+  it('enforces confirmTicks anti-wick, READ_ONLY safety, already-breached rejection, and flat auto-disarm', async () => {
+    const clock = new FakeClock(1_797_270_000_000);
+    const ledger = new SqliteLedger(':memory:');
+    ledger.saveRiskPolicy(livePolicy, clock.now());
+    const mock = makeMockExec();
+    const te = new TriggerEngine({ ledger, executionEngine: mock.engine, clock });
+    const shortPos = makePosition({ optionId: 'opt-nvda-140p', symbol: 'NVDA', positionType: 'short', optionType: 'put', quantity: 3, availableQty: 3 });
+
+    // Rejects already-breached stop loss
+    expect(() =>
+      te.createTriggers(
+        {
+          accountNumber: 'RH-AG-4821',
+          optionId: shortPos.optionId,
+          exitPercent: 100,
+          exitStyle: 'MKT',
+          confirmTicks: 2,
+          condition: 'LTE',
+          targetUnderlyingSubCents: 1_450_000, // $145 <= current $142 already breached!
+          allowImmediateTrigger: false,
+        },
+        [shortPos],
+        1_420_000,
+      ),
+    ).toThrow(/already met/i);
+
+    const [trig] = te.createTriggers(
+      {
+        accountNumber: 'RH-AG-4821',
+        optionId: shortPos.optionId,
+        exitPercent: 100,
+        exitStyle: 'MKT',
+        confirmTicks: 2,
+        condition: 'LTE',
+        targetUnderlyingSubCents: 1_390_000, // $139.00
+        allowImmediateTrigger: false,
+      },
+      [shortPos],
+      1_420_000,
+    );
+
+    // Hit 1 -> waits for 2nd consecutive tick
+    await te.evaluateTick(new Map([['NVDA', 1_388_000]]), [shortPos], livePolicy);
+    expect(mock.submitOrder).not.toHaveBeenCalled();
+
+    // Pullback -> resets consecutiveHits to 0
+    await te.evaluateTick(new Map([['NVDA', 1_400_000]]), [shortPos], livePolicy);
+    expect(te.listTriggers()[0]!.consecutiveHits).toBe(0);
+
+    // 2 hits in READ_ONLY -> must NEVER fire
+    const roPolicy: RiskPolicy = { ...DEFAULT_RISK_POLICY, mode: 'READ_ONLY' };
+    await te.evaluateTick(new Map([['NVDA', 1_385_000]]), [shortPos], roPolicy);
+    await te.evaluateTick(new Map([['NVDA', 1_384_000]]), [shortPos], roPolicy);
+    expect(mock.submitOrder).not.toHaveBeenCalled();
+
+    // Position closed manually -> auto-disarms to CANCELLED_FLAT
+    await te.evaluateTick(new Map([['NVDA', 1_380_000]]), [], livePolicy);
+    expect(te.listTriggers().find((t) => t.id === trig!.id)?.status).toBe('CANCELLED_FLAT');
+    ledger.close();
+  });
+
+  it('C6: scopes evaluation and auto-disarm strictly to activeAccountNumber', async () => {
+    const clock = new FakeClock(1_797_270_000_000);
+    const ledger = new SqliteLedger(':memory:');
+    ledger.saveRiskPolicy(livePolicy, clock.now());
+    const mock = makeMockExec();
+    const te = new TriggerEngine({ ledger, executionEngine: mock.engine, clock });
+
+    const acctAPos = makePosition({ accountNumber: 'RH-ACCT-A', optionId: 'opt-spy-600c' });
+    const acctBPos = makePosition({ accountNumber: 'RH-ACCT-B', optionId: 'opt-qqq-520p', symbol: 'QQQ' });
+
+    const [trigA] = te.createTriggers(
+      {
+        accountNumber: 'RH-ACCT-A',
+        optionId: acctAPos.optionId,
+        exitPercent: 100,
+        exitStyle: 'SMART',
+        confirmTicks: 1,
+        condition: 'GTE',
+        targetUnderlyingSubCents: 6_020_000,
+        allowImmediateTrigger: false,
+      },
+      [acctAPos],
+      5_990_000,
+    );
+
+    // Switch active account to RH-ACCT-B (whose positions do NOT include acctAPos) and send SPY price above trigger
+    await te.evaluateTick(new Map([['SPY', 6_050_000]]), [acctBPos], livePolicy, 'RH-ACCT-B', 'poll-1');
+
+    // Account A's trigger MUST remain ARMED (neither fired nor disarmed as CANCELLED_FLAT!)
+    expect(mock.submitOrder).not.toHaveBeenCalled();
+    expect(te.listTriggers().find((t) => t.id === trigA!.id)?.status).toBe('ARMED');
+
+    // Switching back to RH-ACCT-A fires cleanly
+    await te.evaluateTick(new Map([['SPY', 6_050_000]]), [acctAPos], livePolicy, 'RH-ACCT-A', 'poll-2');
+    expect(mock.submitOrder).toHaveBeenCalledTimes(1);
+    expect(te.listTriggers().find((t) => t.id === trigA!.id)?.status).toBe('EXECUTED');
+    ledger.close();
+  });
+
+  it('C7/H3/M2: skips firing during closed market hours, validates allowMarketOrders, honors partial FLATTEN maxQuantity, and deduplicates concurrent ticks', async () => {
+    // Saturday 2026-12-12 12:00 ET -> US options market CLOSED
+    const closedClock = new FakeClock(Date.UTC(2026, 11, 12, 17, 0, 0));
+    const ledger = new SqliteLedger(':memory:');
+    const mock = makeMockExec();
+    const toasts: Array<{ level: string; title: string }> = [];
+    const te = new TriggerEngine({
+      ledger,
+      executionEngine: mock.engine,
+      clock: closedClock,
+      ignoreMarketClosed: false,
+      onToast: (t) => toasts.push({ level: t.level, title: t.title }),
+    });
+    const pos = makePosition({ quantity: 5, availableQty: 5 });
+
+    // C7: Arming MKT trigger blocked when allowMarketOrders is false
+    ledger.saveRiskPolicy({ ...livePolicy, allowMarketOrders: false }, closedClock.now());
+    expect(() =>
+      te.createTriggers(
+        {
+          accountNumber: pos.accountNumber,
+          optionId: pos.optionId,
+          exitPercent: 100,
+          exitStyle: 'MKT',
+          confirmTicks: 1,
+          condition: 'GTE',
+          targetUnderlyingSubCents: 6_020_000,
+          allowImmediateTrigger: false,
+        },
+        [pos],
+        5_990_000,
+      ),
+    ).toThrow(/Market Orders are disabled/i);
+
+    // Re-enable allowMarketOrders to arm an OCO bracket + partial FLATTEN trigger
+    ledger.saveRiskPolicy({ ...livePolicy, allowMarketOrders: true }, closedClock.now());
+    const oco = te.createTriggers(
+      {
+        accountNumber: pos.accountNumber,
+        optionId: pos.optionId,
+        exitPercent: 100,
+        exitStyle: 'MKT',
+        confirmTicks: 2,
+        takeProfitUnderlyingSubCents: 6_020_000,
+        stopLossUnderlyingSubCents: 5_950_000,
+        allowImmediateTrigger: false,
+      },
+      [pos],
+      5_990_000,
+    );
+
+    // Closed market hours: breaching tick must NOT increment hits, fire, or burn OCO!
+    await te.evaluateTick(new Map([['SPY', 6_050_000]]), [pos], livePolicy, pos.accountNumber, 'closed-1');
+    await te.evaluateTick(new Map([['SPY', 6_060_000]]), [pos], livePolicy, pos.accountNumber, 'closed-2');
+    expect(mock.submitOrder).not.toHaveBeenCalled();
+    expect(te.listTriggers().filter((t) => t.ocoGroupId === oco[0]!.ocoGroupId && t.status === 'ARMED')).toHaveLength(2);
+
+    // Advance to Monday regular market hours (2026-12-14 12:40 ET)
+    closedClock.setNow(1_797_270_000_000);
+
+    // M2: Two concurrent calls with the SAME poll token must only count as ONE hit (confirmTicks=2)
+    await Promise.all([
+      te.evaluateTick(new Map([['SPY', 6_030_000]]), [pos], livePolicy, pos.accountNumber, 'same-token'),
+      te.evaluateTick(new Map([['SPY', 6_030_000]]), [pos], livePolicy, pos.accountNumber, 'same-token'),
+    ]);
+    expect(mock.submitOrder).not.toHaveBeenCalled();
+    expect(te.listTriggers().find((t) => t.condition === 'GTE')?.consecutiveHits).toBe(1);
+
+    // C7: Disable allowMarketOrders before 2nd hit -> skips with warning toast instead of burning OCO!
+    const noMktPolicy = { ...livePolicy, allowMarketOrders: false };
+    ledger.saveRiskPolicy(noMktPolicy, closedClock.now());
+    await te.evaluateTick(new Map([['SPY', 6_031_000]]), [pos], noMktPolicy, pos.accountNumber, 'tok-2');
+    expect(mock.submitOrder).not.toHaveBeenCalled();
+    expect(te.listTriggers().filter((t) => t.ocoGroupId === oco[0]!.ocoGroupId && t.status === 'ARMED')).toHaveLength(2);
+    expect(toasts.some((t) => t.level === 'warning' && /Paused/i.test(t.title))).toBe(true);
+
+    // Cancel OCO and test H3 partial FLATTEN passes maxQuantity=2 (40% of 5)
+    te.cancelTrigger(oco[0]!.id, true);
+    ledger.saveRiskPolicy(livePolicy, closedClock.now());
+    te.createTriggers(
+      {
+        accountNumber: pos.accountNumber,
+        optionId: pos.optionId,
+        exitPercent: 40,
+        exitStyle: 'FLATTEN',
+        confirmTicks: 1,
+        condition: 'GTE',
+        targetUnderlyingSubCents: 6_025_000,
+        allowImmediateTrigger: false,
+      },
+      [pos],
+      6_000_000,
+    );
+    await te.evaluateTick(new Map([['SPY', 6_035_000]]), [pos], livePolicy, pos.accountNumber, 'tok-flat');
+    expect(mock.flattenPosition).toHaveBeenCalledWith(
+      expect.objectContaining({
+        accountNumber: pos.accountNumber,
+        optionId: pos.optionId,
+        maxQuantity: 2,
+      }),
+    );
+
+    // Stored READ_ONLY policy prevents firing even if evalPolicy snapshot was stale LIVE (never burns OCO)
+    const ocoReadOnly = te.createTriggers(
+      {
+        accountNumber: pos.accountNumber,
+        optionId: pos.optionId,
+        exitPercent: 100,
+        exitStyle: 'SMART',
+        confirmTicks: 1,
+        takeProfitUnderlyingSubCents: 6_040_000,
+        stopLossUnderlyingSubCents: 5_900_000,
+        allowImmediateTrigger: false,
+      },
+      [pos],
+      6_000_000,
+    );
+    ledger.saveRiskPolicy({ ...livePolicy, mode: 'READ_ONLY' }, closedClock.now());
+    mock.submitOrder.mockClear();
+    await te.evaluateTick(new Map([['SPY', 6_060_000]]), [pos], livePolicy, pos.accountNumber, 'tok-ro');
+    expect(mock.submitOrder).not.toHaveBeenCalled();
+    expect(
+      te.listTriggers(100, pos.accountNumber).filter((t) => t.ocoGroupId === ocoReadOnly[0]!.ocoGroupId && t.status === 'ARMED'),
+    ).toHaveLength(2);
+    expect(te.listTriggers(100, 'RH-OTHER-ACCT')).toHaveLength(0);
+
+    ledger.close();
+  });
+
+  it('Pass-1: skips frozen quotes, never increments hits in READ_ONLY, skips flat-check when getPositions returns null, and reconciles orphaned TRIGGERED rows on startup', async () => {
+    const clock = new FakeClock(1_797_270_000_000);
+    const ledger = new SqliteLedger(':memory:');
+    ledger.saveRiskPolicy(livePolicy, clock.now());
+    const mock = makeMockExec();
+
+    const posA = makePosition({ accountNumber: 'RH-ACCT-A', optionId: 'opt-spy-600c' });
+    let loadedA: OptionPosition[] | null = [posA];
+    const te = new TriggerEngine({
+      ledger,
+      executionEngine: mock.engine,
+      clock,
+      getPositions: (acct) => (acct === 'RH-ACCT-A' ? loadedA : null),
+    });
+
+    const [trig] = te.createTriggers(
+      {
+        accountNumber: 'RH-ACCT-A',
+        optionId: posA.optionId,
+        exitPercent: 100,
+        exitStyle: 'SMART',
+        confirmTicks: 2,
+        condition: 'GTE',
+        targetUnderlyingSubCents: 6_020_000,
+        allowImmediateTrigger: false,
+      },
+      [posA],
+      5_990_000,
+    );
+
+    // 1. Frozen quote (asOfMs > frozenQuoteBlockMs old) must NOT fire or increment consecutiveHits
+    await te.evaluateTick(
+      new Map([['SPY', { priceSubCents: 6_050_000, asOfMs: clock.now() - 30_000 }]]),
+      [posA],
+      livePolicy,
+      'RH-ACCT-A',
+      'frozen-1',
+    );
+    expect(mock.submitOrder).not.toHaveBeenCalled();
+    expect(te.listTriggers().find((t) => t.id === trig!.id)?.consecutiveHits).toBe(0);
+
+    // 2. READ_ONLY mode must NOT increment consecutiveHits (so switching to LIVE cannot fire on 1st tick)
+    const roPolicy: RiskPolicy = { ...livePolicy, mode: 'READ_ONLY' };
+    ledger.saveRiskPolicy(roPolicy, clock.now());
+    await te.evaluateTick(
+      new Map([['SPY', { priceSubCents: 6_050_000, asOfMs: clock.now() }]]),
+      [posA],
+      roPolicy,
+      'RH-ACCT-A',
+      'ro-1',
+    );
+    expect(te.listTriggers().find((t) => t.id === trig!.id)?.consecutiveHits).toBe(0);
+
+    // Switch back to LIVE: 1st tick only increments hits to 1 (does NOT fire immediately!)
+    ledger.saveRiskPolicy(livePolicy, clock.now());
+    await te.evaluateTick(
+      new Map([['SPY', { priceSubCents: 6_050_000, asOfMs: clock.now() }]]),
+      [posA],
+      livePolicy,
+      'RH-ACCT-A',
+      'live-1',
+    );
+    expect(mock.submitOrder).not.toHaveBeenCalled();
+    expect(te.listTriggers().find((t) => t.id === trig!.id)?.consecutiveHits).toBe(1);
+
+    // 3. Unloaded account positions (getPositions returns null) must NEVER declare CANCELLED_FLAT!
+    loadedA = null;
+    await te.evaluateTick(
+      new Map([['SPY', { priceSubCents: 6_060_000, asOfMs: clock.now() }]]),
+      [],
+      livePolicy,
+      'RH-ACCT-A',
+      'unloaded-1',
+    );
+    expect(te.listTriggers().find((t) => t.id === trig!.id)?.status).toBe('ARMED');
+    expect(mock.submitOrder).not.toHaveBeenCalled();
+
+    // 4. Startup crash recovery reconciles orphaned TRIGGERED rows cleanly
+    const [orphanNoOrder] = te.createTriggers(
+      {
+        accountNumber: 'RH-ACCT-A',
+        optionId: posA.optionId,
+        exitPercent: 100,
+        exitStyle: 'SMART',
+        confirmTicks: 1,
+        condition: 'GTE',
+        targetUnderlyingSubCents: 6_100_000,
+        allowImmediateTrigger: false,
+      },
+      [posA],
+      5_990_000,
+    );
+    const [orphanWithOrder] = te.createTriggers(
+      {
+        accountNumber: 'RH-ACCT-A',
+        optionId: posA.optionId,
+        exitPercent: 100,
+        exitStyle: 'SMART',
+        confirmTicks: 1,
+        condition: 'GTE',
+        targetUnderlyingSubCents: 6_120_000,
+        allowImmediateTrigger: false,
+      },
+      [posA],
+      5_990_000,
+    );
+    ledger.tryFirePriceTrigger(orphanNoOrder!.id, null, 6_105_000, clock.now());
+    ledger.tryFirePriceTrigger(orphanWithOrder!.id, null, 6_125_000, clock.now());
+    ledger.insertOrder({
+      id: 'ord-recovered-1',
+      refId: deriveDeterministicUuidV4(`price-trigger:${orphanWithOrder!.id}`),
+      payloadHash: 'hash',
+      brokerOrderId: 'brk-rec-1',
+      parentOrderId: null,
+      sagaId: null,
+      accountNumber: 'RH-ACCT-A',
+      optionId: posA.optionId,
+      contractLabel: 'SPY $600C',
+      action: 'STC',
+      orderType: 'smart_chase',
+      side: 'sell',
+      positionEffect: 'close',
+      quantity: 5,
+      filledQuantity: 5,
+      limitPriceSubCents: 26_000,
+      multiplier: 100,
+      state: 'FILLED',
+      rejectReason: null,
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    });
+
+    const recovered = te.reconcileOnStartup();
+    expect(recovered).toHaveLength(2);
+    expect(ledger.findPriceTriggerById(orphanNoOrder!.id)?.status).toBe('FAILED');
+    expect(ledger.findPriceTriggerById(orphanWithOrder!.id)?.status).toBe('EXECUTED');
+    expect(ledger.findPriceTriggerById(orphanWithOrder!.id)?.firedOrderId).toBe('ord-recovered-1');
+
+    ledger.close();
+  });
+
+  it('Pass-2 + Opus #4/#5: skips in-flight/RECONCILING in reconcileOnStartup, passes deterministic refId to flatten, handles rejected exits, and re-arms on CONTRACT_LOCKED', async () => {
+    const clock = new FakeClock(1_797_270_000_000);
+    const ledger = new SqliteLedger(':memory:');
+    ledger.saveRiskPolicy(livePolicy, clock.now());
+    const pos = makePosition();
+
+    // 1. reconcileOnStartup leaves triggers untouched when linked order is RECONCILING / SUBMITTING / NEEDS_MANUAL_INTERVENTION
+    //    or while the trigger is actively executing inside executingTriggerIds
+    let resolveInFlightSubmit!: () => void;
+    const inFlightSubmitDone = new Promise<void>((r) => {
+      resolveInFlightSubmit = r;
+    });
+    const slowSubmitOrder = vi.fn(async () => {
+      await inFlightSubmitDone;
+      return {
+        order: { id: 'local-slow-1', state: 'ACCEPTED_WORKING' },
+        evaluation: { allowed: true },
+        idempotentReplay: false,
+        latencyMs: 5,
+      };
+    });
+    const mockSlowEngine = {
+      submitOrder: slowSubmitOrder,
+      flattenPosition: vi.fn(),
+    } as unknown as ExecutionEngine;
+    const te = new TriggerEngine({ ledger, executionEngine: mockSlowEngine, clock });
+
+    const [reconcilingTrig] = te.createTriggers(
+      {
+        accountNumber: pos.accountNumber,
+        optionId: pos.optionId,
+        exitPercent: 100,
+        exitStyle: 'SMART',
+        confirmTicks: 1,
+        condition: 'GTE',
+        targetUnderlyingSubCents: 6_150_000,
+        allowImmediateTrigger: false,
+      },
+      [pos],
+      5_990_000,
+    );
+    ledger.tryFirePriceTrigger(reconcilingTrig!.id, null, 6_155_000, clock.now());
+    ledger.insertOrder({
+      id: 'ord-reconciling-1',
+      refId: deriveDeterministicUuidV4(`price-trigger:${reconcilingTrig!.id}`),
+      payloadHash: 'hash',
+      brokerOrderId: null,
+      parentOrderId: null,
+      sagaId: null,
+      accountNumber: pos.accountNumber,
+      optionId: pos.optionId,
+      contractLabel: 'SPY $600C',
+      action: 'STC',
+      orderType: 'smart_chase',
+      side: 'sell',
+      positionEffect: 'close',
+      quantity: 5,
+      filledQuantity: 0,
+      limitPriceSubCents: 26_000,
+      multiplier: 100,
+      state: 'RECONCILING',
+      rejectReason: 'timeout',
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    });
+
+    const [executingTrig] = te.createTriggers(
+      {
+        accountNumber: pos.accountNumber,
+        optionId: pos.optionId,
+        exitPercent: 100,
+        exitStyle: 'SMART',
+        confirmTicks: 1,
+        condition: 'GTE',
+        targetUnderlyingSubCents: 6_020_000,
+        allowImmediateTrigger: false,
+      },
+      [pos],
+      5_990_000,
+    );
+
+    const evalPromise = te.evaluateTick(new Map([['SPY', 6_025_000]]), [pos], livePolicy, pos.accountNumber, 't1');
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // While executingTrig is in-flight & reconcilingTrig is linked to RECONCILING order, neither is marked FAILED!
+    const rec = te.reconcileOnStartup();
+    expect(rec).toHaveLength(0);
+    expect(ledger.findPriceTriggerById(reconcilingTrig!.id)?.status).toBe('TRIGGERED');
+    expect(ledger.findPriceTriggerById(executingTrig!.id)?.status).toBe('TRIGGERED');
+
+    resolveInFlightSubmit();
+    await evalPromise;
+    expect(ledger.findPriceTriggerById(executingTrig!.id)?.status).toBe('EXECUTED');
+
+    // 2. Opus #4: Rejected submitOrder marks trigger FAILED (not EXECUTED) & restores cancelled OCO sibling
+    const rejectMock = makeMockExec();
+    rejectMock.submitOrder.mockResolvedValueOnce({
+      order: { id: 'local-rej-1', state: 'REJECTED', rejectReason: 'Insufficient contracts' } as unknown as { id: string },
+      evaluation: { allowed: true },
+      idempotentReplay: false,
+      latencyMs: 8,
+    });
+    const teRej = new TriggerEngine({ ledger, executionEngine: rejectMock.engine, clock });
+    const ocoRej = teRej.createTriggers(
+      {
+        accountNumber: pos.accountNumber,
+        optionId: pos.optionId,
+        exitPercent: 100,
+        exitStyle: 'SMART',
+        confirmTicks: 1,
+        takeProfitUnderlyingSubCents: 6_030_000,
+        stopLossUnderlyingSubCents: 5_900_000,
+        allowImmediateTrigger: false,
+      },
+      [pos],
+      5_990_000,
+    );
+    const tpRej = ocoRej.find((t) => t.condition === 'GTE')!;
+    const slRej = ocoRej.find((t) => t.condition === 'LTE')!;
+    await teRej.evaluateTick(new Map([['SPY', 6_035_000]]), [pos], livePolicy, pos.accountNumber, 'rej-1');
+    expect(ledger.findPriceTriggerById(tpRej.id)?.status).toBe('FAILED');
+    expect(ledger.findPriceTriggerById(slRej.id)?.status).toBe('ARMED');
+    teRej.cancelTrigger(slRej.id, false);
+
+    // 3. Opus #5: Pre-submit CONTRACT_LOCKED ExecutionError re-arms BOTH trigger and its OCO sibling + deterministic refId on flatten
+    const lockMock = makeMockExec();
+    lockMock.flattenPosition.mockRejectedValueOnce(
+      new ExecutionError('Contract locked by active saga', 'CONTRACT_LOCKED', 409),
+    );
+    const teLock = new TriggerEngine({ ledger, executionEngine: lockMock.engine, clock });
+    const ocoLock = teLock.createTriggers(
+      {
+        accountNumber: pos.accountNumber,
+        optionId: pos.optionId,
+        exitPercent: 100,
+        exitStyle: 'FLATTEN',
+        confirmTicks: 1,
+        takeProfitUnderlyingSubCents: 6_040_000,
+        stopLossUnderlyingSubCents: 5_880_000,
+        allowImmediateTrigger: false,
+      },
+      [pos],
+      5_990_000,
+    );
+    const tpLock = ocoLock.find((t) => t.condition === 'GTE')!;
+    const slLock = ocoLock.find((t) => t.condition === 'LTE')!;
+    await teLock.evaluateTick(new Map([['SPY', 6_045_000]]), [pos], livePolicy, pos.accountNumber, 'lock-1');
+    expect(lockMock.flattenPosition).toHaveBeenCalledWith(
+      expect.objectContaining({
+        accountNumber: pos.accountNumber,
+        optionId: pos.optionId,
+        refId: deriveDeterministicUuidV4(`price-trigger:${tpLock.id}`),
+      }),
+    );
+    expect(ledger.findPriceTriggerById(tpLock.id)?.status).toBe('ARMED');
+    expect(ledger.findPriceTriggerById(slLock.id)?.status).toBe('ARMED');
+
+    ledger.close();
+  });
+
+  it('Pass-3 #4/#5: keeps TRIGGERED while exit order is RECONCILING/SUBMITTING and restores CANCELLED_OCO sibling on reconcileOnStartup failure recovery', async () => {
+    const clock = new FakeClock(1_797_270_000_000);
+    const ledger = new SqliteLedger(':memory:');
+    ledger.saveRiskPolicy(livePolicy, clock.now());
+    const pos = makePosition();
+
+    const toasts: Array<{ level: string; title: string; detail?: string }> = [];
+    const mock = makeMockExec();
+    const te = new TriggerEngine({
+      ledger,
+      executionEngine: mock.engine,
+      clock,
+      onToast: (t) => toasts.push(t),
+    });
+
+    // --- Finding #4 (case A): crash before any order was submitted -> FAILED + restores CANCELLED_OCO sibling + warning toast ---
+    const ocoCrash = te.createTriggers(
+      {
+        accountNumber: pos.accountNumber,
+        optionId: pos.optionId,
+        exitPercent: 100,
+        exitStyle: 'SMART',
+        confirmTicks: 1,
+        takeProfitUnderlyingSubCents: 6_100_000,
+        stopLossUnderlyingSubCents: 5_900_000,
+        allowImmediateTrigger: false,
+      },
+      [pos],
+      5_990_000,
+    );
+    const tpCrash = ocoCrash.find((t) => t.condition === 'GTE')!;
+    const slCrash = ocoCrash.find((t) => t.condition === 'LTE')!;
+    // Simulate crash right after tryFirePriceTrigger (tpCrash=TRIGGERED, slCrash=CANCELLED_OCO, no order in DB)
+    ledger.tryFirePriceTrigger(tpCrash.id, tpCrash.ocoGroupId, 6_105_000, clock.now());
+    expect(ledger.findPriceTriggerById(slCrash.id)?.status).toBe('CANCELLED_OCO');
+
+    const crashRecovered = te.reconcileOnStartup();
+    expect(crashRecovered).toHaveLength(1);
+    expect(ledger.findPriceTriggerById(tpCrash.id)?.status).toBe('FAILED');
+    expect(ledger.findPriceTriggerById(slCrash.id)?.status).toBe('ARMED');
+    expect(toasts.some((t) => t.level === 'warning' && /OCO Sibling Restored/i.test(t.title))).toBe(true);
+    te.cancelTrigger(slCrash.id, false);
+    toasts.length = 0;
+
+    // --- Finding #5 + #4 (case B): submitOrder returns RECONCILING -> trigger stays TRIGGERED; when order resolves to REJECTED, reconcileOnStartup marks FAILED & restores OCO sibling ---
+    const ocoRec = te.createTriggers(
+      {
+        accountNumber: pos.accountNumber,
+        optionId: pos.optionId,
+        exitPercent: 100,
+        exitStyle: 'SMART',
+        confirmTicks: 1,
+        takeProfitUnderlyingSubCents: 6_120_000,
+        stopLossUnderlyingSubCents: 5_880_000,
+        allowImmediateTrigger: false,
+      },
+      [pos],
+      5_990_000,
+    );
+    const tpRec = ocoRec.find((t) => t.condition === 'GTE')!;
+    const slRec = ocoRec.find((t) => t.condition === 'LTE')!;
+    const recOrderId = 'ord-trig-rec-1';
+    ledger.insertOrder({
+      id: recOrderId,
+      refId: deriveDeterministicUuidV4(`price-trigger:${tpRec.id}`),
+      payloadHash: 'h-trig-rec',
+      brokerOrderId: null,
+      parentOrderId: null,
+      sagaId: null,
+      accountNumber: pos.accountNumber,
+      optionId: pos.optionId,
+      contractLabel: 'SPY $600C',
+      action: 'STC',
+      orderType: 'smart_chase',
+      side: 'sell',
+      positionEffect: 'close',
+      quantity: 5,
+      filledQuantity: 0,
+      limitPriceSubCents: 26_000,
+      multiplier: 100,
+      state: 'RECONCILING',
+      rejectReason: 'submit timeout',
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    });
+    mock.submitOrder.mockResolvedValueOnce({
+      order: { id: recOrderId, state: 'RECONCILING' } as unknown as { id: string },
+      evaluation: { allowed: true },
+      idempotentReplay: false,
+      latencyMs: 12,
+    });
+
+    await te.evaluateTick(new Map([['SPY', 6_125_000]]), [pos], livePolicy, pos.accountNumber, 'rec-tick-1');
+    expect(ledger.findPriceTriggerById(tpRec.id)?.status).toBe('TRIGGERED');
+    expect(ledger.findPriceTriggerById(tpRec.id)?.firedOrderId).toBe(recOrderId);
+    expect(ledger.findPriceTriggerById(slRec.id)?.status).toBe('CANCELLED_OCO');
+    expect(toasts.some((t) => /Trigger Exit Reconciling/i.test(t.title))).toBe(true);
+
+    // While order is still RECONCILING, reconcileOnStartup leaves it TRIGGERED
+    expect(te.reconcileOnStartup()).toHaveLength(0);
+    expect(ledger.findPriceTriggerById(tpRec.id)?.status).toBe('TRIGGERED');
+
+    // Once background retryStuckReconcilingOrders resolves order to NOT_FOUND_EXPIRED, reconcileOnStartup finalizes FAILED + restores OCO sibling!
+    ledger.updateOrder(recOrderId, {
+      state: 'NOT_FOUND_EXPIRED',
+      rejectReason: 'Order not found at broker after reconciliation window',
+      updatedAtMs: clock.now() + 15_000,
+    });
+    toasts.length = 0;
+    const finalized = te.reconcileOnStartup();
+    expect(finalized).toHaveLength(1);
+    expect(ledger.findPriceTriggerById(tpRec.id)?.status).toBe('FAILED');
+    expect(ledger.findPriceTriggerById(slRec.id)?.status).toBe('ARMED');
+    expect(toasts.some((t) => t.level === 'warning' && /OCO Sibling Restored/i.test(t.title))).toBe(true);
+    te.cancelTrigger(slRec.id, false);
+    toasts.length = 0;
+
+    // --- Finding #5 (FLATTEN path): flattenPosition returning RECONCILING keeps trigger TRIGGERED until order fills ---
+    const [flatRecTrig] = te.createTriggers(
+      {
+        accountNumber: pos.accountNumber,
+        optionId: pos.optionId,
+        exitPercent: 100,
+        exitStyle: 'FLATTEN',
+        confirmTicks: 1,
+        condition: 'GTE',
+        targetUnderlyingSubCents: 6_140_000,
+        allowImmediateTrigger: false,
+      },
+      [pos],
+      5_990_000,
+    );
+    const flatRecOrderId = 'ord-flat-rec-1';
+    ledger.insertOrder({
+      id: flatRecOrderId,
+      refId: deriveDeterministicUuidV4(`price-trigger:${flatRecTrig!.id}`),
+      payloadHash: 'h-flat-rec',
+      brokerOrderId: null,
+      parentOrderId: null,
+      sagaId: null,
+      accountNumber: pos.accountNumber,
+      optionId: pos.optionId,
+      contractLabel: 'SPY $600C',
+      action: 'STC',
+      orderType: 'limit',
+      side: 'sell',
+      positionEffect: 'close',
+      quantity: 5,
+      filledQuantity: 0,
+      limitPriceSubCents: 25_900,
+      multiplier: 100,
+      state: 'RECONCILING',
+      rejectReason: 'timeout',
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    });
+    mock.flattenPosition.mockResolvedValueOnce({
+      sagaId: 'saga-flat-rec',
+      alreadyFlat: false,
+      haltedForManual: false,
+      qtyClosed: 0,
+      order: { id: flatRecOrderId, state: 'RECONCILING' } as unknown as { id: string },
+    });
+
+    await te.evaluateTick(new Map([['SPY', 6_145_000]]), [pos], livePolicy, pos.accountNumber, 'rec-flat-1');
+    expect(ledger.findPriceTriggerById(flatRecTrig!.id)?.status).toBe('TRIGGERED');
+    expect(ledger.findPriceTriggerById(flatRecTrig!.id)?.firedOrderId).toBe(flatRecOrderId);
+    expect(toasts.some((t) => /Trigger Exit Reconciling/i.test(t.title))).toBe(true);
+
+    // Order resolves to FILLED -> reconcileOnStartup finalizes trigger to EXECUTED
+    ledger.updateOrder(flatRecOrderId, {
+      state: 'FILLED',
+      filledQuantity: 5,
+      updatedAtMs: clock.now() + 20_000,
+    });
+    const flatFinalized = te.reconcileOnStartup();
+    expect(flatFinalized).toHaveLength(1);
+    expect(ledger.findPriceTriggerById(flatRecTrig!.id)?.status).toBe('EXECUTED');
+
+    ledger.close();
+  });
+
+  it('uses faster 2x200ms SMART pace on stop-loss exits (3x300ms on take-profit) and respects 4:00 PM ET close on 0DTE index contracts', async () => {
+    // 2026-12-17 16:05 PM ET (21:05 UTC): 0DTE SPXW is CLOSED (4:00 PM ET), while 0DTE SPY & non-0DTE SPXW remain OPEN (4:15 PM ET)
+    const clock = new FakeClock(Date.UTC(2026, 11, 17, 21, 5, 0));
+    const ledger = new SqliteLedger(':memory:');
+    ledger.saveRiskPolicy(livePolicy, clock.now());
+    const mock = makeMockExec();
+    const te = new TriggerEngine({
+      ledger,
+      executionEngine: mock.engine,
+      clock,
+      ignoreMarketClosed: false,
+    });
+
+    // 1. 0DTE SPXW (expirationDate = 2026-12-17) must NOT fire at 4:05 PM ET
+    const spxw0dte = makePosition({
+      optionId: 'opt-spxw-0dte',
+      symbol: 'SPXW',
+      expirationDate: '2026-12-17',
+      positionType: 'long',
+      optionType: 'call',
+      quoteAsOfMs: clock.now(),
+    });
+    te.createTriggers(
+      {
+        accountNumber: spxw0dte.accountNumber,
+        optionId: spxw0dte.optionId,
+        exitPercent: 100,
+        exitStyle: 'SMART',
+        confirmTicks: 1,
+        condition: 'LTE',
+        targetUnderlyingSubCents: 69_000_000,
+        allowImmediateTrigger: false,
+      },
+      [spxw0dte],
+      69_500_000,
+    );
+    await te.evaluateTick(new Map([['SPXW', 68_900_000]]), [spxw0dte], livePolicy, spxw0dte.accountNumber, 't-closed');
+    expect(mock.submitOrder).not.toHaveBeenCalled();
+
+    // 2. Non-0DTE SPXW stop-loss (LTE on Long Call) DOES fire at 4:05 PM ET with 2x200ms + smartFastPace: true!
+    const spxwNextDay = makePosition({
+      optionId: 'opt-spxw-1dte',
+      symbol: 'SPXW',
+      expirationDate: '2026-12-18',
+      positionType: 'long',
+      optionType: 'call',
+      quoteAsOfMs: clock.now(),
+    });
+    te.createTriggers(
+      {
+        accountNumber: spxwNextDay.accountNumber,
+        optionId: spxwNextDay.optionId,
+        exitPercent: 100,
+        exitStyle: 'SMART',
+        confirmTicks: 1,
+        condition: 'LTE',
+        targetUnderlyingSubCents: 69_000_000,
+        allowImmediateTrigger: false,
+      },
+      [spxwNextDay],
+      69_500_000,
+    );
+    await te.evaluateTick(new Map([['SPXW', 68_900_000]]), [spxwNextDay], livePolicy, spxwNextDay.accountNumber, 't-sl-call');
+    expect(mock.submitOrder).toHaveBeenCalledTimes(1);
+    const slCallIntent = (
+      mock.submitOrder.mock.calls[0] as unknown as Array<{
+        intent: {
+          smartMaxSteps?: number;
+          smartStepIntervalMs?: number;
+          smartFastPace?: boolean;
+          smartFallbackToMarket?: boolean;
+        };
+      }>
+    )[0]!.intent;
+    expect(slCallIntent.smartMaxSteps).toBe(2);
+    expect(slCallIntent.smartStepIntervalMs).toBeUndefined();
+    expect(slCallIntent.smartFastPace).toBe(true);
+    expect(slCallIntent.smartFallbackToMarket).toBe(true);
+
+    // 3. Long Put stop-loss (GTE) also uses 2x200ms + smartFastPace, while Take-Profit (LTE) keeps 3x300ms
+    const spyPut = makePosition({
+      optionId: 'opt-spy-0dte-p',
+      symbol: 'SPY',
+      expirationDate: '2026-12-17',
+      positionType: 'long',
+      optionType: 'put',
+      quoteAsOfMs: clock.now(),
+    });
+    te.createTriggers(
+      {
+        accountNumber: spyPut.accountNumber,
+        optionId: spyPut.optionId,
+        exitPercent: 100,
+        exitStyle: 'SMART',
+        confirmTicks: 1,
+        condition: 'GTE',
+        targetUnderlyingSubCents: 6_050_000,
+        allowImmediateTrigger: false,
+      },
+      [spyPut],
+      6_000_000,
+    );
+    await te.evaluateTick(new Map([['SPY', 6_060_000]]), [spyPut], livePolicy, spyPut.accountNumber, 't-sl-put');
+    expect(mock.submitOrder).toHaveBeenCalledTimes(2);
+    const slPutIntent = (
+      mock.submitOrder.mock.calls[1] as unknown as Array<{
+        intent: {
+          smartMaxSteps?: number;
+          smartStepIntervalMs?: number;
+          smartFastPace?: boolean;
+          smartFallbackToMarket?: boolean;
+        };
+      }>
+    )[0]!.intent;
+    expect(slPutIntent.smartMaxSteps).toBe(2);
+    expect(slPutIntent.smartStepIntervalMs).toBeUndefined();
+    expect(slPutIntent.smartFastPace).toBe(true);
+    expect(slPutIntent.smartFallbackToMarket).toBe(true);
+
+    // Take-Profit (LTE on Long Put) keeps 3x300ms without smartFastPace
+    te.createTriggers(
+      {
+        accountNumber: spyPut.accountNumber,
+        optionId: spyPut.optionId,
+        exitPercent: 100,
+        exitStyle: 'SMART',
+        confirmTicks: 1,
+        condition: 'LTE',
+        targetUnderlyingSubCents: 5_950_000,
+        allowImmediateTrigger: false,
+      },
+      [spyPut],
+      6_000_000,
+    );
+    await te.evaluateTick(new Map([['SPY', 5_940_000]]), [spyPut], livePolicy, spyPut.accountNumber, 't-tp-put');
+    expect(mock.submitOrder).toHaveBeenCalledTimes(3);
+    const tpPutIntent = (
+      mock.submitOrder.mock.calls[2] as unknown as Array<{
+        intent: {
+          smartMaxSteps?: number;
+          smartStepIntervalMs?: number;
+          smartFastPace?: boolean;
+          smartFallbackToMarket?: boolean;
+        };
+      }>
+    )[0]!.intent;
+    expect(tpPutIntent.smartMaxSteps).toBe(3);
+    expect(tpPutIntent.smartStepIntervalMs).toBeUndefined();
+    expect(tpPutIntent.smartFastPace).toBeUndefined();
+    expect(tpPutIntent.smartFallbackToMarket).toBe(false);
+
+    ledger.close();
+  });
+
+  it('Round-1 audit: preserves CANCELLED_OCO on same-tick OCO fill, disarms expired contracts without spin-loop, handles NEEDS_MANUAL_INTERVENTION & unfilled CANCELLED, and holds REPLACING in reconcileOnStartup', async () => {
+    const clock = new FakeClock(1_797_270_000_000); // Mon 2026-12-14 12:40 ET
+    const ledger = new SqliteLedger(':memory:');
+    ledger.saveRiskPolicy(livePolicy, clock.now());
+
+    // 1. OCO race: both triggers hit on the SAME tick (via allowImmediateTrigger), leg A fills & flattens position ->
+    //    leg B MUST remain CANCELLED_OCO (NOT overwritten to CANCELLED_FLAT!)
+    const pos = makePosition({ quantity: 5, availableQty: 5 });
+    let livePositions: OptionPosition[] = [pos];
+    const mock = makeMockExec();
+    mock.submitOrder.mockImplementationOnce(async () => {
+      livePositions = []; // simulates immediate fill flattening the position
+      return {
+        order: { id: 'ord-oco-fill', state: 'FILLED', filledQuantity: 5 } as unknown as { id: string },
+        evaluation: { allowed: true },
+        idempotentReplay: false,
+        latencyMs: 10,
+      };
+    });
+    const te = new TriggerEngine({
+      ledger,
+      executionEngine: mock.engine,
+      clock,
+      getPositions: () => livePositions,
+    });
+    const ocoBoth = te.createTriggers(
+      {
+        accountNumber: pos.accountNumber,
+        optionId: pos.optionId,
+        exitPercent: 100,
+        exitStyle: 'SMART',
+        confirmTicks: 1,
+        takeProfitUnderlyingSubCents: 5_900_000, // GTE $590 (met at $600)
+        stopLossUnderlyingSubCents: 6_100_000,   // LTE $610 (also met at $600)
+        allowImmediateTrigger: true,
+      },
+      [pos],
+      6_000_000,
+    );
+    await te.evaluateTick(new Map([['SPY', 6_000_000]]), livePositions, livePolicy, pos.accountNumber, 'oco-both');
+    expect(mock.submitOrder).toHaveBeenCalledTimes(1);
+    const legA = ledger.findPriceTriggerById(ocoBoth[0]!.id)!;
+    const legB = ledger.findPriceTriggerById(ocoBoth[1]!.id)!;
+    expect(legA.status).toBe('EXECUTED');
+    expect(legB.status).toBe('CANCELLED_OCO');
+
+    // 2. Expired contract (dte < 0) auto-disarms cleanly to FAILED without firing or re-arming infinitely
+    const expiredPos = makePosition({
+      optionId: 'opt-spy-expired',
+      expirationDate: '2026-12-10', // 4 days in the past
+    });
+    livePositions = [expiredPos];
+    const [expTrig] = te.createTriggers(
+      {
+        accountNumber: expiredPos.accountNumber,
+        optionId: expiredPos.optionId,
+        exitPercent: 100,
+        exitStyle: 'SMART',
+        confirmTicks: 1,
+        condition: 'GTE',
+        targetUnderlyingSubCents: 6_020_000,
+        allowImmediateTrigger: false,
+      },
+      [expiredPos],
+      5_990_000,
+    );
+    await te.evaluateTick(new Map([['SPY', 6_050_000]]), livePositions, livePolicy, expiredPos.accountNumber, 'exp-1');
+    expect(mock.submitOrder).toHaveBeenCalledTimes(1); // still 1 (never called for expired)
+    expect(ledger.findPriceTriggerById(expTrig!.id)?.status).toBe('FAILED');
+    expect(ledger.findPriceTriggerById(expTrig!.id)?.statusReason).toMatch(/expired/i);
+
+    // 3. Permanent GuardRejectedError (CONTRACT_EXPIRED) marks FAILED instead of re-arming
+    const activePos = makePosition({ optionId: 'opt-spy-active', expirationDate: '2026-12-18' });
+    livePositions = [activePos];
+    mock.submitOrder.mockRejectedValueOnce(
+      new GuardRejectedError({
+        allowed: false,
+        checks: [{ allowed: false, code: 'CONTRACT_EXPIRED', severity: 'BLOCK', message: 'Expired' }],
+        estimatedNotionalCents: 0,
+        estimatedCollateralCents: 0,
+        spreadBps: 0,
+        quoteAgeMs: 0,
+        effectiveMaxOrderNotionalCents: 100_000,
+      }),
+    );
+    const [permTrig] = te.createTriggers(
+      {
+        accountNumber: activePos.accountNumber,
+        optionId: activePos.optionId,
+        exitPercent: 100,
+        exitStyle: 'SMART',
+        confirmTicks: 1,
+        condition: 'GTE',
+        targetUnderlyingSubCents: 6_020_000,
+        allowImmediateTrigger: false,
+      },
+      [activePos],
+      5_990_000,
+    );
+    await te.evaluateTick(new Map([['SPY', 6_050_000]]), livePositions, livePolicy, activePos.accountNumber, 'perm-1');
+    expect(ledger.findPriceTriggerById(permTrig!.id)?.status).toBe('FAILED');
+
+    // 4. NEEDS_MANUAL_INTERVENTION holds trigger in TRIGGERED; CANCELLED with 0 fills marks FAILED & restores OCO sibling
+    mock.submitOrder.mockResolvedValueOnce({
+      order: { id: 'ord-manual-1', state: 'NEEDS_MANUAL_INTERVENTION', filledQuantity: 0 } as unknown as { id: string },
+      evaluation: { allowed: true },
+      idempotentReplay: false,
+      latencyMs: 12,
+    });
+    const [manualTrig] = te.createTriggers(
+      {
+        accountNumber: activePos.accountNumber,
+        optionId: activePos.optionId,
+        exitPercent: 100,
+        exitStyle: 'SMART',
+        confirmTicks: 1,
+        condition: 'GTE',
+        targetUnderlyingSubCents: 6_030_000,
+        allowImmediateTrigger: false,
+      },
+      [activePos],
+      5_990_000,
+    );
+    await te.evaluateTick(new Map([['SPY', 6_060_000]]), livePositions, livePolicy, activePos.accountNumber, 'man-1');
+    expect(ledger.findPriceTriggerById(manualTrig!.id)?.status).toBe('TRIGGERED');
+
+    mock.submitOrder.mockResolvedValueOnce({
+      order: {
+        id: 'ord-cancelled-0',
+        state: 'CANCELLED',
+        filledQuantity: 0,
+        rejectReason: 'Preempted by Cancel All',
+      } as unknown as { id: string },
+      evaluation: { allowed: true },
+      idempotentReplay: false,
+      latencyMs: 9,
+    });
+    const ocoCancel = te.createTriggers(
+      {
+        accountNumber: activePos.accountNumber,
+        optionId: activePos.optionId,
+        exitPercent: 100,
+        exitStyle: 'SMART',
+        confirmTicks: 1,
+        takeProfitUnderlyingSubCents: 6_040_000,
+        stopLossUnderlyingSubCents: 5_900_000,
+        allowImmediateTrigger: false,
+      },
+      [activePos],
+      5_990_000,
+    );
+    const tpCancel = ocoCancel.find((t) => t.condition === 'GTE')!;
+    const slCancel = ocoCancel.find((t) => t.condition === 'LTE')!;
+    await te.evaluateTick(new Map([['SPY', 6_070_000]]), livePositions, livePolicy, activePos.accountNumber, 'canc-1');
+    expect(ledger.findPriceTriggerById(tpCancel.id)?.status).toBe('FAILED');
+    expect(ledger.findPriceTriggerById(slCancel.id)?.status).toBe('ARMED');
+    te.cancelTrigger(slCancel.id, false);
+
+    // 5. reconcileOnStartup holds TRIGGERED when linked order is in REPLACING / CANCEL_REQUESTED
+    const [repTrig] = te.createTriggers(
+      {
+        accountNumber: activePos.accountNumber,
+        optionId: activePos.optionId,
+        exitPercent: 100,
+        exitStyle: 'SMART',
+        confirmTicks: 1,
+        condition: 'GTE',
+        targetUnderlyingSubCents: 6_090_000,
+        allowImmediateTrigger: false,
+      },
+      [activePos],
+      5_990_000,
+    );
+    ledger.tryFirePriceTrigger(repTrig!.id, null, 6_095_000, clock.now());
+    ledger.insertOrder({
+      id: 'ord-replacing-1',
+      refId: deriveDeterministicUuidV4(`price-trigger:${repTrig!.id}`),
+      payloadHash: 'h-rep',
+      brokerOrderId: 'brk-rep-1',
+      parentOrderId: null,
+      sagaId: null,
+      accountNumber: activePos.accountNumber,
+      optionId: activePos.optionId,
+      contractLabel: 'SPY $600C',
+      action: 'STC',
+      orderType: 'smart_chase',
+      side: 'sell',
+      positionEffect: 'close',
+      quantity: 5,
+      filledQuantity: 0,
+      limitPriceSubCents: 26_000,
+      multiplier: 100,
+      state: 'REPLACING',
+      rejectReason: null,
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    });
+    expect(te.reconcileOnStartup().some((t) => t.id === repTrig!.id)).toBe(false);
+    expect(ledger.findPriceTriggerById(repTrig!.id)?.status).toBe('TRIGGERED');
+
+    ledger.close();
+  });
+
+  it('Round-2 audit: holds CANCEL_REQUESTED/REPLACING exits in TRIGGERED, supports SPXW->SPX quote alias, and toasts on 0 available qty', async () => {
+    const clock = new FakeClock(1_797_270_000_000); // Mon 2026-12-14 12:40 ET
+    const ledger = new SqliteLedger(':memory:');
+    ledger.saveRiskPolicy(livePolicy, clock.now());
+
+    const toasts: Array<{ level: string; title: string; detail?: string }> = [];
+    const mock = makeMockExec();
+    const pos = makePosition({ optionId: 'opt-spy-r2', quantity: 5, availableQty: 5 });
+    let livePositions: OptionPosition[] = [pos];
+
+    const te = new TriggerEngine({
+      ledger,
+      executionEngine: mock.engine,
+      clock,
+      getPositions: () => livePositions,
+      onToast: (t) => toasts.push(t),
+    });
+
+    // 1. Preempted submitOrder returning CANCEL_REQUESTED holds trigger in TRIGGERED (NOT EXECUTED!)
+    const ocoPreempt = te.createTriggers(
+      {
+        accountNumber: pos.accountNumber,
+        optionId: pos.optionId,
+        exitPercent: 100,
+        exitStyle: 'SMART',
+        confirmTicks: 1,
+        takeProfitUnderlyingSubCents: 6_020_000,
+        stopLossUnderlyingSubCents: 5_900_000,
+        allowImmediateTrigger: false,
+      },
+      [pos],
+      5_990_000,
+    );
+    const tpPreempt = ocoPreempt.find((t) => t.condition === 'GTE')!;
+    const slPreempt = ocoPreempt.find((t) => t.condition === 'LTE')!;
+    const preemptOrdId = 'ord-cancel-req-1';
+    ledger.insertOrder({
+      id: preemptOrdId,
+      refId: deriveDeterministicUuidV4(`price-trigger:${tpPreempt.id}`),
+      payloadHash: 'h-cr',
+      brokerOrderId: 'brk-cr-1',
+      parentOrderId: null,
+      sagaId: null,
+      accountNumber: pos.accountNumber,
+      optionId: pos.optionId,
+      contractLabel: 'SPY $600C',
+      action: 'STC',
+      orderType: 'smart_chase',
+      side: 'sell',
+      positionEffect: 'close',
+      quantity: 5,
+      filledQuantity: 0,
+      limitPriceSubCents: 26_000,
+      multiplier: 100,
+      state: 'CANCEL_REQUESTED',
+      rejectReason: null,
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    });
+    mock.submitOrder.mockResolvedValueOnce({
+      order: { id: preemptOrdId, state: 'CANCEL_REQUESTED', filledQuantity: 0 } as unknown as { id: string },
+      evaluation: { allowed: true },
+      idempotentReplay: false,
+      latencyMs: 6,
+    });
+
+    await te.evaluateTick(new Map([['SPY', 6_025_000]]), livePositions, livePolicy, pos.accountNumber, 'cr-1');
+    expect(ledger.findPriceTriggerById(tpPreempt.id)?.status).toBe('TRIGGERED');
+    expect(ledger.findPriceTriggerById(slPreempt.id)?.status).toBe('CANCELLED_OCO');
+
+    // Once broker confirms CANCELLED (0 fills), reconcileOnStartup marks FAILED and restores OCO sibling!
+    ledger.updateOrder(preemptOrdId, { state: 'CANCELLED', filledQuantity: 0, updatedAtMs: clock.now() + 1_000 });
+    const recovered = te.reconcileOnStartup();
+    expect(recovered.some((t) => t.id === tpPreempt.id && t.status === 'FAILED')).toBe(true);
+    expect(ledger.findPriceTriggerById(slPreempt.id)?.status).toBe('ARMED');
+    te.cancelTrigger(slPreempt.id, false);
+
+    // 2. SPXW trigger evaluates cleanly when underlyingPricesSubCents is keyed by canonical SPX quote
+    const spxwPos = makePosition({
+      optionId: 'opt-spxw-r2',
+      symbol: 'SPXW',
+      expirationDate: '2026-12-18',
+      positionType: 'long',
+      optionType: 'call',
+      quantity: 2,
+      availableQty: 2,
+    });
+    livePositions = [pos, spxwPos];
+    const [spxwTrig] = te.createTriggers(
+      {
+        accountNumber: spxwPos.accountNumber,
+        optionId: spxwPos.optionId,
+        exitPercent: 100,
+        exitStyle: 'SMART',
+        confirmTicks: 1,
+        condition: 'GTE',
+        targetUnderlyingSubCents: 60_500_000,
+        allowImmediateTrigger: false,
+      },
+      livePositions,
+      60_000_000,
+    );
+    mock.submitOrder.mockResolvedValueOnce({
+      order: { id: 'ord-spxw-ok', state: 'ACCEPTED_WORKING', filledQuantity: 0 } as unknown as { id: string },
+      evaluation: { allowed: true },
+      idempotentReplay: false,
+      latencyMs: 8,
+    });
+    await te.evaluateTick(new Map([['SPX', 60_600_000]]), livePositions, livePolicy, spxwPos.accountNumber, 'spx-alias-1');
+    expect(ledger.findPriceTriggerById(spxwTrig!.id)?.status).toBe('EXECUTED');
+
+    // 3. Partial SMART exit with availableQty=0 routes through flattenPosition(maxQuantity=3) so locked contracts are freed and closed
+    const lockedPos = makePosition({ optionId: 'opt-locked-r2', quantity: 5, availableQty: 0, workingCloseQty: 5 });
+    livePositions = [lockedPos];
+    toasts.length = 0;
+    mock.flattenPosition.mockClear();
+    const ocoZeroAvail = te.createTriggers(
+      {
+        accountNumber: lockedPos.accountNumber,
+        optionId: lockedPos.optionId,
+        exitPercent: 50,
+        exitStyle: 'SMART',
+        confirmTicks: 1,
+        takeProfitUnderlyingSubCents: 6_030_000,
+        stopLossUnderlyingSubCents: 5_900_000,
+        allowImmediateTrigger: false,
+      },
+      livePositions,
+      5_990_000,
+    );
+    const tpZero = ocoZeroAvail.find((t) => t.condition === 'GTE')!;
+    const slZero = ocoZeroAvail.find((t) => t.condition === 'LTE')!;
+    // First simulate flatten halting for manual verification -> marks FAILED and restores OCO sibling
+    mock.flattenPosition.mockResolvedValueOnce({
+      sagaId: 'saga-flat-halt',
+      alreadyFlat: false,
+      qtyClosed: 0,
+      order: { id: 'ord-halt' },
+      haltedForManual: true,
+    });
+    await te.evaluateTick(new Map([['SPY', 6_040_000]]), livePositions, livePolicy, lockedPos.accountNumber, 'zero-avail-1');
+    expect(mock.flattenPosition).toHaveBeenCalledWith(
+      expect.objectContaining({ optionId: lockedPos.optionId, maxQuantity: 3 }),
+    );
+    expect(ledger.findPriceTriggerById(tpZero.id)?.status).toBe('FAILED');
+    expect(ledger.findPriceTriggerById(slZero.id)?.status).toBe('ARMED');
+
+    // Now test successful partial flatten on locked contracts via SL hit
+    mock.flattenPosition.mockResolvedValueOnce({
+      sagaId: 'saga-flat-ok',
+      alreadyFlat: false,
+      qtyClosed: 3,
+      order: { id: 'ord-partial-flat' },
+      haltedForManual: false,
+    });
+    await te.evaluateTick(new Map([['SPY', 5_890_000]]), livePositions, livePolicy, lockedPos.accountNumber, 'zero-avail-2');
+    expect(mock.flattenPosition).toHaveBeenLastCalledWith(
+      expect.objectContaining({ optionId: lockedPos.optionId, maxQuantity: 3 }),
+    );
+    expect(ledger.findPriceTriggerById(slZero.id)?.status).toBe('EXECUTED');
+
+    ledger.close();
+  });
+
+  describe('OPTION_MARK Triggers (Active Trader Price Ladder Stops, OCO Brackets & Stop Entries)', () => {
+    function makeQuote(overrides: Partial<OptionContractQuote> = {}): OptionContractQuote {
+      return {
+        optionId: 'opt-spy-600c',
+        chainId: 'chain-spy',
+        symbol: 'SPY',
+        expirationDate: '2026-12-18',
+        strikeSubCents: 6_000_000,
+        optionType: 'call',
+        multiplier: 100,
+        minTicks: PENNY_MIN_TICKS,
+        bidSubCents: 16_000,
+        askSubCents: 16_400,
+        markSubCents: 16_200,
+        lastTradeSubCents: 16_200,
+        priorCloseSubCents: 15_000,
+        quoteAsOfMs: 1_797_270_000_000,
+        ...overrides,
+      };
+    }
+
+    it('OPTION_MARK Sell Stop-Loss: LTE $1.45 on held long option fires SMART exit when live option mark hits $1.44', async () => {
+      const clock = new FakeClock(1_797_270_000_000); // Mon 2026-12-14 12:40 ET
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+      const mock = makeMockExec();
+
+      const quotes = new Map<string, OptionContractQuote>([
+        ['opt-spy-600c', makeQuote({ bidSubCents: 16_000, askSubCents: 16_400, markSubCents: 16_200 })],
+      ]);
+      const pos = makePosition({
+        optionId: 'opt-spy-600c',
+        quantity: 4,
+        availableQty: 4,
+        bidSubCents: 16_000,
+        askSubCents: 16_400,
+        markSubCents: 16_200,
+      });
+
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: mock.engine,
+        clock,
+        getQuote: (id) => quotes.get(id) ?? null,
+      });
+
+      // Immediate-trigger guard validates against live OPTION mark ($1.62), NOT underlying price
+      expect(() =>
+        te.createTriggers(
+          {
+            accountNumber: pos.accountNumber,
+            optionId: pos.optionId,
+            priceBasis: 'OPTION_MARK',
+            triggerRole: 'EXIT',
+            exitPercent: 100,
+            exitStyle: 'SMART',
+            confirmTicks: 1,
+            condition: 'LTE',
+            targetUnderlyingSubCents: 17_000, // $1.70 already met at mark $1.62
+            allowImmediateTrigger: false,
+          },
+          [pos],
+          6_000_000,
+        ),
+      ).toThrow(/already met/i);
+
+      const [sl] = te.createTriggers(
+        {
+          accountNumber: pos.accountNumber,
+          optionId: pos.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          confirmTicks: 1,
+          condition: 'LTE',
+          targetUnderlyingSubCents: 14_500, // $1.45
+          allowImmediateTrigger: false,
+        },
+        [pos],
+        6_000_000,
+      );
+
+      expect(sl!.priceBasis).toBe('OPTION_MARK');
+      expect(sl!.triggerRole).toBe('EXIT');
+      expect(sl!.quantity).toBeNull();
+      expect(te.getArmedOptionIds(pos.accountNumber)).toEqual([pos.optionId]);
+      expect(te.getArmedUnderlyingSymbols(pos.accountNumber)).toEqual([]);
+
+      // Option mark ticks to $1.50 -> stays ARMED
+      quotes.set(
+        pos.optionId,
+        makeQuote({ bidSubCents: 14_800, askSubCents: 15_200, markSubCents: 15_000, quoteAsOfMs: clock.now() + 500 }),
+      );
+      await te.evaluateTick(new Map(), [pos], livePolicy, pos.accountNumber, 'opt-tick-1');
+      expect(mock.submitOrder).not.toHaveBeenCalled();
+
+      // Option mark drops to $1.44 -> fires SMART STC exit (fast stop-loss pace)
+      clock.advance(1_000);
+      quotes.set(
+        pos.optionId,
+        makeQuote({ bidSubCents: 14_200, askSubCents: 14_600, markSubCents: 14_400, quoteAsOfMs: clock.now() }),
+      );
+      await te.evaluateTick(new Map(), [pos], livePolicy, pos.accountNumber, 'opt-tick-2');
+
+      expect(mock.submitOrder).toHaveBeenCalledTimes(1);
+      const callArg = (
+        mock.submitOrder.mock.calls[0] as unknown as Array<{
+          intent: {
+            action: string;
+            orderType: string;
+            quantity: number;
+            limitPriceSubCents: number;
+            smartFastPace?: boolean;
+          };
+        }>
+      )[0]!;
+      expect(callArg.intent.action).toBe('STC');
+      expect(callArg.intent.orderType).toBe('smart_chase');
+      expect(callArg.intent.quantity).toBe(4);
+      expect(callArg.intent.limitPriceSubCents).toBe(14_400);
+      expect(callArg.intent.smartFastPace).toBe(true);
+
+      const persisted = ledger.findPriceTriggerById(sl!.id)!;
+      expect(persisted.status).toBe('EXECUTED');
+      expect(persisted.priceBasis).toBe('OPTION_MARK');
+      expect(persisted.triggerRole).toBe('EXIT');
+      expect(te.getArmedOptionIds(pos.accountNumber)).toEqual([]);
+
+      ledger.close();
+    });
+
+    it('OPTION_MARK OCO Bracket: TP GTE $2.20 + SL LTE $1.45 fires exit on TP and cancels SL (plus atomic drag-to-move target)', async () => {
+      const clock = new FakeClock(1_797_270_000_000);
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+      const mock = makeMockExec();
+
+      // Use a Long PUT to verify OPTION_MARK OCO defaults TP=GTE and SL=LTE even for puts!
+      const quotes = new Map<string, OptionContractQuote>([
+        [
+          'opt-spy-600p',
+          makeQuote({
+            optionId: 'opt-spy-600p',
+            optionType: 'put',
+            bidSubCents: 17_800,
+            askSubCents: 18_200,
+            markSubCents: 18_000,
+          }),
+        ],
+      ]);
+      const putPos = makePosition({
+        optionId: 'opt-spy-600p',
+        optionType: 'put',
+        positionType: 'long',
+        quantity: 3,
+        availableQty: 3,
+        bidSubCents: 17_800,
+        askSubCents: 18_200,
+        markSubCents: 18_000,
+      });
+
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: mock.engine,
+        clock,
+        getQuote: (id) => quotes.get(id) ?? null,
+      });
+
+      const created = te.createTriggers(
+        {
+          accountNumber: putPos.accountNumber,
+          optionId: putPos.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          confirmTicks: 1,
+          takeProfitUnderlyingSubCents: 22_000, // $2.20 (GTE)
+          stopLossUnderlyingSubCents: 14_500, // $1.45 (LTE)
+          allowImmediateTrigger: false,
+        },
+        [putPos],
+        6_000_000,
+      );
+
+      expect(created).toHaveLength(2);
+      const tp = created.find((t) => t.condition === 'GTE')!;
+      const sl = created.find((t) => t.condition === 'LTE')!;
+      expect(tp.targetUnderlyingSubCents).toBe(22_000);
+      expect(sl.targetUnderlyingSubCents).toBe(14_500);
+      expect(tp.ocoGroupId).toBeTruthy();
+      expect(tp.ocoGroupId).toBe(sl.ocoGroupId);
+
+      // Drag-to-move SL from $1.45 to $1.55 via updateTriggerTarget
+      const movedSl = te.updateTriggerTarget(sl.id, 15_500, false);
+      expect(movedSl.targetUnderlyingSubCents).toBe(15_500);
+      expect(ledger.findPriceTriggerById(sl.id)?.targetUnderlyingSubCents).toBe(15_500);
+
+      // Mark ticks to $2.05 -> neither leg fires
+      clock.advance(500);
+      quotes.set(
+        putPos.optionId,
+        makeQuote({
+          optionId: putPos.optionId,
+          optionType: 'put',
+          bidSubCents: 20_300,
+          askSubCents: 20_700,
+          markSubCents: 20_500,
+          quoteAsOfMs: clock.now(),
+        }),
+      );
+      await te.evaluateTick(new Map(), [putPos], livePolicy, putPos.accountNumber, 'oco-opt-1');
+      expect(mock.submitOrder).not.toHaveBeenCalled();
+
+      // Mark rallies to $2.21 -> fires TP exit & auto-cancels SL sibling as CANCELLED_OCO!
+      clock.advance(500);
+      quotes.set(
+        putPos.optionId,
+        makeQuote({
+          optionId: putPos.optionId,
+          optionType: 'put',
+          bidSubCents: 21_900,
+          askSubCents: 22_300,
+          markSubCents: 22_100,
+          quoteAsOfMs: clock.now(),
+        }),
+      );
+      await te.evaluateTick(new Map(), [putPos], livePolicy, putPos.accountNumber, 'oco-opt-2');
+
+      expect(mock.submitOrder).toHaveBeenCalledTimes(1);
+      const callArg = (
+        mock.submitOrder.mock.calls[0] as unknown as Array<{
+          intent: { action: string; orderType: string; quantity: number; smartFastPace?: boolean };
+        }>
+      )[0]!;
+      expect(callArg.intent.action).toBe('STC');
+      expect(callArg.intent.orderType).toBe('smart_chase');
+      expect(callArg.intent.quantity).toBe(3);
+      expect(callArg.intent.smartFastPace).toBeUndefined(); // TP uses standard 3x300ms pace
+
+      expect(ledger.findPriceTriggerById(tp.id)?.status).toBe('EXECUTED');
+      expect(ledger.findPriceTriggerById(sl.id)?.status).toBe('CANCELLED_OCO');
+
+      ledger.close();
+    });
+
+    it('OPTION_MARK Buy Stop-Entry: ENTRY_BUY GTE $1.85 when flat fires BTO when live option mark hits $1.86', async () => {
+      const clock = new FakeClock(1_797_270_000_000);
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+      const mock = makeMockExec();
+
+      const quotes = new Map<string, OptionContractQuote>();
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: mock.engine,
+        clock,
+        getQuote: (id) => quotes.get(id) ?? null,
+      });
+
+      // Missing quote throws 422 QUOTE_UNAVAILABLE
+      expect(() =>
+        te.createTriggers(
+          {
+            accountNumber: 'RH-AG-4821',
+            optionId: 'opt-spy-605c',
+            priceBasis: 'OPTION_MARK',
+            triggerRole: 'ENTRY_BUY',
+            quantity: 2,
+            exitStyle: 'SMART',
+            confirmTicks: 1,
+            condition: 'GTE',
+            targetUnderlyingSubCents: 18_500,
+            allowImmediateTrigger: false,
+          },
+          [], // flat!
+          null,
+        ),
+      ).toThrow(/quote unavailable/i);
+
+      // Populate live option quote at mark $1.65 (bid $1.64 / ask $1.66)
+      quotes.set(
+        'opt-spy-605c',
+        makeQuote({
+          optionId: 'opt-spy-605c',
+          strikeSubCents: 6_050_000,
+          bidSubCents: 16_400,
+          askSubCents: 16_600,
+          markSubCents: 16_500,
+          quoteAsOfMs: clock.now(),
+        }),
+      );
+
+      const [entryTrig] = te.createTriggers(
+        {
+          accountNumber: 'RH-AG-4821',
+          optionId: 'opt-spy-605c',
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'ENTRY_BUY',
+          quantity: 2,
+          exitStyle: 'SMART',
+          confirmTicks: 1,
+          condition: 'GTE',
+          targetUnderlyingSubCents: 18_500, // $1.85 breakout stop entry
+          allowImmediateTrigger: false,
+        },
+        [], // flat!
+        null,
+      );
+
+      expect(entryTrig!.priceBasis).toBe('OPTION_MARK');
+      expect(entryTrig!.triggerRole).toBe('ENTRY_BUY');
+      expect(entryTrig!.quantity).toBe(2);
+      expect(te.getArmedOptionIds('RH-AG-4821')).toEqual(['opt-spy-605c']);
+
+      // Mark at $1.75 while flat -> MUST NOT disarm as CANCELLED_FLAT and must not fire yet
+      clock.advance(500);
+      quotes.set(
+        'opt-spy-605c',
+        makeQuote({
+          optionId: 'opt-spy-605c',
+          strikeSubCents: 6_050_000,
+          bidSubCents: 17_400,
+          askSubCents: 17_600,
+          markSubCents: 17_500,
+          quoteAsOfMs: clock.now(),
+        }),
+      );
+      await te.evaluateTick(new Map(), [], livePolicy, 'RH-AG-4821', 'entry-tick-1');
+      expect(mock.submitOrder).not.toHaveBeenCalled();
+      expect(ledger.findPriceTriggerById(entryTrig!.id)?.status).toBe('ARMED');
+
+      // Mark breaks above $1.85 to $1.86 (ask $1.87) -> fires BTO 2x smart_chase with 0DTE & wide-spread acks!
+      clock.advance(500);
+      quotes.set(
+        'opt-spy-605c',
+        makeQuote({
+          optionId: 'opt-spy-605c',
+          strikeSubCents: 6_050_000,
+          bidSubCents: 18_500,
+          askSubCents: 18_700,
+          markSubCents: 18_600,
+          quoteAsOfMs: clock.now(),
+        }),
+      );
+      await te.evaluateTick(new Map(), [], livePolicy, 'RH-AG-4821', 'entry-tick-2');
+
+      expect(mock.submitOrder).toHaveBeenCalledTimes(1);
+      const callArg = (
+        mock.submitOrder.mock.calls[0] as unknown as Array<{
+          intent: {
+            action: string;
+            orderType: string;
+            quantity: number;
+            limitPriceSubCents: number;
+            ack0dte: boolean;
+            ackWideSpread: boolean;
+            ackCollarOverride: boolean;
+          };
+        }>
+      )[0]!;
+      expect(callArg.intent.action).toBe('BTO');
+      expect(callArg.intent.orderType).toBe('smart_chase');
+      expect(callArg.intent.quantity).toBe(2);
+      expect(callArg.intent.limitPriceSubCents).toBe(18_700); // live ask
+      expect(callArg.intent.ack0dte).toBe(true);
+      expect(callArg.intent.ackWideSpread).toBe(false);
+      expect(callArg.intent.ackCollarOverride).toBe(false);
+
+      const persisted = ledger.findPriceTriggerById(entryTrig!.id)!;
+      expect(persisted.status).toBe('EXECUTED');
+      expect(persisted.quantity).toBe(2);
+      expect(persisted.triggerRole).toBe('ENTRY_BUY');
+      expect(persisted.priceBasis).toBe('OPTION_MARK');
+
+      // Also verify ENTRY_BUY chooses BTC when holding sufficient short position, and ENTRY_SELL chooses STC vs STO
+      const shortPos = makePosition({
+        optionId: 'opt-spy-605c',
+        positionType: 'short',
+        quantity: 3,
+        availableQty: 3,
+      });
+      const [btcTrig] = te.createTriggers(
+        {
+          accountNumber: shortPos.accountNumber,
+          optionId: shortPos.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'ENTRY_BUY',
+          quantity: 2,
+          exitStyle: 'MKT',
+          confirmTicks: 1,
+          condition: 'GTE',
+          targetUnderlyingSubCents: 19_500,
+          allowImmediateTrigger: false,
+        },
+        [shortPos],
+        null,
+      );
+      clock.advance(500);
+      quotes.set(
+        'opt-spy-605c',
+        makeQuote({
+          optionId: 'opt-spy-605c',
+          strikeSubCents: 6_050_000,
+          bidSubCents: 19_500,
+          askSubCents: 19_700,
+          markSubCents: 19_600,
+          quoteAsOfMs: clock.now(),
+        }),
+      );
+      await te.evaluateTick(new Map(), [shortPos], livePolicy, shortPos.accountNumber, 'entry-btc-1');
+      expect(mock.submitOrder).toHaveBeenCalledTimes(2);
+      const btcCall = (
+        mock.submitOrder.mock.calls[1] as unknown as Array<{
+          intent: { action: string; orderType: string; quantity: number };
+        }>
+      )[0]!;
+      expect(btcCall.intent.action).toBe('BTC');
+      expect(btcCall.intent.orderType).toBe('market');
+      expect(btcCall.intent.quantity).toBe(2);
+      expect(ledger.findPriceTriggerById(btcTrig!.id)?.status).toBe('EXECUTED');
+
+      // Review fix regressions:
+      // (a) ENTRY_SELL with qty > availableQty while holding long fails cleanly instead of flipping to STO
+      const longPartial = makePosition({
+        optionId: 'opt-spy-605c',
+        positionType: 'long',
+        quantity: 5,
+        availableQty: 2,
+      });
+      const [conflictTrig] = te.createTriggers(
+        {
+          accountNumber: longPartial.accountNumber,
+          optionId: longPartial.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'ENTRY_SELL',
+          quantity: 5,
+          exitStyle: 'SMART',
+          confirmTicks: 1,
+          condition: 'LTE',
+          targetUnderlyingSubCents: 19_000,
+          allowImmediateTrigger: false,
+        },
+        [longPartial],
+        null,
+      );
+      clock.advance(500);
+      quotes.set(
+        'opt-spy-605c',
+        makeQuote({
+          optionId: 'opt-spy-605c',
+          strikeSubCents: 6_050_000,
+          bidSubCents: 18_800,
+          askSubCents: 19_000,
+          markSubCents: 18_900,
+          quoteAsOfMs: clock.now(),
+        }),
+      );
+      await te.evaluateTick(new Map(), [longPartial], livePolicy, longPartial.accountNumber, 'entry-conflict-1');
+      expect(mock.submitOrder).toHaveBeenCalledTimes(2); // NOT called!
+      expect(ledger.findPriceTriggerById(conflictTrig!.id)?.status).toBe('FAILED');
+
+      // (b) Opening risk-guard rejection (INSUFFICIENT_OPTIONS_BUYING_POWER) marks ENTRY_BUY FAILED (no spam re-arm)
+      mock.submitOrder.mockRejectedValueOnce(
+        new GuardRejectedError({
+          allowed: false,
+          checks: [
+            {
+              allowed: false,
+              code: 'INSUFFICIENT_OPTIONS_BUYING_POWER',
+              severity: 'BLOCK',
+              message: 'Insufficient BP',
+            },
+          ],
+          estimatedNotionalCents: 50_000,
+          estimatedCollateralCents: 0,
+          spreadBps: 50,
+          quoteAgeMs: 100,
+          effectiveMaxOrderNotionalCents: 10_000,
+        }),
+      );
+      const [bpTrig] = te.createTriggers(
+        {
+          accountNumber: 'RH-AG-4821',
+          optionId: 'opt-spy-605c',
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'ENTRY_BUY',
+          quantity: 1,
+          exitStyle: 'SMART',
+          confirmTicks: 1,
+          condition: 'GTE',
+          targetUnderlyingSubCents: 19_500,
+          allowImmediateTrigger: false,
+        },
+        [],
+        null,
+      );
+      clock.advance(500);
+      quotes.set(
+        'opt-spy-605c',
+        makeQuote({
+          optionId: 'opt-spy-605c',
+          strikeSubCents: 6_050_000,
+          bidSubCents: 19_500,
+          askSubCents: 19_700,
+          markSubCents: 19_600,
+          quoteAsOfMs: clock.now(),
+        }),
+      );
+      await te.evaluateTick(new Map(), [], livePolicy, 'RH-AG-4821', 'entry-bp-1');
+      expect(ledger.findPriceTriggerById(bpTrig!.id)?.status).toBe('FAILED');
+
+      ledger.close();
+    });
+
+    it('Trailing Stop ($ fixed offset & % bps): ratchets watermark and stop target in SQLite on new peaks/troughs and fires on pullback', async () => {
+      const clock = new FakeClock(1_797_270_000_000);
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+      const mock = makeMockExec();
+
+      const quotes = new Map<string, OptionContractQuote>([
+        [
+          'opt-spy-trail-dol',
+          makeQuote({
+            optionId: 'opt-spy-trail-dol',
+            bidSubCents: 19_900,
+            askSubCents: 20_100,
+            markSubCents: 20_000, // $2.00
+            quoteAsOfMs: clock.now(),
+          }),
+        ],
+        [
+          'opt-spy-trail-pct',
+          makeQuote({
+            optionId: 'opt-spy-trail-pct',
+            bidSubCents: 19_900,
+            askSubCents: 20_100,
+            markSubCents: 20_000, // $2.00
+            quoteAsOfMs: clock.now(),
+          }),
+        ],
+        [
+          'opt-spy-trail-short',
+          makeQuote({
+            optionId: 'opt-spy-trail-short',
+            bidSubCents: 29_900,
+            askSubCents: 30_100,
+            markSubCents: 30_000, // $3.00
+            quoteAsOfMs: clock.now(),
+          }),
+        ],
+      ]);
+
+      const posDol = makePosition({
+        optionId: 'opt-spy-trail-dol',
+        positionType: 'long',
+        quantity: 2,
+        availableQty: 2,
+        markSubCents: 20_000,
+      });
+      const posPct = makePosition({
+        optionId: 'opt-spy-trail-pct',
+        positionType: 'long',
+        quantity: 3,
+        availableQty: 3,
+        markSubCents: 20_000,
+      });
+      const posShort = makePosition({
+        optionId: 'opt-spy-trail-short',
+        positionType: 'short',
+        quantity: 1,
+        availableQty: 1,
+        markSubCents: 30_000,
+      });
+      const positions = [posDol, posPct, posShort];
+
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: mock.engine,
+        clock,
+        getQuote: (id) => quotes.get(id) ?? null,
+      });
+
+      // 1. Fixed $0.20 (2_000 sub-cents) trailing stop on Long option at $2.00 -> initial stop $1.80
+      const [dolTrail] = te.createTriggers(
+        {
+          accountNumber: posDol.accountNumber,
+          optionId: posDol.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          confirmTicks: 1,
+          trailOffsetSubCents: 2_000, // $0.20
+          allowImmediateTrigger: false,
+        },
+        positions,
+        6_000_000,
+      );
+      expect(dolTrail!.condition).toBe('LTE');
+      expect(dolTrail!.trailOffsetSubCents).toBe(2_000);
+      expect(dolTrail!.trailPercentBps).toBeNull();
+      expect(dolTrail!.trailWatermarkSubCents).toBe(20_000);
+      expect(dolTrail!.targetUnderlyingSubCents).toBe(18_000); // $1.80
+
+      // 2. Percentage 10% (1_000 bps) trailing stop on Long option at $2.00 -> initial stop $1.80
+      const [pctTrail] = te.createTriggers(
+        {
+          accountNumber: posPct.accountNumber,
+          optionId: posPct.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          confirmTicks: 1,
+          trailPercentBps: 1_000, // 10%
+          allowImmediateTrigger: false,
+        },
+        positions,
+        6_000_000,
+      );
+      expect(pctTrail!.condition).toBe('LTE');
+      expect(pctTrail!.trailOffsetSubCents).toBeNull();
+      expect(pctTrail!.trailPercentBps).toBe(1_000);
+      expect(pctTrail!.trailWatermarkSubCents).toBe(20_000);
+      expect(pctTrail!.targetUnderlyingSubCents).toBe(18_000); // $1.80
+
+      // 3. Percentage 10% trailing stop on Short option at $3.00 -> initial stop $3.30 (GTE)
+      const [shortTrail] = te.createTriggers(
+        {
+          accountNumber: posShort.accountNumber,
+          optionId: posShort.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          confirmTicks: 1,
+          trailPercentBps: 1_000, // 10%
+          allowImmediateTrigger: false,
+        },
+        positions,
+        6_000_000,
+      );
+      expect(shortTrail!.condition).toBe('GTE');
+      expect(shortTrail!.trailWatermarkSubCents).toBe(30_000);
+      expect(shortTrail!.targetUnderlyingSubCents).toBe(33_000); // $3.30
+
+      // Tick 1: Long $ climbs $2.00 -> $2.50 (stop ratchets $1.80 -> $2.30),
+      //         Long % climbs $2.00 -> $3.00 (stop ratchets $1.80 -> $2.70),
+      //         Short % drops $3.00 -> $2.00 (stop ratchets down $3.30 -> $2.20)
+      clock.advance(500);
+      quotes.set(posDol.optionId, makeQuote({ optionId: posDol.optionId, markSubCents: 25_000, bidSubCents: 24_900, askSubCents: 25_100, quoteAsOfMs: clock.now() }));
+      quotes.set(posPct.optionId, makeQuote({ optionId: posPct.optionId, markSubCents: 30_000, bidSubCents: 29_900, askSubCents: 30_100, quoteAsOfMs: clock.now() }));
+      quotes.set(posShort.optionId, makeQuote({ optionId: posShort.optionId, markSubCents: 20_000, bidSubCents: 19_900, askSubCents: 20_100, quoteAsOfMs: clock.now() }));
+      await te.evaluateTick(new Map(), positions, livePolicy, posDol.accountNumber, 'trail-1');
+
+      expect(mock.submitOrder).not.toHaveBeenCalled();
+      const dolAfterClimb = ledger.findPriceTriggerById(dolTrail!.id)!;
+      expect(dolAfterClimb.trailWatermarkSubCents).toBe(25_000);
+      expect(dolAfterClimb.targetUnderlyingSubCents).toBe(23_000); // $2.30
+
+      const pctAfterClimb = ledger.findPriceTriggerById(pctTrail!.id)!;
+      expect(pctAfterClimb.trailWatermarkSubCents).toBe(30_000);
+      expect(pctAfterClimb.targetUnderlyingSubCents).toBe(27_000); // $2.70
+
+      const shortAfterDrop = ledger.findPriceTriggerById(shortTrail!.id)!;
+      expect(shortAfterDrop.trailWatermarkSubCents).toBe(20_000);
+      expect(shortAfterDrop.targetUnderlyingSubCents).toBe(22_000); // $2.20
+
+      // Tick 2: Mild pullback (still above $2.30 / $2.70, below $2.20) -> watermarks & stops MUST NOT loosen!
+      clock.advance(500);
+      quotes.set(posDol.optionId, makeQuote({ optionId: posDol.optionId, markSubCents: 23_500, bidSubCents: 23_400, askSubCents: 23_600, quoteAsOfMs: clock.now() }));
+      quotes.set(posPct.optionId, makeQuote({ optionId: posPct.optionId, markSubCents: 27_500, bidSubCents: 27_400, askSubCents: 27_600, quoteAsOfMs: clock.now() }));
+      quotes.set(posShort.optionId, makeQuote({ optionId: posShort.optionId, markSubCents: 21_500, bidSubCents: 21_400, askSubCents: 21_600, quoteAsOfMs: clock.now() }));
+      await te.evaluateTick(new Map(), positions, livePolicy, posDol.accountNumber, 'trail-2');
+
+      expect(mock.submitOrder).not.toHaveBeenCalled();
+      expect(ledger.findPriceTriggerById(dolTrail!.id)?.targetUnderlyingSubCents).toBe(23_000);
+      expect(ledger.findPriceTriggerById(pctTrail!.id)?.targetUnderlyingSubCents).toBe(27_000);
+      expect(ledger.findPriceTriggerById(shortTrail!.id)?.targetUnderlyingSubCents).toBe(22_000);
+
+      // Tick 3: Breach! Long $ hits $2.29 (<= $2.30), Long % hits $2.69 (<= $2.70), Short % bounces to $2.21 (>= $2.20)
+      clock.advance(500);
+      quotes.set(posDol.optionId, makeQuote({ optionId: posDol.optionId, markSubCents: 22_900, bidSubCents: 22_800, askSubCents: 23_000, quoteAsOfMs: clock.now() }));
+      quotes.set(posPct.optionId, makeQuote({ optionId: posPct.optionId, markSubCents: 26_900, bidSubCents: 26_800, askSubCents: 27_000, quoteAsOfMs: clock.now() }));
+      quotes.set(posShort.optionId, makeQuote({ optionId: posShort.optionId, markSubCents: 22_100, bidSubCents: 22_000, askSubCents: 22_200, quoteAsOfMs: clock.now() }));
+      await te.evaluateTick(new Map(), positions, livePolicy, posDol.accountNumber, 'trail-3');
+
+      expect(mock.submitOrder).toHaveBeenCalledTimes(3);
+      const calls = mock.submitOrder.mock.calls as unknown as Array<
+        Array<{ intent: { optionId: string; action: string; quantity: number } }>
+      >;
+      expect(calls.find((c) => c[0]!.intent.optionId === posDol.optionId)?.[0]!.intent.action).toBe('STC');
+      expect(calls.find((c) => c[0]!.intent.optionId === posPct.optionId)?.[0]!.intent.action).toBe('STC');
+      expect(calls.find((c) => c[0]!.intent.optionId === posShort.optionId)?.[0]!.intent.action).toBe('BTC');
+
+      expect(ledger.findPriceTriggerById(dolTrail!.id)?.status).toBe('EXECUTED');
+      expect(ledger.findPriceTriggerById(pctTrail!.id)?.status).toBe('EXECUTED');
+      expect(ledger.findPriceTriggerById(shortTrail!.id)?.status).toBe('EXECUTED');
+
+      ledger.close();
+    });
+
+    it('updateTriggerTarget on a trailing stop updates trailOffsetSubCents / trailPercentBps so widening is preserved across new highs/lows', async () => {
+      const clock = new FakeClock(1_797_280_000_000);
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+      const mock = makeMockExec();
+
+      const posLongDol = makePosition({ optionId: 'opt-trail-mod-dol', positionType: 'long', quantity: 2, availableQty: 2 });
+      const posLongPct = makePosition({ optionId: 'opt-trail-mod-pct', positionType: 'long', quantity: 2, availableQty: 2 });
+      const posShort = makePosition({ optionId: 'opt-trail-mod-short', positionType: 'short', quantity: 2, availableQty: 2 });
+      const positions = [posLongDol, posLongPct, posShort];
+
+      const quotes = new Map<string, OptionContractQuote>([
+        [posLongDol.optionId, makeQuote({ optionId: posLongDol.optionId, markSubCents: 20_000, bidSubCents: 19_900, askSubCents: 20_100, quoteAsOfMs: clock.now() })],
+        [posLongPct.optionId, makeQuote({ optionId: posLongPct.optionId, markSubCents: 20_000, bidSubCents: 19_900, askSubCents: 20_100, quoteAsOfMs: clock.now() })],
+        [posShort.optionId, makeQuote({ optionId: posShort.optionId, markSubCents: 20_000, bidSubCents: 19_900, askSubCents: 20_100, quoteAsOfMs: clock.now() })],
+      ]);
+
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: mock.engine,
+        clock,
+        getQuote: (id) => quotes.get(id) ?? null,
+      });
+
+      const [dolTrail] = te.createTriggers(
+        {
+          accountNumber: posLongDol.accountNumber,
+          optionId: posLongDol.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          trailOffsetSubCents: 2_000, // $0.20 below $2.00 -> $1.80
+        },
+        positions,
+        6_000_000,
+      );
+      const [pctTrail] = te.createTriggers(
+        {
+          accountNumber: posLongPct.accountNumber,
+          optionId: posLongPct.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          trailPercentBps: 1_000, // 10% below $2.00 -> $1.80
+        },
+        positions,
+        6_000_000,
+      );
+      const [shortTrail] = te.createTriggers(
+        {
+          accountNumber: posShort.accountNumber,
+          optionId: posShort.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          trailOffsetSubCents: 2_000, // $0.20 above $2.00 -> $2.20
+        },
+        positions,
+        6_000_000,
+      );
+
+      // Widen all 3 stops via PATCH: Long $ -> $1.60 ($0.40 trail), Long % -> $1.60 (20% trail), Short $ -> $2.40 ($0.40 trail)
+      const movedDol = te.updateTriggerTarget(dolTrail!.id, 16_000);
+      expect(movedDol.targetUnderlyingSubCents).toBe(16_000);
+      expect(movedDol.trailOffsetSubCents).toBe(4_000);
+
+      const movedPct = te.updateTriggerTarget(pctTrail!.id, 16_000);
+      expect(movedPct.targetUnderlyingSubCents).toBe(16_000);
+      expect(movedPct.trailPercentBps).toBe(2_000);
+
+      const movedShort = te.updateTriggerTarget(shortTrail!.id, 24_000);
+      expect(movedShort.targetUnderlyingSubCents).toBe(24_000);
+      expect(movedShort.trailOffsetSubCents).toBe(4_000);
+
+      // Next tick hits a tiny new favorable extreme: Long $2.01, Short $1.99
+      // Must ratchet from the NEW widened offset ($1.61 / $1.61 / $2.39), NOT snap back to $1.81 / $2.19!
+      clock.advance(500);
+      quotes.set(posLongDol.optionId, makeQuote({ optionId: posLongDol.optionId, markSubCents: 20_100, bidSubCents: 20_000, askSubCents: 20_200, quoteAsOfMs: clock.now() }));
+      quotes.set(posLongPct.optionId, makeQuote({ optionId: posLongPct.optionId, markSubCents: 20_100, bidSubCents: 20_000, askSubCents: 20_200, quoteAsOfMs: clock.now() }));
+      quotes.set(posShort.optionId, makeQuote({ optionId: posShort.optionId, markSubCents: 19_900, bidSubCents: 19_800, askSubCents: 20_000, quoteAsOfMs: clock.now() }));
+      await te.evaluateTick(new Map(), positions, livePolicy, posLongDol.accountNumber, 'trail-mod-1');
+
+      expect(ledger.findPriceTriggerById(dolTrail!.id)?.targetUnderlyingSubCents).toBe(16_100);
+      expect(ledger.findPriceTriggerById(pctTrail!.id)?.targetUnderlyingSubCents).toBe(16_080);
+      expect(ledger.findPriceTriggerById(shortTrail!.id)?.targetUnderlyingSubCents).toBe(23_900);
+
+      ledger.close();
+    });
+
+    it('enables smartFallbackToMarket automatically on stop-loss SMART exits (when allowMarketOrders=true) while keeping take-profit fallback off', async () => {
+      const clock = new FakeClock(1_797_270_000_000);
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+
+      const mock = makeMockExec();
+      const pos = makePosition({ optionId: 'opt-sl-fb', quantity: 2, availableQty: 2 });
+      const quotes = new Map<string, OptionContractQuote>([
+        [pos.optionId, makeQuote({ optionId: pos.optionId, markSubCents: 20_000, bidSubCents: 19_800, askSubCents: 20_200, quoteAsOfMs: clock.now() })],
+      ]);
+
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: mock.engine,
+        clock,
+        getPositions: () => [pos],
+        getQuote: (id) => quotes.get(id) ?? null,
+      });
+
+      // 1. Stop-loss exit (OPTION_MARK LTE) -> smartFallbackToMarket: true, no hardcoded smartStepIntervalMs
+      te.createTriggers(
+        {
+          accountNumber: pos.accountNumber,
+          optionId: pos.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          exitStyle: 'SMART',
+          condition: 'LTE',
+          targetUnderlyingSubCents: 18_000,
+          confirmTicks: 1,
+        },
+        [pos],
+        6_000_000,
+      );
+      quotes.set(pos.optionId, makeQuote({ optionId: pos.optionId, markSubCents: 17_500, bidSubCents: 17_300, askSubCents: 17_700, quoteAsOfMs: clock.now() }));
+      await te.evaluateTick(new Map(), [pos], livePolicy, pos.accountNumber, 'sl-fb-1');
+      expect(mock.submitOrder).toHaveBeenCalledTimes(1);
+      const slIntent = (
+        (mock.submitOrder.mock.calls as unknown[][])[0]![0] as {
+          intent: { smartFallbackToMarket?: boolean; smartStepIntervalMs?: number; smartFastPace?: boolean };
+        }
+      ).intent;
+      expect(slIntent.smartFallbackToMarket).toBe(true);
+      expect(slIntent.smartFastPace).toBe(true);
+      expect(slIntent.smartStepIntervalMs).toBeUndefined();
+
+      // 2. Take-profit exit (OPTION_MARK GTE) -> smartFallbackToMarket: false
+      quotes.set(pos.optionId, makeQuote({ optionId: pos.optionId, markSubCents: 20_000, bidSubCents: 19_800, askSubCents: 20_200, quoteAsOfMs: clock.now() }));
+      te.createTriggers(
+        {
+          accountNumber: pos.accountNumber,
+          optionId: pos.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          exitStyle: 'SMART',
+          condition: 'GTE',
+          targetUnderlyingSubCents: 24_000,
+          confirmTicks: 1,
+        },
+        [pos],
+        6_000_000,
+      );
+      quotes.set(pos.optionId, makeQuote({ optionId: pos.optionId, markSubCents: 24_500, bidSubCents: 24_300, askSubCents: 24_700, quoteAsOfMs: clock.now() }));
+      await te.evaluateTick(new Map(), [pos], livePolicy, pos.accountNumber, 'tp-fb-1');
+      expect(mock.submitOrder).toHaveBeenCalledTimes(2);
+      const tpIntent = (
+        (mock.submitOrder.mock.calls as unknown[][])[1]![0] as {
+          intent: { smartFallbackToMarket?: boolean; smartStepIntervalMs?: number };
+        }
+      ).intent;
+      expect(tpIntent.smartFallbackToMarket).toBe(false);
+      expect(tpIntent.smartStepIntervalMs).toBeUndefined();
+
+      ledger.close();
+    });
+
+    it('fires SPX SMART exit triggers during live Cboe GTH (20:20 ET) while skipping MKT triggers and non-GTH SPY triggers', async () => {
+      const thu2020Et = Date.UTC(2026, 11, 18, 1, 20, 0); // Thu 2026-12-17 20:20 ET (live GTH!)
+      const clock = new FakeClock(thu2020Et);
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+
+      const mock = makeMockExec();
+      const spxPos = makePosition({
+        optionId: 'opt-spx-gth',
+        symbol: 'SPX',
+        expirationDate: '2026-12-18',
+        quantity: 2,
+        availableQty: 2,
+        quoteAsOfMs: clock.now(),
+      });
+      const spyPos = makePosition({
+        optionId: 'opt-spy-gth',
+        symbol: 'SPY',
+        expirationDate: '2026-12-18',
+        quantity: 2,
+        availableQty: 2,
+        quoteAsOfMs: clock.now(),
+      });
+      const quotes = new Map<string, OptionContractQuote>([
+        [spxPos.optionId, makeQuote({ optionId: spxPos.optionId, symbol: 'SPX', expirationDate: '2026-12-18', markSubCents: 20_000, bidSubCents: 19_500, askSubCents: 20_500, quoteAsOfMs: clock.now() })],
+        [spyPos.optionId, makeQuote({ optionId: spyPos.optionId, symbol: 'SPY', expirationDate: '2026-12-18', markSubCents: 20_000, bidSubCents: 19_800, askSubCents: 20_200, quoteAsOfMs: clock.now() })],
+      ]);
+
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: mock.engine,
+        clock,
+        ignoreMarketClosed: false,
+        getPositions: () => [spxPos, spyPos],
+        getQuote: (id) => quotes.get(id) ?? null,
+      });
+
+      const [spxSmartTrig] = te.createTriggers(
+        {
+          accountNumber: spxPos.accountNumber,
+          optionId: spxPos.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          exitStyle: 'SMART',
+          condition: 'LTE',
+          targetUnderlyingSubCents: 18_000,
+          confirmTicks: 1,
+        },
+        [spxPos, spyPos],
+        69_000_000,
+      );
+      const [spxMktTrig] = te.createTriggers(
+        {
+          accountNumber: spxPos.accountNumber,
+          optionId: spxPos.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          exitStyle: 'MKT',
+          condition: 'LTE',
+          targetUnderlyingSubCents: 18_000,
+          confirmTicks: 1,
+        },
+        [spxPos, spyPos],
+        69_000_000,
+      );
+      const [spySmartTrig] = te.createTriggers(
+        {
+          accountNumber: spyPos.accountNumber,
+          optionId: spyPos.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          exitStyle: 'SMART',
+          condition: 'LTE',
+          targetUnderlyingSubCents: 18_000,
+          confirmTicks: 1,
+        },
+        [spxPos, spyPos],
+        6_000_000,
+      );
+      const [spxUnderlyingTrig] = te.createTriggers(
+        {
+          accountNumber: spxPos.accountNumber,
+          optionId: spxPos.optionId,
+          priceBasis: 'UNDERLYING',
+          triggerRole: 'EXIT',
+          exitStyle: 'SMART',
+          condition: 'LTE',
+          targetUnderlyingSubCents: 68_500_000,
+          confirmTicks: 1,
+        },
+        [spxPos, spyPos],
+        69_000_000,
+      );
+
+      // Both marks drop to $1.75 AND underlying drops below 6850 during GTH (20:20 ET)
+      quotes.set(spxPos.optionId, makeQuote({ optionId: spxPos.optionId, symbol: 'SPX', expirationDate: '2026-12-18', markSubCents: 17_500, bidSubCents: 17_000, askSubCents: 18_000, quoteAsOfMs: clock.now() }));
+      quotes.set(spyPos.optionId, makeQuote({ optionId: spyPos.optionId, symbol: 'SPY', expirationDate: '2026-12-18', markSubCents: 17_500, bidSubCents: 17_300, askSubCents: 17_700, quoteAsOfMs: clock.now() }));
+
+      await te.evaluateTick(new Map([['SPX', 68_000_000]]), [spxPos, spyPos], livePolicy, spxPos.accountNumber, 'gth-trig-1');
+
+      expect(mock.submitOrder).toHaveBeenCalledTimes(1);
+      expect(ledger.findPriceTriggerById(spxSmartTrig!.id)?.status).toBe('EXECUTED');
+      expect(ledger.findPriceTriggerById(spxMktTrig!.id)?.status).toBe('ARMED');
+      expect(ledger.findPriceTriggerById(spxUnderlyingTrig!.id)?.status).toBe('ARMED');
+      expect(ledger.findPriceTriggerById(spySmartTrig!.id)?.status).toBe('ARMED');
+
+      ledger.close();
+    });
+
+    it('fires distinct-optionId correlated stop-loss triggers concurrently while keeping same-optionId triggers sequential, and exposes UNDERLYING exit optionIds via getArmedOptionIdsForWarmth', async () => {
+      const clock = new FakeClock(1_797_270_000_000);
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+
+      const posA = makePosition({
+        optionId: 'opt-spy-corr-a',
+        symbol: 'SPY',
+        strikeSubCents: 6_000_000,
+        quantity: 2,
+        availableQty: 2,
+      });
+      const posB = makePosition({
+        optionId: 'opt-spy-corr-b',
+        symbol: 'SPY',
+        strikeSubCents: 6_050_000,
+        quantity: 2,
+        availableQty: 2,
+      });
+
+      const startedOptionIds: string[] = [];
+      const resolvers = new Map<string, () => void>();
+      const makeOrderResult = (optId: string) => ({
+        order: {
+          id: `ord-${optId}`,
+          refId: `ref-${optId}`,
+          payloadHash: 'h',
+          brokerOrderId: `brk-${optId}`,
+          parentOrderId: null,
+          sagaId: null,
+          accountNumber: posA.accountNumber,
+          optionId: optId,
+          contractLabel: optId,
+          action: 'STC' as const,
+          orderType: 'smart_chase' as const,
+          side: 'sell' as const,
+          positionEffect: 'close' as const,
+          quantity: 2,
+          filledQuantity: 2,
+          limitPriceSubCents: 18_000,
+          multiplier: 100,
+          state: 'FILLED' as const,
+          rejectReason: null,
+          createdAtMs: clock.now(),
+          updatedAtMs: clock.now(),
+        },
+        replayed: false,
+        latencyMs: 25,
+      });
+
+      const submitOrder = vi.fn(
+        (arg: { intent: { optionId: string } }) =>
+          new Promise((resolve) => {
+            const optId = arg.intent.optionId;
+            startedOptionIds.push(optId);
+            resolvers.set(optId, () => resolve(makeOrderResult(optId)));
+          }),
+      );
+      const engine = { submitOrder } as unknown as ExecutionEngine;
+
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: engine,
+        clock,
+        ignoreMarketClosed: true,
+        getPositions: () => [posA, posB],
+        getQuote: (id) =>
+          makeQuote({
+            optionId: id,
+            markSubCents: 18_000,
+            bidSubCents: 17_800,
+            askSubCents: 18_200,
+            quoteAsOfMs: clock.now(),
+          }),
+      });
+
+      const [trigA] = te.createTriggers(
+        {
+          accountNumber: posA.accountNumber,
+          optionId: posA.optionId,
+          priceBasis: 'UNDERLYING',
+          triggerRole: 'EXIT',
+          exitStyle: 'SMART',
+          condition: 'LTE',
+          targetUnderlyingSubCents: 5_950_000,
+          confirmTicks: 1,
+        },
+        [posA, posB],
+        6_000_000,
+      );
+      const [trigB] = te.createTriggers(
+        {
+          accountNumber: posB.accountNumber,
+          optionId: posB.optionId,
+          priceBasis: 'UNDERLYING',
+          triggerRole: 'EXIT',
+          exitStyle: 'SMART',
+          condition: 'LTE',
+          targetUnderlyingSubCents: 5_950_000,
+          confirmTicks: 1,
+        },
+        [posA, posB],
+        6_000_000,
+      );
+
+      // getArmedOptionIds keeps UNDERLYING exits out while getArmedOptionIdsForWarmth includes them
+      expect(te.getArmedOptionIds(posA.accountNumber)).toEqual([]);
+      expect(te.getArmedOptionIdsForWarmth(posA.accountNumber).sort()).toEqual(
+        [posA.optionId, posB.optionId].sort(),
+      );
+
+      // Correlated SPY drop breaches BOTH contracts on the same tick
+      const evalPromise = te.evaluateTick(
+        new Map([['SPY', 5_900_000]]),
+        [posA, posB],
+        livePolicy,
+        posA.accountNumber,
+        'corr-tick-1',
+      );
+
+      // Flush microtasks without resolving either deferred promise
+      await Promise.resolve();
+      await new Promise<void>((r) => setImmediate(r));
+
+      // BOTH distinct contracts must have started submitting concurrently before the first resolves!
+      expect(startedOptionIds.sort()).toEqual([posA.optionId, posB.optionId].sort());
+      expect(resolvers.size).toBe(2);
+
+      // Resolve second first, then first, and verify both finalize cleanly
+      resolvers.get(posB.optionId)!();
+      resolvers.get(posA.optionId)!();
+      await evalPromise;
+
+      expect(ledger.findPriceTriggerById(trigA!.id)?.status).toBe('EXECUTED');
+      expect(ledger.findPriceTriggerById(trigB!.id)?.status).toBe('EXECUTED');
+
+      ledger.close();
+    });
+  });
+});

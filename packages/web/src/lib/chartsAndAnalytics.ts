@@ -1,0 +1,653 @@
+import {
+  computeMidSubCents,
+  SUBCENTS_PER_DOLLAR,
+  type OptionAction,
+  type OptionType,
+  type StrikeRow,
+} from '@better-robinhood/shared';
+
+/* ==================== Frozen Backend Chart Contract ==================== */
+
+export type ChartInterval =
+  | '15second'
+  | '30second'
+  | 'minute'
+  | '5minute'
+  | '10minute'
+  | '15minute'
+  | '30minute'
+  | 'hour'
+  | '4hour'
+  | 'day'
+  | 'week'
+  | 'month';
+
+export type ChartBounds = 'regular' | 'extended' | '24_5';
+
+export interface CandleBar {
+  timeSec: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export interface SymbolCandles {
+  symbol: string;
+  interval: ChartInterval;
+  bounds: ChartBounds;
+  bars: CandleBar[];
+  asOfMs: number;
+}
+
+export interface ChartsCandlesResponse {
+  ok: true;
+  interval: ChartInterval;
+  bounds: ChartBounds;
+  charts: Record<string, SymbolCandles>;
+}
+
+/* ==================== Candle Sanitization & Indicators ==================== */
+
+/**
+ * Ensures strictly ascending, unique integer timestamps and finite OHLCV numbers
+ * as required by lightweight-charts v5.4.
+ */
+export function sanitizeCandleBars(rawBars: readonly CandleBar[]): CandleBar[] {
+  if (rawBars.length === 0) return [];
+  const byTime = new Map<number, CandleBar>();
+  for (const b of rawBars) {
+    const timeSec = Math.floor(b.timeSec);
+    if (
+      !Number.isFinite(timeSec) ||
+      timeSec <= 0 ||
+      !Number.isFinite(b.open) ||
+      !Number.isFinite(b.high) ||
+      !Number.isFinite(b.low) ||
+      !Number.isFinite(b.close)
+    ) {
+      continue;
+    }
+    const open = b.open;
+    const close = b.close;
+    const high = Math.max(b.high, open, close);
+    const low = Math.min(b.low, open, close);
+    const volume = Number.isFinite(b.volume) && b.volume >= 0 ? b.volume : 0;
+    byTime.set(timeSec, { timeSec, open, high, low, close, volume });
+  }
+  return Array.from(byTime.values()).sort((a, b) => a.timeSec - b.timeSec);
+}
+
+export interface IndicatorPoint {
+  timeSec: number;
+  value: number;
+}
+
+/**
+ * Computes intraday VWAP from sanitized ascending bars.
+ * For intraday intervals, resets cumulative PV/V whenever an overnight session gap (>3h) occurs.
+ */
+export function computeIntradayVwap(
+  bars: readonly CandleBar[],
+  interval: ChartInterval,
+): IndicatorPoint[] {
+  if (bars.length === 0) return [];
+  const resetOnSessionGap =
+    interval !== 'day' &&
+    interval !== 'week' &&
+    interval !== 'month' &&
+    interval !== '4hour';
+  const result: IndicatorPoint[] = [];
+  let cumPv = 0;
+  let cumVol = 0;
+  let prevTimeSec = 0;
+
+  for (const bar of bars) {
+    if (resetOnSessionGap && prevTimeSec > 0 && bar.timeSec - prevTimeSec > 10_800) {
+      cumPv = 0;
+      cumVol = 0;
+    }
+    prevTimeSec = bar.timeSec;
+    const typical = (bar.high + bar.low + bar.close) / 3;
+    const vol = bar.volume > 0 ? bar.volume : 1;
+    cumPv += typical * vol;
+    cumVol += vol;
+    result.push({
+      timeSec: bar.timeSec,
+      value: cumVol > 0 ? cumPv / cumVol : bar.close,
+    });
+  }
+  return result;
+}
+
+/**
+ * Computes exponential moving average (EMA) from sanitized ascending bars.
+ */
+export function computeEma(bars: readonly CandleBar[], period: number): IndicatorPoint[] {
+  if (bars.length === 0 || period <= 0) return [];
+  const k = 2 / (period + 1);
+  const result: IndicatorPoint[] = [];
+  let ema = bars[0]!.close;
+
+  for (let i = 0; i < bars.length; i++) {
+    const bar = bars[i]!;
+    ema = i === 0 ? bar.close : bar.close * k + ema * (1 - k);
+    result.push({ timeSec: bar.timeSec, value: ema });
+  }
+  return result;
+}
+
+/**
+ * Computes simple moving average (SMA) from sanitized ascending bars.
+ * Skips initial warmup bars (< period - 1).
+ */
+export function computeSma(bars: readonly CandleBar[], period: number): IndicatorPoint[] {
+  const p = Math.floor(period);
+  if (bars.length === 0 || !Number.isFinite(p) || p <= 0 || bars.length < p) return [];
+  const result: IndicatorPoint[] = [];
+  let sum = 0;
+
+  for (let i = 0; i < bars.length; i++) {
+    const bar = bars[i]!;
+    sum += bar.close;
+    if (i >= p) {
+      sum -= bars[i - p]!.close;
+    }
+    if (i >= p - 1) {
+      result.push({ timeSec: bar.timeSec, value: sum / p });
+    }
+  }
+  return result;
+}
+
+function rsiFromAverages(avgGain: number, avgLoss: number): number {
+  if (avgGain === 0 && avgLoss === 0) return 50;
+  if (avgLoss === 0) return 100;
+  if (avgGain === 0) return 0;
+  const rs = avgGain / avgLoss;
+  const rsi = 100 - 100 / (1 + rs);
+  return Math.max(0, Math.min(100, rsi));
+}
+
+/**
+ * Computes Wilder's smoothed Relative Strength Index (RSI), clamped to [0, 100],
+ * skipping initial warmup bars (< period).
+ */
+export function computeRsi(bars: readonly CandleBar[], period = 14): IndicatorPoint[] {
+  const p = Math.floor(period);
+  if (!Number.isFinite(p) || p <= 0 || bars.length <= p) return [];
+
+  let gainSum = 0;
+  let lossSum = 0;
+  for (let i = 1; i <= p; i++) {
+    const delta = bars[i]!.close - bars[i - 1]!.close;
+    if (delta > 0) gainSum += delta;
+    else if (delta < 0) lossSum += -delta;
+  }
+
+  let avgGain = gainSum / p;
+  let avgLoss = lossSum / p;
+  const result: IndicatorPoint[] = [
+    {
+      timeSec: bars[p]!.timeSec,
+      value: rsiFromAverages(avgGain, avgLoss),
+    },
+  ];
+
+  for (let i = p + 1; i < bars.length; i++) {
+    const delta = bars[i]!.close - bars[i - 1]!.close;
+    const gain = delta > 0 ? delta : 0;
+    const loss = delta < 0 ? -delta : 0;
+    avgGain = (avgGain * (p - 1) + gain) / p;
+    avgLoss = (avgLoss * (p - 1) + loss) / p;
+    result.push({
+      timeSec: bars[i]!.timeSec,
+      value: rsiFromAverages(avgGain, avgLoss),
+    });
+  }
+  return result;
+}
+
+export interface MacdPoint {
+  timeSec: number;
+  macd: number;
+  signal: number;
+  histogram: number;
+}
+
+/**
+ * Computes Moving Average Convergence Divergence (MACD) using SMA-seeded EMAs.
+ * Emits points once fast, slow, and signal EMAs have warmed up (index >= slow + signalPeriod - 2).
+ */
+export function computeMacd(
+  bars: readonly CandleBar[],
+  fast = 12,
+  slow = 26,
+  signalPeriod = 9,
+): MacdPoint[] {
+  const f = Math.floor(fast);
+  const s = Math.floor(slow);
+  const sig = Math.floor(signalPeriod);
+  if (
+    !Number.isFinite(f) ||
+    !Number.isFinite(s) ||
+    !Number.isFinite(sig) ||
+    f <= 0 ||
+    s <= 0 ||
+    sig <= 0 ||
+    f >= s ||
+    bars.length < s + sig - 1
+  ) {
+    return [];
+  }
+
+  const kFast = 2 / (f + 1);
+  const kSlow = 2 / (s + 1);
+  const kSig = 2 / (sig + 1);
+
+  let fastSum = 0;
+  for (let i = 0; i < f; i++) {
+    fastSum += bars[i]!.close;
+  }
+  let fastEma = fastSum / f;
+  for (let i = f; i < s; i++) {
+    fastEma = bars[i]!.close * kFast + fastEma * (1 - kFast);
+  }
+
+  let slowSum = 0;
+  for (let i = 0; i < s; i++) {
+    slowSum += bars[i]!.close;
+  }
+  let slowEma = slowSum / s;
+
+  const macdSeries: IndicatorPoint[] = [
+    { timeSec: bars[s - 1]!.timeSec, value: fastEma - slowEma },
+  ];
+  for (let i = s; i < bars.length; i++) {
+    const close = bars[i]!.close;
+    fastEma = close * kFast + fastEma * (1 - kFast);
+    slowEma = close * kSlow + slowEma * (1 - kSlow);
+    macdSeries.push({ timeSec: bars[i]!.timeSec, value: fastEma - slowEma });
+  }
+
+  let sigSum = 0;
+  for (let i = 0; i < sig; i++) {
+    sigSum += macdSeries[i]!.value;
+  }
+  let signalEma = sigSum / sig;
+  const firstPoint = macdSeries[sig - 1]!;
+  const result: MacdPoint[] = [
+    {
+      timeSec: firstPoint.timeSec,
+      macd: firstPoint.value,
+      signal: signalEma,
+      histogram: firstPoint.value - signalEma,
+    },
+  ];
+
+  for (let i = sig; i < macdSeries.length; i++) {
+    const pt = macdSeries[i]!;
+    signalEma = pt.value * kSig + signalEma * (1 - kSig);
+    result.push({
+      timeSec: pt.timeSec,
+      macd: pt.value,
+      signal: signalEma,
+      histogram: pt.value - signalEma,
+    });
+  }
+  return result;
+}
+
+/**
+ * Aggregates ascending OHLCV bars into 12-hour buckets keyed by
+ * `Math.floor(b.timeSec / 43200) * 43200` (first open, max high, min low, last close, sum volume).
+ */
+export function aggregateTo12HourBars(bars: readonly CandleBar[]): CandleBar[] {
+  if (bars.length === 0) return [];
+  let needsSort = false;
+  for (let i = 1; i < bars.length; i++) {
+    if (bars[i]!.timeSec < bars[i - 1]!.timeSec) {
+      needsSort = true;
+      break;
+    }
+  }
+  const ordered = needsSort ? [...bars].sort((a, b) => a.timeSec - b.timeSec) : bars;
+  const buckets = new Map<number, CandleBar>();
+
+  for (const b of ordered) {
+    const bucketSec = Math.floor(b.timeSec / 43_200) * 43_200;
+    const existing = buckets.get(bucketSec);
+    if (!existing) {
+      buckets.set(bucketSec, {
+        timeSec: bucketSec,
+        open: b.open,
+        high: b.high,
+        low: b.low,
+        close: b.close,
+        volume: b.volume,
+      });
+    } else {
+      existing.high = Math.max(existing.high, b.high);
+      existing.low = Math.min(existing.low, b.low);
+      existing.close = b.close;
+      existing.volume += b.volume;
+    }
+  }
+  return Array.from(buckets.values());
+}
+
+/* ==================== Tastytrade 1-SD Expected Move ==================== */
+
+export interface ExpectedMoveSummary {
+  emSubCents: number;
+  emDollars: number;
+  emPct: number;
+  upperSubCents: number;
+  lowerSubCents: number;
+  atmStrikeSubCents: number;
+}
+
+function getQuoteMidSubCents(q: StrikeRow['call']): number {
+  if (!q) return 0;
+  if (q.bidSubCents > 0 && q.askSubCents > 0) {
+    return computeMidSubCents(q.bidSubCents, q.askSubCents, q.minTicks);
+  }
+  if (q.markSubCents > 0) return q.markSubCents;
+  if (q.lastTradeSubCents > 0) return q.lastTradeSubCents;
+  return 0;
+}
+
+/**
+ * Tastytrade 1-SD Expected Move approximation:
+ * emSubCents = round(0.85 * (atmCallMid + atmPutMid)) from closest ATM strike with valid Call & Put quotes.
+ */
+export function computeExpectedMoveSubCents(
+  strikes: readonly StrikeRow[],
+  underlyingPriceSubCents: number,
+): ExpectedMoveSummary | null {
+  if (strikes.length === 0 || underlyingPriceSubCents <= 0) return null;
+
+  let bestRow: StrikeRow | null = null;
+  let bestDist = Infinity;
+  let bestCallMid = 0;
+  let bestPutMid = 0;
+
+  for (const row of strikes) {
+    const callMid = getQuoteMidSubCents(row.call);
+    const putMid = getQuoteMidSubCents(row.put);
+    if (callMid <= 0 || putMid <= 0) continue;
+    const dist = Math.abs(row.strikeSubCents - underlyingPriceSubCents);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestRow = row;
+      bestCallMid = callMid;
+      bestPutMid = putMid;
+    }
+  }
+
+  if (!bestRow) return null;
+  const emSubCents = Math.round(0.85 * (bestCallMid + bestPutMid));
+  if (emSubCents <= 0) return null;
+
+  const emDollars = emSubCents / SUBCENTS_PER_DOLLAR;
+  const emPct = (emSubCents / underlyingPriceSubCents) * 100;
+
+  return {
+    emSubCents,
+    emDollars,
+    emPct,
+    upperSubCents: underlyingPriceSubCents + emSubCents,
+    lowerSubCents: Math.max(0, underlyingPriceSubCents - emSubCents),
+    atmStrikeSubCents: bestRow.strikeSubCents,
+  };
+}
+
+/* ==================== Black-Scholes, POP % & OptionStrat Heatmap ==================== */
+
+const RISK_FREE_RATE = 0.045;
+
+/** Abramowitz & Stegun standard normal CDF approximation (error < 7.5e-8). */
+export function normalCdf(x: number): number {
+  if (!Number.isFinite(x)) return x > 0 ? 1 : 0;
+  const sign = x < 0 ? -1 : 1;
+  const absX = Math.abs(x) / Math.SQRT2;
+  const t = 1 / (1 + 0.3275911 * absX);
+  const y =
+    1 -
+    (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t +
+      0.254829592) *
+      t) *
+      Math.exp(-absX * absX);
+  return 0.5 * (1 + sign * y);
+}
+
+function normalizeSigma(iv: number | null | undefined): number | null {
+  if (iv == null || !Number.isFinite(iv) || iv <= 0) return null;
+  // Broker/MCP impliedVolatility is always a decimal fraction (e.g. 0.35 = 35%, 3.5 = 350% for 0DTE/far-OTM)
+  return Math.max(0.05, Math.min(5.0, iv));
+}
+
+export function blackScholesPrice(
+  spot: number,
+  strike: number,
+  timeYears: number,
+  rate: number,
+  sigma: number,
+  optionType: OptionType,
+): number {
+  if (spot <= 0 || strike <= 0) return 0;
+  if (timeYears <= 1e-6 || sigma <= 1e-6) {
+    return optionType === 'call' ? Math.max(0, spot - strike) : Math.max(0, strike - spot);
+  }
+  const sqrtT = Math.sqrt(timeYears);
+  const d1 = (Math.log(spot / strike) + (rate + 0.5 * sigma * sigma) * timeYears) / (sigma * sqrtT);
+  const d2 = d1 - sigma * sqrtT;
+  const df = Math.exp(-rate * timeYears);
+  if (optionType === 'call') {
+    return Math.max(0, spot * normalCdf(d1) - strike * df * normalCdf(d2));
+  }
+  return Math.max(0, strike * df * normalCdf(-d2) - spot * normalCdf(-d1));
+}
+
+function inferImpliedVolFallback(
+  spot: number,
+  strike: number,
+  timeYears: number,
+  optionType: OptionType,
+  targetPremium: number,
+): number {
+  if (spot <= 0 || strike <= 0 || timeYears <= 1e-5 || targetPremium <= 0) return 0.3;
+  const intrinsic = optionType === 'call' ? Math.max(0, spot - strike) : Math.max(0, strike - spot);
+  if (targetPremium <= intrinsic + 0.005) return 0.25;
+  let lo = 0.05;
+  let hi = 2.5;
+  for (let i = 0; i < 10; i++) {
+    const mid = (lo + hi) * 0.5;
+    const px = blackScholesPrice(spot, strike, timeYears, RISK_FREE_RATE, mid, optionType);
+    if (px > targetPremium) hi = mid;
+    else lo = mid;
+  }
+  return Math.max(0.08, Math.min(2.5, (lo + hi) * 0.5));
+}
+
+/**
+ * Estimates Probability of Profit (POP %) for opening single-leg option trades (BTO / STO).
+ * Returns integer 1..99, or null for closing actions / insufficient inputs.
+ */
+export function estimateOptionPopPct(params: {
+  optionType: OptionType;
+  action: OptionAction;
+  spotDollars: number;
+  breakevenDollars: number;
+  delta?: number | null;
+  iv?: number | null;
+  dte?: number | null;
+}): number | null {
+  const { optionType, action, spotDollars, breakevenDollars, delta, iv, dte } = params;
+  if (action !== 'BTO' && action !== 'STO') return null;
+  if (spotDollars <= 0 || breakevenDollars <= 0) return null;
+
+  const sigma = normalizeSigma(iv);
+  const effectiveDays = dte == null ? 1 : dte <= 0 ? 0.35 : dte;
+  const timeYears = Math.max(0.15 / 365, effectiveDays / 365);
+
+  let popFraction: number | null = null;
+
+  if (sigma !== null) {
+    const sqrtT = Math.sqrt(timeYears);
+    const d2 =
+      (Math.log(spotDollars / breakevenDollars) +
+        (RISK_FREE_RATE - 0.5 * sigma * sigma) * timeYears) /
+      (sigma * sqrtT);
+    const probAboveBe = normalCdf(d2);
+    if (optionType === 'call') {
+      popFraction = action === 'BTO' ? probAboveBe : 1 - probAboveBe;
+    } else {
+      popFraction = action === 'BTO' ? 1 - probAboveBe : probAboveBe;
+    }
+  } else if (delta != null && Number.isFinite(delta)) {
+    const absDelta = Math.max(0.02, Math.min(0.98, Math.abs(delta)));
+    const longPop = Math.max(0.02, Math.min(0.96, absDelta * 0.88));
+    popFraction = action === 'BTO' ? longPop : 1 - longPop;
+  }
+
+  if (popFraction === null || !Number.isFinite(popFraction)) return null;
+  return Math.round(Math.max(1, Math.min(99, popFraction * 100)));
+}
+
+export interface HeatmapCell {
+  pricePctOffset: number;
+  underlyingPrice: number;
+  timeLabel: string;
+  remainingFrac: number;
+  theoOptionPrice: number;
+  pnlDollars: number;
+  pnlPctOfMaxRisk: number;
+}
+
+export interface HeatmapRow {
+  pctOffset: number;
+  pctLabel: string;
+  underlyingPrice: number;
+  isSpotRow: boolean;
+  cells: HeatmapCell[];
+}
+
+export interface OptionHeatmapGrid {
+  colLabels: string[];
+  rows: HeatmapRow[];
+  maxAbsPnl: number;
+  usedIv: number;
+}
+
+const HEATMAP_PRICE_OFFSETS = [0.04, 0.02, 0, -0.02, -0.04] as const;
+const HEATMAP_TIME_FRACS = [1, 0.75, 0.5, 0.25, 0] as const;
+
+function buildTimeLabels(dte: number): string[] {
+  if (dte >= 4) {
+    return [
+      'Now',
+      `${Math.max(1, Math.round(dte * 0.75))}d`,
+      `${Math.max(1, Math.round(dte * 0.5))}d`,
+      `${Math.max(1, Math.round(dte * 0.25))}d`,
+      'Exp',
+    ];
+  }
+  if (dte >= 1) {
+    const totalHours = dte * 24;
+    return [
+      'Now',
+      `${Math.max(1, Math.round(totalHours * 0.75))}h`,
+      `${Math.max(1, Math.round(totalHours * 0.5))}h`,
+      `${Math.max(1, Math.round(totalHours * 0.25))}h`,
+      'Exp',
+    ];
+  }
+  return ['Now', '4.5h', '3h', '1.5h', 'Exp'];
+}
+
+/**
+ * OptionStrat-style 5x5 Price (+4%..-4%) x Time (Now -> Exp) Black-Scholes P&L Heatmap.
+ * Invoke lazily ONLY when user toggles Heat view active.
+ */
+export function computeOptionHeatmapGrid(params: {
+  optionType: OptionType;
+  action: OptionAction;
+  strikeDollars: number;
+  premiumDollars: number;
+  spotDollars: number;
+  iv?: number | null;
+  dte?: number | null;
+  quantity: number;
+  multiplier: number;
+}): OptionHeatmapGrid {
+  const {
+    optionType,
+    action,
+    strikeDollars,
+    premiumDollars,
+    spotDollars,
+    iv,
+    dte,
+    quantity,
+    multiplier,
+  } = params;
+
+  const safeSpot = spotDollars > 0 ? spotDollars : Math.max(1, strikeDollars);
+  const safeDte = dte == null ? 1 : Math.max(0, dte);
+  const totalTimeYears = (safeDte <= 0 ? 0.35 : safeDte) / 365;
+  const usedIv =
+    normalizeSigma(iv) ??
+    inferImpliedVolFallback(safeSpot, strikeDollars, totalTimeYears, optionType, premiumDollars);
+
+  const isShort = action === 'STO' || action === 'BTC';
+  const contractMult = Math.max(1, quantity) * Math.max(1, multiplier);
+  const costBasis = Math.max(1, premiumDollars * contractMult);
+  const colLabels = buildTimeLabels(safeDte);
+
+  let maxAbsPnl = 1;
+  const rows: HeatmapRow[] = HEATMAP_PRICE_OFFSETS.map((offset) => {
+    const underlyingPrice = Math.max(0.01, safeSpot * (1 + offset));
+    const pctLabel =
+      offset === 0 ? 'Spot' : `${offset > 0 ? '+' : ''}${Math.round(offset * 100)}%`;
+
+    const cells: HeatmapCell[] = HEATMAP_TIME_FRACS.map((remFrac, colIdx) => {
+      const tYears = totalTimeYears * remFrac;
+      const theoOptionPrice = blackScholesPrice(
+        underlyingPrice,
+        strikeDollars,
+        tYears,
+        RISK_FREE_RATE,
+        usedIv,
+        optionType,
+      );
+      const perSharePnl = isShort
+        ? premiumDollars - theoOptionPrice
+        : theoOptionPrice - premiumDollars;
+      const pnlDollars = perSharePnl * contractMult;
+      const absPnl = Math.abs(pnlDollars);
+      if (absPnl > maxAbsPnl) maxAbsPnl = absPnl;
+
+      return {
+        pricePctOffset: offset,
+        underlyingPrice,
+        timeLabel: colLabels[colIdx] ?? 'Exp',
+        remainingFrac: remFrac,
+        theoOptionPrice,
+        pnlDollars,
+        pnlPctOfMaxRisk: (pnlDollars / costBasis) * 100,
+      };
+    });
+
+    return {
+      pctOffset: offset,
+      pctLabel,
+      underlyingPrice,
+      isSpotRow: offset === 0,
+      cells,
+    };
+  });
+
+  return { colLabels, rows, maxAbsPnl, usedIv };
+}

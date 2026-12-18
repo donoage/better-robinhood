@@ -1,0 +1,2081 @@
+import { randomUUID } from 'node:crypto';
+import {
+  CONTRACT_LOCKING_STATES,
+  CreatePriceTriggerRequestSchema,
+  computeDte,
+  getMarketSessionStatus,
+  isGthCurbEligibleSymbol,
+  resolveIndexQuoteSymbol,
+  type Account,
+  type CreatePriceTriggerRequest,
+  type OptionAction,
+  type OptionContractQuote,
+  type OptionPosition,
+  type PriceTrigger,
+  type RiskPolicy,
+  type TriggerCondition,
+  type TriggerPriceBasis,
+  type TriggerRole,
+} from '@better-robinhood/shared';
+import { defaultClock, type Clock } from '../clock.js';
+import type { EntitlementManager } from '../auth/entitlementManager.js';
+import type { SqliteLedger } from '../ledger/sqliteLedger.js';
+import {
+  deriveDeterministicUuidV4,
+  ExecutionError,
+  GuardRejectedError,
+  type ExecutionEngine,
+  type ToastPayload,
+} from './executionEngine.js';
+
+export type TriggerQuoteInput = number | { priceSubCents: number; asOfMs?: number };
+
+export interface TriggerEngineOptions {
+  ledger: SqliteLedger;
+  executionEngine: ExecutionEngine;
+  entitlementManager?: EntitlementManager;
+  clock?: Clock;
+  ignoreMarketClosed?: boolean;
+  /** Returns freshly loaded option positions for `accountNumber`, or `null` if not loaded for that account. */
+  getPositions?: (accountNumber?: string) => OptionPosition[] | null;
+  getQuote?: (optionId: string) => OptionContractQuote | null;
+  getActiveAccountNumber?: () => string | null;
+  getAccount?: (accountNumber: string) => Account | null;
+  onToast?: (toast: ToastPayload) => void;
+  onTriggersChanged?: () => void;
+}
+
+function formatTriggerContractLabel(contract: {
+  symbol: string;
+  strikeSubCents: number;
+  expirationDate: string;
+  optionType: 'call' | 'put';
+}): string {
+  const strike = (contract.strikeSubCents / 10_000).toFixed(
+    contract.strikeSubCents % 10_000 === 0 ? 0 : 2,
+  );
+  const cp = contract.optionType === 'call' ? 'C' : 'P';
+  return `${contract.symbol} ${contract.expirationDate.slice(5)} $${strike}${cp}`;
+}
+
+function resolveOptionMarkSubCents(
+  quote: OptionContractQuote | null,
+  pos?: OptionPosition | null,
+): number {
+  if (quote) {
+    if (quote.markSubCents > 0) return quote.markSubCents;
+    if (quote.bidSubCents > 0 && quote.askSubCents > 0) {
+      return Math.round((quote.bidSubCents + quote.askSubCents) / 2);
+    }
+    if (quote.lastTradeSubCents > 0) return quote.lastTradeSubCents;
+    if (quote.askSubCents > 0) return quote.askSubCents;
+    if (quote.bidSubCents > 0) return quote.bidSubCents;
+  }
+  if (pos) {
+    if (pos.markSubCents > 0) return pos.markSubCents;
+    if (pos.bidSubCents > 0 && pos.askSubCents > 0) {
+      return Math.round((pos.bidSubCents + pos.askSubCents) / 2);
+    }
+    if (pos.lastTradeSubCents > 0) return pos.lastTradeSubCents;
+  }
+  return 0;
+}
+
+function fmtDollars(subCents: number): string {
+  return `$${(subCents / 10_000).toFixed(2)}`;
+}
+
+/**
+ * Bulletproof Server-Side Underlying Price Trigger & OCO Bracket Engine.
+ * - Evaluated strictly inside the local BFF on every equity quote tick (never browser-tab throttled).
+ * - Atomic SQLite BEGIN IMMEDIATE single-fire lock guarantees a trigger (and its OCO sibling) can NEVER double-fire.
+ * - Deterministic UUIDv4 ref_id guarantees at-most-once execution even across crashes.
+ * - Auto-disarms when the underlying option position is manually closed.
+ */
+export class TriggerEngine {
+  private readonly ledger: SqliteLedger;
+  private readonly executionEngine: ExecutionEngine;
+  private readonly entitlementManager: EntitlementManager | undefined;
+  private readonly clock: Clock;
+  private readonly ignoreMarketClosed: boolean;
+  private readonly getPositions: ((accountNumber?: string) => OptionPosition[] | null) | undefined;
+  private readonly getQuote: ((optionId: string) => OptionContractQuote | null) | undefined;
+  private readonly getActiveAccountNumber: (() => string | null) | undefined;
+  private readonly getAccount: ((accountNumber: string) => Account | null) | undefined;
+  private readonly onToast: ((toast: ToastPayload) => void) | undefined;
+  private readonly onTriggersChanged: (() => void) | undefined;
+  private readonly executingTriggerIds = new Set<string>();
+  private evalQueue: Promise<void> = Promise.resolve();
+  private readonly lastEvalPriceMap = new Map<
+    string,
+    { price: number; tsMs: number; token?: string | number }
+  >();
+  private readonly warnedMarketDisabledIds = new Set<string>();
+
+  constructor(opts: TriggerEngineOptions) {
+    this.ledger = opts.ledger;
+    this.executionEngine = opts.executionEngine;
+    this.entitlementManager = opts.entitlementManager;
+    this.clock = opts.clock ?? defaultClock;
+    this.ignoreMarketClosed = opts.ignoreMarketClosed ?? false;
+    this.getPositions = opts.getPositions;
+    this.getQuote = opts.getQuote;
+    this.getActiveAccountNumber = opts.getActiveAccountNumber;
+    this.getAccount = opts.getAccount;
+    this.onToast = opts.onToast;
+    this.onTriggersChanged = opts.onTriggersChanged;
+  }
+
+  private emitToast(level: ToastPayload['level'], title: string, detail?: string): void {
+    this.onToast?.({
+      id: randomUUID(),
+      level,
+      title,
+      detail,
+      tsMs: this.clock.now(),
+    });
+  }
+
+  /**
+   * Cancels all armed ENTRY_BUY / ENTRY_SELL triggers when entitlement degrades to exit_only or unauthenticated.
+   * Preserves armed EXIT triggers so existing option positions remain protected.
+   */
+  disarmEntryTriggersOnRestriction(reason = 'Membership expired: entry triggers disabled in Exit-Only mode'): number {
+    const mode = this.entitlementManager?.getStatus().mode;
+    if (!mode || mode === 'disabled' || mode === 'active') return 0;
+    const armed = this.ledger.findArmedPriceTriggers();
+    const now = this.clock.now();
+    let cancelled = 0;
+    for (const trig of armed) {
+      if (trig.triggerRole === 'EXIT') continue;
+      this.ledger.updatePriceTrigger(trig.id, {
+        status: 'CANCELLED',
+        statusReason: reason,
+        updatedAtMs: now,
+      });
+      this.lastEvalPriceMap.delete(trig.id);
+      this.warnedMarketDisabledIds.delete(trig.id);
+      cancelled += 1;
+    }
+    if (cancelled > 0) {
+      this.onTriggersChanged?.();
+    }
+    return cancelled;
+  }
+
+  listTriggers(limit = 100, accountNumber?: string | null): PriceTrigger[] {
+    return this.ledger.listPriceTriggers(limit, accountNumber);
+  }
+
+  getArmedUnderlyingSymbols(activeAccountNumber?: string | null): string[] {
+    if (activeAccountNumber === null) return [];
+    const armed = this.ledger.findArmedPriceTriggers();
+    const scoped =
+      activeAccountNumber !== undefined
+        ? armed.filter((t) => t.accountNumber === activeAccountNumber)
+        : armed;
+    return [
+      ...new Set(
+        scoped
+          .filter((t) => t.priceBasis !== 'OPTION_MARK')
+          .map((t) => t.underlyingSymbol.toUpperCase()),
+      ),
+    ];
+  }
+
+  getArmedOptionIds(activeAccountNumber?: string | null): string[] {
+    if (activeAccountNumber === null) return [];
+    const armed = this.ledger.findArmedPriceTriggers();
+    const scoped =
+      activeAccountNumber !== undefined
+        ? armed.filter((t) => t.accountNumber === activeAccountNumber)
+        : armed;
+    return [
+      ...new Set(
+        scoped
+          .filter(
+            (t) =>
+              t.priceBasis === 'OPTION_MARK' ||
+              t.triggerRole === 'ENTRY_BUY' ||
+              t.triggerRole === 'ENTRY_SELL',
+          )
+          .map((t) => t.optionId)
+          .filter(Boolean),
+      ),
+    ];
+  }
+
+  /**
+   * Returns all armed trigger optionIds (including UNDERLYING exit triggers) so the 750ms
+   * trigger quote tick keeps their option NBBO warm in parallel with underlying equity quotes,
+   * avoiding a synchronous pre-submit quote-miss RTT when an underlying stop breaches.
+   */
+  getArmedOptionIdsForWarmth(activeAccountNumber?: string | null): string[] {
+    if (activeAccountNumber === null) return [];
+    const armed = this.ledger.findArmedPriceTriggers();
+    const scoped =
+      activeAccountNumber !== undefined
+        ? armed.filter((t) => t.accountNumber === activeAccountNumber)
+        : armed;
+    return [...new Set(scoped.map((t) => t.optionId).filter(Boolean))];
+  }
+
+  createTriggers(
+    rawReq: CreatePriceTriggerRequest,
+    positions: OptionPosition[],
+    currentUnderlyingSubCents: number | null,
+  ): PriceTrigger[] {
+    const req = CreatePriceTriggerRequestSchema.parse(rawReq);
+    const priceBasis: TriggerPriceBasis = req.priceBasis ?? 'UNDERLYING';
+    const triggerRole: TriggerRole = req.triggerRole ?? 'EXIT';
+    const isEntry = triggerRole === 'ENTRY_BUY' || triggerRole === 'ENTRY_SELL';
+
+    const pos =
+      positions.find((p) => p.optionId === req.optionId && p.accountNumber === req.accountNumber) ??
+      null;
+    const quote = this.getQuote?.(req.optionId) ?? null;
+
+    if (req.exitStyle === 'MKT' && !this.ledger.getRiskPolicy().allowMarketOrders) {
+      throw new ExecutionError(
+        'Cannot arm MKT trigger while Market Orders are disabled in Risk Policy',
+        'MARKET_ORDERS_DISABLED',
+        422,
+      );
+    }
+
+    let underlyingSymbol: string;
+    let contractLabel: string;
+    let positionType: 'long' | 'short';
+    let optionType: 'call' | 'put';
+    let quantity: number | null;
+
+    if (!isEntry) {
+      if (!pos) {
+        throw new ExecutionError(
+          `Cannot arm trigger: option position ${req.optionId} is not currently held in account ${req.accountNumber}`,
+          'POSITION_NOT_FOUND',
+          404,
+        );
+      }
+      if (!pos.tradable) {
+        throw new ExecutionError(
+          `Cannot arm trigger on read-only position (${pos.symbol})`,
+          'POSITION_READ_ONLY',
+          422,
+        );
+      }
+      underlyingSymbol = pos.symbol.toUpperCase();
+      contractLabel = formatTriggerContractLabel(pos);
+      positionType = pos.positionType;
+      optionType = pos.optionType;
+      quantity = req.quantity ?? null;
+    } else {
+      const acctObj = this.getAccount?.(req.accountNumber) ?? null;
+      if (acctObj && !acctObj.agenticAllowed) {
+        throw new ExecutionError(
+          `Cannot arm entry trigger on read-only account (${req.accountNumber})`,
+          'ACCOUNT_READ_ONLY',
+          422,
+        );
+      }
+      if (req.quantity == null || req.quantity < 1) {
+        throw new ExecutionError(
+          'Cannot arm entry trigger: quantity must be at least 1 contract',
+          'INVALID_TRIGGER_QUANTITY',
+          422,
+        );
+      }
+      if (!quote || !quote.symbol || quote.symbol === 'UNKNOWN' || quote.strikeSubCents <= 0) {
+        throw new ExecutionError(
+          `Cannot arm entry trigger: live quote unavailable for option ${req.optionId}`,
+          'QUOTE_UNAVAILABLE',
+          422,
+        );
+      }
+      const dte = computeDte(quote.expirationDate, this.clock.now());
+      if (dte < 0) {
+        throw new ExecutionError(
+          `Cannot arm entry trigger: option contract expired (${quote.expirationDate}, DTE=${dte})`,
+          'CONTRACT_EXPIRED',
+          422,
+        );
+      }
+      underlyingSymbol = quote.symbol.toUpperCase();
+      contractLabel = formatTriggerContractLabel(quote);
+      positionType = triggerRole === 'ENTRY_SELL' ? 'short' : 'long';
+      optionType = quote.optionType;
+      quantity = req.quantity;
+    }
+
+    const trailOffsetSubCents = req.trailOffsetSubCents ?? null;
+    const trailPercentBps = req.trailPercentBps ?? null;
+    const isTrailing = trailOffsetSubCents != null || trailPercentBps != null;
+
+    if (trailOffsetSubCents != null && trailPercentBps != null) {
+      throw new ExecutionError(
+        'Specify either trailOffsetSubCents ($) or trailPercentBps (%), not both',
+        'CONFLICTING_TRAIL_PARAMS',
+        400,
+      );
+    }
+    if (isTrailing && isEntry) {
+      throw new ExecutionError(
+        'Trailing stops are only supported for EXIT triggers',
+        'INVALID_TRAILING_STOP',
+        422,
+      );
+    }
+
+    const currentOptionMark = resolveOptionMarkSubCents(quote, pos);
+    const referencePriceSubCents =
+      priceBasis === 'OPTION_MARK'
+        ? currentOptionMark > 0
+          ? currentOptionMark
+          : null
+        : currentUnderlyingSubCents;
+    const referenceLabel = priceBasis === 'OPTION_MARK' ? contractLabel : underlyingSymbol;
+
+    const specs: Array<{
+      condition: TriggerCondition;
+      targetSubCents: number;
+      label: string;
+      trailOffsetSubCents: number | null;
+      trailPercentBps: number | null;
+      trailWatermarkSubCents: number | null;
+    }> = [];
+
+    if (isTrailing) {
+      if (!referencePriceSubCents || referencePriceSubCents <= 0) {
+        throw new ExecutionError(
+          `Cannot arm trailing stop: live ${priceBasis === 'OPTION_MARK' ? 'option mark' : 'underlying price'} unavailable for ${referenceLabel}`,
+          'QUOTE_UNAVAILABLE',
+          422,
+        );
+      }
+      const watermark = referencePriceSubCents;
+      const offset =
+        trailOffsetSubCents ?? Math.max(100, Math.round(watermark * (trailPercentBps! / 10_000)));
+      const profitsOnRise =
+        priceBasis === 'OPTION_MARK'
+          ? positionType === 'long'
+          : (positionType === 'long' && optionType === 'call') ||
+            (positionType === 'short' && optionType === 'put');
+      const trailCondition: TriggerCondition =
+        req.condition ?? (profitsOnRise ? 'LTE' : 'GTE');
+      const trailTarget =
+        trailCondition === 'LTE'
+          ? req.targetUnderlyingSubCents != null && req.targetUnderlyingSubCents < watermark
+            ? req.targetUnderlyingSubCents
+            : Math.max(100, watermark - offset)
+          : req.targetUnderlyingSubCents != null && req.targetUnderlyingSubCents > watermark
+            ? req.targetUnderlyingSubCents
+            : watermark + offset;
+
+      if (req.takeProfitUnderlyingSubCents && req.takeProfitUnderlyingSubCents > 0) {
+        specs.push({
+          condition: req.takeProfitCondition ?? (profitsOnRise ? 'GTE' : 'LTE'),
+          targetSubCents: req.takeProfitUnderlyingSubCents,
+          label: 'Take Profit',
+          trailOffsetSubCents: null,
+          trailPercentBps: null,
+          trailWatermarkSubCents: null,
+        });
+      }
+
+      specs.push({
+        condition: trailCondition,
+        targetSubCents: trailTarget,
+        label: 'Trailing Stop',
+        trailOffsetSubCents,
+        trailPercentBps,
+        trailWatermarkSubCents: watermark,
+      });
+    } else if (req.targetUnderlyingSubCents && req.condition) {
+      specs.push({
+        condition: req.condition,
+        targetSubCents: req.targetUnderlyingSubCents,
+        label: req.condition === 'GTE' ? 'Above' : 'Below',
+        trailOffsetSubCents: null,
+        trailPercentBps: null,
+        trailWatermarkSubCents: null,
+      });
+    } else {
+      // OCO Bracket mode:
+      // - OPTION_MARK: long option profits as option mark rises (TP=GTE, SL=LTE); short profits as mark falls (TP=LTE, SL=GTE).
+      // - UNDERLYING: Long Call / Short Put profit as underlying rises (TP=GTE, SL=LTE); Long Put / Short Call profit as underlying falls.
+      const profitsOnRise =
+        priceBasis === 'OPTION_MARK'
+          ? positionType === 'long'
+          : (positionType === 'long' && optionType === 'call') ||
+            (positionType === 'short' && optionType === 'put');
+
+      if (req.takeProfitUnderlyingSubCents && req.takeProfitUnderlyingSubCents > 0) {
+        specs.push({
+          condition: req.takeProfitCondition ?? (profitsOnRise ? 'GTE' : 'LTE'),
+          targetSubCents: req.takeProfitUnderlyingSubCents,
+          label: 'Take Profit',
+          trailOffsetSubCents: null,
+          trailPercentBps: null,
+          trailWatermarkSubCents: null,
+        });
+      }
+      if (req.stopLossUnderlyingSubCents && req.stopLossUnderlyingSubCents > 0) {
+        specs.push({
+          condition: req.stopLossCondition ?? (profitsOnRise ? 'LTE' : 'GTE'),
+          targetSubCents: req.stopLossUnderlyingSubCents,
+          label: 'Stop Loss',
+          trailOffsetSubCents: null,
+          trailPercentBps: null,
+          trailWatermarkSubCents: null,
+        });
+      }
+    }
+
+    if (specs.length === 0) {
+      throw new ExecutionError(
+        priceBasis === 'OPTION_MARK'
+          ? 'Specify a target option price (or Take Profit / Stop Loss / Trailing Stop prices)'
+          : 'Specify a target underlying price (or Take Profit / Stop Loss / Trailing Stop prices)',
+        'MISSING_TRIGGER_PRICE',
+        400,
+      );
+    }
+
+    // Guard against accidentally creating an already-breached trigger unless explicitly allowed
+    if (!req.allowImmediateTrigger && referencePriceSubCents && referencePriceSubCents > 0) {
+      for (const s of specs) {
+        const breached =
+          (s.condition === 'GTE' && referencePriceSubCents >= s.targetSubCents) ||
+          (s.condition === 'LTE' && referencePriceSubCents <= s.targetSubCents);
+        if (breached) {
+          throw new ExecutionError(
+            `${s.label} trigger (${referenceLabel} ${s.condition === 'GTE' ? '≥' : '≤'} ${fmtDollars(s.targetSubCents)}) is already met at current ${referenceLabel} ${fmtDollars(referencePriceSubCents)}. Adjust level or exit now.`,
+            'TRIGGER_ALREADY_BREACHED',
+            422,
+          );
+        }
+      }
+    }
+
+    const now = this.clock.now();
+    const ocoGroupId = specs.length > 1 ? randomUUID() : null;
+    const created: PriceTrigger[] = [];
+
+    this.ledger.runImmediateTransaction(() => {
+      for (const s of specs) {
+        const trigger: PriceTrigger = {
+          id: randomUUID(),
+          ocoGroupId,
+          accountNumber: req.accountNumber,
+          optionId: req.optionId,
+          contractLabel,
+          underlyingSymbol,
+          positionType,
+          priceBasis,
+          triggerRole,
+          quantity,
+          condition: s.condition,
+          targetUnderlyingSubCents: s.targetSubCents,
+          trailOffsetSubCents: s.trailOffsetSubCents,
+          trailPercentBps: s.trailPercentBps,
+          trailWatermarkSubCents: s.trailWatermarkSubCents,
+          exitPercent: req.exitPercent,
+          exitStyle: req.exitStyle,
+          confirmTicks: req.confirmTicks,
+          consecutiveHits: 0,
+          lastObservedUnderlyingSubCents: referencePriceSubCents,
+          status: 'ARMED',
+          firedOrderId: null,
+          statusReason: null,
+          createdAtMs: now,
+          updatedAtMs: now,
+        };
+        this.ledger.insertPriceTrigger(trigger);
+        this.ledger.appendAuditEvent({
+          tsMs: now,
+          eventType: 'TRIGGER_ARMED',
+          correlationId: randomUUID(),
+          refId: null,
+          orderId: null,
+          payload: {
+            triggerId: trigger.id,
+            ocoGroupId,
+            contractLabel,
+            underlyingSymbol: trigger.underlyingSymbol,
+            priceBasis: trigger.priceBasis,
+            triggerRole: trigger.triggerRole,
+            quantity: trigger.quantity,
+            condition: trigger.condition,
+            targetUnderlyingSubCents: trigger.targetUnderlyingSubCents,
+            trailOffsetSubCents: trigger.trailOffsetSubCents,
+            trailPercentBps: trigger.trailPercentBps,
+            trailWatermarkSubCents: trigger.trailWatermarkSubCents,
+            exitPercent: trigger.exitPercent,
+            exitStyle: trigger.exitStyle,
+            confirmTicks: trigger.confirmTicks,
+          },
+        });
+        created.push(trigger);
+      }
+    });
+
+    const summary = specs
+      .map((s) => `${referenceLabel} ${s.condition === 'GTE' ? '≥' : '≤'} ${fmtDollars(s.targetSubCents)}`)
+      .join(' · OCO · ');
+    const actionDesc = isEntry
+      ? `${triggerRole === 'ENTRY_BUY' ? 'BUY' : 'SELL'} ${quantity}x via ${req.exitStyle}`
+      : `${quantity ? `${quantity}x` : `${req.exitPercent}%`} via ${req.exitStyle}`;
+    const kindLabel =
+      specs.length > 1
+        ? priceBasis === 'OPTION_MARK'
+          ? 'Option OCO Bracket'
+          : 'OCO Bracket'
+        : isTrailing
+          ? trailPercentBps != null
+            ? `Trailing Stop (${(trailPercentBps / 100).toFixed(1).replace(/\.0$/, '')}%)`
+            : `Trailing Stop (${fmtDollars(trailOffsetSubCents!)})`
+          : isEntry
+            ? triggerRole === 'ENTRY_BUY'
+              ? 'Buy Stop Entry'
+              : 'Sell Stop Entry'
+            : priceBasis === 'OPTION_MARK'
+              ? 'Option Price Trigger'
+              : 'Price Trigger';
+    this.emitToast('success', `Armed ${kindLabel} · ${contractLabel}`, `${summary} → ${actionDesc}`);
+    this.onTriggersChanged?.();
+    return created;
+  }
+
+  updateTriggerTarget(
+    triggerId: string,
+    targetUnderlyingSubCents: number,
+    allowImmediateTrigger = false,
+    currentReferenceSubCents?: number | null,
+  ): PriceTrigger {
+    if (!Number.isInteger(targetUnderlyingSubCents) || targetUnderlyingSubCents <= 0) {
+      throw new ExecutionError(
+        'targetUnderlyingSubCents must be a positive integer',
+        'INVALID_TRIGGER_PRICE',
+        400,
+      );
+    }
+
+    const now = this.clock.now();
+    const updated = this.ledger.runImmediateTransaction(() => {
+      const existing = this.ledger.findPriceTriggerById(triggerId);
+      if (!existing) {
+        throw new ExecutionError(`Trigger ${triggerId} not found`, 'TRIGGER_NOT_FOUND', 404);
+      }
+      if (existing.status !== 'ARMED') {
+        throw new ExecutionError(
+          `Cannot modify trigger ${triggerId}: status is ${existing.status}`,
+          'TRIGGER_NOT_ARMED',
+          409,
+        );
+      }
+
+      if (!allowImmediateTrigger) {
+        let refPx = currentReferenceSubCents ?? null;
+        if (refPx == null) {
+          if (existing.priceBasis === 'OPTION_MARK') {
+            const q = this.getQuote?.(existing.optionId) ?? null;
+            const mark = resolveOptionMarkSubCents(q, null);
+            refPx = mark > 0 ? mark : existing.lastObservedUnderlyingSubCents;
+          } else {
+            refPx = existing.lastObservedUnderlyingSubCents;
+          }
+        }
+        if (refPx && refPx > 0) {
+          const breached =
+            (existing.condition === 'GTE' && refPx >= targetUnderlyingSubCents) ||
+            (existing.condition === 'LTE' && refPx <= targetUnderlyingSubCents);
+          if (breached) {
+            const label =
+              existing.priceBasis === 'OPTION_MARK'
+                ? existing.contractLabel
+                : existing.underlyingSymbol;
+            throw new ExecutionError(
+              `Trigger (${label} ${existing.condition === 'GTE' ? '≥' : '≤'} ${fmtDollars(targetUnderlyingSubCents)}) is already met at current ${label} ${fmtDollars(refPx)}.`,
+              'TRIGGER_ALREADY_BREACHED',
+              422,
+            );
+          }
+        }
+      }
+
+      const isTrailing =
+        existing.trailOffsetSubCents != null || existing.trailPercentBps != null;
+      let nextTrailOffsetSubCents: number | undefined;
+      let nextTrailPercentBps: number | undefined;
+      let nextTrailWatermarkSubCents: number | undefined;
+      if (isTrailing) {
+        let watermark = existing.trailWatermarkSubCents ?? 0;
+        if (watermark <= 0) {
+          let refPx = currentReferenceSubCents ?? null;
+          if (refPx == null && existing.priceBasis === 'OPTION_MARK') {
+            const q = this.getQuote?.(existing.optionId) ?? null;
+            const mark = resolveOptionMarkSubCents(q, null);
+            refPx = mark > 0 ? mark : existing.lastObservedUnderlyingSubCents;
+          }
+          watermark = refPx && refPx > 0 ? refPx : (existing.lastObservedUnderlyingSubCents ?? 0);
+        }
+        if (watermark > 0) {
+          const newDistance =
+            existing.condition === 'LTE'
+              ? watermark - targetUnderlyingSubCents
+              : targetUnderlyingSubCents - watermark;
+          if (newDistance > 0) {
+            nextTrailWatermarkSubCents = watermark;
+            if (existing.trailOffsetSubCents != null) {
+              nextTrailOffsetSubCents = Math.max(100, newDistance);
+            } else if (existing.trailPercentBps != null) {
+              nextTrailPercentBps = Math.max(
+                100,
+                Math.min(9000, Math.round((newDistance / watermark) * 10_000)),
+              );
+            }
+          }
+        }
+      }
+
+      const row = this.ledger.updatePriceTrigger(existing.id, {
+        targetUnderlyingSubCents,
+        ...(nextTrailOffsetSubCents !== undefined
+          ? { trailOffsetSubCents: nextTrailOffsetSubCents }
+          : {}),
+        ...(nextTrailPercentBps !== undefined ? { trailPercentBps: nextTrailPercentBps } : {}),
+        ...(nextTrailWatermarkSubCents !== undefined
+          ? { trailWatermarkSubCents: nextTrailWatermarkSubCents }
+          : {}),
+        consecutiveHits: 0,
+        updatedAtMs: now,
+      });
+      if (!row) {
+        throw new ExecutionError(`Trigger ${triggerId} not found`, 'TRIGGER_NOT_FOUND', 404);
+      }
+      this.ledger.appendAuditEvent({
+        tsMs: now,
+        eventType: 'TRIGGER_MODIFIED',
+        correlationId: randomUUID(),
+        refId: null,
+        orderId: null,
+        payload: {
+          triggerId: row.id,
+          contractLabel: row.contractLabel,
+          priceBasis: row.priceBasis,
+          previousTargetSubCents: existing.targetUnderlyingSubCents,
+          targetUnderlyingSubCents: row.targetUnderlyingSubCents,
+        },
+      });
+      return row;
+    });
+
+    this.lastEvalPriceMap.delete(triggerId);
+    this.onTriggersChanged?.();
+    return updated;
+  }
+
+  cancelTriggersForContract(
+    accountNumber: string,
+    optionId: string,
+    onlyEntry = false,
+  ): PriceTrigger[] {
+    const now = this.clock.now();
+    const cancelled: PriceTrigger[] = [];
+    this.ledger.runImmediateTransaction(() => {
+      const candidates = [
+        ...this.ledger.findArmedPriceTriggers(),
+        ...(onlyEntry
+          ? this.ledger
+              .findTriggeredPriceTriggers()
+              .filter((t) => !t.firedOrderId)
+          : []),
+      ].filter((t) => {
+        if (t.accountNumber !== accountNumber || t.optionId !== optionId) return false;
+        if (onlyEntry) {
+          return t.triggerRole === 'ENTRY_BUY' || t.triggerRole === 'ENTRY_SELL';
+        }
+        return true;
+      });
+      for (const t of candidates) {
+        const updated = this.ledger.updatePriceTrigger(t.id, {
+          status: 'CANCELLED',
+          statusReason: 'Cancelled automatically after position flatten',
+          updatedAtMs: now,
+        });
+        if (updated) {
+          cancelled.push(updated);
+          this.lastEvalPriceMap.delete(t.id);
+          this.warnedMarketDisabledIds.delete(t.id);
+        }
+      }
+      if (cancelled.length > 0) {
+        this.ledger.appendAuditEvent({
+          tsMs: now,
+          eventType: 'TRIGGER_CANCELLED',
+          correlationId: randomUUID(),
+          refId: null,
+          orderId: null,
+          payload: {
+            reason: 'POST_FLATTEN_ENTRY_DISARM',
+            accountNumber,
+            optionId,
+            cancelledIds: cancelled.map((c) => c.id),
+          },
+        });
+      }
+    });
+    if (cancelled.length > 0) {
+      this.onTriggersChanged?.();
+    }
+    return cancelled;
+  }
+
+  cancelTrigger(triggerId: string, cancelGroup = false): PriceTrigger[] {
+    const existing = this.ledger.findPriceTriggerById(triggerId);
+    if (!existing) {
+      throw new ExecutionError(`Trigger ${triggerId} not found`, 'TRIGGER_NOT_FOUND', 404);
+    }
+
+    const now = this.clock.now();
+    const cancelled: PriceTrigger[] = [];
+
+    this.ledger.runImmediateTransaction(() => {
+      const targets =
+        cancelGroup && existing.ocoGroupId
+          ? this.ledger
+              .findArmedPriceTriggers()
+              .filter((t) => t.ocoGroupId === existing.ocoGroupId)
+          : [existing];
+
+      for (const t of targets) {
+        if (t.status !== 'ARMED') continue;
+        const updated = this.ledger.updatePriceTrigger(t.id, {
+          status: 'CANCELLED',
+          statusReason: 'Cancelled by trader',
+          updatedAtMs: now,
+        });
+        if (updated) {
+          cancelled.push(updated);
+          this.lastEvalPriceMap.delete(t.id);
+          this.warnedMarketDisabledIds.delete(t.id);
+          this.ledger.appendAuditEvent({
+            tsMs: now,
+            eventType: 'TRIGGER_CANCELLED',
+            correlationId: randomUUID(),
+            refId: null,
+            orderId: null,
+            payload: { triggerId: t.id, contractLabel: t.contractLabel },
+          });
+        }
+      }
+    });
+
+    if (cancelled.length > 0) {
+      this.onTriggersChanged?.();
+    }
+    return cancelled;
+  }
+
+  /**
+   * Reconciles any triggers left in `TRIGGERED` state from an unexpected server crash.
+   * Checks whether the deterministic `refId` order exists in the SQLite orders ledger and finalizes
+   * the trigger as `EXECUTED` or `FAILED` so no trigger stays orphaned as `TRIGGERED`.
+   */
+  reconcileOnStartup(): PriceTrigger[] {
+    const orphaned = this.ledger.findTriggeredPriceTriggers();
+    if (orphaned.length === 0) return [];
+
+    const now = this.clock.now();
+    const recovered: PriceTrigger[] = [];
+
+    for (const trigger of orphaned) {
+      if (this.executingTriggerIds.has(trigger.id)) {
+        continue;
+      }
+
+      const refId = deriveDeterministicUuidV4(`price-trigger:${trigger.id}`);
+
+      const txResult = this.ledger.runImmediateTransaction(() => {
+        const freshTrigger = this.ledger.findPriceTriggerById(trigger.id);
+        if (!freshTrigger || freshTrigger.status !== 'TRIGGERED') {
+          return null;
+        }
+        if (this.executingTriggerIds.has(freshTrigger.id)) {
+          return null;
+        }
+
+        const order =
+          (freshTrigger.firedOrderId ? this.ledger.findOrderById(freshTrigger.firedOrderId) : null) ??
+          this.ledger.findOrderByRefId(refId);
+
+        if (order && CONTRACT_LOCKING_STATES.has(order.state)) {
+          return null;
+        }
+
+        let resolvedStatus: 'EXECUTED' | 'FAILED';
+        let statusReason: string;
+        const firedOrderId: string | null = order?.id ?? freshTrigger.firedOrderId ?? null;
+
+        if (!order) {
+          resolvedStatus = 'FAILED';
+          statusReason =
+            'Recovered after server restart: trigger fired before crash but no order was submitted';
+        } else if (
+          order.state === 'FILLED' ||
+          order.state === 'ACCEPTED_WORKING' ||
+          order.state === 'PARTIALLY_FILLED' ||
+          order.state === 'AWAITING_BROKER_APPROVAL' ||
+          (order.state === 'CANCELLED' && order.filledQuantity > 0)
+        ) {
+          resolvedStatus = 'EXECUTED';
+          statusReason = `Recovered after server restart: order ${order.state} (${order.filledQuantity}/${order.quantity})`;
+        } else {
+          resolvedStatus = 'FAILED';
+          statusReason = `Recovered after server restart: linked order ${order.state}${order.rejectReason ? ` (${order.rejectReason})` : ''}`;
+        }
+
+        const row = this.ledger.updatePriceTrigger(freshTrigger.id, {
+          status: resolvedStatus,
+          firedOrderId,
+          statusReason,
+          updatedAtMs: now,
+        });
+
+        const restoredSiblings: PriceTrigger[] = [];
+        if (row && resolvedStatus === 'FAILED' && freshTrigger.ocoGroupId) {
+          const siblings = this.ledger
+            .findPriceTriggersByOcoGroup(freshTrigger.ocoGroupId)
+            .filter(
+              (t) =>
+                t.id !== freshTrigger.id &&
+                t.accountNumber === freshTrigger.accountNumber &&
+                t.status === 'CANCELLED_OCO',
+            );
+          for (const sib of siblings) {
+            const restored = this.ledger.updatePriceTrigger(sib.id, {
+              status: 'ARMED',
+              consecutiveHits: 0,
+              statusReason: null,
+              updatedAtMs: now,
+            });
+            if (restored) {
+              restoredSiblings.push(restored);
+            }
+          }
+        }
+
+        if (row) {
+          this.ledger.appendAuditEvent({
+            tsMs: now,
+            eventType: 'TRIGGER_STARTUP_RECOVERED',
+            correlationId: randomUUID(),
+            refId: order?.refId ?? refId,
+            orderId: firedOrderId,
+            payload: {
+              triggerId: freshTrigger.id,
+              previousStatus: 'TRIGGERED',
+              resolvedStatus,
+              statusReason,
+              restoredOcoSiblingIds: restoredSiblings.map((s) => s.id),
+            },
+          });
+        }
+        return row ? { row, restoredSiblings } : null;
+      });
+
+      if (txResult) {
+        this.lastEvalPriceMap.delete(txResult.row.id);
+        this.warnedMarketDisabledIds.delete(txResult.row.id);
+        recovered.push(txResult.row);
+        if (txResult.restoredSiblings.length > 0) {
+          this.emitToast(
+            'warning',
+            `OCO Sibling Restored · ${txResult.row.contractLabel}`,
+            `Recovered failed trigger and re-armed ${txResult.restoredSiblings.length} OCO sibling trigger(s).`,
+          );
+        }
+      }
+    }
+
+    if (recovered.length > 0) {
+      this.onTriggersChanged?.();
+    }
+    return recovered;
+  }
+
+  /**
+   * Evaluates all ARMED triggers for the active account against fresh underlying equity quotes.
+   * Serialized with an async queue so concurrent fast ticks & full refreshes can never
+   * double-increment `consecutiveHits` or double-fire.
+   */
+  async evaluateTick(
+    underlyingPricesSubCents: ReadonlyMap<string, TriggerQuoteInput>,
+    positions: OptionPosition[] | null,
+    policy: RiskPolicy,
+    activeAccountNumber?: string | null,
+    pollToken?: string | number | ReadonlyMap<string, number>,
+    quoteAsOfMsBySymbol?: ReadonlyMap<string, number>,
+  ): Promise<void> {
+    const priceSnapshot = new Map(underlyingPricesSubCents);
+    const posSnapshot = positions ? [...positions] : null;
+    const tokenSnapshot = pollToken instanceof Map ? new Map(pollToken) : pollToken;
+    const asOfSnapshot = quoteAsOfMsBySymbol ? new Map(quoteAsOfMsBySymbol) : undefined;
+
+    const run = this.evalQueue.then(() =>
+      this.evaluateTickSerialized(
+        priceSnapshot,
+        posSnapshot,
+        policy,
+        activeAccountNumber,
+        tokenSnapshot,
+        asOfSnapshot,
+      ),
+    );
+    this.evalQueue = run.catch(() => {});
+    return run;
+  }
+
+  private async evaluateTickSerialized(
+    underlyingPricesSubCents: ReadonlyMap<string, TriggerQuoteInput>,
+    positions: OptionPosition[] | null,
+    policy: RiskPolicy,
+    activeAccountNumber?: string | null,
+    pollToken?: string | number | ReadonlyMap<string, number>,
+    quoteAsOfMsBySymbol?: ReadonlyMap<string, number>,
+  ): Promise<void> {
+    const effectiveActiveAccount =
+      activeAccountNumber !== undefined
+        ? activeAccountNumber
+        : this.getActiveAccountNumber
+          ? this.getActiveAccountNumber()
+          : undefined;
+
+    if (effectiveActiveAccount === null) return;
+
+    const armedAll = this.ledger.findArmedPriceTriggers();
+    const armed =
+      effectiveActiveAccount !== undefined
+        ? armedAll.filter((t) => t.accountNumber === effectiveActiveAccount)
+        : armedAll;
+    if (armed.length === 0) return;
+
+    const fallbackPosByKey = new Map<string, OptionPosition>();
+    if (positions) {
+      for (const p of positions) {
+        fallbackPosByKey.set(`${p.accountNumber}:${p.optionId}`, p);
+      }
+    }
+
+    const now = this.clock.now();
+    const storedPolicy = this.ledger.getRiskPolicy();
+    let changed = false;
+    const toFire: Array<{
+      trigger: PriceTrigger;
+      pos: OptionPosition | null;
+      optQuote: OptionContractQuote | null;
+      observedPx: number;
+    }> = [];
+
+    for (const trigger of armed) {
+      if (this.executingTriggerIds.has(trigger.id)) continue;
+
+      const isEntry = trigger.triggerRole === 'ENTRY_BUY' || trigger.triggerRole === 'ENTRY_SELL';
+
+      // Account-scoped position lookup:
+      // If `getPositions(accountNumber)` returns `null` (positions not freshly loaded for this account),
+      // skip flat-check and evaluation — NEVER declare CANCELLED_FLAT on unloaded account state!
+      let pos: OptionPosition | null = null;
+      if (this.getPositions) {
+        const acctPositions = this.getPositions(trigger.accountNumber);
+        if (acctPositions === null) {
+          continue;
+        }
+        pos =
+          acctPositions.find(
+            (p) => p.accountNumber === trigger.accountNumber && p.optionId === trigger.optionId,
+          ) ?? null;
+      } else {
+        if (positions === null) {
+          continue;
+        }
+        pos = fallbackPosByKey.get(`${trigger.accountNumber}:${trigger.optionId}`) ?? null;
+      }
+
+      const optQuote = this.getQuote?.(trigger.optionId) ?? null;
+
+      if (!isEntry && (!pos || pos.quantity <= 0 || pos.positionType !== trigger.positionType)) {
+        // Position manually closed — auto-disarm so exit trigger never misfires!
+        this.ledger.updatePriceTrigger(trigger.id, {
+          status: 'CANCELLED_FLAT',
+          statusReason: 'Position closed before trigger fired',
+          updatedAtMs: now,
+        });
+        this.ledger.appendAuditEvent({
+          tsMs: now,
+          eventType: 'TRIGGER_DISARMED_FLAT',
+          correlationId: randomUUID(),
+          refId: null,
+          orderId: null,
+          payload: { triggerId: trigger.id, contractLabel: trigger.contractLabel },
+        });
+        this.emitToast(
+          'info',
+          `Trigger Disarmed · ${trigger.contractLabel}`,
+          'Position is flat — exit trigger auto-cancelled.',
+        );
+        this.lastEvalPriceMap.delete(trigger.id);
+        this.warnedMarketDisabledIds.delete(trigger.id);
+        changed = true;
+        continue;
+      }
+
+      const expirationDate = optQuote?.expirationDate ?? pos?.expirationDate ?? null;
+      const settleOnOpen = optQuote?.settleOnOpen ?? pos?.settleOnOpen;
+
+      // Auto-disarm triggers on expired contracts so they never spin-fire against guardrails
+      if (expirationDate) {
+        const dte = computeDte(expirationDate, now);
+        if (dte < 0) {
+          this.ledger.updatePriceTrigger(trigger.id, {
+            status: 'FAILED',
+            statusReason: `Option contract expired (${expirationDate}, DTE=${dte})`,
+            updatedAtMs: now,
+          });
+          this.ledger.appendAuditEvent({
+            tsMs: now,
+            eventType: 'TRIGGER_EXPIRED',
+            correlationId: randomUUID(),
+            refId: null,
+            orderId: null,
+            payload: {
+              triggerId: trigger.id,
+              contractLabel: trigger.contractLabel,
+              expirationDate,
+              dte,
+            },
+          });
+          this.emitToast(
+            'warning',
+            `Trigger Disarmed · ${trigger.contractLabel}`,
+            `Contract expired (${expirationDate}) — trigger disarmed.`,
+          );
+          this.lastEvalPriceMap.delete(trigger.id);
+          this.warnedMarketDisabledIds.delete(trigger.id);
+          changed = true;
+          continue;
+        }
+      }
+
+      // Evaluate during regular hours, AND allow non-MKT OPTION_MARK triggers (SMART/LMT) on Cboe
+      // GTH/Curb eligible index contracts (SPX, SPXW, XSP, VIX, VIXW, RUT, RUTW) during live EXTENDED_CURB.
+      // UNDERLYING triggers stay RTH-only because cash SPX/VIX spot does not print during overnight GTH.
+      if (!this.ignoreMarketClosed) {
+        const sessionState = getMarketSessionStatus(
+          now,
+          trigger.underlyingSymbol,
+          expirationDate ?? undefined,
+          settleOnOpen,
+        ).state;
+        const allowedExtendedTrigger =
+          sessionState === 'EXTENDED_CURB' &&
+          trigger.priceBasis === 'OPTION_MARK' &&
+          isGthCurbEligibleSymbol(trigger.underlyingSymbol) &&
+          trigger.exitStyle !== 'MKT' &&
+          (!isEntry || (optQuote !== null && !optQuote.overnightMarkOnly));
+        if (
+          sessionState !== 'REGULAR_OPEN' &&
+          sessionState !== 'EARLY_CLOSE_SOON' &&
+          !allowedExtendedTrigger
+        ) {
+          continue;
+        }
+      }
+
+      let observedPx = 0;
+      let symToken: string | number | undefined;
+      let quoteAsOfMs: number | undefined;
+
+      if (trigger.priceBasis === 'OPTION_MARK') {
+        observedPx = resolveOptionMarkSubCents(optQuote, pos);
+        if (observedPx <= 0) continue;
+        quoteAsOfMs = optQuote?.quoteAsOfMs ?? pos?.quoteAsOfMs;
+        symToken =
+          pollToken instanceof Map
+            ? (pollToken.get(trigger.optionId) ?? quoteAsOfMs)
+            : pollToken;
+      } else {
+        const sym = trigger.underlyingSymbol.toUpperCase();
+        const canonicalSym = resolveIndexQuoteSymbol(sym);
+        const quoteKey = underlyingPricesSubCents.has(sym)
+          ? sym
+          : underlyingPricesSubCents.has(canonicalSym)
+            ? canonicalSym
+            : sym;
+        const rawQuote = underlyingPricesSubCents.get(quoteKey);
+        if (rawQuote === undefined) continue;
+        observedPx = typeof rawQuote === 'number' ? rawQuote : rawQuote.priceSubCents;
+        if (observedPx <= 0) continue;
+
+        symToken = pollToken instanceof Map ? pollToken.get(quoteKey) : pollToken;
+        quoteAsOfMs =
+          typeof rawQuote === 'object' && rawQuote.asOfMs != null
+            ? rawQuote.asOfMs
+            : (quoteAsOfMsBySymbol?.get(quoteKey) ??
+              (pollToken instanceof Map && typeof symToken === 'number' && symToken >= 1_000_000_000_000
+                ? symToken
+                : undefined));
+      }
+
+      // Skip stale / frozen quotes — never fire or increment consecutiveHits on frozen data
+      if (quoteAsOfMs != null && now - quoteAsOfMs > policy.frozenQuoteBlockMs) {
+        continue;
+      }
+
+      // Prevent concurrent refreshAll + fast tick from double-counting the exact same quote
+      const prevEval = this.lastEvalPriceMap.get(trigger.id);
+      if (
+        prevEval &&
+        prevEval.price === observedPx &&
+        ((symToken !== undefined && prevEval.token === symToken) ||
+          (symToken === undefined && prevEval.tsMs === now))
+      ) {
+        continue;
+      }
+      this.lastEvalPriceMap.set(trigger.id, { price: observedPx, tsMs: now, token: symToken });
+
+      // Do NOT increment consecutiveHits or fire when in READ_ONLY mode or when account/position is non-tradable
+      const accountObj = this.getAccount?.(trigger.accountNumber) ?? null;
+      const isReadOnlyOrNonTradable =
+        policy.mode !== 'LIVE' ||
+        storedPolicy.mode !== 'LIVE' ||
+        (!isEntry && pos !== null && !pos.tradable) ||
+        (accountObj !== null && !accountObj.agenticAllowed);
+      if (isReadOnlyOrNonTradable) {
+        if (
+          trigger.consecutiveHits !== 0 ||
+          trigger.lastObservedUnderlyingSubCents !== observedPx
+        ) {
+          this.ledger.updatePriceTrigger(trigger.id, {
+            consecutiveHits: 0,
+            lastObservedUnderlyingSubCents: observedPx,
+            updatedAtMs: now,
+          });
+          changed = true;
+        }
+        continue;
+      }
+
+      // Programmatic trailing stop ratchet: advance watermark & stop target in SQLite BEFORE hit evaluation!
+      if (trigger.trailOffsetSubCents != null || trigger.trailPercentBps != null) {
+        if (trigger.condition === 'LTE' && observedPx > (trigger.trailWatermarkSubCents ?? 0)) {
+          const newWatermark = observedPx;
+          const offset =
+            trigger.trailOffsetSubCents ??
+            Math.max(100, Math.round(newWatermark * ((trigger.trailPercentBps ?? 1000) / 10_000)));
+          const newTarget = Math.max(
+            trigger.targetUnderlyingSubCents,
+            Math.max(100, newWatermark - offset),
+          );
+          this.ledger.updatePriceTrigger(trigger.id, {
+            trailWatermarkSubCents: newWatermark,
+            targetUnderlyingSubCents: newTarget,
+            consecutiveHits: 0,
+            lastObservedUnderlyingSubCents: observedPx,
+            updatedAtMs: now,
+          });
+          trigger.trailWatermarkSubCents = newWatermark;
+          trigger.targetUnderlyingSubCents = newTarget;
+          trigger.consecutiveHits = 0;
+          trigger.lastObservedUnderlyingSubCents = observedPx;
+          changed = true;
+        } else if (
+          trigger.condition === 'GTE' &&
+          observedPx < (trigger.trailWatermarkSubCents ?? Number.POSITIVE_INFINITY)
+        ) {
+          const newWatermark = observedPx;
+          const offset =
+            trigger.trailOffsetSubCents ??
+            Math.max(100, Math.round(newWatermark * ((trigger.trailPercentBps ?? 1000) / 10_000)));
+          const newTarget = Math.min(trigger.targetUnderlyingSubCents, newWatermark + offset);
+          this.ledger.updatePriceTrigger(trigger.id, {
+            trailWatermarkSubCents: newWatermark,
+            targetUnderlyingSubCents: newTarget,
+            consecutiveHits: 0,
+            lastObservedUnderlyingSubCents: observedPx,
+            updatedAtMs: now,
+          });
+          trigger.trailWatermarkSubCents = newWatermark;
+          trigger.targetUnderlyingSubCents = newTarget;
+          trigger.consecutiveHits = 0;
+          trigger.lastObservedUnderlyingSubCents = observedPx;
+          changed = true;
+        }
+      }
+
+      const hit =
+        (trigger.condition === 'GTE' && observedPx >= trigger.targetUnderlyingSubCents) ||
+        (trigger.condition === 'LTE' && observedPx <= trigger.targetUnderlyingSubCents);
+
+      if (!hit) {
+        if (
+          trigger.consecutiveHits !== 0 ||
+          trigger.lastObservedUnderlyingSubCents !== observedPx
+        ) {
+          this.ledger.updatePriceTrigger(trigger.id, {
+            consecutiveHits: 0,
+            lastObservedUnderlyingSubCents: observedPx,
+            updatedAtMs: now,
+          });
+          changed = true;
+        }
+        continue;
+      }
+
+      const nextHits = trigger.consecutiveHits + 1;
+      if (nextHits < trigger.confirmTicks) {
+        this.ledger.updatePriceTrigger(trigger.id, {
+          consecutiveHits: nextHits,
+          lastObservedUnderlyingSubCents: observedPx,
+          updatedAtMs: now,
+        });
+        changed = true;
+        continue;
+      }
+
+      // If allowMarketOrders was disabled after arming an MKT trigger, skip with warning instead of burning OCO
+      if (trigger.exitStyle === 'MKT' && (!policy.allowMarketOrders || !storedPolicy.allowMarketOrders)) {
+        if (!this.warnedMarketDisabledIds.has(trigger.id)) {
+          this.warnedMarketDisabledIds.add(trigger.id);
+          this.emitToast(
+            'warning',
+            `Trigger Paused · ${trigger.contractLabel}`,
+            'MKT trigger met target, but Market Orders are disabled in Risk Policy. Trigger remains armed.',
+          );
+        }
+        continue;
+      }
+      this.warnedMarketDisabledIds.delete(trigger.id);
+
+      toFire.push({ trigger, pos, optQuote, observedPx });
+    }
+
+    if (toFire.length > 0) {
+      // Group by optionId so same-contract triggers (e.g., OCO siblings or layered exits)
+      // still run sequentially while distinct contracts execute concurrently with zero
+      // head-of-line blocking during correlated stop-loss cascades.
+      const byOptionId = new Map<string, typeof toFire>();
+      for (const item of toFire) {
+        const key = item.trigger.optionId;
+        let group = byOptionId.get(key);
+        if (!group) {
+          group = [];
+          byOptionId.set(key, group);
+        }
+        group.push(item);
+      }
+
+      await Promise.allSettled(
+        [...byOptionId.values()].map(async (group) => {
+          for (const item of group) {
+            if (
+              item.trigger.triggerRole === 'ENTRY_BUY' ||
+              item.trigger.triggerRole === 'ENTRY_SELL'
+            ) {
+              await this.executeTriggeredEntry(
+                item.trigger,
+                item.pos,
+                item.optQuote,
+                item.observedPx,
+                policy,
+              );
+            } else if (item.pos) {
+              await this.executeTriggeredExit(item.trigger, item.pos, item.observedPx, policy);
+            }
+          }
+        }),
+      );
+      changed = true;
+    }
+
+    if (changed) {
+      this.onTriggersChanged?.();
+    }
+  }
+
+  private resolveFreshPosition(
+    trigger: PriceTrigger,
+    fallbackPos: OptionPosition | null,
+  ): { state: 'loaded'; position: OptionPosition | null } | { state: 'unloaded' } {
+    if (this.getPositions) {
+      const liveList = this.getPositions(trigger.accountNumber);
+      if (liveList === null) {
+        return { state: 'unloaded' };
+      }
+      const found =
+        liveList.find(
+          (p) => p.accountNumber === trigger.accountNumber && p.optionId === trigger.optionId,
+        ) ?? null;
+      return { state: 'loaded', position: found };
+    }
+    if (typeof this.executionEngine.getOptionPositions === 'function') {
+      const liveList = this.executionEngine.getOptionPositions(trigger.accountNumber);
+      const found =
+        liveList.find(
+          (p) => p.accountNumber === trigger.accountNumber && p.optionId === trigger.optionId,
+        ) ?? null;
+      return { state: 'loaded', position: found };
+    }
+    return { state: 'loaded', position: fallbackPos };
+  }
+
+  private restoreCancelledOcoSiblings(siblingIds: readonly string[], nowMs: number): void {
+    if (siblingIds.length === 0) return;
+    this.ledger.runImmediateTransaction(() => {
+      for (const sibId of siblingIds) {
+        const sib = this.ledger.findPriceTriggerById(sibId);
+        if (sib && sib.status === 'CANCELLED_OCO') {
+          this.ledger.updatePriceTrigger(sibId, {
+            status: 'ARMED',
+            consecutiveHits: 0,
+            statusReason: null,
+            updatedAtMs: nowMs,
+          });
+        }
+      }
+    });
+  }
+
+  private async executeTriggeredExit(
+    trigger: PriceTrigger,
+    fallbackPos: OptionPosition,
+    observedPx: number,
+    evalPolicy: RiskPolicy,
+  ): Promise<void> {
+    if (this.executingTriggerIds.has(trigger.id)) return;
+    this.executingTriggerIds.add(trigger.id);
+
+    const refId = deriveDeterministicUuidV4(`price-trigger:${trigger.id}`);
+    let armedSiblingIds: string[] = [];
+    let claimedTrigger = false;
+
+    try {
+      const now = this.clock.now();
+
+      // Re-check live trigger status and target price before flat-check so we NEVER overwrite
+      // CANCELLED_OCO/CANCELLED or fire against a stale pre-PATCH target!
+      const freshTrigger = this.ledger.findPriceTriggerById(trigger.id);
+      if (!freshTrigger || freshTrigger.status !== 'ARMED') {
+        this.lastEvalPriceMap.delete(trigger.id);
+        this.warnedMarketDisabledIds.delete(trigger.id);
+        return;
+      }
+      if (freshTrigger.targetUnderlyingSubCents !== trigger.targetUnderlyingSubCents) {
+        return;
+      }
+
+      // Re-read fresh account-scoped position BEFORE calling tryFirePriceTrigger!
+      // If positions for trigger.accountNumber are not loaded (null), skip without firing or cancelling flat.
+      const resolved = this.resolveFreshPosition(trigger, fallbackPos);
+      if (resolved.state === 'unloaded') {
+        return;
+      }
+      const pos = resolved.position;
+      if (!pos || pos.quantity <= 0 || pos.positionType !== trigger.positionType) {
+        this.ledger.runImmediateTransaction(() => {
+          const cur = this.ledger.findPriceTriggerById(trigger.id);
+          if (!cur || cur.status !== 'ARMED') return;
+          this.ledger.updatePriceTrigger(trigger.id, {
+            status: 'CANCELLED_FLAT',
+            statusReason: 'Position already closed before queued trigger fired',
+            updatedAtMs: now,
+          });
+        });
+        this.lastEvalPriceMap.delete(trigger.id);
+        this.warnedMarketDisabledIds.delete(trigger.id);
+        return;
+      }
+
+      // Guard against expired contract right before claiming trigger
+      const posDte = computeDte(pos.expirationDate, now);
+      if (posDte < 0) {
+        this.ledger.runImmediateTransaction(() => {
+          const cur = this.ledger.findPriceTriggerById(trigger.id);
+          if (!cur || cur.status !== 'ARMED') return;
+          this.ledger.updatePriceTrigger(trigger.id, {
+            status: 'FAILED',
+            statusReason: `Option contract expired (${pos.expirationDate}, DTE=${posDte})`,
+            updatedAtMs: now,
+          });
+        });
+        this.lastEvalPriceMap.delete(trigger.id);
+        this.warnedMarketDisabledIds.delete(trigger.id);
+        return;
+      }
+
+      // Re-check policy & tradability right before claiming trigger so we never burn OCO if policy changed
+      const storedPolicy = this.ledger.getRiskPolicy();
+      const accountObj = this.getAccount?.(trigger.accountNumber) ?? null;
+      const entitlementMode = this.entitlementManager?.getStatus().mode;
+      if (entitlementMode === 'exit_only' || entitlementMode === 'unauthenticated') {
+        this.ledger.runImmediateTransaction(() => {
+          const cur = this.ledger.findPriceTriggerById(trigger.id);
+          if (!cur || cur.status !== 'ARMED') return;
+          this.ledger.updatePriceTrigger(trigger.id, {
+            status: 'CANCELLED',
+            statusReason:
+              entitlementMode === 'exit_only'
+                ? 'Membership expired: entry triggers disabled in Exit-Only mode'
+                : 'Discord membership sign-in required for entry triggers',
+            updatedAtMs: now,
+          });
+        });
+        this.lastEvalPriceMap.delete(trigger.id);
+        this.warnedMarketDisabledIds.delete(trigger.id);
+        this.onTriggersChanged?.();
+        return;
+      }
+      if (
+        evalPolicy.mode !== 'LIVE' ||
+        storedPolicy.mode !== 'LIVE' ||
+        !pos.tradable ||
+        (accountObj !== null && !accountObj.agenticAllowed)
+      ) {
+        return;
+      }
+      if (trigger.exitStyle === 'MKT' && (!evalPolicy.allowMarketOrders || !storedPolicy.allowMarketOrders)) {
+        if (!this.warnedMarketDisabledIds.has(trigger.id)) {
+          this.warnedMarketDisabledIds.add(trigger.id);
+          this.emitToast(
+            'warning',
+            `Trigger Paused · ${trigger.contractLabel}`,
+            'MKT exit skipped because Market Orders are disabled in Risk Policy.',
+          );
+        }
+        return;
+      }
+
+      // Atomic single-fire SQLite lock + OCO sibling cancellation in one BEGIN IMMEDIATE transaction!
+      const claimRes = this.ledger.tryFirePriceTriggerWithSiblings(
+        trigger.id,
+        trigger.ocoGroupId,
+        observedPx,
+        now,
+      );
+      if (!claimRes) {
+        return; // Already fired or cancelled by OCO sibling
+      }
+      armedSiblingIds = claimRes.cancelledSiblingIds;
+      claimedTrigger = true;
+
+      const symOp = trigger.condition === 'GTE' ? '≥' : '≤';
+      const triggerTargetLabel =
+        trigger.priceBasis === 'OPTION_MARK' ? trigger.contractLabel : trigger.underlyingSymbol;
+      const correlationId = randomUUID();
+      this.ledger.appendAuditEvent({
+        tsMs: now,
+        eventType: 'TRIGGER_FIRED',
+        correlationId,
+        refId: null,
+        orderId: null,
+        payload: {
+          triggerId: trigger.id,
+          ocoGroupId: trigger.ocoGroupId,
+          underlyingSymbol: trigger.underlyingSymbol,
+          priceBasis: trigger.priceBasis,
+          triggerRole: trigger.triggerRole,
+          quantity: trigger.quantity,
+          observedUnderlyingSubCents: observedPx,
+          targetUnderlyingSubCents: trigger.targetUnderlyingSubCents,
+          condition: trigger.condition,
+          exitPercent: trigger.exitPercent,
+          exitStyle: trigger.exitStyle,
+        },
+      });
+
+      this.emitToast(
+        'warning',
+        `⚡ TRIGGER FIRED: ${triggerTargetLabel} ${symOp} ${fmtDollars(trigger.targetUnderlyingSubCents)}`,
+        `Observed ${fmtDollars(observedPx)} — executing ${trigger.quantity ? `${trigger.quantity}x` : `${trigger.exitPercent}%`} ${trigger.exitStyle} exit on ${trigger.contractLabel}`,
+      );
+
+      const desiredQty =
+        trigger.quantity != null && trigger.quantity > 0
+          ? Math.min(trigger.quantity, pos.quantity)
+          : Math.max(1, Math.round((pos.quantity * trigger.exitPercent) / 100));
+      const wantsFullExit =
+        trigger.quantity != null ? trigger.quantity >= pos.quantity : trigger.exitPercent === 100;
+      const needsFlatten =
+        trigger.exitStyle === 'FLATTEN' || desiredQty > pos.availableQty;
+
+      if (needsFlatten) {
+        const flatRes = await this.executionEngine.flattenPosition({
+          accountNumber: pos.accountNumber,
+          optionId: pos.optionId,
+          aggressionTicks: 1,
+          maxQuantity: wantsFullExit ? undefined : desiredQty,
+          refId,
+        });
+        const flatOrderState = flatRes.order?.state;
+        const flatPendingResolution =
+          flatOrderState !== undefined && CONTRACT_LOCKING_STATES.has(flatOrderState);
+        const flatCancelledUnfilled =
+          flatOrderState === 'CANCELLED' && (flatRes.order?.filledQuantity ?? 0) === 0;
+        const flatRejected =
+          flatOrderState === 'REJECTED' ||
+          flatOrderState === 'NOT_FOUND_EXPIRED' ||
+          flatCancelledUnfilled;
+        const flatFailed = flatRes.haltedForManual || flatRejected;
+        const doneNow = this.clock.now();
+        if (flatPendingResolution && !flatRes.haltedForManual) {
+          this.ledger.updatePriceTrigger(trigger.id, {
+            firedOrderId: flatRes.order?.id ?? null,
+            statusReason: `Flatten exit order ${flatOrderState} — awaiting broker reconciliation`,
+            updatedAtMs: doneNow,
+          });
+          this.emitToast(
+            flatOrderState === 'NEEDS_MANUAL_INTERVENTION' ? 'error' : 'warning',
+            `Trigger Exit ${flatOrderState === 'NEEDS_MANUAL_INTERVENTION' ? 'Needs Manual Review' : 'Reconciling'} · ${trigger.contractLabel}`,
+            `Flatten order is ${flatOrderState}; trigger will finalize once broker reconciliation resolves.`,
+          );
+          return;
+        }
+        this.ledger.updatePriceTrigger(trigger.id, {
+          status: flatFailed ? 'FAILED' : 'EXECUTED',
+          firedOrderId: flatRes.order?.id ?? null,
+          statusReason: flatRejected
+            ? (flatRes.order?.rejectReason ?? flatRes.reason ?? `Flatten order ${flatOrderState}`)
+            : flatRes.haltedForManual
+              ? (flatRes.reason ?? 'Flatten halted for manual verification')
+              : flatRes.alreadyFlat
+                ? 'Already flat on trigger'
+                : `Flattened ${flatRes.qtyClosed}x at ${trigger.underlyingSymbol} ${fmtDollars(observedPx)}`,
+          updatedAtMs: doneNow,
+        });
+        this.lastEvalPriceMap.delete(trigger.id);
+        this.warnedMarketDisabledIds.delete(trigger.id);
+        if (flatFailed) {
+          this.restoreCancelledOcoSiblings(armedSiblingIds, doneNow);
+          if (flatRejected) {
+            this.emitToast(
+              'error',
+              `Trigger Flatten Rejected · ${trigger.contractLabel}`,
+              flatRes.order?.rejectReason ?? flatRes.reason ?? `Flatten order ${flatOrderState}`,
+            );
+          }
+        }
+        return;
+      }
+
+      const qty = Math.min(desiredQty, pos.availableQty);
+      if (qty <= 0) {
+        const failNow = this.clock.now();
+        const reason = 'No available contracts to exit (all contracts locked in working orders)';
+        this.ledger.updatePriceTrigger(trigger.id, {
+          status: 'FAILED',
+          statusReason: reason,
+          updatedAtMs: failNow,
+        });
+        this.lastEvalPriceMap.delete(trigger.id);
+        this.warnedMarketDisabledIds.delete(trigger.id);
+        this.restoreCancelledOcoSiblings(armedSiblingIds, failNow);
+        this.emitToast('error', `Trigger Exit Failed · ${trigger.contractLabel}`, reason);
+        return;
+      }
+
+      const action: OptionAction = pos.positionType === 'short' ? 'BTC' : 'STC';
+      const orderType = trigger.exitStyle === 'MKT' ? 'market' : 'smart_chase';
+      const bullishExposure =
+        (pos.positionType === 'long' && pos.optionType === 'call') ||
+        (pos.positionType === 'short' && pos.optionType === 'put');
+      const isStopLoss =
+        trigger.priceBasis === 'OPTION_MARK'
+          ? (pos.positionType === 'long' && trigger.condition === 'LTE') ||
+            (pos.positionType === 'short' && trigger.condition === 'GTE')
+          : (bullishExposure && trigger.condition === 'LTE') ||
+            (!bullishExposure && trigger.condition === 'GTE');
+
+      const liveOptQuote = this.getQuote?.(pos.optionId) ?? null;
+      const limitPriceSubCents =
+        liveOptQuote?.markSubCents ||
+        liveOptQuote?.bidSubCents ||
+        liveOptQuote?.askSubCents ||
+        pos.markSubCents ||
+        pos.bidSubCents ||
+        pos.askSubCents ||
+        100;
+
+      // Re-verify trigger wasn't cancelled concurrently (e.g., by a post-flatten disarm) before submitting
+      const preSubmitRow = this.ledger.findPriceTriggerById(trigger.id);
+      if (!preSubmitRow || preSubmitRow.status !== 'TRIGGERED') {
+        return;
+      }
+
+      const res = await this.executionEngine.submitOrder({
+        refId,
+        intent: {
+          accountNumber: pos.accountNumber,
+          optionId: pos.optionId,
+          symbol: pos.symbol,
+          strikeSubCents: pos.strikeSubCents,
+          expirationDate: pos.expirationDate,
+          optionType: pos.optionType,
+          action,
+          orderType,
+          quantity: qty,
+          limitPriceSubCents,
+          timeInForce: 'gfd',
+          marketHours: 'regular_hours',
+          skipBrokerReview: true,
+          ack0dte: true,
+          ackWideSpread: action === 'STC' || action === 'BTC',
+          ackCollarOverride: false,
+          smartMaxSteps: isStopLoss ? 2 : 3,
+          smartFallbackToMarket:
+            isStopLoss &&
+            orderType === 'smart_chase' &&
+            Boolean(this.ledger.getRiskPolicy().allowMarketOrders),
+          ...(isStopLoss ? { smartFastPace: true } : {}),
+        },
+      });
+
+      const orderPendingResolution =
+        res.order.state !== undefined && CONTRACT_LOCKING_STATES.has(res.order.state);
+      const orderCancelledUnfilled =
+        res.order.state === 'CANCELLED' && (res.order.filledQuantity ?? 0) === 0;
+      const orderRejected =
+        res.order.state === 'REJECTED' ||
+        res.order.state === 'NOT_FOUND_EXPIRED' ||
+        orderCancelledUnfilled;
+      const doneNow = this.clock.now();
+      if (orderPendingResolution) {
+        this.ledger.updatePriceTrigger(trigger.id, {
+          firedOrderId: res.order.id,
+          statusReason: `Exit order ${res.order.state} — awaiting broker reconciliation`,
+          updatedAtMs: doneNow,
+        });
+        this.emitToast(
+          res.order.state === 'NEEDS_MANUAL_INTERVENTION' ? 'error' : 'warning',
+          `Trigger Exit ${res.order.state === 'NEEDS_MANUAL_INTERVENTION' ? 'Needs Manual Review' : 'Reconciling'} · ${trigger.contractLabel}`,
+          `Exit order is ${res.order.state}; trigger will finalize once broker reconciliation resolves.`,
+        );
+        return;
+      }
+      if (orderRejected) {
+        const reason = res.order.rejectReason ?? `Exit order ${res.order.state}`;
+        this.ledger.updatePriceTrigger(trigger.id, {
+          status: 'FAILED',
+          firedOrderId: res.order.id,
+          statusReason: reason,
+          updatedAtMs: doneNow,
+        });
+        this.lastEvalPriceMap.delete(trigger.id);
+        this.warnedMarketDisabledIds.delete(trigger.id);
+        this.restoreCancelledOcoSiblings(armedSiblingIds, doneNow);
+        this.emitToast('error', `Trigger Exit Rejected · ${trigger.contractLabel}`, reason);
+        return;
+      }
+
+      this.ledger.updatePriceTrigger(trigger.id, {
+        status: 'EXECUTED',
+        firedOrderId: res.order.id,
+        statusReason: `Fired ${trigger.exitStyle} ${action} ${qty}x at ${triggerTargetLabel} ${fmtDollars(observedPx)} (${res.latencyMs}ms)`,
+        updatedAtMs: doneNow,
+      });
+      this.lastEvalPriceMap.delete(trigger.id);
+      this.warnedMarketDisabledIds.delete(trigger.id);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const errNow = this.clock.now();
+      if (claimedTrigger) {
+        const latestRow = this.ledger.findPriceTriggerById(trigger.id);
+        if (latestRow?.status === 'CANCELLED') {
+          return;
+        }
+        const existingOrder = this.ledger.findOrderByRefId(refId);
+        const permanentExecCode =
+          err instanceof ExecutionError &&
+          (err.code === 'CONTRACT_EXPIRED' ||
+            err.code === 'POSITION_NOT_FOUND' ||
+            err.code === 'ACCOUNT_NOT_FOUND' ||
+            err.code === 'ACCOUNT_READ_ONLY');
+        const permanentGuardCodes = new Set([
+          'CONTRACT_EXPIRED',
+          'NO_LONG_POSITION_TO_CLOSE',
+          'NO_SHORT_POSITION_TO_CLOSE',
+          'ACCOUNT_NOT_FOUND',
+          'AGENTIC_TRADING_DISABLED',
+        ]);
+        const permanentGuardReject =
+          err instanceof GuardRejectedError &&
+          err.evaluation.checks.some(
+            (c) => (c.severity === 'BLOCK' || !c.allowed) && permanentGuardCodes.has(c.code),
+          );
+        const isTransientPreSubmitError =
+          !existingOrder &&
+          !permanentExecCode &&
+          !permanentGuardReject &&
+          (err instanceof ExecutionError || err instanceof GuardRejectedError);
+
+        if (isTransientPreSubmitError) {
+          this.ledger.updatePriceTrigger(trigger.id, {
+            status: 'ARMED',
+            consecutiveHits: 0,
+            statusReason: `Re-armed after pre-submit error: ${msg}`,
+            updatedAtMs: errNow,
+          });
+          this.restoreCancelledOcoSiblings(armedSiblingIds, errNow);
+          this.emitToast(
+            'warning',
+            `Trigger Re-Armed · ${trigger.contractLabel}`,
+            `${msg} — trigger and OCO bracket remain armed.`,
+          );
+        } else {
+          this.ledger.updatePriceTrigger(trigger.id, {
+            status: 'FAILED',
+            firedOrderId: existingOrder?.id ?? null,
+            statusReason: msg,
+            updatedAtMs: errNow,
+          });
+          this.lastEvalPriceMap.delete(trigger.id);
+          this.warnedMarketDisabledIds.delete(trigger.id);
+          if (!existingOrder) {
+            this.restoreCancelledOcoSiblings(armedSiblingIds, errNow);
+          }
+          this.emitToast('error', `Trigger Execution Failed · ${trigger.contractLabel}`, msg);
+        }
+      }
+    } finally {
+      this.executingTriggerIds.delete(trigger.id);
+    }
+  }
+
+  private async executeTriggeredEntry(
+    trigger: PriceTrigger,
+    fallbackPos: OptionPosition | null,
+    fallbackQuote: OptionContractQuote | null,
+    observedPx: number,
+    evalPolicy: RiskPolicy,
+  ): Promise<void> {
+    if (this.executingTriggerIds.has(trigger.id)) return;
+    this.executingTriggerIds.add(trigger.id);
+
+    const refId = deriveDeterministicUuidV4(`price-trigger:${trigger.id}`);
+    let armedSiblingIds: string[] = [];
+    let claimedTrigger = false;
+
+    try {
+      const now = this.clock.now();
+
+      const freshTrigger = this.ledger.findPriceTriggerById(trigger.id);
+      if (!freshTrigger || freshTrigger.status !== 'ARMED') {
+        this.lastEvalPriceMap.delete(trigger.id);
+        this.warnedMarketDisabledIds.delete(trigger.id);
+        return;
+      }
+      if (freshTrigger.targetUnderlyingSubCents !== trigger.targetUnderlyingSubCents) {
+        return;
+      }
+
+      const resolved = this.resolveFreshPosition(trigger, fallbackPos);
+      if (resolved.state === 'unloaded') {
+        return;
+      }
+      const pos = resolved.position;
+      const quote = this.getQuote?.(trigger.optionId) ?? fallbackQuote;
+      const contract = quote ?? pos;
+      if (!contract || !contract.symbol || contract.symbol === 'UNKNOWN' || contract.strikeSubCents <= 0) {
+        return;
+      }
+
+      const dte = computeDte(contract.expirationDate, now);
+      if (dte < 0) {
+        this.ledger.runImmediateTransaction(() => {
+          const cur = this.ledger.findPriceTriggerById(trigger.id);
+          if (!cur || cur.status !== 'ARMED') return;
+          this.ledger.updatePriceTrigger(trigger.id, {
+            status: 'FAILED',
+            statusReason: `Option contract expired (${contract.expirationDate}, DTE=${dte})`,
+            updatedAtMs: now,
+          });
+        });
+        this.lastEvalPriceMap.delete(trigger.id);
+        this.warnedMarketDisabledIds.delete(trigger.id);
+        return;
+      }
+
+      const storedPolicy = this.ledger.getRiskPolicy();
+      const accountObj = this.getAccount?.(trigger.accountNumber) ?? null;
+      const entitlementMode = this.entitlementManager?.getStatus().mode;
+      if (entitlementMode === 'exit_only' || entitlementMode === 'unauthenticated') {
+        this.ledger.runImmediateTransaction(() => {
+          const cur = this.ledger.findPriceTriggerById(trigger.id);
+          if (!cur || cur.status !== 'ARMED') return;
+          this.ledger.updatePriceTrigger(trigger.id, {
+            status: 'CANCELLED',
+            statusReason:
+              entitlementMode === 'exit_only'
+                ? 'Membership expired: entry triggers disabled in Exit-Only mode'
+                : 'Discord membership sign-in required for entry triggers',
+            updatedAtMs: now,
+          });
+        });
+        this.lastEvalPriceMap.delete(trigger.id);
+        this.warnedMarketDisabledIds.delete(trigger.id);
+        this.onTriggersChanged?.();
+        return;
+      }
+      if (
+        evalPolicy.mode !== 'LIVE' ||
+        storedPolicy.mode !== 'LIVE' ||
+        (accountObj !== null && !accountObj.agenticAllowed)
+      ) {
+        return;
+      }
+      if (trigger.exitStyle === 'MKT' && (!evalPolicy.allowMarketOrders || !storedPolicy.allowMarketOrders)) {
+        if (!this.warnedMarketDisabledIds.has(trigger.id)) {
+          this.warnedMarketDisabledIds.add(trigger.id);
+          this.emitToast(
+            'warning',
+            `Trigger Paused · ${trigger.contractLabel}`,
+            'MKT entry trigger skipped because Market Orders are disabled in Risk Policy.',
+          );
+        }
+        return;
+      }
+
+      const claimRes = this.ledger.tryFirePriceTriggerWithSiblings(
+        trigger.id,
+        trigger.ocoGroupId,
+        observedPx,
+        now,
+      );
+      if (!claimRes) {
+        return;
+      }
+      armedSiblingIds = claimRes.cancelledSiblingIds;
+      claimedTrigger = true;
+
+      const qty = trigger.quantity ?? 1;
+      const conflictsWithExistingShort =
+        trigger.triggerRole === 'ENTRY_BUY' &&
+        pos !== null &&
+        pos.positionType === 'short' &&
+        qty > pos.availableQty;
+      const conflictsWithExistingLong =
+        trigger.triggerRole === 'ENTRY_SELL' &&
+        pos !== null &&
+        pos.positionType === 'long' &&
+        qty > pos.availableQty;
+      if (conflictsWithExistingShort || conflictsWithExistingLong) {
+        const failNow = this.clock.now();
+        const reason = conflictsWithExistingShort
+          ? `Cannot fire ENTRY_BUY ${qty}x while holding ${pos!.quantity}x short (${pos!.availableQty} available to close)`
+          : `Cannot fire ENTRY_SELL ${qty}x while holding ${pos!.quantity}x long (${pos!.availableQty} available to close)`;
+        this.ledger.updatePriceTrigger(trigger.id, {
+          status: 'FAILED',
+          statusReason: reason,
+          updatedAtMs: failNow,
+        });
+        this.lastEvalPriceMap.delete(trigger.id);
+        this.warnedMarketDisabledIds.delete(trigger.id);
+        this.restoreCancelledOcoSiblings(armedSiblingIds, failNow);
+        this.emitToast('error', `Trigger Entry Failed · ${trigger.contractLabel}`, reason);
+        return;
+      }
+
+      const action: OptionAction =
+        trigger.triggerRole === 'ENTRY_BUY'
+          ? pos && pos.positionType === 'short' && qty <= pos.availableQty
+            ? 'BTC'
+            : 'BTO'
+          : pos && pos.positionType === 'long' && qty <= pos.availableQty
+            ? 'STC'
+            : 'STO';
+      const orderType = trigger.exitStyle === 'MKT' ? 'market' : 'smart_chase';
+      const optionMarkFallback = trigger.priceBasis === 'OPTION_MARK' ? observedPx : 0;
+      const limitPriceSubCents =
+        trigger.triggerRole === 'ENTRY_BUY'
+          ? quote?.askSubCents ||
+            quote?.markSubCents ||
+            quote?.bidSubCents ||
+            pos?.askSubCents ||
+            pos?.markSubCents ||
+            optionMarkFallback ||
+            100
+          : quote?.bidSubCents ||
+            quote?.markSubCents ||
+            quote?.askSubCents ||
+            pos?.bidSubCents ||
+            pos?.markSubCents ||
+            optionMarkFallback ||
+            100;
+
+      const symOp = trigger.condition === 'GTE' ? '≥' : '≤';
+      const triggerTargetLabel =
+        trigger.priceBasis === 'OPTION_MARK' ? trigger.contractLabel : trigger.underlyingSymbol;
+      const correlationId = randomUUID();
+      this.ledger.appendAuditEvent({
+        tsMs: now,
+        eventType: 'TRIGGER_FIRED',
+        correlationId,
+        refId: null,
+        orderId: null,
+        payload: {
+          triggerId: trigger.id,
+          ocoGroupId: trigger.ocoGroupId,
+          underlyingSymbol: trigger.underlyingSymbol,
+          priceBasis: trigger.priceBasis,
+          triggerRole: trigger.triggerRole,
+          quantity: qty,
+          action,
+          observedUnderlyingSubCents: observedPx,
+          targetUnderlyingSubCents: trigger.targetUnderlyingSubCents,
+          condition: trigger.condition,
+          exitStyle: trigger.exitStyle,
+        },
+      });
+
+      this.emitToast(
+        'warning',
+        `⚡ STOP ENTRY FIRED: ${triggerTargetLabel} ${symOp} ${fmtDollars(trigger.targetUnderlyingSubCents)}`,
+        `Observed ${fmtDollars(observedPx)} — submitting ${action} ${qty}x (${orderType}) on ${trigger.contractLabel}`,
+      );
+
+      // Re-verify trigger wasn't cancelled concurrently (e.g., by a post-flatten disarm) before submitting
+      const preSubmitRow = this.ledger.findPriceTriggerById(trigger.id);
+      if (!preSubmitRow || preSubmitRow.status !== 'TRIGGERED') {
+        return;
+      }
+
+      const res = await this.executionEngine.submitOrder({
+        refId,
+        intent: {
+          accountNumber: trigger.accountNumber,
+          optionId: trigger.optionId,
+          symbol: contract.symbol,
+          strikeSubCents: contract.strikeSubCents,
+          expirationDate: contract.expirationDate,
+          optionType: contract.optionType,
+          action,
+          orderType,
+          quantity: qty,
+          limitPriceSubCents,
+          timeInForce: 'gfd',
+          marketHours: 'regular_hours',
+          skipBrokerReview: true,
+          ack0dte: true,
+          ackWideSpread: action === 'STC' || action === 'BTC',
+          ackCollarOverride: false,
+        },
+      });
+
+      const orderPendingResolution =
+        res.order.state !== undefined && CONTRACT_LOCKING_STATES.has(res.order.state);
+      const orderCancelledUnfilled =
+        res.order.state === 'CANCELLED' && (res.order.filledQuantity ?? 0) === 0;
+      const orderRejected =
+        res.order.state === 'REJECTED' ||
+        res.order.state === 'NOT_FOUND_EXPIRED' ||
+        orderCancelledUnfilled;
+      const doneNow = this.clock.now();
+
+      if (orderPendingResolution) {
+        this.ledger.updatePriceTrigger(trigger.id, {
+          firedOrderId: res.order.id,
+          statusReason: `Entry order ${res.order.state} — awaiting broker reconciliation`,
+          updatedAtMs: doneNow,
+        });
+        this.emitToast(
+          res.order.state === 'NEEDS_MANUAL_INTERVENTION' ? 'error' : 'warning',
+          `Trigger Entry ${res.order.state === 'NEEDS_MANUAL_INTERVENTION' ? 'Needs Manual Review' : 'Reconciling'} · ${trigger.contractLabel}`,
+          `Entry order is ${res.order.state}; trigger will finalize once broker reconciliation resolves.`,
+        );
+        return;
+      }
+      if (orderRejected) {
+        const reason = res.order.rejectReason ?? `Entry order ${res.order.state}`;
+        this.ledger.updatePriceTrigger(trigger.id, {
+          status: 'FAILED',
+          firedOrderId: res.order.id,
+          statusReason: reason,
+          updatedAtMs: doneNow,
+        });
+        this.lastEvalPriceMap.delete(trigger.id);
+        this.warnedMarketDisabledIds.delete(trigger.id);
+        this.restoreCancelledOcoSiblings(armedSiblingIds, doneNow);
+        this.emitToast('error', `Trigger Entry Rejected · ${trigger.contractLabel}`, reason);
+        return;
+      }
+
+      this.ledger.updatePriceTrigger(trigger.id, {
+        status: 'EXECUTED',
+        firedOrderId: res.order.id,
+        statusReason: `Fired ${trigger.exitStyle} ${action} ${qty}x at ${triggerTargetLabel} ${fmtDollars(observedPx)} (${res.latencyMs}ms)`,
+        updatedAtMs: doneNow,
+      });
+      this.lastEvalPriceMap.delete(trigger.id);
+      this.warnedMarketDisabledIds.delete(trigger.id);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const errNow = this.clock.now();
+      if (claimedTrigger) {
+        const latestRow = this.ledger.findPriceTriggerById(trigger.id);
+        if (latestRow?.status === 'CANCELLED') {
+          return;
+        }
+        const existingOrder = this.ledger.findOrderByRefId(refId);
+        // Only re-arm entry triggers for genuinely transient pre-submit conditions
+        // (never spin-loop every 750ms on buying-power, risk-cap, collar, or account rejections).
+        const transientExecCodes = new Set(['CONTRACT_LOCKED', 'RATE_LIMITED']);
+        const transientGuardCodes = new Set([
+          'CONTRACT_LOCKED',
+          'QUOTE_UNAVAILABLE',
+          'QUOTE_STALE',
+          'QUOTE_FROZEN',
+          'TRANSPORT_NOT_READY',
+        ]);
+        const isTransientExecError =
+          err instanceof ExecutionError && transientExecCodes.has(err.code);
+        const isTransientGuardError =
+          err instanceof GuardRejectedError &&
+          err.evaluation.checks
+            .filter((c) => c.severity === 'BLOCK' || !c.allowed)
+            .every((c) => transientGuardCodes.has(c.code)) &&
+          err.evaluation.checks.some((c) => c.severity === 'BLOCK' || !c.allowed);
+        const isTransientPreSubmitError =
+          !existingOrder && (isTransientExecError || isTransientGuardError);
+
+        if (isTransientPreSubmitError) {
+          this.ledger.updatePriceTrigger(trigger.id, {
+            status: 'ARMED',
+            consecutiveHits: 0,
+            statusReason: `Re-armed after pre-submit error: ${msg}`,
+            updatedAtMs: errNow,
+          });
+          this.restoreCancelledOcoSiblings(armedSiblingIds, errNow);
+          this.emitToast(
+            'warning',
+            `Trigger Re-Armed · ${trigger.contractLabel}`,
+            `${msg} — entry trigger remains armed.`,
+          );
+        } else {
+          this.ledger.updatePriceTrigger(trigger.id, {
+            status: 'FAILED',
+            firedOrderId: existingOrder?.id ?? null,
+            statusReason: msg,
+            updatedAtMs: errNow,
+          });
+          this.lastEvalPriceMap.delete(trigger.id);
+          this.warnedMarketDisabledIds.delete(trigger.id);
+          if (!existingOrder) {
+            this.restoreCancelledOcoSiblings(armedSiblingIds, errNow);
+          }
+          this.emitToast('error', `Trigger Entry Failed · ${trigger.contractLabel}`, msg);
+        }
+      }
+    } finally {
+      this.executingTriggerIds.delete(trigger.id);
+    }
+  }
+}

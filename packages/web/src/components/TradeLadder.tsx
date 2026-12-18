@@ -93,7 +93,7 @@ export interface TradeLadderProps {
     ackCollarOverride?: boolean,
   ) => Promise<void>;
   onCancelOrder: (brokerOrderId: string) => Promise<void>;
-  onFlattenPosition: (pos: OptionPosition) => Promise<void>;
+  onFlattenPosition: (pos: OptionPosition) => Promise<boolean | void>;
   onCreatePriceTrigger: (req: CreatePriceTriggerRequest) => Promise<void>;
   onCancelPriceTrigger: (triggerId: string, cancelGroup?: boolean) => Promise<void>;
   onMovePriceTrigger?: (triggerId: string, newTargetSubCents: number) => Promise<void>;

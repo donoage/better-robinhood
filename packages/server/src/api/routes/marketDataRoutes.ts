@@ -103,6 +103,7 @@ export interface RegisterMarketDataRoutesDeps {
     lane?: RequestLane,
     callerSignal?: AbortSignal,
     settlement?: 'pm' | 'am' | null,
+    options?: { previewOnly?: boolean; minExpirationAfter?: string | null },
   ) => Promise<ChainSnapshot | null>;
   setChartCandlesCacheEntry: (key: string, data: SymbolCandles, fetchedAtMs: number) => void;
   setPriceBookCacheEntry: (key: string, book: EquityPriceBookSnapshot | null, fetchedAtMs: number) => void;
@@ -205,6 +206,17 @@ export function registerMarketDataRoutes(
             (v) => (typeof v === 'string' ? (v.trim() === '' ? null : v.trim().toLowerCase()) : v),
             z.enum(['pm', 'am']).nullable().optional(),
           ),
+          previewOnly: z.boolean().optional(),
+          minExpirationAfter: z
+            .preprocess(
+              (v) => (typeof v === 'string' && v.trim() === '' ? null : v),
+              z
+                .string()
+                .trim()
+                .refine((s) => VALID_DATE_RE.test(s), 'minExpirationAfter must be YYYY-MM-DD')
+                .nullable()
+                .optional(),
+            ),
         })
         .parse(req.body);
       const chain = await loadChain(
@@ -214,6 +226,10 @@ export function registerMarketDataRoutes(
         RequestLane.INTERACTIVE,
         reqAbort.signal,
         body.settlement ?? null,
+        {
+          previewOnly: Boolean(body.previewOnly),
+          minExpirationAfter: body.minExpirationAfter ?? null,
+        },
       );
       if (!chain) {
         return reply.code(404).send({
@@ -221,7 +237,9 @@ export function registerMarketDataRoutes(
           code: 'NO_OPTION_CHAIN',
         });
       }
-      broadcastSnapshot();
+      if (!body.previewOnly) {
+        broadcastSnapshot();
+      }
       return reply.code(200).send({ ok: true, activeChain: chain });
     } catch (err) {
       if (err instanceof AbortError) {

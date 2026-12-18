@@ -86,7 +86,7 @@ export interface TosActiveTraderCellProps {
   smartFallbackToMarket?: boolean;
   onSubmitOrder: (refId: string, intent: SingleLegOrderIntent) => Promise<boolean>;
   onCancelOrder: (brokerOrderId: string) => Promise<void>;
-  onFlattenPosition: (pos: OptionPosition) => Promise<void>;
+  onFlattenPosition: (pos: OptionPosition) => Promise<boolean | void>;
   onCreatePriceTrigger?: (req: CreatePriceTriggerRequest) => Promise<void>;
   onLinkSymbol?: (symbol: string) => void;
 }

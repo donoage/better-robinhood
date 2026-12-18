@@ -15,6 +15,7 @@ import {
   applyQuoteDeltaToSnapshot,
 } from '../state/quoteDelta';
 import { PRIVACY_MASK_QTY, redactSensitiveMessage } from '../state/privacyMode';
+import { sendDesktopAlert } from '../utils/desktopNotify';
 import { soundEngine } from '../utils/soundEngine';
 
 // Exceeds 2x the server's 15s HEARTBEAT cadence (matches HEARTBEAT_STALE_MS = 35_000 in client.ts)
@@ -309,10 +310,14 @@ export function useCockpitWebSocket(
                   const prevToastMs = lastFillToastMsByKeyRef.current.get(contractKey) ?? 0;
                   if (serverMatched || nowMs - prevToastMs < 3_500) return;
                   recordFillToastKey(contractKey, nowMs);
-                  const qtyText = privacyModeRef?.current
-                    ? PRIVACY_MASK_QTY
-                    : String(rec.quantity);
-                  pushToast('success', `Filled: ${rec.action} ${qtyText}× ${rec.contractLabel}`);
+                  const isPrivate = Boolean(privacyModeRef?.current);
+                  const qtyText = isPrivate ? PRIVACY_MASK_QTY : String(rec.quantity);
+                  const fillHeadline = `Filled: ${rec.action} ${qtyText}× ${rec.contractLabel}`;
+                  pushToast('success', fillHeadline);
+                  sendDesktopAlert(fillHeadline, undefined, {
+                    privacyMode: isPrivate,
+                    tag: `fill-${rec.id}`,
+                  });
                 }, 100);
                 pendingFillToastTimersRef.current.set(rec.id, {
                   timer,
@@ -324,12 +329,14 @@ export function useCockpitWebSocket(
           } else if (rec.state === 'REJECTED' || rec.state === 'GUARD_REJECTED') {
             triggerRowFlash(rec.optionId, 'reject');
             soundEngine.playReject();
+            const isPrivate = Boolean(privacyModeRef?.current);
             const rawReason = rec.rejectReason ?? 'Rejected by broker or risk guard.';
-            pushToast(
-              'error',
-              `Order Rejected: ${rec.contractLabel}`,
-              privacyModeRef?.current ? redactSensitiveMessage(rawReason) : rawReason,
-            );
+            const displayReason = isPrivate ? redactSensitiveMessage(rawReason) : rawReason;
+            pushToast('error', `Order Rejected: ${rec.contractLabel}`, displayReason);
+            sendDesktopAlert(`Order Rejected: ${rec.contractLabel}`, displayReason, {
+              privacyMode: isPrivate,
+              tag: `rej-${rec.id}`,
+            });
           } else if (rec.state === 'CANCELLED') {
             soundEngine.playCancel();
           }
@@ -404,14 +411,16 @@ export function useCockpitWebSocket(
         } else if (t.level === 'success') {
           soundEngine.playFill();
         }
-        if (privacyModeRef?.current) {
-          pushToast(
-            t.level,
-            redactSensitiveMessage(t.title),
-            t.detail ? redactSensitiveMessage(t.detail) : undefined,
-          );
-        } else {
-          pushToast(t.level, t.title, t.detail);
+        const isPrivate = Boolean(privacyModeRef?.current);
+        const safeTitle = isPrivate ? redactSensitiveMessage(t.title) : t.title;
+        const safeDetail = t.detail
+          ? isPrivate
+            ? redactSensitiveMessage(t.detail)
+            : t.detail
+          : undefined;
+        pushToast(t.level, safeTitle, safeDetail);
+        if (isFillToast || t.level === 'error' || /trigger|flatten|bracket/i.test(textLower)) {
+          sendDesktopAlert(safeTitle, safeDetail, { privacyMode: isPrivate });
         }
         return;
       }

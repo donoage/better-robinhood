@@ -1,6 +1,7 @@
 import {
   createCipheriv,
   createDecipheriv,
+  hkdfSync,
   randomBytes,
 } from 'node:crypto';
 import { existsSync, readFileSync, unlinkSync } from 'node:fs';
@@ -10,6 +11,25 @@ import { atomicWriteFile0600, DEFAULT_DATA_DIR } from '../storage/atomicFile.js'
 
 export const DEFAULT_KEYCHAIN_SERVICE = 'com.betterrobinhood.desktop';
 export const DEFAULT_KEYCHAIN_PROFILE = 'default';
+
+export function deriveSafeStorageSubkey(
+  masterKeyB64: string | undefined,
+  purpose: string,
+): Buffer | null {
+  const trimmed = (masterKeyB64 ?? '').trim();
+  if (!trimmed) return null;
+  const master = Buffer.from(trimmed, 'base64');
+  if (master.length !== 32) return null;
+  return Buffer.from(
+    hkdfSync(
+      'sha256',
+      master,
+      Buffer.from('better-robinhood:safe-storage:v1', 'utf8'),
+      Buffer.from(purpose, 'utf8'),
+      32,
+    ),
+  );
+}
 
 export const StoredTokenBundleSchema = z.object({
   accessToken: z.string().min(1),
@@ -89,28 +109,133 @@ const EncryptedEnvelopeSchema = z.object({
   ct: z.string().min(1),
 });
 
+const LoggedOutMarkerSchema = z.object({
+  loggedOutAtMs: z.number().int(),
+});
+
+function readLoggedOutMarkerMs(markerPath: string): number | null {
+  if (!existsSync(markerPath)) {
+    return null;
+  }
+  try {
+    const raw = readFileSync(markerPath, 'utf8');
+    const parsed = LoggedOutMarkerSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data.loggedOutAtMs : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLoggedOutMarker(markerPath: string, loggedOutAtMs: number): void {
+  atomicWriteFile0600(markerPath, JSON.stringify({ loggedOutAtMs }));
+}
+
+function clearLoggedOutMarker(markerPath: string): void {
+  if (existsSync(markerPath)) {
+    try {
+      unlinkSync(markerPath);
+    } catch {
+      // Ignore ENOENT race
+    }
+  }
+}
+
 /**
  * AES-256-GCM encrypted 0600 file token store.
  * Stores an atomic single-item session bundle at `<dataDir>/session.enc`
  * with a separate 0600 256-bit key file at `<dataDir>/.session.key`.
  */
 export class EncryptedFileTokenStore implements TokenStore {
-  readonly backendName = 'encrypted-file';
+  readonly backendName: string;
   readonly filePath: string;
+  readonly loggedOutMarkerPath: string;
   private readonly keyPath: string;
+  private readonly service: string;
+  private readonly profile: string;
   private readonly aad: Buffer;
+  private readonly safeStorageKey: Buffer | null;
+  private readonly sealedKeyLocked: boolean;
+  private readonly legacyKeyringEntryFactory: (() => Promise<KeyringEntryLike | null>) | undefined;
+  private readonly now: () => number;
+  private legacyKeyringChecked = false;
+  private _lastClearWarning: string | null = null;
 
-  constructor(opts?: { dataDir?: string; service?: string; profile?: string }) {
+  constructor(opts?: {
+    dataDir?: string;
+    service?: string;
+    profile?: string;
+    masterKeyB64?: string;
+    sealedKeyLocked?: boolean;
+    legacyKeyringEntryFactory?: () => Promise<KeyringEntryLike | null>;
+    now?: () => number;
+  }) {
     const dataDir = opts?.dataDir ?? DEFAULT_DATA_DIR;
     const profile = opts?.profile ?? DEFAULT_KEYCHAIN_PROFILE;
     const service = opts?.service ?? DEFAULT_KEYCHAIN_SERVICE;
     const suffix = profile === DEFAULT_KEYCHAIN_PROFILE ? '' : `.${profile.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+    this.service = service;
+    this.profile = profile;
     this.filePath = join(dataDir, `session${suffix}.enc`);
     this.keyPath = join(dataDir, `.session${suffix}.key`);
+    this.loggedOutMarkerPath = join(dataDir, `.logged-out${suffix}`);
     this.aad = Buffer.from(`${service}:${profile}`, 'utf8');
+    const resolvedMasterB64 =
+      opts && 'masterKeyB64' in opts
+        ? opts.masterKeyB64
+        : process.env['RH_SAFE_STORAGE_MASTER_KEY_B64'];
+    this.safeStorageKey = deriveSafeStorageSubkey(
+      resolvedMasterB64,
+      `session:${service}:${profile}`,
+    );
+    this.sealedKeyLocked =
+      opts && 'sealedKeyLocked' in opts
+        ? Boolean(opts.sealedKeyLocked)
+        : process.env['RH_SAFE_STORAGE_SEALED_KEY_LOCKED'] === '1';
+    this.legacyKeyringEntryFactory = opts?.legacyKeyringEntryFactory;
+    this.now = opts?.now ?? (() => Date.now());
+    this.backendName = this.safeStorageKey ? 'safe-storage-encrypted-file' : 'encrypted-file';
   }
 
-  private readExistingKey(): Buffer | null {
+  get lastClearWarning(): string | null {
+    return this._lastClearWarning;
+  }
+
+  private async getLegacyKeyringEntry(): Promise<KeyringEntryLike | null> {
+    if (this.legacyKeyringEntryFactory) {
+      return await this.legacyKeyringEntryFactory();
+    }
+    return await createKeyringEntry(this.service, this.profile);
+  }
+
+  private async deleteLegacyKeyringBestEffort(): Promise<{ ok: boolean; error?: unknown }> {
+    let entry: KeyringEntryLike | null = null;
+    try {
+      entry = await this.getLegacyKeyringEntry();
+    } catch (err) {
+      if (isNoEntryError(err) || isPermanentKeyringUnavailableError(err)) {
+        return { ok: true };
+      }
+      return { ok: false, error: err };
+    }
+    if (!entry) {
+      return { ok: true };
+    }
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        await entry.deleteCredential();
+        return { ok: true };
+      } catch (err) {
+        if (isNoEntryError(err) || isPermanentKeyringUnavailableError(err)) {
+          return { ok: true };
+        }
+        lastErr = err;
+      }
+    }
+    return { ok: false, error: lastErr };
+  }
+
+  private readLegacyFileKey(): Buffer | null {
     if (!existsSync(this.keyPath)) {
       return null;
     }
@@ -125,8 +250,26 @@ export class EncryptedFileTokenStore implements TokenStore {
     return null;
   }
 
+  private removeLegacyKeyFile(): void {
+    if (existsSync(this.keyPath)) {
+      try {
+        unlinkSync(this.keyPath);
+      } catch {
+        // Ignore ENOENT race
+      }
+    }
+  }
+
   private getOrCreateKey(): Buffer {
-    const existing = this.readExistingKey();
+    if (this.safeStorageKey) {
+      return this.safeStorageKey;
+    }
+    if (this.sealedKeyLocked) {
+      throw new TemporaryTokenStoreError(
+        'OS keychain / safeStorage is temporarily locked; refusing to downgrade to plaintext keyfile.',
+      );
+    }
+    const existing = this.readLegacyFileKey();
     if (existing) {
       return existing;
     }
@@ -135,20 +278,8 @@ export class EncryptedFileTokenStore implements TokenStore {
     return key;
   }
 
-  async load(): Promise<StoredTokenBundle | null> {
-    if (!existsSync(this.filePath)) {
-      return null;
-    }
-    if (!existsSync(this.keyPath)) {
-      return null;
-    }
+  private decryptEnvelope(env: EncryptedEnvelope, key: Buffer): StoredTokenBundle | null {
     try {
-      const raw = readFileSync(this.filePath, 'utf8');
-      const env = EncryptedEnvelopeSchema.parse(JSON.parse(raw));
-      const key = this.readExistingKey();
-      if (!key) {
-        return null;
-      }
       const iv = Buffer.from(env.iv, 'base64');
       const tag = Buffer.from(env.tag, 'base64');
       const ct = Buffer.from(env.ct, 'base64');
@@ -160,6 +291,73 @@ export class EncryptedFileTokenStore implements TokenStore {
     } catch {
       return null;
     }
+  }
+
+  async load(): Promise<StoredTokenBundle | null> {
+    if (this.sealedKeyLocked && !this.safeStorageKey) {
+      throw new TemporaryTokenStoreError(
+        'OS keychain / safeStorage is temporarily locked; unlock OS keychain and retry.',
+      );
+    }
+    if (!existsSync(this.filePath)) {
+      // One-time seamless upgrade migration from prior v0.1.4 @napi-rs/keyring entries into safeStorage
+      if (this.safeStorageKey && !this.legacyKeyringChecked) {
+        this.legacyKeyringChecked = true;
+        const loggedOutAtMs = readLoggedOutMarkerMs(this.loggedOutMarkerPath);
+        try {
+          const entry = await this.getLegacyKeyringEntry();
+          const raw = entry ? await entry.getPassword() : undefined;
+          if (raw) {
+            const migrated = StoredTokenBundleSchema.parse(JSON.parse(raw));
+            if (
+              loggedOutAtMs !== null &&
+              (migrated.savedAtMs === undefined || migrated.savedAtMs <= loggedOutAtMs)
+            ) {
+              const del = await this.deleteLegacyKeyringBestEffort();
+              if (del.ok) {
+                clearLoggedOutMarker(this.loggedOutMarkerPath);
+              }
+              return null;
+            }
+            await this.save(migrated);
+            await this.deleteLegacyKeyringBestEffort();
+            return migrated;
+          }
+        } catch {
+          // Ignore unavailable/corrupt legacy keyring during upgrade probe
+        }
+      }
+      return null;
+    }
+    let env: EncryptedEnvelope;
+    try {
+      const raw = readFileSync(this.filePath, 'utf8');
+      env = EncryptedEnvelopeSchema.parse(JSON.parse(raw));
+    } catch {
+      return null;
+    }
+    if (this.safeStorageKey) {
+      const decrypted = this.decryptEnvelope(env, this.safeStorageKey);
+      if (decrypted) {
+        this.removeLegacyKeyFile();
+        return decrypted;
+      }
+      // Seamless zero-logout migration from legacy file-keyed bundle into OS safeStorage
+      const legacyKey = this.readLegacyFileKey();
+      if (legacyKey) {
+        const migrated = this.decryptEnvelope(env, legacyKey);
+        if (migrated) {
+          await this.save(migrated);
+          return migrated;
+        }
+      }
+      return null;
+    }
+    const fileKey = this.readLegacyFileKey();
+    if (!fileKey) {
+      return null;
+    }
+    return this.decryptEnvelope(env, fileKey);
   }
 
   async save(bundle: StoredTokenBundle): Promise<void> {
@@ -178,9 +376,14 @@ export class EncryptedFileTokenStore implements TokenStore {
       ct: ct.toString('base64'),
     };
     atomicWriteFile0600(this.filePath, JSON.stringify(envelope));
+    if (this.safeStorageKey) {
+      this.removeLegacyKeyFile();
+      clearLoggedOutMarker(this.loggedOutMarkerPath);
+    }
   }
 
-  async clear(): Promise<void> {
+  async clear(): Promise<TokenStoreClearResult> {
+    this._lastClearWarning = null;
     if (existsSync(this.filePath)) {
       try {
         unlinkSync(this.filePath);
@@ -188,6 +391,18 @@ export class EncryptedFileTokenStore implements TokenStore {
         // Ignore ENOENT race
       }
     }
+    if (this.safeStorageKey) {
+      const del = await this.deleteLegacyKeyringBestEffort();
+      if (!del.ok) {
+        writeLoggedOutMarker(this.loggedOutMarkerPath, this.now());
+        const detail = del.error instanceof Error ? del.error.message : String(del.error);
+        const warning = `Legacy Keychain deletion failed after retry (${detail}); wrote atomic .logged-out marker so stale Keychain credentials will be ignored.`;
+        this._lastClearWarning = warning;
+        return { cleared: false, warning };
+      }
+      clearLoggedOutMarker(this.loggedOutMarkerPath);
+    }
+    return { cleared: true };
   }
 }
 
@@ -244,10 +459,6 @@ function isPermanentKeyringUnavailableError(err: unknown): boolean {
   );
 }
 
-const LoggedOutMarkerSchema = z.object({
-  loggedOutAtMs: z.number().int(),
-});
-
 /**
  * Primary macOS Keychain token store using `@napi-rs/keyring`,
  * with automatic, atomic fallback to AES-256-GCM encrypted file when Keychain is unavailable.
@@ -284,6 +495,7 @@ export class KeychainTokenStore implements TokenStore {
       dataDir,
       service: this.service,
       profile: this.profile,
+      masterKeyB64: '',
     });
   }
 
@@ -296,30 +508,15 @@ export class KeychainTokenStore implements TokenStore {
   }
 
   private readLoggedOutMarkerMs(): number | null {
-    if (!existsSync(this.loggedOutMarkerPath)) {
-      return null;
-    }
-    try {
-      const raw = readFileSync(this.loggedOutMarkerPath, 'utf8');
-      const parsed = LoggedOutMarkerSchema.safeParse(JSON.parse(raw));
-      return parsed.success ? parsed.data.loggedOutAtMs : null;
-    } catch {
-      return null;
-    }
+    return readLoggedOutMarkerMs(this.loggedOutMarkerPath);
   }
 
   private writeLoggedOutMarker(loggedOutAtMs: number): void {
-    atomicWriteFile0600(this.loggedOutMarkerPath, JSON.stringify({ loggedOutAtMs }));
+    writeLoggedOutMarker(this.loggedOutMarkerPath, loggedOutAtMs);
   }
 
   private clearLoggedOutMarker(): void {
-    if (existsSync(this.loggedOutMarkerPath)) {
-      try {
-        unlinkSync(this.loggedOutMarkerPath);
-      } catch {
-        // Ignore ENOENT race
-      }
-    }
+    clearLoggedOutMarker(this.loggedOutMarkerPath);
   }
 
   private async getEntry(): Promise<KeyringEntryLike | null> {
@@ -488,11 +685,20 @@ export function createDefaultTokenStore(opts?: {
 }): TokenStore {
   const envService = (process.env['RH_KEYCHAIN_SERVICE'] ?? '').trim();
   const resolvedOpts = envService && !opts?.service ? { ...opts, service: envService } : opts;
-  if (resolvedOpts?.preferFile || process.env['RH_TOKEN_STORE'] === 'file') {
-    return new EncryptedFileTokenStore(resolvedOpts);
-  }
   if (process.env['RH_TOKEN_STORE'] === 'memory') {
     return new InMemoryTokenStore();
+  }
+  const hasSafeStorageMaster = Boolean(
+    deriveSafeStorageSubkey(process.env['RH_SAFE_STORAGE_MASTER_KEY_B64'], 'probe'),
+  );
+  const sealedKeyLocked = process.env['RH_SAFE_STORAGE_SEALED_KEY_LOCKED'] === '1';
+  if (
+    resolvedOpts?.preferFile ||
+    process.env['RH_TOKEN_STORE'] === 'file' ||
+    hasSafeStorageMaster ||
+    sealedKeyLocked
+  ) {
+    return new EncryptedFileTokenStore(resolvedOpts);
   }
   return new KeychainTokenStore(resolvedOpts);
 }

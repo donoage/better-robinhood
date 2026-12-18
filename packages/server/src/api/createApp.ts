@@ -1944,26 +1944,35 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     lane: RequestLane = RequestLane.INTERACTIVE,
     callerSignal?: AbortSignal,
     settlement?: 'pm' | 'am' | null,
+    options?: { previewOnly?: boolean; minExpirationAfter?: string | null },
   ): Promise<ChainSnapshot | null> {
-    if (mcpClient.getTransportState() !== 'READY') return activeChain;
+    if (mcpClient.getTransportState() !== 'READY') {
+      return options?.previewOnly ? null : activeChain;
+    }
     if (callerSignal?.aborted) {
       throw new AbortError('Chain load aborted');
     }
+    const previewOnly = Boolean(options?.previewOnly);
+    const minExpirationAfter = options?.minExpirationAfter ?? null;
     const upper = symbol.trim().toUpperCase();
     const clampedRadius = Math.max(3, Math.min(60, strikeRadius));
-    const reqSeq = ++chainRequestSeq;
+    const reqSeq = previewOnly ? chainRequestSeq : ++chainRequestSeq;
     const startEpoch = authSessionEpoch;
 
-    // Supersede any in-flight chain load or background prefetch immediately so stale fetches stop consuming quota
-    if (activeChainLoadAbort) {
-      activeChainLoadAbort.abort();
-    }
-    if (chainPrefetchAbort) {
-      chainPrefetchAbort.abort();
-      chainPrefetchAbort = null;
+    // Supersede any in-flight chain load or background prefetch immediately unless this is a non-mutating preview
+    if (!previewOnly) {
+      if (activeChainLoadAbort) {
+        activeChainLoadAbort.abort();
+      }
+      if (chainPrefetchAbort) {
+        chainPrefetchAbort.abort();
+        chainPrefetchAbort = null;
+      }
     }
     const myAbort = new AbortController();
-    activeChainLoadAbort = myAbort;
+    if (!previewOnly) {
+      activeChainLoadAbort = myAbort;
+    }
     const onCallerAbort = () => myAbort.abort();
     if (callerSignal) {
       callerSignal.addEventListener('abort', onCallerAbort, { once: true });
@@ -2004,9 +2013,14 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       const chosenExp =
         expiration && chainMeta.expirations.includes(expiration)
           ? expiration
-          : upper === selectedChainSymbol && selectedChainExpiration && chainMeta.expirations.includes(selectedChainExpiration)
-            ? selectedChainExpiration
-            : chainMeta.expirations[0]!;
+          : minExpirationAfter
+            ? (chainMeta.expirations.find((e) => e > minExpirationAfter) ??
+              (chainMeta.expirations.includes(minExpirationAfter)
+                ? minExpirationAfter
+                : chainMeta.expirations[chainMeta.expirations.length - 1]!))
+            : upper === selectedChainSymbol && selectedChainExpiration && chainMeta.expirations.includes(selectedChainExpiration)
+              ? selectedChainExpiration
+              : chainMeta.expirations[0]!;
       const expChainOptions = chainMeta.chainIdsByExpiration?.[chosenExp] ?? [];
       let chosenChainId = chainMeta.chainIdByExpiration?.[chosenExp] ?? chainMeta.chainId;
       if (settlement === 'am') {
@@ -2114,7 +2128,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         strikes,
         asOfMs: clock.now(),
       };
-      if (reqSeq === chainRequestSeq && startEpoch === authSessionEpoch && !isClosing) {
+      if (!previewOnly && reqSeq === chainRequestSeq && startEpoch === authSessionEpoch && !isClosing) {
         if (
           selectedChainSymbol !== upper ||
           selectedChainExpiration !== chosenExp ||

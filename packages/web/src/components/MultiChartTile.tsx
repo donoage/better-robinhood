@@ -711,6 +711,60 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       }
     };
 
+    const resetChartView = () => {
+      if (chartRef.current !== chart) return;
+      userHasInteractedRef.current = false;
+      try {
+        const panes = typeof chart.panes === 'function' ? chart.panes() : [];
+        const paneCount = Math.max(1, panes.length);
+        for (let paneIdx = 0; paneIdx < paneCount; paneIdx += 1) {
+          try {
+            chart.priceScale('right', paneIdx).applyOptions({ autoScale: true });
+          } catch {
+            // ignore missing right price scale
+          }
+          try {
+            chart.priceScale('left', paneIdx).applyOptions({ autoScale: true });
+          } catch {
+            // ignore missing left price scale
+          }
+        }
+      } catch {
+        // ignore if chart disposed
+      }
+      scheduleFitSkipRaf();
+      const count = barsRef.current.length;
+      suppressRangeEmitRef.current = true;
+      try {
+        if (count > 0) {
+          const fromIdx =
+            count > DEFAULT_INITIAL_VISIBLE_BARS ? count - DEFAULT_INITIAL_VISIBLE_BARS : -1;
+          chart.timeScale().setVisibleLogicalRange({
+            from: fromIdx,
+            to: count - 1 + RIGHT_OFFSET_BARS,
+          });
+        } else {
+          chart.timeScale().fitContent();
+        }
+      } catch {
+        // ignore transient range errors if chart cleared mid-frame
+      } finally {
+        suppressRangeEmitRef.current = false;
+      }
+    };
+
+    const handleDoubleClick = (e: MouseEvent) => {
+      if (e.button !== 0 || e.defaultPrevented) return;
+      if (pickModeRef.current || e.shiftKey) return;
+      if (
+        e.target instanceof Element &&
+        e.target.closest('button, input, select, textarea, a, [role="button"]')
+      ) {
+        return;
+      }
+      resetChartView();
+    };
+
     el.addEventListener('pointerdown', handleStartDrag, { capture: true, passive: true });
     el.addEventListener('touchstart', handleStartDrag, { capture: true, passive: true });
     window.addEventListener('pointerup', handleEndDrag, { passive: true });
@@ -719,6 +773,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     window.addEventListener('blur', handleEndDrag, { passive: true });
     el.addEventListener('pointerleave', handlePointerLeave, { passive: true });
     el.addEventListener('wheel', handleTrackpadHorizontalWheel, { passive: false, capture: true });
+    el.addEventListener('dblclick', handleDoubleClick);
 
     const handleClick = (param: MouseEventParams<Time>) => {
       const wantPick = pickModeRef.current || Boolean(param.sourceEvent?.shiftKey);
@@ -792,6 +847,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       window.removeEventListener('blur', handleEndDrag);
       el.removeEventListener('pointerleave', handlePointerLeave);
       el.removeEventListener('wheel', handleTrackpadHorizontalWheel, { capture: true });
+      el.removeEventListener('dblclick', handleDoubleClick);
       chart.unsubscribeCrosshairMove(handleCrosshairMove);
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(handleVisibleLogicalRangeChange);
       chart.unsubscribeClick(handleClick);

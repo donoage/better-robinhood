@@ -665,7 +665,61 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       scheduleSyncOverlayPositions();
     };
 
+    const resetChartView = () => {
+      if (chartRef.current !== chart) return;
+      userHasInteractedRef.current = false;
+      try {
+        const panes = typeof chart.panes === 'function' ? chart.panes() : [];
+        const paneCount = Math.max(1, panes.length);
+        for (let paneIdx = 0; paneIdx < paneCount; paneIdx += 1) {
+          try {
+            chart.priceScale('right', paneIdx).applyOptions({ autoScale: true });
+          } catch {
+            // ignore missing right price scale
+          }
+          try {
+            chart.priceScale('left', paneIdx).applyOptions({ autoScale: true });
+          } catch {
+            // ignore missing left price scale
+          }
+        }
+      } catch {
+        // ignore if chart disposed
+      }
+      const count = barsCountRef.current;
+      suppressRangeInteractionRef.current = true;
+      try {
+        if (count > 0) {
+          const maxInitial = isMaximizedRef.current ? 220 : DEFAULT_MAX_VISIBLE_BARS;
+          const fromIdx = count <= maxInitial ? -1 : count - maxInitial;
+          chart.timeScale().setVisibleLogicalRange({
+            from: fromIdx,
+            to: count - 1 + RIGHT_OFFSET_BARS,
+          });
+        } else {
+          chart.timeScale().fitContent();
+        }
+      } catch {
+        // ignore transient layout errors
+      } finally {
+        suppressRangeInteractionRef.current = false;
+      }
+      scheduleSyncOverlayPositions();
+    };
+
+    const handleDoubleClick = (e: MouseEvent) => {
+      if (e.button !== 0 || e.defaultPrevented) return;
+      if (
+        e.target instanceof Element &&
+        e.target.closest('button, input, select, textarea, a, [role="button"]')
+      ) {
+        return;
+      }
+      resetChartView();
+    };
+
     window.addEventListener('pointerup', handlePointerUp, { passive: true });
+    el.addEventListener('dblclick', handleDoubleClick);
 
     const initialW = el.clientWidth;
     if (initialW > 0) {
@@ -727,6 +781,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       syncStudyOverlayPositionsRef.current = null;
       resizeObs?.disconnect();
       window.removeEventListener('pointerup', handlePointerUp);
+      el.removeEventListener('dblclick', handleDoubleClick);
       chart.unsubscribeCrosshairMove(handleCrosshairMove);
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(handleVisibleLogicalRangeChange);
       try {

@@ -8,6 +8,7 @@ import {
 } from '@better-robinhood/shared';
 import {
   CheckCircle2,
+  Download,
   ExternalLink,
   Keyboard,
   RefreshCw,
@@ -18,7 +19,11 @@ import {
   Zap,
 } from 'lucide-react';
 import { cockpitApi } from '../api/client';
-import { redactSensitiveMessage, usePrivacyMode } from '../state/privacyMode';
+import {
+  PRIVACY_MASK_QTY,
+  redactSensitiveMessage,
+  usePrivacyMode,
+} from '../state/privacyMode';
 export { ToastStack, type ToastItem } from './ToastStack';
 
 /* ==================== Shared Modal Escape & Focus Hygiene Hook ==================== */
@@ -515,6 +520,96 @@ function safeStringifyPayload(payload: Record<string, unknown>): string {
   }
 }
 
+/**
+ * Escapes a single CSV field (RFC 4180) and neutralizes spreadsheet formula prefixes
+ * (=, +, -, @, tab, CR) so exported journals open safely in Excel / Google Sheets.
+ */
+function csvEscapeCell(raw: unknown): string {
+  const s = raw === null || raw === undefined ? '' : String(raw);
+  const safe = /^[\t\r\n]|^\s*[=+\-@]/.test(s) ? `'${s}` : s;
+  if (/[",\r\n]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`;
+  }
+  return safe;
+}
+
+function buildAuditEventsCsv(events: readonly AuditEvent[], privacyMode: boolean): string {
+  const header = [
+    'seq',
+    'timestamp_iso',
+    'event_type',
+    'symbol',
+    'action',
+    'state',
+    'order_id',
+    'ref_id',
+    'fill_price',
+    'quantity',
+    'detail',
+  ].join(',');
+
+  const rows = events.map((ev) => {
+    const p = ev.payload ?? {};
+    const tsIso =
+      Number.isFinite(ev.tsMs) && ev.tsMs > 0 ? new Date(ev.tsMs).toISOString() : '';
+    const symbol =
+      typeof p['symbol'] === 'string'
+        ? p['symbol']
+        : typeof p['chainSymbol'] === 'string'
+          ? p['chainSymbol']
+          : typeof p['underlyingSymbol'] === 'string'
+            ? p['underlyingSymbol']
+            : '';
+    const action = typeof p['action'] === 'string' ? p['action'] : '';
+    const state = typeof p['state'] === 'string' ? p['state'] : '';
+    const avgFill = p['averageFillPriceSubCents'] ?? p['fillPriceSubCents'];
+    const fillPrice =
+      typeof avgFill === 'number' && Number.isFinite(avgFill) && avgFill > 0
+        ? (avgFill / SUBCENTS_PER_DOLLAR).toFixed(2)
+        : typeof p['average_price'] === 'string'
+          ? p['average_price']
+          : '';
+    const rawQty = p['filledQuantity'] ?? p['quantity'] ?? p['qtyClosed'];
+    const qty =
+      typeof rawQty === 'number' && Number.isFinite(rawQty)
+        ? privacyMode
+          ? PRIVACY_MASK_QTY
+          : String(rawQty)
+        : '';
+    const rawDetail =
+      typeof p['rejectReason'] === 'string'
+        ? p['rejectReason']
+        : typeof p['reason'] === 'string'
+          ? p['reason']
+          : typeof p['message'] === 'string'
+            ? p['message']
+            : '';
+    const detail = rawDetail
+      ? privacyMode
+        ? redactSensitiveMessage(rawDetail)
+        : rawDetail
+      : '';
+
+    return [
+      ev.seq,
+      tsIso,
+      ev.eventType,
+      symbol,
+      action,
+      state,
+      ev.orderId ?? '',
+      ev.refId ?? '',
+      fillPrice,
+      qty,
+      detail,
+    ]
+      .map(csvEscapeCell)
+      .join(',');
+  });
+
+  return `${header}\n${rows.join('\n')}\n`;
+}
+
 export const AuditLogDrawer: React.FC<AuditDrawerProps> = ({
   open,
   onClose,
@@ -589,6 +684,52 @@ export const AuditLogDrawer: React.FC<AuditDrawerProps> = ({
     return deriveScorecardFromAuditEvents(events);
   }, [executionScorecard, events]);
 
+  const sessionActivity = useMemo(() => {
+    let fills = 0;
+    let rejects = 0;
+    let cancels = 0;
+    let triggers = 0;
+    const symbols = new Set<string>();
+    for (const ev of events) {
+      const upper = ev.eventType.toUpperCase();
+      const stateUpper =
+        typeof ev.payload?.['state'] === 'string' ? ev.payload['state'].toUpperCase() : '';
+      const combined = `${upper} ${stateUpper}`;
+      if (combined.includes('FILL')) fills += 1;
+      else if (combined.includes('REJECT') || combined.includes('FAILED')) rejects += 1;
+      else if (combined.includes('CANCEL')) cancels += 1;
+      if (upper.includes('TRIGGER')) triggers += 1;
+      const sym =
+        typeof ev.payload?.['symbol'] === 'string'
+          ? ev.payload['symbol']
+          : typeof ev.payload?.['chainSymbol'] === 'string'
+            ? ev.payload['chainSymbol']
+            : typeof ev.payload?.['underlyingSymbol'] === 'string'
+              ? ev.payload['underlyingSymbol']
+              : '';
+      if (sym.trim()) symbols.add(sym.trim().toUpperCase());
+    }
+    return { fills, rejects, cancels, triggers, symbolCount: symbols.size };
+  }, [events]);
+
+  const handleExportCsv = useCallback(() => {
+    if (filtered.length === 0) return;
+    const csv = buildAuditEventsCsv(
+      filtered.map((entry) => entry.ev),
+      privacyMode,
+    );
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const stamp = new Date().toISOString().slice(0, 10);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `better-robinhood-audit-${stamp}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
+  }, [filtered, privacyMode]);
+
   if (!open) return null;
 
   return (
@@ -616,6 +757,21 @@ export const AuditLogDrawer: React.FC<AuditDrawerProps> = ({
           <div className="flex items-center gap-1">
             <button
               type="button"
+              onClick={handleExportCsv}
+              disabled={filtered.length === 0}
+              className="h-7 px-2 rounded-[4px] border border-white/[0.09] hover:bg-white/[0.07] text-[#C4C9D4] hover:text-[#E8EAEE] font-mono-num text-compact inline-flex items-center gap-1 transition-colors disabled:opacity-40"
+              title={
+                privacyMode
+                  ? 'Export filtered audit events as CSV (quantities & sensitive fields redacted in Privacy Mode)'
+                  : 'Export filtered audit events as CSV'
+              }
+              aria-label="Export audit trail CSV"
+            >
+              <Download className="w-3 h-3" />
+              <span>CSV</span>
+            </button>
+            <button
+              type="button"
               onClick={() => void loadEvents()}
               disabled={loading}
               className="p-1.5 rounded-[4px] hover:bg-white/[0.07] text-[#8F95A0] hover:text-[#E8EAEE] transition-colors disabled:opacity-50"
@@ -636,6 +792,28 @@ export const AuditLogDrawer: React.FC<AuditDrawerProps> = ({
         </div>
 
         <div className="px-4 py-2.5 border-b border-white/[0.075] space-y-2">
+          {events.length > 0 && (
+            <div className="grid grid-cols-4 gap-1.5 rounded-[6px] bg-[#181A1E]/75 border border-white/[0.06] px-2.5 py-1.5 font-mono-num text-compact">
+              <div>
+                <span className="text-[#646A75]">Fills </span>
+                <strong className="text-[#33B8AB]">{sessionActivity.fills}</strong>
+              </div>
+              <div>
+                <span className="text-[#646A75]">Cancels </span>
+                <strong className="text-[#C4C9D4]">{sessionActivity.cancels}</strong>
+              </div>
+              <div>
+                <span className="text-[#646A75]">Rejects </span>
+                <strong className={sessionActivity.rejects > 0 ? 'text-[#DE6E62]' : 'text-[#8F95A0]'}>
+                  {sessionActivity.rejects}
+                </strong>
+              </div>
+              <div className="text-right">
+                <span className="text-[#646A75]">Tickers </span>
+                <strong className="text-[#E8EAEE]">{sessionActivity.symbolCount}</strong>
+              </div>
+            </div>
+          )}
           {effectiveScorecard && effectiveScorecard.sampleCount > 0 && (
             <div
               data-testid="execution-scorecard"

@@ -376,6 +376,8 @@ class CockpitApiClient {
       expiration?: string;
       strikeRadius?: number;
       settlement?: 'pm' | 'am';
+      previewOnly?: boolean;
+      minExpirationAfter?: string;
     },
     signal?: AbortSignal,
   ): Promise<ChainSnapshot | null> {
@@ -384,6 +386,8 @@ class CockpitApiClient {
       expiration?: string;
       strikeRadius?: number;
       settlement?: 'pm' | 'am';
+      previewOnly?: boolean;
+      minExpirationAfter?: string;
     } = {
       symbol: params.symbol.trim().toUpperCase(),
     };
@@ -392,6 +396,8 @@ class CockpitApiClient {
       body.strikeRadius = Math.max(1, Math.min(60, Math.trunc(params.strikeRadius)));
     }
     if (params.settlement) body.settlement = params.settlement;
+    if (params.previewOnly) body.previewOnly = true;
+    if (params.minExpirationAfter) body.minExpirationAfter = params.minExpirationAfter;
     const res = await this.request<{ ok?: boolean; activeChain?: unknown }>(
       '/api/v1/chain/select',
       {

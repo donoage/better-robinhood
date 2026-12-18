@@ -1,9 +1,17 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, dialog, Menu, nativeImage, shell, Tray } from 'electron';
+import { app, BrowserWindow, dialog, Menu, nativeImage, safeStorage, shell, Tray } from 'electron';
 import {
   isAllowedExternalUrl,
   isLocalAppUrl,
@@ -49,6 +57,46 @@ function buildTrayIcon() {
   return img;
 }
 
+function loadOrCreateSafeStorageMasterKey(userDataDir: string): {
+  masterKeyB64: string | null;
+  sealedKeyLocked: boolean;
+} {
+  const sealedPath = join(userDataDir, '.safe-master.key.enc');
+  const hasExistingSealed = existsSync(sealedPath);
+  try {
+    if (!safeStorage.isEncryptionAvailable()) {
+      return { masterKeyB64: null, sealedKeyLocked: hasExistingSealed };
+    }
+    if (hasExistingSealed) {
+      const decrypted = safeStorage.decryptString(readFileSync(sealedPath)).trim();
+      const raw = Buffer.from(decrypted, 'base64');
+      if (raw.length === 32) {
+        return { masterKeyB64: raw.toString('base64'), sealedKeyLocked: false };
+      }
+      return { masterKeyB64: null, sealedKeyLocked: true };
+    }
+    const masterB64 = randomBytes(32).toString('base64');
+    const sealed = safeStorage.encryptString(masterB64);
+    mkdirSync(userDataDir, { recursive: true, mode: 0o700 });
+    const tmpPath = `${sealedPath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+    try {
+      writeFileSync(tmpPath, sealed, { flag: 'wx', mode: 0o600 });
+      chmodSync(tmpPath, 0o600);
+      renameSync(tmpPath, sealedPath);
+    } catch (writeErr) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // Ignore ENOENT cleanup error
+      }
+      throw writeErr;
+    }
+    return { masterKeyB64: masterB64, sealedKeyLocked: false };
+  } catch {
+    return { masterKeyB64: null, sealedKeyLocked: hasExistingSealed };
+  }
+}
+
 function buildSanitizedChildEnv(config: DesktopBuildConfig): NodeJS.ProcessEnv {
   const baseEnv: NodeJS.ProcessEnv = { ...process.env };
   if (app.isPackaged) {
@@ -61,6 +109,8 @@ function buildSanitizedChildEnv(config: DesktopBuildConfig): NodeJS.ProcessEnv {
   }
 
   const userDataDir = app.getPath('userData');
+  const { masterKeyB64: safeMasterKeyB64, sealedKeyLocked } =
+    loadOrCreateSafeStorageMasterKey(userDataDir);
   const childEnv: NodeJS.ProcessEnv = {
     ...baseEnv,
     ELECTRON_RUN_AS_NODE: '1',
@@ -72,6 +122,8 @@ function buildSanitizedChildEnv(config: DesktopBuildConfig): NodeJS.ProcessEnv {
     RH_PORT: app.isPackaged ? '41973' : (process.env['RH_PORT'] ?? '41973'),
     RH_DATA_DIR: userDataDir,
     RH_PG_DISABLED: '1',
+    ...(safeMasterKeyB64 ? { RH_SAFE_STORAGE_MASTER_KEY_B64: safeMasterKeyB64 } : {}),
+    ...(sealedKeyLocked ? { RH_SAFE_STORAGE_SEALED_KEY_LOCKED: '1' } : {}),
   };
 
   if (config.entitlementRequired) {

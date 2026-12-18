@@ -16,6 +16,7 @@ import {
 import { z } from 'zod';
 import { defaultClock, type Clock } from '../clock.js';
 import { atomicWriteFile0600, DEFAULT_DATA_DIR } from '../storage/atomicFile.js';
+import { deriveSafeStorageSubkey } from './tokenStore.js';
 
 export { ENTITLEMENT_AUDIENCE };
 const PENDING_LOGIN_TTL_MS = 10 * 60_000;
@@ -64,39 +65,58 @@ export class EncryptedFileEntitlementStore implements EntitlementStore {
   private readonly filePath: string;
   private readonly keyPath: string;
   private readonly aad = Buffer.from('better-robinhood:entitlement:v1', 'utf8');
+  private readonly safeStorageKey: Buffer | null;
+  private readonly sealedKeyLocked: boolean;
 
-  constructor(dataDir?: string) {
+  constructor(dataDir?: string, masterKeyB64?: string, sealedKeyLocked?: boolean) {
     const base = dataDir ?? DEFAULT_DATA_DIR;
     this.filePath = join(base, 'entitlement.enc');
     this.keyPath = join(base, '.entitlement.key');
+    const resolvedMasterB64 =
+      masterKeyB64 !== undefined ? masterKeyB64 : process.env['RH_SAFE_STORAGE_MASTER_KEY_B64'];
+    this.safeStorageKey = deriveSafeStorageSubkey(resolvedMasterB64, 'entitlement:v1');
+    this.sealedKeyLocked =
+      sealedKeyLocked !== undefined
+        ? sealedKeyLocked
+        : process.env['RH_SAFE_STORAGE_SEALED_KEY_LOCKED'] === '1';
   }
 
-  private readKey(): Buffer | null {
+  private readLegacyFileKey(): Buffer | null {
     if (!existsSync(this.keyPath)) return null;
     const raw = readFileSync(this.keyPath, 'utf8').trim();
     const buf = Buffer.from(raw, 'base64');
     return buf.length === 32 ? buf : null;
   }
 
+  private removeLegacyKeyFile(): void {
+    try {
+      if (existsSync(this.keyPath)) unlinkSync(this.keyPath);
+    } catch {
+      // ignore ENOENT
+    }
+  }
+
   private getOrCreateKey(): Buffer {
-    const existing = this.readKey();
+    if (this.safeStorageKey) return this.safeStorageKey;
+    if (this.sealedKeyLocked) {
+      throw new EntitlementError(
+        'OS keychain / safeStorage is temporarily locked; unlock OS keychain and relaunch.',
+        'SAFE_STORAGE_LOCKED',
+        503,
+      );
+    }
+    const existing = this.readLegacyFileKey();
     if (existing) return existing;
     const key = randomBytes(32);
     atomicWriteFile0600(this.keyPath, key.toString('base64'));
     return key;
   }
 
-  load(): StoredEntitlementBundle | null {
-    if (!existsSync(this.filePath) || !existsSync(this.keyPath)) return null;
+  private decryptEnvelope(
+    env: { v?: number; iv?: string; tag?: string; ct?: string },
+    key: Buffer,
+  ): StoredEntitlementBundle | null {
     try {
-      const key = this.readKey();
-      if (!key) return null;
-      const env = JSON.parse(readFileSync(this.filePath, 'utf8')) as {
-        v?: number;
-        iv?: string;
-        tag?: string;
-        ct?: string;
-      };
       if (env.v !== 1 || !env.iv || !env.tag || !env.ct) return null;
       const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(env.iv, 'base64'));
       decipher.setAAD(this.aad);
@@ -109,6 +129,41 @@ export class EncryptedFileEntitlementStore implements EntitlementStore {
     } catch {
       return null;
     }
+  }
+
+  load(): StoredEntitlementBundle | null {
+    if (this.sealedKeyLocked && !this.safeStorageKey) return null;
+    if (!existsSync(this.filePath)) return null;
+    let env: { v?: number; iv?: string; tag?: string; ct?: string };
+    try {
+      env = JSON.parse(readFileSync(this.filePath, 'utf8')) as {
+        v?: number;
+        iv?: string;
+        tag?: string;
+        ct?: string;
+      };
+    } catch {
+      return null;
+    }
+    if (this.safeStorageKey) {
+      const decrypted = this.decryptEnvelope(env, this.safeStorageKey);
+      if (decrypted) {
+        this.removeLegacyKeyFile();
+        return decrypted;
+      }
+      const legacyKey = this.readLegacyFileKey();
+      if (legacyKey) {
+        const migrated = this.decryptEnvelope(env, legacyKey);
+        if (migrated) {
+          this.save(migrated);
+          return migrated;
+        }
+      }
+      return null;
+    }
+    const fileKey = this.readLegacyFileKey();
+    if (!fileKey) return null;
+    return this.decryptEnvelope(env, fileKey);
   }
 
   save(bundle: StoredEntitlementBundle): void {
@@ -128,6 +183,9 @@ export class EncryptedFileEntitlementStore implements EntitlementStore {
         ct: ct.toString('base64'),
       }),
     );
+    if (this.safeStorageKey) {
+      this.removeLegacyKeyFile();
+    }
   }
 
   clear(): void {

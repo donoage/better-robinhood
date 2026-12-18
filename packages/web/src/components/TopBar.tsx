@@ -8,6 +8,8 @@ import {
 } from '@better-robinhood/shared';
 import {
   AlertTriangle,
+  Bell,
+  BellOff,
   BookOpen,
   ChevronDown,
   ChevronRight,
@@ -43,6 +45,12 @@ import {
   PRIVACY_MASK_ACCOUNT,
   PRIVACY_MASK_AMOUNT,
 } from '../state/privacyMode';
+import {
+  isDesktopAlertsDenied,
+  isDesktopAlertsEnabled,
+  isDesktopAlertsSupported,
+  toggleDesktopAlerts,
+} from '../utils/desktopNotify';
 import { RiskSettingsPopover } from './RiskSettingsPopover';
 import { TickerLogo } from './TickerLogo';
 
@@ -248,6 +256,10 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
 
     const [openMenu, setOpenMenu] = useState<'mode' | 'tools' | 'settings' | 'armed' | null>(null);
     const [copiedDiag, setCopiedDiag] = useState(false);
+    const [desktopAlertsOn, setDesktopAlertsOn] = useState<boolean>(() => isDesktopAlertsEnabled());
+    const [desktopAlertsBlocked, setDesktopAlertsBlocked] = useState<boolean>(() =>
+      isDesktopAlertsDenied(),
+    );
     const copiedDiagTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     useEffect(() => {
       return () => {
@@ -1283,6 +1295,41 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                       {soundEnabled ? 'On' : 'Off'}
                     </span>
                   </button>
+
+                  {isDesktopAlertsSupported() && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void toggleDesktopAlerts().then((res) => {
+                          setDesktopAlertsOn(res.enabled);
+                          setDesktopAlertsBlocked(res.permission === 'denied');
+                        });
+                      }}
+                      title="Show native OS notifications for fills, rejections, and triggers while window is unfocused"
+                      aria-label="Toggle desktop notifications"
+                      className="w-full px-2.5 py-2 rounded-[6px] hover:bg-white/[0.06] text-[#F4F5F7] flex items-center justify-between transition-colors"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        {desktopAlertsOn ? (
+                          <Bell className="w-3.5 h-3.5 text-[#26A69A]" />
+                        ) : (
+                          <BellOff className="w-3.5 h-3.5 text-[#7A8190]" />
+                        )}
+                        <span>Desktop Alerts</span>
+                      </span>
+                      <span
+                        className={`font-mono-num text-compact px-1.5 py-0.5 rounded border ${
+                          desktopAlertsBlocked
+                            ? 'bg-[#D1594D]/14 border-[#D1594D]/35 text-[#EDA199]'
+                            : desktopAlertsOn
+                              ? 'bg-[#26A69A]/14 border-[#26A69A]/35 text-[#4DC4B8]'
+                              : 'bg-white/[0.05] border-white/[0.08] text-[#9BA1AE]'
+                        }`}
+                      >
+                        {desktopAlertsBlocked ? 'Blocked' : desktopAlertsOn ? 'On' : 'Off'}
+                      </span>
+                    </button>
+                  )}
 
                   <button
                     type="button"

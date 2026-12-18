@@ -22,6 +22,8 @@ mac:
   icon: build/icon.icns
   category: public.app-category.finance
   hardenedRuntime: true
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
   gatekeeperAssess: false
   artifactName: Better-Robinhood-${version}-mac-${arch}.${ext}
   target:

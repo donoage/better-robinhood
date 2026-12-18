@@ -45,7 +45,7 @@ export interface TosWorkspaceProps {
   onSelectSymbol: (symbol: string) => void;
   onSubmitOrder: (refId: string, intent: SingleLegOrderIntent) => Promise<boolean>;
   onCancelOrder: (brokerOrderId: string) => Promise<void>;
-  onFlattenPosition: (pos: OptionPosition) => Promise<void>;
+  onFlattenPosition: (pos: OptionPosition) => Promise<boolean | void>;
   onCreatePriceTrigger: (req: CreatePriceTriggerRequest) => Promise<void>;
   onVisibleOptionIdsChange?: (optionIds: string[]) => void;
 }

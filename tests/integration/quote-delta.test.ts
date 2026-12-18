@@ -271,5 +271,35 @@ describe('quoteDelta client reducers', () => {
     expect(snapWithMeta.activeChain!.strikes[0]!.call!.quoteUpdatedAtMs).toBe(1_950);
     expect(fallbackWithMeta.overnightMarkOnly).toBe(true);
     expect(fallbackWithMeta.quoteUpdatedAtMs).toBe(1_950);
+
+    // 4. lastQuotePollSuccessMs & overnightStaleRth propagate cleanly via QUOTE_DELTA
+    const quotePollDelta: QuoteDeltaPayload = {
+      serverNowMs: 3_000,
+      lastPollSuccessMs: 3_000,
+      lastQuotePollSuccessMs: 2_950,
+      activeAccountNumber: 'ACCT-B',
+      optionQuotes: [
+        {
+          ...baseCall,
+          priorCloseSubCents: 45_000,
+          overnightMarkOnly: true,
+          overnightStaleRth: true,
+          bidSubCents: 0,
+          askSubCents: 0,
+          quoteUpdatedAtMs: 1_950,
+          quoteAsOfMs: 2_950,
+        },
+      ],
+      underlyingQuotes: { SPY: 7_000_000 },
+    };
+    const snapWithQuotePoll = applyQuoteDeltaToSnapshot(snapWithMeta, quotePollDelta)!;
+    const fallbackWithStaleRth = applyQuoteDeltaToFallback(
+      fallbackWithMeta,
+      baseCall.optionId,
+      quotePollDelta,
+    )!;
+    expect(snapWithQuotePoll.lastQuotePollSuccessMs).toBe(2_950);
+    expect(snapWithQuotePoll.activeChain!.strikes[0]!.call!.overnightStaleRth).toBe(true);
+    expect(fallbackWithStaleRth.overnightStaleRth).toBe(true);
   });
 });

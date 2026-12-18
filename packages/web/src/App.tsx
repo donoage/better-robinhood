@@ -265,6 +265,8 @@ export const App: React.FC = () => {
   const [snapshot, setSnapshot] = useState<CockpitSnapshot | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isChainLoading, setIsChainLoading] = useState(false);
+  const isChainLoadingRef = useRef<boolean>(isChainLoading);
+  isChainLoadingRef.current = isChainLoading;
   const [pendingSymbol, setPendingSymbol] = useState<string | null>(null);
   const [pendingExpiration, setPendingExpiration] = useState<string | null>(null);
   const [switchingAccountNumber, setSwitchingAccountNumber] = useState<string | null>(null);
@@ -1100,6 +1102,7 @@ export const App: React.FC = () => {
       volume: pos.volume,
       quoteAsOfMs: pos.quoteAsOfMs,
       ...(pos.overnightMarkOnly ? { overnightMarkOnly: true } : {}),
+      ...(pos.overnightStaleRth ? { overnightStaleRth: true } : {}),
     };
   }, [selectedPosMatch]);
 
@@ -1222,7 +1225,7 @@ export const App: React.FC = () => {
   const isLiveMode = snapshot?.policy.mode === 'LIVE';
   const isSim = snapshot?.isSimServer ?? false;
   const isFrozenQuotes = useFrozenDeadline(
-    snapshot?.lastPollSuccessMs ?? 0,
+    snapshot?.lastQuotePollSuccessMs ?? snapshot?.lastPollSuccessMs ?? 0,
     snapshot?.policy.frozenQuoteBlockMs ?? 15_000,
   );
   const isRateLimited = useDeadlineActive(snapshot?.rateLimitedUntilMs);
@@ -1497,10 +1500,10 @@ export const App: React.FC = () => {
             setSnapshot((cur) => (cur ? { ...cur, activeAccountNumber: prevAccount } : cur));
           }
           // Refetch authoritative server snapshot cleanly after failed account switch
-          const refetchSeq = snapshotSeqRef.current;
+          // (omit startSeq so a partial QUOTE_DELTA arriving mid-RTT cannot drop full portfolio/position recovery)
           void cockpitApi
             .getSnapshot()
-            .then((fresh) => applyIncomingSnapshot(fresh, { source: 'http', startSeq: refetchSeq }))
+            .then((fresh) => applyIncomingSnapshot(fresh, { source: 'http' }))
             .catch(() => null);
         }
         pushToast('error', 'Account switch failed', err instanceof Error ? err.message : undefined);
@@ -1541,10 +1544,9 @@ export const App: React.FC = () => {
             cur ? { ...cur, policy: { ...cur.policy, mode: prevMode } } : cur,
           );
         }
-        const refetchSeq = snapshotSeqRef.current;
         void cockpitApi
           .getSnapshot()
-          .then((fresh) => applyIncomingSnapshot(fresh, { source: 'http', startSeq: refetchSeq }))
+          .then((fresh) => applyIncomingSnapshot(fresh, { source: 'http' }))
           .catch(() => null);
         pushToast('error', 'Mode change failed', err instanceof Error ? err.message : undefined);
       }
@@ -2071,6 +2073,7 @@ export const App: React.FC = () => {
         volume: pos.volume,
         quoteAsOfMs: pos.quoteAsOfMs,
         ...(pos.overnightMarkOnly ? { overnightMarkOnly: true } : {}),
+        ...(pos.overnightStaleRth ? { overnightStaleRth: true } : {}),
       };
       setSelectedOptionId(pos.optionId);
       setSelectedQuoteFallback(q);
@@ -2248,6 +2251,7 @@ export const App: React.FC = () => {
     handleCancelPriceTrigger,
   } = useOrderActions({
     isFrozenQuotes,
+    isChainLoadingRef,
     snapshotRef,
     orderTypeRef,
     ticketQtyRef,

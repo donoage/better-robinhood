@@ -87,6 +87,7 @@ function getFlattenFailureReason(res: {
 
 export interface UseOrderActionsOptions {
   isFrozenQuotes: boolean;
+  isChainLoadingRef?: MutableRefObject<boolean>;
   snapshotRef: MutableRefObject<CockpitSnapshot | null>;
   orderTypeRef: MutableRefObject<OrderExecutionType>;
   ticketQtyRef: MutableRefObject<number>;
@@ -117,6 +118,7 @@ export interface UseOrderActionsOptions {
 export function useOrderActions(opts: UseOrderActionsOptions) {
   const {
     isFrozenQuotes,
+    isChainLoadingRef,
     snapshotRef,
     orderTypeRef,
     ticketQtyRef,
@@ -273,6 +275,14 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
       }
       if (isFrozenQuotes) {
         pushToast('warning', 'Quotes Frozen', 'Refresh telemetry before routing orders.');
+        return;
+      }
+      if (isChainLoadingRef?.current) {
+        pushToast(
+          'warning',
+          'Chain Revalidating',
+          'Wait for live option chain quotes to finish loading before Direct Fire.',
+        );
         return;
       }
 

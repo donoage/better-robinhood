@@ -61,24 +61,33 @@ function formatTriggerContractLabel(contract: {
 function resolveOptionMarkSubCents(
   quote: OptionContractQuote | null,
   pos?: OptionPosition | null,
-): number {
+): { priceSubCents: number; asOfMs: number | undefined } {
   if (quote) {
-    if (quote.markSubCents > 0) return quote.markSubCents;
-    if (quote.bidSubCents > 0 && quote.askSubCents > 0) {
-      return Math.round((quote.bidSubCents + quote.askSubCents) / 2);
+    if (quote.overnightStaleRth) {
+      return { priceSubCents: 0, asOfMs: undefined };
     }
-    if (quote.lastTradeSubCents > 0) return quote.lastTradeSubCents;
-    if (quote.askSubCents > 0) return quote.askSubCents;
-    if (quote.bidSubCents > 0) return quote.bidSubCents;
-  }
-  if (pos) {
-    if (pos.markSubCents > 0) return pos.markSubCents;
-    if (pos.bidSubCents > 0 && pos.askSubCents > 0) {
-      return Math.round((pos.bidSubCents + pos.askSubCents) / 2);
+    let priceSubCents = 0;
+    if (quote.markSubCents > 0) priceSubCents = quote.markSubCents;
+    else if (quote.bidSubCents > 0 && quote.askSubCents > 0) {
+      priceSubCents = Math.round((quote.bidSubCents + quote.askSubCents) / 2);
+    } else if (quote.lastTradeSubCents > 0) priceSubCents = quote.lastTradeSubCents;
+    else if (quote.askSubCents > 0) priceSubCents = quote.askSubCents;
+    else if (quote.bidSubCents > 0) priceSubCents = quote.bidSubCents;
+    if (priceSubCents > 0) {
+      return { priceSubCents, asOfMs: quote.quoteAsOfMs };
     }
-    if (pos.lastTradeSubCents > 0) return pos.lastTradeSubCents;
   }
-  return 0;
+  if (pos && !pos.overnightStaleRth) {
+    let priceSubCents = 0;
+    if (pos.markSubCents > 0) priceSubCents = pos.markSubCents;
+    else if (pos.bidSubCents > 0 && pos.askSubCents > 0) {
+      priceSubCents = Math.round((pos.bidSubCents + pos.askSubCents) / 2);
+    } else if (pos.lastTradeSubCents > 0) priceSubCents = pos.lastTradeSubCents;
+    if (priceSubCents > 0) {
+      return { priceSubCents, asOfMs: pos.quoteAsOfMs };
+    }
+  }
+  return { priceSubCents: 0, asOfMs: undefined };
 }
 
 function fmtDollars(subCents: number): string {
@@ -333,7 +342,14 @@ export class TriggerEngine {
       );
     }
 
-    const currentOptionMark = resolveOptionMarkSubCents(quote, pos);
+    const staleMaxAgeMs = this.ledger.getRiskPolicy().staleQuoteWarningMs;
+    const resolvedOptionMark = resolveOptionMarkSubCents(quote, pos);
+    const currentOptionMark =
+      resolvedOptionMark.priceSubCents > 0 &&
+      resolvedOptionMark.asOfMs != null &&
+      this.clock.now() - resolvedOptionMark.asOfMs <= staleMaxAgeMs
+        ? resolvedOptionMark.priceSubCents
+        : 0;
     const referencePriceSubCents =
       priceBasis === 'OPTION_MARK'
         ? currentOptionMark > 0
@@ -586,7 +602,14 @@ export class TriggerEngine {
         if (refPx == null) {
           if (existing.priceBasis === 'OPTION_MARK') {
             const q = this.getQuote?.(existing.optionId) ?? null;
-            const mark = resolveOptionMarkSubCents(q, null);
+            const staleMaxAgeMs = this.ledger.getRiskPolicy().staleQuoteWarningMs;
+            const resolved = resolveOptionMarkSubCents(q, null);
+            const mark =
+              resolved.priceSubCents > 0 &&
+              resolved.asOfMs != null &&
+              now - resolved.asOfMs <= staleMaxAgeMs
+                ? resolved.priceSubCents
+                : 0;
             refPx = mark > 0 ? mark : existing.lastObservedUnderlyingSubCents;
           } else {
             refPx = existing.lastObservedUnderlyingSubCents;
@@ -621,7 +644,14 @@ export class TriggerEngine {
           let refPx = currentReferenceSubCents ?? null;
           if (refPx == null && existing.priceBasis === 'OPTION_MARK') {
             const q = this.getQuote?.(existing.optionId) ?? null;
-            const mark = resolveOptionMarkSubCents(q, null);
+            const staleMaxAgeMs = this.ledger.getRiskPolicy().staleQuoteWarningMs;
+            const resolved = resolveOptionMarkSubCents(q, null);
+            const mark =
+              resolved.priceSubCents > 0 &&
+              resolved.asOfMs != null &&
+              now - resolved.asOfMs <= staleMaxAgeMs
+                ? resolved.priceSubCents
+                : 0;
             refPx = mark > 0 ? mark : existing.lastObservedUnderlyingSubCents;
           }
           watermark = refPx && refPx > 0 ? refPx : (existing.lastObservedUnderlyingSubCents ?? 0);
@@ -1107,6 +1137,13 @@ export class TriggerEngine {
         }
       }
 
+      const hasStaleOvernightRthQuote = Boolean(
+        optQuote?.overnightStaleRth || (!optQuote && pos?.overnightStaleRth),
+      );
+      if (hasStaleOvernightRthQuote) {
+        continue;
+      }
+
       // Evaluate during regular hours, AND allow non-MKT OPTION_MARK triggers (SMART/LMT) on Cboe
       // GTH/Curb eligible index contracts (SPX, SPXW, XSP, VIX, VIXW, RUT, RUTW) during live EXTENDED_CURB.
       // UNDERLYING triggers stay RTH-only because cash SPX/VIX spot does not print during overnight GTH.
@@ -1122,6 +1159,7 @@ export class TriggerEngine {
           trigger.priceBasis === 'OPTION_MARK' &&
           isGthCurbEligibleSymbol(trigger.underlyingSymbol) &&
           trigger.exitStyle !== 'MKT' &&
+          !hasStaleOvernightRthQuote &&
           (!isEntry || (optQuote !== null && !optQuote.overnightMarkOnly));
         if (
           sessionState !== 'REGULAR_OPEN' &&
@@ -1137,9 +1175,10 @@ export class TriggerEngine {
       let quoteAsOfMs: number | undefined;
 
       if (trigger.priceBasis === 'OPTION_MARK') {
-        observedPx = resolveOptionMarkSubCents(optQuote, pos);
+        const resolvedMark = resolveOptionMarkSubCents(optQuote, pos);
+        observedPx = resolvedMark.priceSubCents;
         if (observedPx <= 0) continue;
-        quoteAsOfMs = optQuote?.quoteAsOfMs ?? pos?.quoteAsOfMs;
+        quoteAsOfMs = resolvedMark.asOfMs;
         symToken =
           pollToken instanceof Map
             ? (pollToken.get(trigger.optionId) ?? quoteAsOfMs)
@@ -1544,14 +1583,27 @@ export class TriggerEngine {
         `Observed ${fmtDollars(observedPx)} — executing ${trigger.quantity ? `${trigger.quantity}x` : `${trigger.exitPercent}%`} ${trigger.exitStyle} exit on ${trigger.contractLabel}`,
       );
 
+      const liveOptQuote = this.getQuote?.(pos.optionId) ?? null;
       const desiredQty =
         trigger.quantity != null && trigger.quantity > 0
           ? Math.min(trigger.quantity, pos.quantity)
           : Math.max(1, Math.round((pos.quantity * trigger.exitPercent) / 100));
       const wantsFullExit =
         trigger.quantity != null ? trigger.quantity >= pos.quantity : trigger.exitPercent === 100;
+      // On enriched GTH overnightMarkOnly quotes (bid=0, ask=0, mark>0), smart_chase is blocked by
+      // SMART_CHASE_NO_VALID_QUOTE — route via flattenPosition's mark-anchored regular_curb_hours limit
+      // so overnight stop-loss/take-profit exits execute cleanly instead of spinning in a re-arm loop.
+      const needsOvernightMarkFlatten =
+        trigger.exitStyle === 'SMART' &&
+        Boolean(liveOptQuote?.overnightMarkOnly) &&
+        !liveOptQuote?.overnightStaleRth &&
+        (pos.positionType === 'long'
+          ? (liveOptQuote?.bidSubCents ?? 0) <= 0
+          : (liveOptQuote?.askSubCents ?? 0) <= 0);
       const needsFlatten =
-        trigger.exitStyle === 'FLATTEN' || desiredQty > pos.availableQty;
+        trigger.exitStyle === 'FLATTEN' ||
+        desiredQty > pos.availableQty ||
+        needsOvernightMarkFlatten;
 
       if (needsFlatten) {
         const flatRes = await this.executionEngine.flattenPosition({
@@ -1646,7 +1698,6 @@ export class TriggerEngine {
           : (bullishExposure && trigger.condition === 'LTE') ||
             (!bullishExposure && trigger.condition === 'GTE');
 
-      const liveOptQuote = this.getQuote?.(pos.optionId) ?? null;
       const limitPriceSubCents =
         liveOptQuote?.markSubCents ||
         liveOptQuote?.bidSubCents ||

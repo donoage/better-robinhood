@@ -388,6 +388,7 @@ export class ExecutionEngine {
   private static readonly CANCEL_SETTLE_BACKOFF_MS = [250, 400, 650, 1_000, 1_500] as const;
   private static readonly FLATTEN_CANCEL_BACKOFF_MS = [150, 300, 500, 800, 1_200, 1_500] as const;
   private static readonly FLATTEN_CONVERGE_BACKOFF_MS = [150, 300, 500, 1_000] as const;
+  private static readonly MAX_CANCEL_EPOCHS = 1_000;
 
   private readonly reconcilePollDelayMs: number;
   private readonly customSagaPollDelayMs: number | undefined;
@@ -718,7 +719,16 @@ export class ExecutionEngine {
   private bumpCancelEpoch(optionId?: string): void {
     if (optionId) {
       const key = optionId.trim().toLowerCase();
-      this.cancelEpochs.set(key, (this.cancelEpochs.get(key) ?? 0) + 1);
+      const nextEpoch = (this.cancelEpochs.get(key) ?? 0) + 1;
+      this.cancelEpochs.delete(key);
+      this.cancelEpochs.set(key, nextEpoch);
+      if (this.cancelEpochs.size > ExecutionEngine.MAX_CANCEL_EPOCHS) {
+        for (const existingKey of this.cancelEpochs.keys()) {
+          if (this.cancelEpochs.size <= ExecutionEngine.MAX_CANCEL_EPOCHS) break;
+          if (existingKey === key || this.activeReplaceControllers.has(existingKey)) continue;
+          this.cancelEpochs.delete(existingKey);
+        }
+      }
       const controllers = this.activeReplaceControllers.get(key);
       if (controllers) {
         for (const ac of controllers) ac.abort();
@@ -871,6 +881,7 @@ export class ExecutionEngine {
     accountNumber?: string,
     maxAgeMs?: number,
     lane: RequestLane = RequestLane.URGENT_TRADING,
+    forceRefresh = false,
   ): Promise<OptionContractQuote | null> {
     const policy = this.ledger.getRiskPolicy();
     const targetOptLower = optionId.trim().toLowerCase();
@@ -883,12 +894,12 @@ export class ExecutionEngine {
       (canonicalId !== optionId ? this.stateProvider.getQuote(optionId) : null);
     const now = this.clock.now();
     const freshThresholdMs = maxAgeMs ?? policy.staleQuoteWarningMs;
-    if (existing && now - existing.quoteAsOfMs <= freshThresholdMs) {
+    if (!forceRefresh && existing && now - existing.quoteAsOfMs <= freshThresholdMs) {
       return existing;
     }
 
     if (this.mcpClient.getTransportState() !== 'READY') {
-      return existing;
+      return forceRefresh ? null : existing;
     }
 
     try {
@@ -947,7 +958,13 @@ export class ExecutionEngine {
         this.stateProvider.upsertQuote(fresh);
         return this.stateProvider.getQuote(fresh.optionId) ?? fresh;
       }
+      if (forceRefresh) {
+        return null;
+      }
     } catch {
+      if (forceRefresh) {
+        return null;
+      }
       // Fall back to existing quote so guardrails properly report stale/frozen
     }
     return (
@@ -1365,7 +1382,9 @@ export class ExecutionEngine {
       internalOpts?.expectedCancelEpoch ?? this.getEffectiveCancelEpoch(intent.optionId);
     const reqOrderType = intent.orderType ?? 'limit';
     const quoteMaxAgeMs =
-      reqOrderType === 'smart_chase' ? this.getUrgentQuoteMaxAgeMs(intent.expirationDate) : undefined;
+      reqOrderType === 'smart_chase' || reqOrderType === 'market'
+        ? this.getUrgentQuoteMaxAgeMs(intent.expirationDate)
+        : undefined;
 
     // Pre-submit Lane 0 fresh quote check if stale/missing (reuses caller's freshly fetched quote when valid)
     const preQuote = internalOpts?.preFetchedQuote ?? null;
@@ -3785,6 +3804,41 @@ export class ExecutionEngine {
           422,
         );
       }
+      if (preQuote.overnightStaleRth) {
+        throw new ExecutionError(
+          'Cannot flatten with unenriched stale overnight RTH quote; resting orders were not cancelled',
+          'STALE_OVERNIGHT_RTH_QUOTE',
+          422,
+        );
+      }
+      if (
+        preQuote.bidSubCents > 0 &&
+        preQuote.askSubCents > 0 &&
+        preQuote.bidSubCents > preQuote.askSubCents
+      ) {
+        throw new ExecutionError(
+          'Cannot flatten with crossed option quote (bid > ask); resting orders were not cancelled',
+          'CROSSED_QUOTE',
+          422,
+        );
+      }
+      const preAnchor =
+        prePos.positionType === 'long'
+          ? preQuote.bidSubCents > 0
+            ? preQuote.bidSubCents
+            : preQuote.markSubCents
+          : preQuote.askSubCents > 0
+            ? preQuote.askSubCents
+            : preQuote.markSubCents > 0
+              ? preQuote.markSubCents
+              : preQuote.bidSubCents;
+      if (preAnchor <= 0) {
+        throw new ExecutionError(
+          'Cannot flatten without a positive live option quote; resting orders were not cancelled',
+          'QUOTE_UNAVAILABLE',
+          422,
+        );
+      }
       if (this.mcpClient.getTransportState() !== 'READY') {
         throw new ExecutionError(
           `Cannot flatten while MCP transport is not ready (${this.mcpClient.getTransportState()}); resting orders were not cancelled`,
@@ -4450,6 +4504,13 @@ export class ExecutionEngine {
 
       if (positionType === 'long') {
         const anchor = freshQuote.bidSubCents > 0 ? freshQuote.bidSubCents : freshQuote.markSubCents;
+        if (anchor <= 0) {
+          throw new ExecutionError(
+            'Cannot flatten long position without a positive live bid or mark quote',
+            'QUOTE_UNAVAILABLE',
+            422,
+          );
+        }
         const stepped = stepPriceByTicks(anchor, -req.aggressionTicks, freshQuote.minTicks);
         if (req.panicFloorSubCents !== undefined) {
           validPanicFloor = roundToTick(req.panicFloorSubCents, freshQuote.minTicks, 'up');
@@ -4464,6 +4525,13 @@ export class ExecutionEngine {
             : freshQuote.markSubCents > 0
               ? freshQuote.markSubCents
               : freshQuote.bidSubCents;
+        if (anchor <= 0) {
+          throw new ExecutionError(
+            'Cannot flatten short position without a positive live ask, mark, or bid quote',
+            'QUOTE_UNAVAILABLE',
+            422,
+          );
+        }
         const stepped = stepPriceByTicks(anchor, req.aggressionTicks, freshQuote.minTicks);
         if (req.panicCeilingSubCents !== undefined) {
           validPanicCeiling = roundToTick(req.panicCeilingSubCents, freshQuote.minTicks, 'down');
@@ -4829,6 +4897,8 @@ export class ExecutionEngine {
           const walkQuoteMaxAgeMs = hasBucketHeadroom
             ? Math.min(150, Math.max(50, stepDwellMs - 25))
             : this.getUrgentQuoteMaxAgeMs(params.intent.expirationDate);
+          let effectiveWalkQuoteMaxAgeMs = walkQuoteMaxAgeMs;
+          let fetchStartedMs = this.clock.now();
           const prevObservedFilledQty = currentOrderFilledQty;
           let [cur, fetchedQuote] = await Promise.all([
             this.fetchSingleBrokerOrder(currentBrokerOrderId, params.accountNumber),
@@ -4880,6 +4950,7 @@ export class ExecutionEngine {
               graceAvailTokens === undefined || graceAvailTokens >= 3
                 ? Math.min(150, Math.max(50, stepDwellMs - 25))
                 : this.getUrgentQuoteMaxAgeMs(params.intent.expirationDate);
+            fetchStartedMs = this.clock.now();
             const [graceCur, graceQuote] = await Promise.all([
               this.fetchSingleBrokerOrder(currentBrokerOrderId, params.accountNumber),
               this.ensureFreshQuote(
@@ -4915,6 +4986,7 @@ export class ExecutionEngine {
             }
             cur = graceCur;
             fetchedQuote = graceQuote ?? fetchedQuote;
+            effectiveWalkQuoteMaxAgeMs = graceQuoteMaxAgeMs;
             if (cur.limitPriceSubCents > 0) {
               currentRestingPriceSubCents = cur.limitPriceSubCents;
             }
@@ -4933,30 +5005,42 @@ export class ExecutionEngine {
           }
 
           const liveQuote = fetchedQuote ?? this.stateProvider.getQuote(params.optionId);
-          const fallbackStaticPrice = params.steps[i]!;
-          const liveTarget = liveQuote
-            ? computeLiveSmartChaseTarget({
-                side: params.side,
-                positionEffect: params.positionEffect,
-                liveBidSubCents: liveQuote.bidSubCents,
-                liveAskSubCents: liveQuote.askSubCents,
-                minTicks: liveQuote.minTicks,
-                initialTouchSubCents: params.initialTouchSubCents,
-                stepIndex: i,
-                totalSteps,
-                currentRestingPriceSubCents,
-                liveHighFillRateBuySubCents: liveQuote.highFillRateBuySubCents,
-                liveHighFillRateSellSubCents: liveQuote.highFillRateSellSubCents,
-                liveBidSize: liveQuote.bidSize,
-                liveAskSize: liveQuote.askSize,
-              })
-            : null;
-          // If liveQuote is available but has no valid touch on our side (e.g. $0.00 bid on sell),
-          // NEVER fall back to stale static ladder prices — hold resting order on book!
-          if (liveQuote && liveTarget === null) {
+          const nowForWalk = this.clock.now();
+          const urgentMaxAgeMs = this.getUrgentQuoteMaxAgeMs(params.intent.expirationDate);
+          // Validate BOTH:
+          // 1. Quote was fresh relative to step fetch start (rejects stale cached fallbacks when ensureFreshQuote fails)
+          // 2. Quote wall-clock age stays within urgent limit (tolerates Promise.all RTT skew vs fetchSingleBrokerOrder)
+          if (
+            !liveQuote ||
+            fetchStartedMs - liveQuote.quoteAsOfMs > effectiveWalkQuoteMaxAgeMs ||
+            nowForWalk - liveQuote.quoteAsOfMs > urgentMaxAgeMs ||
+            liveQuote.overnightStaleRth ||
+            (liveQuote.bidSubCents > 0 &&
+              liveQuote.askSubCents > 0 &&
+              liveQuote.bidSubCents > liveQuote.askSubCents)
+          ) {
             continue;
           }
-          const nextPrice = liveTarget ?? fallbackStaticPrice;
+          const liveTarget = computeLiveSmartChaseTarget({
+            side: params.side,
+            positionEffect: params.positionEffect,
+            liveBidSubCents: liveQuote.bidSubCents,
+            liveAskSubCents: liveQuote.askSubCents,
+            minTicks: liveQuote.minTicks,
+            initialTouchSubCents: params.initialTouchSubCents,
+            stepIndex: i,
+            totalSteps,
+            currentRestingPriceSubCents,
+            liveHighFillRateBuySubCents: liveQuote.highFillRateBuySubCents,
+            liveHighFillRateSellSubCents: liveQuote.highFillRateSellSubCents,
+            liveBidSize: liveQuote.bidSize,
+            liveAskSize: liveQuote.askSize,
+          });
+          // Never fall back to stale static ladder prices when live quote is missing/stale or has no valid touch!
+          if (liveTarget === null) {
+            continue;
+          }
+          const nextPrice = liveTarget;
 
           // NEVER cancel-replace backwards: Reg NMS fills at better NBBO automatically and
           // cancelling risks losing an in-flight fill. Only walk when strictly improving fill probability.
@@ -5210,72 +5294,100 @@ export class ExecutionEngine {
             1,
             cur.remainingQuantity || cur.quantity - cur.processedQuantity,
           );
-          const fallbackQuote = fetchedFallbackQuote ?? this.stateProvider.getQuote(params.optionId);
-          // Flash stub/runaway quote protection BEFORE cancelling the collar-protected resting limit
-          // for an uncollared MARKET order!
-          if (fallbackQuote && params.initialTouchSubCents > 0) {
-            const liveBid = fallbackQuote.bidSubCents;
-            const liveAsk = fallbackQuote.askSubCents;
+          const evaluateSmartFallbackStubReason = (
+            quote: OptionContractQuote,
+            checkOpts?: { requireLiveTouch?: boolean },
+          ): string | null => {
+            if (quote.overnightStaleRth || quote.overnightMarkOnly) {
+              return 'Overnight mark-only / stale RTH quote has no live two-sided NBBO for market fallback';
+            }
+            const liveBid = quote.bidSubCents;
+            const liveAsk = quote.askSubCents;
+            if (liveBid > 0 && liveAsk > 0 && liveBid > liveAsk) {
+              return `Crossed option quote ($${formatSubCentsToBrokerPrice(liveBid)}×$${formatSubCentsToBrokerPrice(liveAsk)})`;
+            }
             const liveTouch = params.side === 'sell' ? liveBid : liveAsk;
-            if (liveTouch > 0) {
-              const tick = getTickForPrice(params.initialTouchSubCents, fallbackQuote.minTicks);
-              // Distinguish an abnormal flash stub quote (e.g. $0.05 x $3.10) from a genuine
-              // tight-spread directional move (e.g. BTC $1.00 -> $1.18 x $1.20 or 0DTE STC drop).
-              const hasTwoSidedQuote = liveBid > 0 && liveAsk > liveBid;
-              const liveMid = hasTwoSidedQuote ? (liveBid + liveAsk) / 2 : 0;
-              const spreadPctOfMid = liveMid > 0 ? (liveAsk - liveBid) / liveMid : 1;
-              const isAbnormalStubSpread =
-                !hasTwoSidedQuote || liveAsk >= liveBid * 3 || spreadPctOfMid >= 0.6;
+            if (liveTouch <= 0) {
+              if (!checkOpts?.requireLiveTouch) {
+                return null;
+              }
+              return params.side === 'sell'
+                ? 'Live bid dropped to $0.00 (no resting buyers)'
+                : 'Live ask dropped to $0.00 (no resting sellers)';
+            }
+            if (params.initialTouchSubCents <= 0) {
+              return null;
+            }
+            const tick = getTickForPrice(params.initialTouchSubCents, quote.minTicks);
+            // Distinguish an abnormal flash stub quote (e.g. $0.05 x $3.10) from a genuine
+            // tight-spread directional move (e.g. BTC $1.00 -> $1.18 x $1.20 or 0DTE STC drop).
+            const hasTwoSidedQuote = liveBid > 0 && liveAsk > liveBid;
+            const liveMid = hasTwoSidedQuote ? (liveBid + liveAsk) / 2 : 0;
+            const spreadPctOfMid = liveMid > 0 ? (liveAsk - liveBid) / liveMid : 1;
+            const isAbnormalStubSpread =
+              !hasTwoSidedQuote || liveAsk >= liveBid * 3 || spreadPctOfMid >= 0.6;
 
-              let stubBlockedReason: string | null = null;
-              if (params.positionEffect === 'close') {
-                // On close legs (including stop-loss exits), ONLY block when the quote shows
-                // an abnormal stub spread so genuine fast directional moves still exit to market.
-                if (isAbnormalStubSpread) {
-                  if (params.side === 'sell') {
-                    const minSafeBid = Math.max(
-                      2 * tick,
-                      Math.round(params.initialTouchSubCents * 0.5),
-                    );
-                    if (liveTouch < minSafeBid) {
-                      stubBlockedReason = `Live bid $${formatSubCentsToBrokerPrice(liveTouch)} fell below stub-quote floor $${formatSubCentsToBrokerPrice(minSafeBid)} on blown-out spread ($${formatSubCentsToBrokerPrice(liveBid)}×$${formatSubCentsToBrokerPrice(liveAsk)}; initial touch $${formatSubCentsToBrokerPrice(params.initialTouchSubCents)})`;
-                    }
-                  } else {
-                    const maxSafeAsk =
-                      params.initialTouchSubCents +
-                      Math.max(5 * tick, Math.round(params.initialTouchSubCents * 0.15));
-                    if (liveTouch > maxSafeAsk) {
-                      stubBlockedReason = `Live ask $${formatSubCentsToBrokerPrice(liveTouch)} exceeded stub-quote ceiling $${formatSubCentsToBrokerPrice(maxSafeAsk)} on blown-out spread ($${formatSubCentsToBrokerPrice(liveBid)}×$${formatSubCentsToBrokerPrice(liveAsk)}; initial touch $${formatSubCentsToBrokerPrice(params.initialTouchSubCents)})`;
-                    }
+            if (params.positionEffect === 'close') {
+              // On close legs (including stop-loss exits), ONLY block when the quote shows
+              // an abnormal stub spread so genuine fast directional moves still exit to market.
+              if (isAbnormalStubSpread) {
+                if (params.side === 'sell') {
+                  const minSafeBid = Math.max(
+                    2 * tick,
+                    Math.round(params.initialTouchSubCents * 0.5),
+                  );
+                  if (liveTouch < minSafeBid) {
+                    return `Live bid $${formatSubCentsToBrokerPrice(liveTouch)} fell below stub-quote floor $${formatSubCentsToBrokerPrice(minSafeBid)} on blown-out spread ($${formatSubCentsToBrokerPrice(liveBid)}×$${formatSubCentsToBrokerPrice(liveAsk)}; initial touch $${formatSubCentsToBrokerPrice(params.initialTouchSubCents)})`;
+                  }
+                } else {
+                  const maxSafeAsk =
+                    params.initialTouchSubCents +
+                    Math.max(5 * tick, Math.round(params.initialTouchSubCents * 0.15));
+                  if (liveTouch > maxSafeAsk) {
+                    return `Live ask $${formatSubCentsToBrokerPrice(liveTouch)} exceeded stub-quote ceiling $${formatSubCentsToBrokerPrice(maxSafeAsk)} on blown-out spread ($${formatSubCentsToBrokerPrice(liveBid)}×$${formatSubCentsToBrokerPrice(liveAsk)}; initial touch $${formatSubCentsToBrokerPrice(params.initialTouchSubCents)})`;
                   }
                 }
-              } else {
-                const openAllowance = Math.max(
-                  2 * tick,
-                  Math.round(params.initialTouchSubCents * 0.03),
-                );
-                if (
-                  params.side === 'buy' &&
-                  liveTouch > params.initialTouchSubCents + openAllowance
-                ) {
-                  stubBlockedReason = `Live ask $${formatSubCentsToBrokerPrice(liveTouch)} breached open runaway ceiling $${formatSubCentsToBrokerPrice(params.initialTouchSubCents + openAllowance)} (initial touch $${formatSubCentsToBrokerPrice(params.initialTouchSubCents)})`;
-                } else if (
-                  params.side === 'sell' &&
-                  liveTouch < params.initialTouchSubCents - openAllowance
-                ) {
-                  stubBlockedReason = `Live bid $${formatSubCentsToBrokerPrice(liveTouch)} breached open stub floor $${formatSubCentsToBrokerPrice(params.initialTouchSubCents - openAllowance)} (initial touch $${formatSubCentsToBrokerPrice(params.initialTouchSubCents)})`;
-                }
               }
-
-              if (stubBlockedReason) {
-                this.emitToast(
-                  'warning',
-                  'SMART Market Fallback Blocked · Stub/Runaway Quote',
-                  `${params.contractLabel}: ${stubBlockedReason}. Resting limit kept untouched @ $${formatSubCentsToBrokerPrice(currentRestingPriceSubCents)}.`,
-                );
-                return;
+            } else {
+              const openAllowance = Math.max(
+                2 * tick,
+                Math.round(params.initialTouchSubCents * 0.03),
+              );
+              if (
+                params.side === 'buy' &&
+                liveTouch > params.initialTouchSubCents + openAllowance
+              ) {
+                return `Live ask $${formatSubCentsToBrokerPrice(liveTouch)} breached open runaway ceiling $${formatSubCentsToBrokerPrice(params.initialTouchSubCents + openAllowance)} (initial touch $${formatSubCentsToBrokerPrice(params.initialTouchSubCents)})`;
+              }
+              if (
+                params.side === 'sell' &&
+                liveTouch < params.initialTouchSubCents - openAllowance
+              ) {
+                return `Live bid $${formatSubCentsToBrokerPrice(liveTouch)} breached open stub floor $${formatSubCentsToBrokerPrice(params.initialTouchSubCents - openAllowance)} (initial touch $${formatSubCentsToBrokerPrice(params.initialTouchSubCents)})`;
               }
             }
+            return null;
+          };
+
+          const fallbackQuote = fetchedFallbackQuote ?? this.stateProvider.getQuote(params.optionId);
+          if (!fallbackQuote || this.clock.now() - fallbackQuote.quoteAsOfMs > quoteMaxAgeMs) {
+            this.emitToast(
+              'warning',
+              `SMART Market Fallback Skipped · ${params.contractLabel}`,
+              `Live quote unavailable or stale before market fallback. Resting limit kept untouched @ $${formatSubCentsToBrokerPrice(currentRestingPriceSubCents)}.`,
+            );
+            return;
+          }
+          // Flash stub/runaway quote protection BEFORE cancelling the collar-protected resting limit
+          // for an uncollared MARKET order!
+          const preStubBlockedReason = evaluateSmartFallbackStubReason(fallbackQuote);
+          if (preStubBlockedReason) {
+            this.emitToast(
+              'warning',
+              'SMART Market Fallback Blocked · Stub/Runaway Quote',
+              `${params.contractLabel}: ${preStubBlockedReason}. Resting limit kept untouched @ $${formatSubCentsToBrokerPrice(currentRestingPriceSubCents)}.`,
+            );
+            return;
           }
 
           const preFallbackMarketIntent: SingleLegOrderIntent = {
@@ -5440,6 +5552,7 @@ export class ExecutionEngine {
               return;
             }
             if (cancelRejectedAlreadyTerminal) {
+              this.syncBrokerOrdersToLedger([terminalOld]);
               this.ledger.updateSaga(fallbackSagaId, {
                 state: 'ABORTED',
                 context: {
@@ -5454,6 +5567,7 @@ export class ExecutionEngine {
             if (OrderFSM.mapBrokerOrderState(terminalOld) === 'CANCELLED') {
               fallbackCancelConfirmed = true;
             }
+            this.syncBrokerOrdersToLedger([terminalOld]);
             this.notifyOptimisticStateChanged();
             if (!this.ledger.getRiskPolicy().allowMarketOrders) {
               this.ledger.updateSaga(fallbackSagaId, {
@@ -5478,6 +5592,46 @@ export class ExecutionEngine {
               startEpoch,
               abortMessage: 'SMART market fallback aborted by CancelEpoch during position convergence',
             });
+
+            // Re-fetch a fresh live quote AFTER cancel + position convergence so an uncollared MARKET order
+            // NEVER fires into a stale or blown-out post-cancel spread!
+            const postCancelQuote = await this.ensureFreshQuote(
+              params.optionId,
+              params.accountNumber,
+              quoteMaxAgeMs,
+              RequestLane.URGENT_TRADING,
+              true,
+            );
+            if (controller.signal.aborted || this.getEffectiveCancelEpoch(params.optionId) !== startEpoch) {
+              throw new AbortError('SMART market fallback aborted by CancelEpoch during post-cancel quote check');
+            }
+            const postCancelAgeMs = postCancelQuote
+              ? this.clock.now() - postCancelQuote.quoteAsOfMs
+              : Number.POSITIVE_INFINITY;
+            const postCancelStubReason =
+              !postCancelQuote
+                ? 'Live quote refresh failed after cancelling resting limit order'
+                : postCancelAgeMs > quoteMaxAgeMs
+                  ? `Post-cancel quote is stale (${Math.round(postCancelAgeMs)}ms > ${quoteMaxAgeMs}ms)`
+                  : evaluateSmartFallbackStubReason(postCancelQuote, { requireLiveTouch: true });
+            if (postCancelStubReason) {
+              this.ledger.updateSaga(fallbackSagaId, {
+                state: 'ABORTED',
+                context: {
+                  mode: 'smart_market_fallback',
+                  remainingQty,
+                  reason: postCancelStubReason,
+                },
+                updatedAtMs: this.clock.now(),
+              });
+              this.notifyOptimisticStateChanged();
+              this.emitToast(
+                'warning',
+                `SMART Market Fallback Aborted · ${params.contractLabel}`,
+                `${postCancelStubReason} — NO resting order remains on broker book for remaining ${remainingQty}x.`,
+              );
+              return;
+            }
 
             const mktRefId = deriveDeterministicUuidV4(
               `smart-market-fallback:${currentBrokerOrderId}:${remainingQty}`,
@@ -5510,7 +5664,7 @@ export class ExecutionEngine {
                 excludeLockOrderIds: localCur ? new Set([localCur.id]) : undefined,
                 expectedCancelEpoch: startEpoch,
                 suppressStateMutated: true,
-                preFetchedQuote: fallbackQuote,
+                preFetchedQuote: postCancelQuote,
                 telemetryCtx: fallbackTelemetryCtx,
               },
             );

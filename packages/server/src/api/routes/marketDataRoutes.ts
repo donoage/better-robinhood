@@ -956,8 +956,8 @@ export function registerMarketDataRoutes(
         }
       }
 
-      // Immutably merge any newer live underlying quote into the current bar bucket
-      // (never overwrite a prior completed day/bucket candle)
+      // Immutably merge any newer live underlying quote into its actual trade-timestamp bar bucket
+      // (never stamp a stale/unchanged quote into a future synthetic candle from poll wall-clock time)
       const mergeNowMs = clock.now();
       const isExtendedOr24x5 = bounds === '24_5' || bounds === 'extended';
       if (interval !== 'day' && interval !== 'week' && interval !== 'month') {
@@ -966,23 +966,26 @@ export function registerMarketDataRoutes(
           const liveAsOfMs = underlyingQuoteAsOfCache.get(sym) ?? 0;
           const eq = equityQuoteCache.get(sym);
           const lastTradeAtMs = eq?.lastTradeAtMs ?? 0;
+          const tradeTsMs =
+            lastTradeAtMs > 0 ? lastTradeAtMs : isSimServer && liveAsOfMs > 0 ? liveAsOfMs : 0;
+          if (tradeTsMs <= 0) continue;
           const hasRecentExtendedTrade =
-            !isExtendedOr24x5 ||
-            (lastTradeAtMs > 0 && mergeNowMs - lastTradeAtMs <= 15 * 60_000) ||
-            (isSimServer && lastTradeAtMs === 0);
+            !isExtendedOr24x5 || mergeNowMs - tradeTsMs <= 15 * 60_000;
           if (
             liveSpotSubCents &&
             liveSpotSubCents > 0 &&
             liveAsOfMs > series.asOfMs &&
             series.bars.length > 0 &&
-            isMarketOpenForChartBounds(liveAsOfMs, bounds, sym) &&
+            isMarketOpenForChartBounds(tradeTsMs, bounds, sym) &&
             hasRecentExtendedTrade
           ) {
             const spotDollars = Number((liveSpotSubCents / SUBCENTS_PER_DOLLAR).toFixed(4));
             const lastBar = series.bars[series.bars.length - 1]!;
-            const liveSec = Math.floor(liveAsOfMs / 1000);
-            const bucketSec = Math.floor(liveSec / stepSec) * stepSec;
+            if (tradeTsMs < lastBar.timeSec * 1000) continue;
+            const tradeSec = Math.floor(tradeTsMs / 1000);
+            const bucketSec = Math.floor(tradeSec / stepSec) * stepSec;
             if (bucketSec > lastBar.timeSec) {
+              if (lastTradeAtMs === 0 && spotDollars === lastBar.close) continue;
               const syntheticBar: CandleBar = {
                 timeSec: bucketSec,
                 open: spotDollars,
@@ -998,6 +1001,13 @@ export function registerMarketDataRoutes(
                 asOfMs: liveAsOfMs,
               };
             } else if (bucketSec === lastBar.timeSec) {
+              if (
+                spotDollars === lastBar.close &&
+                spotDollars >= lastBar.low &&
+                spotDollars <= lastBar.high
+              ) {
+                continue;
+              }
               const updatedLast: CandleBar = {
                 ...lastBar,
                 close: spotDollars,
@@ -1103,12 +1113,27 @@ export function registerMarketDataRoutes(
           return sourceBars;
         }
         const liveQuote = quoteCache.get(optionId);
-        if (!liveQuote || !Number.isFinite(liveQuote.markSubCents) || liveQuote.markSubCents <= 0) {
+        if (
+          !liveQuote ||
+          liveQuote.overnightStaleRth ||
+          !Number.isFinite(liveQuote.markSubCents) ||
+          liveQuote.markSubCents <= 0
+        ) {
           return sourceBars;
         }
         const livePrice = liveQuote.markSubCents / SUBCENTS_PER_DOLLAR;
         if (!Number.isFinite(livePrice) || livePrice <= 0) return sourceBars;
         const mergeNowMs = clock.now();
+        const rawUpdatedAtMs = liveQuote.quoteUpdatedAtMs ?? 0;
+        const quoteTsMs =
+          rawUpdatedAtMs > 0
+            ? rawUpdatedAtMs
+            : isSimServer && Number.isFinite(liveQuote.quoteAsOfMs) && liveQuote.quoteAsOfMs > 0
+              ? liveQuote.quoteAsOfMs
+              : 0;
+        if (!Number.isFinite(quoteTsMs) || quoteTsMs <= 0) {
+          return sourceBars;
+        }
         const effectiveBounds =
           isGthCurbEligibleSymbol(liveQuote.symbol) || liveQuote.overnightMarkOnly
             ? bounds
@@ -1116,20 +1141,22 @@ export function registerMarketDataRoutes(
         const canStitch =
           isSimServer ||
           ignoreMarketClosed ||
-          isMarketOpenForChartBounds(mergeNowMs, effectiveBounds, liveQuote.symbol);
+          isMarketOpenForChartBounds(quoteTsMs, effectiveBounds, liveQuote.symbol);
         if (!canStitch) return sourceBars;
 
         const stepSec = INTERVAL_STEP_SEC[interval] ?? 300;
         const last = sourceBars[sourceBars.length - 1]!;
-        const quoteAsOfMs = liveQuote.quoteAsOfMs;
-        if (!Number.isFinite(quoteAsOfMs) || quoteAsOfMs < last.timeSec * 1000) {
+        if (quoteTsMs < last.timeSec * 1000) {
           return sourceBars;
         }
-        if (mergeNowMs - quoteAsOfMs >= Math.max(stepSec * 2, 120) * 1000) {
+        if (mergeNowMs - quoteTsMs >= Math.max(stepSec * 2, 120) * 1000) {
           return sourceBars;
         }
-        const bucketSec = Math.floor(Math.floor(quoteAsOfMs / 1000) / stepSec) * stepSec;
+        const bucketSec = Math.floor(Math.floor(quoteTsMs / 1000) / stepSec) * stepSec;
         if (bucketSec === last.timeSec) {
+          if (livePrice === last.close && livePrice >= last.low && livePrice <= last.high) {
+            return sourceBars;
+          }
           const updatedLast: CandleBar = {
             ...last,
             high: Math.max(last.high, livePrice),
@@ -1139,6 +1166,9 @@ export function registerMarketDataRoutes(
           return [...sourceBars.slice(0, -1), updatedLast];
         }
         if (bucketSec === last.timeSec + stepSec) {
+          if (rawUpdatedAtMs <= 0 && livePrice === last.close) {
+            return sourceBars;
+          }
           const open = last.close;
           const synthetic: CandleBar = {
             timeSec: bucketSec,

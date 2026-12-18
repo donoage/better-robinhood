@@ -5,6 +5,7 @@ import { computeHistoricalStartIso } from '../../packages/server/src/mcp/officia
 import {
   canMutateLiveCandle,
   computeSessionReferenceOpen,
+  isTickInCandleBucket,
 } from '../../packages/web/src/components/MultiChartTile';
 import {
   aggregateTo12HourBars,
@@ -63,6 +64,42 @@ describe('MultiChartTile session mutation & %chg reference helpers', () => {
     expect(canMutateLiveCandle('SPY', '5minute', 'extended', weekendMs)).toBe(false);
     expect(canMutateLiveCandle('SPY', '5minute', '24_5', holidayMs)).toBe(false);
     expect(canMutateLiveCandle('SPY', '5minute', 'extended', holidayMs)).toBe(false);
+
+    // EXTENDED_CURB (SPX Cboe GTH overnight 21:30 ET & Curb 16:30 ET) MUST NOT treat SPX cash index as RTH-open,
+    // while GTH-eligible SPX option contracts with bounds='24_5' remain live-updatable
+    const spxCurbMs = Date.UTC(2026, 11, 14, 21, 30, 0); // Mon 16:30 ET (Curb -> EXTENDED_CURB)
+    expect(canMutateLiveCandle('SPX', '5minute', 'regular', spxCurbMs)).toBe(false);
+    expect(canMutateLiveCandle('SPX', 'day', 'regular', spxCurbMs)).toBe(false);
+    expect(canMutateLiveCandle('SPX', '5minute', '24_5', overnightMs)).toBe(false);
+    expect(canMutateLiveCandle('SPX', '5minute', 'regular', overnightMs)).toBe(false);
+    expect(canMutateLiveCandle('SPX', '5minute', '24_5', overnightMs, true)).toBe(true);
+    expect(canMutateLiveCandle('SPX', '5minute', 'regular', overnightMs, true)).toBe(false);
+  });
+
+  it('isTickInCandleBucket guards against cross-bucket wick mutation across 5m, 09:30-aligned 1h, 12h, and daily bars', () => {
+    const bar5mStartSec = Math.floor(Date.parse('2026-12-14T15:30:00Z') / 1000);
+    expect(isTickInCandleBucket(bar5mStartSec, '5minute', bar5mStartSec * 1000)).toBe(true);
+    expect(isTickInCandleBucket(bar5mStartSec, '5minute', (bar5mStartSec + 299) * 1000)).toBe(true);
+    // Crossed into next 5m bucket -> must NOT mutate prior bar!
+    expect(isTickInCandleBucket(bar5mStartSec, '5minute', (bar5mStartSec + 300) * 1000)).toBe(false);
+    expect(isTickInCandleBucket(bar5mStartSec, '5minute', (bar5mStartSec - 1) * 1000)).toBe(false);
+
+    // 09:30 ET-aligned hourly bar (14:30Z -> covers [14:30Z, 15:30Z))
+    const bar1hStartSec = Math.floor(Date.parse('2026-12-14T14:30:00Z') / 1000);
+    expect(isTickInCandleBucket(bar1hStartSec, 'hour', Date.parse('2026-12-14T15:15:00Z'))).toBe(true);
+    expect(isTickInCandleBucket(bar1hStartSec, 'hour', Date.parse('2026-12-14T15:30:00Z'))).toBe(false);
+
+    // 12h override on 4hour source interval
+    const bar12hStartSec = Math.floor(Date.parse('2026-12-14T12:00:00Z') / 1000);
+    expect(
+      isTickInCandleBucket(bar12hStartSec, '4hour', Date.parse('2026-12-14T20:00:00Z'), 12 * 3_600),
+    ).toBe(true);
+    expect(
+      isTickInCandleBucket(bar12hStartSec, '4hour', Date.parse('2026-12-15T00:00:00Z'), 12 * 3_600),
+    ).toBe(false);
+    // Daily bars match same ET calendar day and reject prior day's bar
+    expect(isTickInCandleBucket(bar5mStartSec, 'day', Date.parse('2026-12-14T19:00:00Z'))).toBe(true);
+    expect(isTickInCandleBucket(bar5mStartSec, 'day', Date.parse('2026-12-15T15:00:00Z'))).toBe(false);
   });
 
   it('computes intraday %chg reference from prior ET session close instead of multi-day-old firstBar.open', () => {

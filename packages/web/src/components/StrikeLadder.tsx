@@ -117,6 +117,7 @@ interface StrikeLadderProps {
   isLiveMode?: boolean;
   isFrozenQuotes: boolean;
   isStaleTransition?: boolean;
+  isChainLoading?: boolean;
   ticketQty: number;
   orderType: OrderExecutionType;
   tradableOptionIds?: ReadonlySet<string>;
@@ -359,9 +360,11 @@ const TickCellButton = React.memo<TickCellButtonProps>(
       ? `⚡ DIRECT ${modeTag} ${action} ${ticketQty}× @ $${formatSubCentsPlain(priceSubCents)} (${
           hold.effectiveMode === 'ARMED_HOLD' ? `Hold ${directHoldMs}ms` : '1-Click'
         })`
-      : quote?.overnightMarkOnly
-        ? `GTH 15s Mark $${formatSubCentsPlain(priceSubCents)} (NBBO paused overnight) — click to load ${action}`
-        : side === 'bid'
+      : quote?.overnightStaleRth
+        ? `Overnight GTH quote stale (awaiting live 24/5 mark) — click to inspect`
+        : quote?.overnightMarkOnly
+          ? `GTH 15s Mark $${formatSubCentsPlain(quote.markSubCents)} (NBBO paused overnight) — click to load ${action}`
+          : side === 'bid'
           ? action === 'STC'
             ? 'Load STC (Sell to Close) @ BID'
             : 'Load STO (Sell to Open SHORT) @ BID'
@@ -472,6 +475,7 @@ export const StrikeLadder = React.memo<StrikeLadderProps>(
     isLiveMode = false,
     isFrozenQuotes,
     isStaleTransition = false,
+    isChainLoading = false,
     ticketQty,
     orderType,
     tradableOptionIds,
@@ -690,7 +694,12 @@ export const StrikeLadder = React.memo<StrikeLadderProps>(
 
     const upUnderlying = chain.underlyingChangePct >= 0;
     const directFireActive =
-      directFireEnabled && isLiveMode && safetyMode !== 'SAFE' && !isFrozenQuotes && !isStaleTransition;
+      directFireEnabled &&
+      isLiveMode &&
+      safetyMode !== 'SAFE' &&
+      !isFrozenQuotes &&
+      !isStaleTransition &&
+      !isChainLoading;
     const directHintPrefix = directFireActive ? '⚡ ' : '';
 
     const sizeRatioOf = (sz: number | null | undefined) => {

@@ -1269,5 +1269,176 @@ describe('evaluateOrderGuards', () => {
         ),
       ).toBe(true);
     });
+
+    it('Live Pricing Safety (CRITICAL #2 & HIGH #3): non-bypassable CROSSED_QUOTE block, STALE_OVERNIGHT_RTH_QUOTE block, and zero-NBBO overnightMarkOnly blocking SMART/MKT', () => {
+      // 1. Crossed quote (bid > ask) is non-ack-bypassable across limit, market, smart_chase, open & close
+      for (const orderType of ['limit', 'market', 'smart_chase'] as const) {
+        for (const action of ['BTO', 'STC'] as const) {
+          const crossed = evaluateOrderGuards(
+            makeBaseInput({
+              position:
+                action === 'STC'
+                  ? makePosition({ positionType: 'long', quantity: 2, availableQty: 2 })
+                  : null,
+              quote: makeQuote({
+                bidSubCents: 21_500,
+                askSubCents: 20_500,
+                markSubCents: 21_000,
+              }),
+              intent: makeIntent({
+                action,
+                orderType,
+                quantity: 1,
+                limitPriceSubCents: 21_000,
+                ackWideSpread: true,
+                ackCollarOverride: true,
+                ack0dte: true,
+              }),
+            }),
+          );
+          expect(crossed.allowed).toBe(false);
+          const crossedCheck = crossed.checks.find(
+            (c) => c.code === GUARD_CHECK_CODES.CROSSED_QUOTE,
+          );
+          expect(crossedCheck).toBeDefined();
+          expect(crossedCheck!.severity).toBe('BLOCK');
+          expect(crossedCheck!.allowed).toBe(false);
+          expect(crossedCheck!.requiresAck).toBeUndefined();
+          expect(
+            crossed.checks.some((c) => c.code === GUARD_CHECK_CODES.WIDE_SPREAD_ACK_REQUIRED),
+          ).toBe(false);
+        }
+      }
+
+      // 2. Unenriched stale overnight RTH quote (overnightStaleRth=true) blocks BOTH open and close even with all acks
+      const thuGthMs = Date.UTC(2026, 11, 18, 1, 30, 0); // Thu 20:30 ET (EXTENDED_CURB)
+      for (const action of ['BTO', 'STC'] as const) {
+        const staleRth = evaluateOrderGuards(
+          makeBaseInput({
+            nowMs: thuGthMs,
+            position:
+              action === 'STC'
+                ? makePosition({
+                    symbol: 'SPX',
+                    expirationDate: '2026-12-18',
+                    positionType: 'long',
+                    quantity: 2,
+                    availableQty: 2,
+                  })
+                : null,
+            quote: makeQuote({
+              symbol: 'SPX',
+              expirationDate: '2026-12-18',
+              bidSubCents: 0,
+              askSubCents: 0,
+              markSubCents: 49_000,
+              overnightMarkOnly: true,
+              overnightStaleRth: true,
+              quoteAsOfMs: thuGthMs - 500,
+            }),
+            intent: makeIntent({
+              symbol: 'SPX',
+              expirationDate: '2026-12-18',
+              action,
+              orderType: 'limit',
+              quantity: 1,
+              limitPriceSubCents: 49_000,
+              ackWideSpread: true,
+              ackCollarOverride: true,
+              ack0dte: true,
+            }),
+          }),
+        );
+        expect(staleRth.allowed).toBe(false);
+        expect(
+          staleRth.checks.some(
+            (c) =>
+              c.code === GUARD_CHECK_CODES.STALE_OVERNIGHT_RTH_QUOTE &&
+              c.severity === 'BLOCK' &&
+              !c.allowed,
+          ),
+        ).toBe(true);
+      }
+
+      // 3. Enriched overnightMarkOnly quote (bid=0, ask=0, mark>0, overnightStaleRth undefined) blocks SMART & MKT,
+      //    while allowing LIMIT close (STC) and acked LIMIT open (BTO)
+      const enrichedGthQuote = makeQuote({
+        symbol: 'SPX',
+        expirationDate: '2026-12-18',
+        bidSubCents: 0,
+        askSubCents: 0,
+        markSubCents: 30_000,
+        overnightMarkOnly: true,
+        quoteAsOfMs: thuGthMs - 500,
+      });
+      const smartOvernight = evaluateOrderGuards(
+        makeBaseInput({
+          nowMs: thuGthMs,
+          quote: enrichedGthQuote,
+          intent: makeIntent({
+            symbol: 'SPX',
+            expirationDate: '2026-12-18',
+            action: 'BTO',
+            orderType: 'smart_chase',
+            quantity: 1,
+            ackWideSpread: true,
+            ack0dte: true,
+          }),
+        }),
+      );
+      expect(smartOvernight.allowed).toBe(false);
+      expect(
+        smartOvernight.checks.some(
+          (c) => c.code === GUARD_CHECK_CODES.SMART_CHASE_NO_VALID_QUOTE && !c.allowed,
+        ),
+      ).toBe(true);
+
+      const mktOvernight = evaluateOrderGuards(
+        makeBaseInput({
+          nowMs: thuGthMs,
+          quote: enrichedGthQuote,
+          intent: makeIntent({
+            symbol: 'SPX',
+            expirationDate: '2026-12-18',
+            action: 'BTO',
+            orderType: 'market',
+            quantity: 1,
+            ackWideSpread: true,
+            ack0dte: true,
+          }),
+        }),
+      );
+      expect(mktOvernight.allowed).toBe(false);
+      expect(
+        mktOvernight.checks.some(
+          (c) => c.code === GUARD_CHECK_CODES.MARKET_BUY_ZERO_ASK && !c.allowed,
+        ),
+      ).toBe(true);
+
+      const limitCloseOvernight = evaluateOrderGuards(
+        makeBaseInput({
+          nowMs: thuGthMs,
+          position: makePosition({
+            symbol: 'SPX',
+            expirationDate: '2026-12-18',
+            positionType: 'long',
+            quantity: 1,
+            availableQty: 1,
+          }),
+          quote: enrichedGthQuote,
+          intent: makeIntent({
+            symbol: 'SPX',
+            expirationDate: '2026-12-18',
+            action: 'STC',
+            orderType: 'limit',
+            quantity: 1,
+            limitPriceSubCents: 30_000,
+            ackWideSpread: false,
+            ack0dte: true,
+          }),
+        }),
+      );
+      expect(limitCloseOvernight.allowed).toBe(true);
+    });
   });
 });

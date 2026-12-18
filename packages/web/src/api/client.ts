@@ -146,6 +146,56 @@ class CockpitApiClient {
   private static readonly WARM_QUOTE_THROTTLE_MS = 500;
   private static readonly WARM_QUOTE_HOVER_COOLDOWN_MS = 150;
   private static readonly WARM_QUOTE_MAX_ENTRIES = 128;
+  private static readonly FAST_REQUEST_TIMEOUT_MS = 10_000;
+  private static readonly SLOW_REQUEST_TIMEOUT_MS = 25_000;
+
+  private static resolveRequestTimeoutMs(
+    path: string,
+    method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
+    explicitTimeoutMs?: number,
+  ): number {
+    if (explicitTimeoutMs !== undefined && explicitTimeoutMs > 0) {
+      return explicitTimeoutMs;
+    }
+    if (
+      method !== 'GET' ||
+      path.startsWith('/api/v1/chain') ||
+      path.startsWith('/api/v1/charts') ||
+      path.startsWith('/api/v1/refresh') ||
+      path.startsWith('/api/v1/orders') ||
+      path.startsWith('/api/v1/account') ||
+      path.startsWith('/api/v1/auth')
+    ) {
+      return CockpitApiClient.SLOW_REQUEST_TIMEOUT_MS;
+    }
+    return CockpitApiClient.FAST_REQUEST_TIMEOUT_MS;
+  }
+
+  private static composeTimeoutSignal(
+    callerSignal: AbortSignal | undefined,
+    timeoutMs: number,
+  ): { signal: AbortSignal; cleanup: () => void } {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new DOMException(`Request timed out after ${timeoutMs}ms`, 'TimeoutError'));
+    }, timeoutMs);
+    const onCallerAbort = () => controller.abort(callerSignal?.reason);
+    if (callerSignal) {
+      if (callerSignal.aborted) {
+        clearTimeout(timer);
+        controller.abort(callerSignal.reason);
+      } else {
+        callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+    }
+    return {
+      signal: controller.signal,
+      cleanup: () => {
+        clearTimeout(timer);
+        callerSignal?.removeEventListener('abort', onCallerAbort);
+      },
+    };
+  }
 
   private csrfToken: string | null = null;
   private csrfRefreshPromise: Promise<SessionInitResult | null> | null = null;
@@ -176,6 +226,7 @@ class CockpitApiClient {
       signal?: AbortSignal;
       keepalive?: boolean;
       retriedCsrf?: boolean;
+      timeoutMs?: number;
     } = {},
   ): Promise<T> {
     const method = options.method ?? 'GET';
@@ -189,18 +240,30 @@ class CockpitApiClient {
       headers['X-CSRF-Token'] = this.csrfToken;
     }
 
-    const res = await fetch(path, {
-      method,
-      credentials: 'include',
-      headers,
-      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-      signal: options.signal,
-      keepalive: options.keepalive,
-    });
+    const timeoutMs = CockpitApiClient.resolveRequestTimeoutMs(path, method, options.timeoutMs);
+    const { signal: effectiveSignal, cleanup } = CockpitApiClient.composeTimeoutSignal(
+      options.signal,
+      timeoutMs,
+    );
 
-    const contentType = res.headers.get('content-type') ?? '';
-    const isJson = contentType.includes('application/json');
-    const data: unknown = isJson ? await res.json().catch(() => null) : await res.text().catch(() => '');
+    let res: Response;
+    let data: unknown;
+    try {
+      res = await fetch(path, {
+        method,
+        credentials: 'include',
+        headers,
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        signal: effectiveSignal,
+        keepalive: options.keepalive,
+      });
+
+      const contentType = res.headers.get('content-type') ?? '';
+      const isJson = contentType.includes('application/json');
+      data = isJson ? await res.json().catch(() => null) : await res.text().catch(() => '');
+    } finally {
+      cleanup();
+    }
 
     if (!res.ok) {
       const obj = data && typeof data === 'object' ? (data as Record<string, unknown>) : null;

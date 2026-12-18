@@ -1063,8 +1063,11 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
             data: {
               instruments: [
                 { id: 'opt-6970c', chain_id: 'chain-spxw-pm', chain_symbol: 'SPXW', expiration_date: '2026-12-17', strike_price: '6970.0000', type: 'call', state: 'active' },
+                { id: 'opt-6970p', chain_id: 'chain-spxw-pm', chain_symbol: 'SPXW', expiration_date: '2026-12-17', strike_price: '6970.0000', type: 'put', state: 'active' },
                 { id: 'opt-6975c', chain_id: 'chain-spxw-pm', chain_symbol: 'SPXW', expiration_date: '2026-12-17', strike_price: '6975.0000', type: 'call', state: 'active' },
+                { id: 'opt-6975p', chain_id: 'chain-spxw-pm', chain_symbol: 'SPXW', expiration_date: '2026-12-17', strike_price: '6975.0000', type: 'put', state: 'active' },
                 { id: 'opt-6980c', chain_id: 'chain-spxw-pm', chain_symbol: 'SPXW', expiration_date: '2026-12-17', strike_price: '6980.0000', type: 'call', state: 'active' },
+                { id: 'opt-6980p', chain_id: 'chain-spxw-pm', chain_symbol: 'SPXW', expiration_date: '2026-12-17', strike_price: '6980.0000', type: 'put', state: 'active' },
               ],
               next: 'page-2',
             },
@@ -4681,13 +4684,14 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
 
     const spxQuote = first.get(spxOptId)!;
     expect(spxQuote.markSubCents).toBe(30_000);
-    expect(spxQuote.bidSubCents).toBe(30_000);
-    expect(spxQuote.askSubCents).toBe(30_000);
+    expect(spxQuote.bidSubCents).toBe(0);
+    expect(spxQuote.askSubCents).toBe(0);
     expect(spxQuote.bidSize).toBeNull();
     expect(spxQuote.askSize).toBeNull();
     expect(spxQuote.highFillRateBuySubCents).toBeNull();
     expect(spxQuote.highFillRateSellSubCents).toBeNull();
     expect(spxQuote.overnightMarkOnly).toBe(true);
+    expect(spxQuote.overnightStaleRth).toBeUndefined();
     expect(spxQuote.quoteUpdatedAtMs).toBe(Date.parse('2026-12-18T04:33:15Z'));
 
     const spyQuote = first.get(spyOptId)!;
@@ -4760,7 +4764,16 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     expect(requestedHistIds).toHaveLength(10);
     expect(requestedHistIds[0]).toBe(spxOptId);
     expect(reorderedRes.get(spxOptId)!.overnightMarkOnly).toBe(true);
+    expect(reorderedRes.get(spxOptId)!.overnightStaleRth).toBeUndefined();
     expect(reorderedRes.get(spxOptId)!.markSubCents).toBe(31_000);
+    expect(reorderedRes.get(spxOptId)!.bidSubCents).toBe(0);
+    expect(reorderedRes.get(spxOptId)!.askSubCents).toBe(0);
+    // Overflow contracts past the 10-ID cap are STILL marked overnightMarkOnly + overnightStaleRth with cleared NBBO
+    const overflowQuote = reorderedRes.get(fillerIds[fillerIds.length - 1]!)!;
+    expect(overflowQuote.overnightMarkOnly).toBe(true);
+    expect(overflowQuote.overnightStaleRth).toBe(true);
+    expect(overflowQuote.bidSubCents).toBe(0);
+    expect(overflowQuote.askSubCents).toBe(0);
   });
 
   it('RateGovernor.endUrgentSaga() wakes queued Lane 0 URGENT_TRADING tasks when Lanes 1 & 2 are empty', async () => {
@@ -5657,5 +5670,427 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     // Latest bar close & high stitched from live quoteCache mark ($19.75)
     expect(body.bars[1]!.close).toBeCloseTo(liveMarkDollars, 2);
     expect(body.bars[1]!.high).toBeCloseTo(liveMarkDollars, 2);
+  });
+
+  it('Live Pricing Safety (CRITICAL #2, HIGH #4/#5/#6, MEDIUM #7/#8/#9/#10): overnight stale-RTH fallback, two-sided pagination + truncated flag, binary bisection, bounded caches, stale trigger quote re-fetch, lastQuotePollSuccessMs separation, and timestamp-bucketed synthetic candles', async () => {
+    // --- A. OfficialRobinhoodMcpClient: calls-only page 1 does NOT early-stop, binary bisection, overnight failure marking, timeouts & bounded caches ---
+    const gthNow = Date.UTC(2026, 11, 18, 4, 35, 0); // Thu 23:35 ET (EXTENDED_CURB for SPX)
+    const clock = new FakeClock(gthNow);
+    const rateGovernor = new RateGovernor({ clock, totalBurst: 30, totalRatePerSec: 30 });
+    stopCallbacks.push(async () => rateGovernor.dispose());
+
+    const oauthStub = {
+      getValidAccessToken: async () => 'tok-live-safety',
+    } as unknown as OAuthManager;
+    const client = new OfficialRobinhoodMcpClient({
+      mcpUrl: 'https://mcp.robinhood.com/mcp',
+      oauthManager: oauthStub,
+      rateGovernor,
+      clock,
+    });
+
+    const internal = client as unknown as {
+      toolSchemasByName: Map<string, Record<string, unknown>>;
+      availableToolNames: Set<string>;
+      callToolRaw: (
+        toolName: string,
+        args: Record<string, unknown>,
+        opts?: Record<string, unknown>,
+      ) => Promise<unknown>;
+      getToolTimeoutMs: (toolName: string, lane: RequestLane, mutation?: boolean) => number;
+      chainSettleOnOpenById: Map<string, boolean>;
+      indexPriorCloseCache: Map<string, unknown>;
+    };
+    for (const tool of [
+      'get_option_instruments',
+      'get_option_quotes',
+      'get_option_historicals',
+      'get_equity_quotes',
+      'get_option_chains',
+    ]) {
+      internal.availableToolNames.add(tool);
+      internal.toolSchemasByName.set(
+        tool,
+        tool === 'get_option_instruments'
+          ? { chain_id: {}, expiration_dates: {}, cursor: {} }
+          : { instrument_ids: {}, symbols: {} },
+      );
+    }
+
+    // A1. Lane-scoped timeouts (10s fast quotes vs 25s orders/chains)
+    expect(internal.getToolTimeoutMs('get_option_quotes', RequestLane.URGENT_TRADING, false)).toBe(10_000);
+    expect(internal.getToolTimeoutMs('get_equity_quotes', RequestLane.BACKGROUND, false)).toBe(10_000);
+    expect(internal.getToolTimeoutMs('get_option_instruments', RequestLane.INTERACTIVE, false)).toBe(25_000);
+    expect(internal.getToolTimeoutMs('place_option_order', RequestLane.URGENT_TRADING, true)).toBe(25_000);
+
+    // A2. Calls-only page 1 MUST NOT early-stop when !params.optionType (HIGH #4)
+    const eqCalls: string[][] = [];
+    let instPageCalls = 0;
+    internal.callToolRaw = async (toolName, args) => {
+      if (toolName === 'get_option_instruments') {
+        instPageCalls += 1;
+        if (!args['cursor']) {
+          return {
+            data: {
+              instruments: [
+                { id: 'c-1', chain_id: 'ch-1', chain_symbol: 'SPY', expiration_date: '2026-12-18', strike_price: '600', type: 'call', state: 'active' },
+                { id: 'c-2', chain_id: 'ch-1', chain_symbol: 'SPY', expiration_date: '2026-12-18', strike_price: '605', type: 'call', state: 'active' },
+                { id: 'c-3', chain_id: 'ch-1', chain_symbol: 'SPY', expiration_date: '2026-12-18', strike_price: '610', type: 'call', state: 'active' },
+              ],
+              next: 'cursor-puts-page',
+            },
+          };
+        }
+        return {
+          data: {
+            instruments: [
+              { id: 'p-1', chain_id: 'ch-1', chain_symbol: 'SPY', expiration_date: '2026-12-18', strike_price: '610', type: 'put', state: 'active' },
+              { id: 'p-2', chain_id: 'ch-1', chain_symbol: 'SPY', expiration_date: '2026-12-18', strike_price: '615', type: 'put', state: 'active' },
+            ],
+            next: 'cursor-far-otm',
+          },
+        };
+      }
+      if (toolName === 'get_option_quotes') {
+        return {
+          data: {
+            results: [
+              {
+                quote: {
+                  instrument_id: 'opt-spx-err',
+                  ask_price: '5.00',
+                  bid_price: '4.80',
+                  adjusted_mark_price: '4.90',
+                  updated_at: '2026-12-17T21:14:59Z', // >7h stale RTH close!
+                },
+              },
+            ],
+          },
+        };
+      }
+      if (toolName === 'get_option_historicals') {
+        throw new Error('Upstream 503 historicals unavailable');
+      }
+      if (toolName === 'get_equity_quotes') {
+        const syms = (args['symbols'] as string[]) ?? [];
+        eqCalls.push([...syms]);
+        if (syms.includes('BADSYM')) {
+          throw new Error('HTTP 400: unknown ticker symbol not found');
+        }
+        return {
+          data: {
+            quotes: syms.map((s) => ({
+              symbol: s,
+              quote: { last_trade_price: '100.00', previous_close: '99.00' },
+            })),
+          },
+        };
+      }
+      return { data: {} };
+    };
+
+    const pagedBothSides = await client.getOptionInstrumentsPaged({
+      symbol: 'SPY',
+      chainId: 'ch-1',
+      expirationDate: '2026-12-18',
+      stopAboveStrikeSubCents: 6_000_000,
+      minStrikesAboveSpot: 2,
+    });
+    expect(instPageCalls).toBe(2);
+    expect(pagedBothSides.instruments.some((i) => i.optionType === 'call')).toBe(true);
+    expect(pagedBothSides.instruments.some((i) => i.optionType === 'put')).toBe(true);
+    expect(pagedBothSides.complete).toBe(false);
+    expect(pagedBothSides.nextCursor).toBe('cursor-far-otm');
+
+    // A3. Overnight stale RTH quote when get_option_historicals throws STILL marks overnightMarkOnly + overnightStaleRth + clears NBBO (CRITICAL #2)
+    const hints = new Map([
+      [
+        'opt-spx-err',
+        {
+          optionId: 'opt-spx-err',
+          chainId: 'ch-spxw',
+          symbol: 'SPXW',
+          strikeSubCents: 69_000_000,
+          expirationDate: '2026-12-18',
+          optionType: 'call' as const,
+          multiplier: 100,
+          minTicks: { belowTickSubCents: 500, aboveTickSubCents: 1000, cutoffPriceSubCents: 30_000 },
+          settleOnOpen: false,
+          state: 'active',
+          tradable: true,
+        },
+      ],
+    ]);
+    const errRes = await client.getOptionQuotes(['opt-spx-err'], RequestLane.BACKGROUND, hints);
+    const failedOvernight = errRes.get('opt-spx-err')!;
+    expect(failedOvernight.overnightMarkOnly).toBe(true);
+    expect(failedOvernight.overnightStaleRth).toBe(true);
+    expect(failedOvernight.bidSubCents).toBe(0);
+    expect(failedOvernight.askSubCents).toBe(0);
+
+    // A4. Binary bisection on unknown equity symbol isolates BADSYM in O(log N) calls (<< N=16 fanout) (MEDIUM #8)
+    const sixteenSymbols = [
+      'S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7', 'S8',
+      'S9', 'S10', 'S11', 'BADSYM', 'S13', 'S14', 'S15', 'S16',
+    ];
+    const eqRes = await client.getEquityQuotes(sixteenSymbols, RequestLane.BACKGROUND);
+    expect(eqRes.size).toBe(15);
+    expect(eqRes.has('BADSYM')).toBe(false);
+    // 1 initial 16-sym call + 2*4 bisection calls = 9 calls total (vs 1 + 16 = 17 for N-way fanout!)
+    expect(eqCalls.length).toBeLessThanOrEqual(9);
+
+    // A5. clearSessionState clears chainSettleOnOpenById & indexPriorCloseCache (MEDIUM #10)
+    internal.chainSettleOnOpenById.set('ch-temp', true);
+    internal.indexPriorCloseCache.set('SPX', { prevCloseSubCents: 60_000_000, etDate: '2026-12-18', fetchedAtMs: gthNow });
+    client.clearSessionState();
+    expect(internal.chainSettleOnOpenById.size).toBe(0);
+    expect(internal.indexPriorCloseCache.size).toBe(0);
+
+    // --- B. End-to-end BFF tests: ChainSnapshot.truncated, stale trigger quote live re-fetch, lastQuotePollSuccessMs separation, and synthetic candle timestamp bucketing ---
+    const rthNow = Date.UTC(2026, 11, 14, 16, 12, 0); // Mon 2026-12-14 11:12 ET (RTH open)
+    const appClock = new FakeClock(rthNow);
+    const mcp = new FakeRobinhoodMcpServer({ port: 0, nowMs: rthNow, devBypassToken: 'live-safety-tok' });
+    const mcpInfo = await mcp.start();
+    stopCallbacks.push(() => mcp.stop());
+
+    const tokenStore = new InMemoryTokenStore({
+      accessToken: 'live-safety-tok',
+      refreshToken: null,
+      expiresAtMs: rthNow + 86_400_000 * 5,
+      clientId: 'sim-client',
+      redirectUri: 'http://127.0.0.1:41973/oauth/callback',
+      issuer: mcpInfo.baseUrl,
+    });
+    const ctx = createApp({
+      port: 0,
+      mcpUrl: mcpInfo.mcpUrl,
+      isSimServer: false,
+      dbPath: ':memory:',
+      tokenStore,
+      clock: appClock,
+      staticDir: null,
+      disableBackgroundPolling: true,
+      ignoreMarketClosed: false,
+      logLevel: 'silent',
+    });
+    stopCallbacks.push(() => ctx.close());
+
+    const runWithClock = async <T>(promise: Promise<T>): Promise<T> => {
+      let done = false;
+      let result!: T;
+      let err: unknown;
+      let hasErr = false;
+      const tracked = promise.then(
+        (v) => {
+          result = v;
+          done = true;
+        },
+        (e) => {
+          err = e;
+          hasErr = true;
+          done = true;
+        },
+      );
+      while (!done) {
+        await new Promise<void>((r) => setImmediate(r));
+        if (!done && appClock.pendingCount() > 0) await appClock.advance(250);
+      }
+      await tracked;
+      if (hasErr) throw err;
+      return result;
+    };
+
+    await runWithClock(ctx.initializeConnection());
+    const bootRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/bootstrap',
+      headers: { host: '127.0.0.1:41973' },
+      payload: { code: ctx.getInitialBootCode() },
+    });
+    const setCookie = bootRes.headers['set-cookie'];
+    const sessionCookie = (Array.isArray(setCookie) ? setCookie[0]! : String(setCookie)).split(';')[0]!;
+    const csrfToken = (bootRes.json() as { csrfToken: string }).csrfToken;
+    const authHeaders = {
+      host: '127.0.0.1:41973',
+      origin: 'http://127.0.0.1:41973',
+      cookie: sessionCookie,
+      'x-csrf-token': csrfToken,
+    };
+
+    // B1. ChainSnapshot propagates truncated=false when pagination complete (HIGH #4) and lastQuotePollSuccessMs is populated (HIGH #6)
+    const snap1 = ctx.buildSnapshot();
+    expect(snap1.activeChain).not.toBeNull();
+    expect(snap1.activeChain!.truncated).toBe(false);
+    expect(snap1.lastQuotePollSuccessMs).toBeGreaterThan(0);
+
+    // B2. Stale cached underlying quote on POST & PATCH /api/v1/triggers triggers live MCP getEquityQuotes fetch (HIGH #5)
+    const appMcp = ctx.mcpClient as unknown as {
+      getEquityQuotes: typeof ctx.mcpClient.getEquityQuotes;
+      getOptionQuotes: typeof ctx.mcpClient.getOptionQuotes;
+      getOptionInstrumentsPaged: typeof ctx.mcpClient.getOptionInstrumentsPaged;
+    };
+    const origGetEquityQuotes = appMcp.getEquityQuotes.bind(ctx.mcpClient);
+    let liveEqFetchCount = 0;
+    appMcp.getEquityQuotes = async (...args) => {
+      liveEqFetchCount += 1;
+      return origGetEquityQuotes(...args);
+    };
+
+    // Advance clock past staleQuoteWarningMs (5s) so cached underlying quote is stale!
+    await appClock.advance(8_000);
+    const heldPos = snap1.optionPositions[0]!;
+    const createTrigRes = await runWithClock(
+      ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/triggers',
+        headers: authHeaders,
+        payload: {
+          accountNumber: heldPos.accountNumber,
+          optionId: heldPos.optionId,
+          priceBasis: 'UNDERLYING',
+          triggerRole: 'EXIT',
+          condition: 'LTE',
+          targetUnderlyingSubCents: 100_000, // $10.00 (far below spot so not already breached)
+          exitPercent: 100,
+          exitStyle: 'SMART',
+        },
+      }),
+    );
+    expect(createTrigRes.statusCode).toBe(201);
+    expect(liveEqFetchCount).toBe(1);
+    const createdTriggerId = (createTrigRes.json() as { triggers: Array<{ id: string }> }).triggers[0]!.id;
+
+    // Advance another 8s -> PATCH /api/v1/triggers/:id MUST ALSO re-fetch live equity quote instead of trusting stale cache!
+    await appClock.advance(8_000);
+    const patchTrigRes = await runWithClock(
+      ctx.app.inject({
+        method: 'PATCH',
+        url: `/api/v1/triggers/${encodeURIComponent(createdTriggerId)}`,
+        headers: authHeaders,
+        payload: {
+          targetUnderlyingSubCents: 110_000,
+          allowImmediateTrigger: false,
+        },
+      }),
+    );
+    expect(patchTrigRes.statusCode).toBe(200);
+    expect(liveEqFetchCount).toBe(2);
+
+    // B3. ChainSnapshot.truncated=true when getOptionInstrumentsPaged stops with complete=false (HIGH #4)
+    const origGetInstPaged = appMcp.getOptionInstrumentsPaged.bind(ctx.mcpClient);
+    appMcp.getOptionInstrumentsPaged = async (...args) => {
+      const res = await origGetInstPaged(...args);
+      return { ...res, complete: false, nextCursor: 'more-strikes' };
+    };
+    const chainRes = await runWithClock(
+      ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/chain/select',
+        headers: authHeaders,
+        payload: { symbol: 'QQQ', strikeRadius: 6 },
+      }),
+    );
+    expect(chainRes.statusCode).toBe(200);
+    const chainBody = chainRes.json() as { activeChain?: { truncated?: boolean }; chain?: { truncated?: boolean } };
+    const selectedChain = chainBody.activeChain ?? chainBody.chain ?? ctx.buildSnapshot().activeChain;
+    expect(selectedChain?.truncated).toBe(true);
+    appMcp.getOptionInstrumentsPaged = origGetInstPaged;
+
+    // B4. Synthetic equity candle uses lastTradeAtMs (not poll wall-clock), so a stale trade from a prior bar
+    //     NEVER stamps a bogus synthetic candle in the current poll-time bucket (MEDIUM #9)
+    const barBucketSec = Math.floor(Math.floor(appClock.now() / 1000) / 300) * 300;
+    const prevBucketSec = barBucketSec - 300;
+    const appClientRaw = ctx.mcpClient as unknown as {
+      callToolRaw: (
+        name: string,
+        args: Record<string, unknown>,
+        opts?: Record<string, unknown>,
+      ) => Promise<unknown>;
+    };
+    const origAppCallRaw = appClientRaw.callToolRaw.bind(ctx.mcpClient);
+    appClientRaw.callToolRaw = async (name, args, opts) => {
+      if (name === 'get_equity_historicals') {
+        return {
+          data: {
+            results: [
+              {
+                symbol: 'AAPL',
+                bars: [
+                  {
+                    begins_at: new Date(prevBucketSec * 1000).toISOString(),
+                    open_price: '220.00',
+                    high_price: '221.00',
+                    low_price: '219.50',
+                    close_price: '220.50',
+                    volume: 1000,
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
+      return origAppCallRaw(name, args, opts);
+    };
+    // Seed AAPL equity quote with fresh poll quoteAsOfMs in current bucket, but stale lastTradeAtMs in prevBucketSec
+    appMcp.getEquityQuotes = async () =>
+      new Map([
+        [
+          'AAPL',
+          {
+            symbol: 'AAPL',
+            lastPriceSubCents: 2_250_000, // $225.00
+            bidSubCents: 2_249_900,
+            askSubCents: 2_250_100,
+            priorCloseSubCents: 2_200_000,
+            changePct: 2.27,
+            sparkline: [],
+            quoteAsOfMs: appClock.now() + 2_000,
+            lastTradeAtMs: (prevBucketSec - 60) * 1000, // older than last bar!
+          },
+        ],
+      ]);
+    await runWithClock(
+      ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/chain/select',
+        headers: authHeaders,
+        payload: { symbol: 'AAPL', strikeRadius: 6 },
+      }),
+    );
+    const staleCandleRes = await runWithClock(
+      ctx.app.inject({
+        method: 'GET',
+        url: '/api/v1/charts/candles?symbols=AAPL&interval=5minute&bounds=regular',
+        headers: authHeaders,
+      }),
+    );
+    expect(staleCandleRes.statusCode).toBe(200);
+    const staleAaplBars = (
+      staleCandleRes.json() as { charts: Record<string, { bars: Array<{ timeSec: number; close: number }> }> }
+    ).charts['AAPL']!.bars;
+    // Stale lastTradeAtMs (< prevBucketSec) MUST NOT append a synthetic bar in barBucketSec!
+    expect(staleAaplBars).toHaveLength(1);
+    expect(staleAaplBars[0]!.timeSec).toBe(prevBucketSec);
+    expect(staleAaplBars[0]!.close).toBeCloseTo(220.5, 2);
+
+    // B5. Separate lastQuotePollSuccessMs: refreshAccountOnly (orders/positions only, quotes already cached)
+    //     advances lastPollSuccessMs WITHOUT falsely advancing lastQuotePollSuccessMs (HIGH #6)
+    const beforeOrdersOnly = ctx.buildSnapshot();
+    const prevQuoteTs = beforeOrdersOnly.lastQuotePollSuccessMs ?? 0;
+    await appClock.advance(4_000);
+    const refreshAfterRes = await runWithClock(
+      ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/account/select',
+        headers: authHeaders,
+        payload: { accountNumber: heldPos.accountNumber },
+      }),
+    );
+    expect(refreshAfterRes.statusCode).toBe(200);
+    // All positions & equities are already cached -> 0 new quote fetches -> lastPollSuccessMs advances, lastQuotePollSuccessMs stays at prevQuoteTs!
+    const afterOrdersOnly = ctx.buildSnapshot();
+    expect(afterOrdersOnly.lastPollSuccessMs).toBeGreaterThan(prevQuoteTs);
+    expect(afterOrdersOnly.lastQuotePollSuccessMs).toBe(prevQuoteTs);
   });
 });

@@ -26,6 +26,7 @@ import {
   type ChartBounds,
   type ChartInterval,
 } from '../lib/chartsAndAnalytics';
+import { isUsEquityExtendedSessionOpen } from '../lib/chartUtils';
 import { formatPct } from '../utils/format';
 import { TickerLogo } from './TickerLogo';
 import { TosActiveTraderCell, type TosTapePrint } from './TosActiveTraderCell';
@@ -99,6 +100,7 @@ const HIGHER_TF_CACHE_TTL_MS = 120_000;
 const INTRADAY_REFRESH_MS = 30_000;
 const L2_POLL_MS = 5_000;
 const MAX_TAPE_PRINTS = 40;
+const MAX_TAPE_TRACKED_KEYS = 64;
 
 const QUICK_TICKER_SYMBOLS = ['SPY', 'QQQ', 'IWM', 'NVDA', 'TSLA', 'AAPL', 'SPX'] as const;
 const DEFAULT_TAPE_SYMBOLS = ['SPY', 'QQQ', 'NVDA'];
@@ -403,6 +405,7 @@ function positionToQuote(
     volume: pos.volume,
     quoteAsOfMs: pos.quoteAsOfMs,
     ...(pos.overnightMarkOnly ? { overnightMarkOnly: true } : {}),
+    ...(pos.overnightStaleRth ? { overnightStaleRth: true } : {}),
   };
 }
 
@@ -957,6 +960,23 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
       };
     }, [isAuthenticated, linkedSymbol, bounds, requiredIntervalsKey, writeCachedBars]);
 
+    // Gate L2 polling strictly on at least one visible pod needing equity/L2 depth and an open session
+    const hasVisibleEquityPod = useMemo(() => {
+      if (maximizedPodIdx !== null) {
+        return pods[maximizedPodIdx]?.mode === 'equity';
+      }
+      for (let i = 0; i < podCount; i++) {
+        if (pods[i]?.mode === 'equity') return true;
+      }
+      return false;
+    }, [pods, podCount, maximizedPodIdx]);
+
+    const isL2MarketClosed = useMemo(() => {
+      if (snapshot?.isSimServer) return false;
+      const nowMs = snapshot?.serverNowMs && snapshot.serverNowMs > 0 ? snapshot.serverNowMs : Date.now();
+      return !isUsEquityExtendedSessionOpen(nowMs);
+    }, [snapshot?.isSimServer, snapshot?.serverNowMs]);
+
     // Equity L2 Price Book polling (abort-managed on symbol switch, manual refresh, and 5s interval)
     useEffect(() => {
       const symbolChanged = prevL2SymbolRef.current !== linkedSymbol;
@@ -964,7 +984,13 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
       if (symbolChanged || CASH_INDEX_SYMBOLS.has(linkedSymbol)) {
         setEquityBook(null);
       }
-      if (!isAuthenticated || !linkedSymbol || CASH_INDEX_SYMBOLS.has(linkedSymbol)) {
+      if (
+        !isAuthenticated ||
+        !linkedSymbol ||
+        CASH_INDEX_SYMBOLS.has(linkedSymbol) ||
+        !hasVisibleEquityPod ||
+        isL2MarketClosed
+      ) {
         return;
       }
 
@@ -998,7 +1024,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
         clearInterval(timer);
         activeController?.abort();
       };
-    }, [isAuthenticated, linkedSymbol, l2RefreshNonce]);
+    }, [isAuthenticated, linkedSymbol, l2RefreshNonce, hasVisibleEquityPod, isL2MarketClosed]);
 
     // Always gate bars to the current (linkedSymbol|bounds) context — zero stale-symbol Render 1 bleed!
     const activeBarsByInterval: BarsByInterval = useMemo(() => {
@@ -1381,12 +1407,33 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
         };
       }
 
+      const trackedNormalized = new Set<string>();
+      for (const rawSym of tracked) {
+        const norm = normalizeSymbol(rawSym);
+        if (norm) trackedNormalized.add(norm);
+      }
+      if (lastEquityObsRef.current.size > MAX_TAPE_TRACKED_KEYS) {
+        for (const key of lastEquityObsRef.current.keys()) {
+          if (lastEquityObsRef.current.size <= MAX_TAPE_TRACKED_KEYS) break;
+          if (!trackedNormalized.has(key)) {
+            lastEquityObsRef.current.delete(key);
+          }
+        }
+      }
+
       if (Object.keys(nextPrints).length > 0) {
         setTapeBySymbol((prev) => {
           const next = { ...prev };
           for (const [sym, print] of Object.entries(nextPrints)) {
             const existing = next[sym] ?? EMPTY_TAPE;
             next[sym] = [print, ...existing].slice(0, MAX_TAPE_PRINTS);
+          }
+          const keys = Object.keys(next);
+          if (keys.length > MAX_TAPE_TRACKED_KEYS) {
+            for (const key of keys) {
+              if (Object.keys(next).length <= MAX_TAPE_TRACKED_KEYS) break;
+              if (!trackedNormalized.has(key)) delete next[key];
+            }
           }
           return next;
         });
@@ -1486,12 +1533,28 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
         };
       }
 
+      if (lastOptionObsRef.current.size > MAX_TAPE_TRACKED_KEYS) {
+        for (const key of lastOptionObsRef.current.keys()) {
+          if (lastOptionObsRef.current.size <= MAX_TAPE_TRACKED_KEYS) break;
+          if (!seenOptIds.has(key)) {
+            lastOptionObsRef.current.delete(key);
+          }
+        }
+      }
+
       if (Object.keys(updates).length > 0) {
         setOptionTapeById((prev) => {
           const next = { ...prev };
           for (const [optId, print] of Object.entries(updates)) {
             const existing = next[optId] ?? EMPTY_TAPE;
             next[optId] = [print, ...existing].slice(0, MAX_TAPE_PRINTS);
+          }
+          const keys = Object.keys(next);
+          if (keys.length > MAX_TAPE_TRACKED_KEYS) {
+            for (const key of keys) {
+              if (Object.keys(next).length <= MAX_TAPE_TRACKED_KEYS) break;
+              if (!seenOptIds.has(key)) delete next[key];
+            }
           }
           return next;
         });

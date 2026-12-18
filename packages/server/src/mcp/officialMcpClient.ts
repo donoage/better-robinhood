@@ -717,12 +717,79 @@ export class OfficialRobinhoodMcpClient {
    * - Tracks Mcp-Session-Id and HTTP Date clock skew.
    * - Surfaces HTTP 429 as RateLimitError and HTTP 404 (with session) as McpSessionExpiredError.
    */
+  private static readonly MAX_CHAIN_SETTLE_CACHE = 500;
+  private static readonly MAX_INDEX_PRIOR_CLOSE_CACHE = 100;
+  private static readonly MAX_INDEX_PRIOR_CLOSE_BACKOFF = 100;
+  private static readonly FAST_TOOL_TIMEOUT_MS = 10_000;
+  private static readonly SLOW_TOOL_TIMEOUT_MS = 25_000;
+  private static readonly SLOW_TIMEOUT_TOOLS = new Set<string>([
+    'get_option_instruments',
+    'get_option_chains',
+    'get_option_historicals',
+    'get_equity_historicals',
+    'get_index_historicals',
+    'get_option_orders',
+    'get_option_positions',
+    'get_equity_positions',
+    'get_portfolio',
+    'get_portfolio_historicals',
+    'get_realized_pnl',
+    'place_option_order',
+    'cancel_option_order',
+    'replace_option_order',
+    'cancel_all_option_orders',
+  ]);
+
+  private setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
+    map.delete(key);
+    while (map.size >= maxEntries) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey === undefined) break;
+      map.delete(oldestKey);
+    }
+    map.set(key, value);
+  }
+
+  private getToolTimeoutMs(toolName: string, _lane: RequestLane, mutation?: boolean): number {
+    if (mutation || OfficialRobinhoodMcpClient.SLOW_TIMEOUT_TOOLS.has(toolName)) {
+      return OfficialRobinhoodMcpClient.SLOW_TOOL_TIMEOUT_MS;
+    }
+    return OfficialRobinhoodMcpClient.FAST_TOOL_TIMEOUT_MS;
+  }
+
   private createAuthenticatedFetch(): typeof fetch {
     return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
       const executeAttempt = async (token: string): Promise<Response> => {
         const headers = new Headers(init?.headers);
         headers.set('Authorization', `Bearer ${token}`);
-        const res = await this.baseFetch(input, { ...init, headers });
+        const method = (
+          init?.method ??
+          (typeof Request !== 'undefined' && input instanceof Request ? input.method : 'GET')
+        ).toUpperCase();
+        // Attach a cancellable HTTP-layer timeout to non-GET requests (POST/DELETE) without killing
+        // the long-lived StreamableHTTP GET SSE stream. Always clearTimeout once headers settle.
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        let signal: AbortSignal | undefined = init?.signal ?? undefined;
+        if (method !== 'GET') {
+          const timeoutController = new AbortController();
+          timer = globalThis.setTimeout(() => {
+            timeoutController.abort(
+              new Error(`MCP HTTP ${method} timed out after ${OfficialRobinhoodMcpClient.SLOW_TOOL_TIMEOUT_MS}ms`),
+            );
+          }, OfficialRobinhoodMcpClient.SLOW_TOOL_TIMEOUT_MS);
+          (timer as { unref?: () => void }).unref?.();
+          signal = init?.signal
+            ? AbortSignal.any([init.signal, timeoutController.signal])
+            : timeoutController.signal;
+        }
+        let res: Response;
+        try {
+          res = await this.baseFetch(input, { ...init, headers, signal });
+        } finally {
+          if (timer !== null) {
+            globalThis.clearTimeout(timer);
+          }
+        }
 
         // Calibrate server clock offset from HTTP Date header
         const dateHeader = res.headers.get('date');
@@ -931,6 +998,9 @@ export class OfficialRobinhoodMcpClient {
     this.rhsAccountNumberByAccount.clear();
     this.optionWatchlistPositionTypes.clear();
     this.indexPriorCloseBackoff.clear();
+    this.indexPriorCloseCache.clear();
+    this.chainSettleOnOpenById.clear();
+    this.overnightOptionMarkCache.clear();
   }
 
   async disconnect(): Promise<void> {
@@ -1099,13 +1169,19 @@ export class OfficialRobinhoodMcpClient {
           if (opts.mutation) {
             this.assertReadyForMutation();
           }
+          const timeoutMs = this.getToolTimeoutMs(toolName, opts.lane, opts.mutation);
+          // Use MCP SDK's built-in cancellable `timeout` option (cleaned up in Protocol._onresponse)
+          // rather than an uncancellable AbortSignal.timeout that would fire delayed notifications/cancelled POSTs.
           const result = await this.client!.callTool(
             {
               name: toolName,
               arguments: args,
             },
             undefined,
-            effectiveSignal ? { signal: effectiveSignal } : undefined,
+            {
+              ...(effectiveSignal ? { signal: effectiveSignal } : {}),
+              timeout: timeoutMs,
+            },
           );
           return this.parseToolResult(toolName, result);
         };
@@ -1473,7 +1549,12 @@ export class OfficialRobinhoodMcpClient {
     for (const r of chainRecs) {
       const cid = String(r['id'] ?? r['chain_id'] ?? r['chainId'] ?? metadata.chainId);
       if (cid) {
-        this.chainSettleOnOpenById.set(cid, r['settle_on_open'] === true);
+        this.setBoundedMapEntry(
+          this.chainSettleOnOpenById,
+          cid,
+          r['settle_on_open'] === true,
+          OfficialRobinhoodMcpClient.MAX_CHAIN_SETTLE_CACHE,
+        );
       }
     }
 
@@ -1641,8 +1722,13 @@ export class OfficialRobinhoodMcpClient {
     const canEarlyStop = (): boolean => {
       if (stopSpot <= 0 || minAbove <= 0) return false;
       if (!isAscendingOrderConfirmed()) return false;
-      if (!params.optionType && sawCall && sawPut) {
-        return callStrikesAboveSpot.size >= minAbove && putStrikesAboveSpot.size >= minAbove;
+      if (!params.optionType) {
+        return (
+          sawCall &&
+          sawPut &&
+          callStrikesAboveSpot.size >= minAbove &&
+          putStrikesAboveSpot.size >= minAbove
+        );
       }
       return strikesAboveSpot.size >= minAbove;
     };
@@ -1849,11 +1935,22 @@ export class OfficialRobinhoodMcpClient {
     signal?: AbortSignal,
   ): Promise<void> {
     if (quotes.size === 0 || signal?.aborted) return;
-    if (!this.toolSchemasByName.has('get_option_historicals')) return;
 
     const nowMs = this.clock.now();
     const staleCandidates: OptionContractQuote[] = [];
     const toFetchIds: string[] = [];
+
+    const markUnenrichedStaleRth = (quote: OptionContractQuote): OptionContractQuote => ({
+      ...quote,
+      bidSubCents: 0,
+      askSubCents: 0,
+      bidSize: null,
+      askSize: null,
+      highFillRateBuySubCents: null,
+      highFillRateSellSubCents: null,
+      overnightMarkOnly: true,
+      overnightStaleRth: true,
+    });
 
     const applyOvernightMark = (
       quote: OptionContractQuote,
@@ -1862,19 +1959,21 @@ export class OfficialRobinhoodMcpClient {
     ): void => {
       const updatedAt = quote.quoteUpdatedAtMs ?? 0;
       if (markSubCents <= 0 || barTsMs <= updatedAt) return;
-      quotes.set(quote.optionId, {
+      const enriched: OptionContractQuote = {
         ...quote,
         markSubCents,
         lastTradeSubCents: markSubCents,
-        bidSubCents: markSubCents,
-        askSubCents: markSubCents,
+        bidSubCents: 0,
+        askSubCents: 0,
         bidSize: null,
         askSize: null,
         highFillRateBuySubCents: null,
         highFillRateSellSubCents: null,
         quoteUpdatedAtMs: barTsMs,
         overnightMarkOnly: true,
-      });
+      };
+      delete enriched.overnightStaleRth;
+      quotes.set(quote.optionId, enriched);
     };
 
     const orderedIds = [...prioritizedIds];
@@ -1882,6 +1981,8 @@ export class OfficialRobinhoodMcpClient {
     for (const oid of quotes.keys()) {
       if (!seenOrdered.has(oid)) orderedIds.push(oid);
     }
+
+    const canFetchHistoricals = this.toolSchemasByName.has('get_option_historicals');
 
     for (const oid of orderedIds) {
       const quote = quotes.get(oid);
@@ -1898,16 +1999,21 @@ export class OfficialRobinhoodMcpClient {
       );
       if (session.state !== 'EXTENDED_CURB') continue;
 
-      staleCandidates.push(quote);
+      // Unconditionally clear stale RTH NBBO and mark as unenriched overnight stale RTH FIRST
+      // so contracts past the 10-ID cap or failed historical fetches never leak stale RTH quotes.
+      const markedStale = markUnenrichedStaleRth(quote);
+      quotes.set(quote.optionId, markedStale);
+      staleCandidates.push(markedStale);
+
       const cached = this.overnightOptionMarkCache.get(quote.optionId);
       if (cached && nowMs - cached.fetchedAtMs < OfficialRobinhoodMcpClient.OVERNIGHT_MARK_TTL_MS) {
-        applyOvernightMark(quote, cached.markSubCents, cached.barTsMs);
-      } else if (toFetchIds.length < 10) {
+        applyOvernightMark(markedStale, cached.markSubCents, cached.barTsMs);
+      } else if (canFetchHistoricals && toFetchIds.length < 10) {
         toFetchIds.push(quote.optionId);
       }
     }
 
-    if (staleCandidates.length === 0 || toFetchIds.length === 0) return;
+    if (staleCandidates.length === 0 || toFetchIds.length === 0 || !canFetchHistoricals) return;
 
     try {
       const startTimeIso = new Date(nowMs - 10 * 60_000).toISOString();
@@ -2218,11 +2324,14 @@ export class OfficialRobinhoodMcpClient {
             }
             return;
           }
-          // Isolate each symbol individually once; any single bad symbol gets negative-cached for 10m
-          const singleBranches = eqSyms.map((sym) =>
-            fetchEquitiesIntoOut([sym], allowIndexFallback),
-          );
-          await this.runSettledBranches(singleBranches);
+          // Isolate unknown symbol(s) via binary bisection (O(log N) vs N-way fanout)
+          const mid = Math.ceil(eqSyms.length / 2);
+          const left = eqSyms.slice(0, mid);
+          const right = eqSyms.slice(mid);
+          await this.runSettledBranches([
+            fetchEquitiesIntoOut(left, allowIndexFallback),
+            fetchEquitiesIntoOut(right, allowIndexFallback),
+          ]);
           return;
         }
         throw err;
@@ -2802,17 +2911,27 @@ export class OfficialRobinhoodMcpClient {
               ? parsedBars[parsedBars.length - 2]!
               : lastBar;
 
-        this.indexPriorCloseCache.set(sym, {
-          prevCloseSubCents: priorBar.closeSubCents,
-          etDate: todayEt,
-          fetchedAtMs: now,
-        });
+        this.setBoundedMapEntry(
+          this.indexPriorCloseCache,
+          sym,
+          {
+            prevCloseSubCents: priorBar.closeSubCents,
+            etDate: todayEt,
+            fetchedAtMs: now,
+          },
+          OfficialRobinhoodMcpClient.MAX_INDEX_PRIOR_CLOSE_CACHE,
+        );
       }
 
       // Back off any requested symbol that still had no historical data
       for (const sym of needed) {
         if (this.indexPriorCloseCache.get(sym)?.etDate !== todayEt) {
-          this.indexPriorCloseBackoff.set(sym, now + 5 * 60_000);
+          this.setBoundedMapEntry(
+            this.indexPriorCloseBackoff,
+            sym,
+            now + 5 * 60_000,
+            OfficialRobinhoodMcpClient.MAX_INDEX_PRIOR_CLOSE_BACKOFF,
+          );
         }
       }
     } catch (err) {
@@ -2820,7 +2939,12 @@ export class OfficialRobinhoodMcpClient {
         throw err;
       }
       for (const sym of needed) {
-        this.indexPriorCloseBackoff.set(sym, now + 5 * 60_000);
+        this.setBoundedMapEntry(
+          this.indexPriorCloseBackoff,
+          sym,
+          now + 5 * 60_000,
+          OfficialRobinhoodMcpClient.MAX_INDEX_PRIOR_CLOSE_BACKOFF,
+        );
       }
     }
   }

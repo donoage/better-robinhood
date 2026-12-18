@@ -33,7 +33,8 @@ function isSameOptionQuote(cur: OptionContractQuote, next: OptionContractQuote):
     cur.theta === next.theta &&
     cur.vega === next.vega &&
     cur.impliedVolatility === next.impliedVolatility &&
-    Boolean(cur.overnightMarkOnly) === Boolean(next.overnightMarkOnly)
+    Boolean(cur.overnightMarkOnly) === Boolean(next.overnightMarkOnly) &&
+    Boolean(cur.overnightStaleRth) === Boolean(next.overnightStaleRth)
   );
 }
 
@@ -136,6 +137,7 @@ export function applyQuoteDeltaToSnapshot(
     ...cur,
     serverNowMs: delta.serverNowMs,
     lastPollSuccessMs: delta.lastPollSuccessMs ?? cur.lastPollSuccessMs,
+    lastQuotePollSuccessMs: delta.lastQuotePollSuccessMs ?? cur.lastQuotePollSuccessMs,
     activeChain: nextActiveChain,
     underlyingQuotes: nextUnderlyingQuotes,
     ...(accountMatches && delta.optionPositions ? { optionPositions: delta.optionPositions } : {}),

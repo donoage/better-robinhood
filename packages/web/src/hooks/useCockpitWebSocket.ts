@@ -245,6 +245,7 @@ export function useCockpitWebSocket(
       }
       if (msg.type === 'QUOTE_DELTA') {
         const delta = msg.data;
+        snapshotSeqRef.current += 1;
         lastHeartbeatMsRef.current = delta.serverNowMs;
         setSnapshot((cur) => applyQuoteDeltaToSnapshot(cur, delta));
         if (delta.optionQuotes.length > 0 && selectedOptionIdRef.current) {
@@ -255,6 +256,7 @@ export function useCockpitWebSocket(
       }
       if (msg.type === 'ORDER_STATE_DELTA') {
         const delta = msg.data;
+        snapshotSeqRef.current += 1;
         lastHeartbeatMsRef.current = delta.serverNowMs;
         const curAcct = snapshotRef.current?.activeAccountNumber ?? null;
         if (delta.activeAccountNumber === curAcct) {
@@ -491,11 +493,17 @@ export function useCockpitWebSocket(
         alertArmedTriggersAfterGap(reason, Math.round(wsGapMs / 1000));
       }
       const lastSuccess = snapshotRef.current?.lastPollSuccessMs ?? 0;
-      if (now - lastSuccess > 4_000 || wsGapMs > ARMED_TRIGGER_WATCHDOG_GAP_MS) {
+      const isWatchdogGap = wsGapMs > ARMED_TRIGGER_WATCHDOG_GAP_MS;
+      if (now - lastSuccess > 4_000 || isWatchdogGap) {
         const startSeq = snapshotSeqRef.current;
         void cockpitApi
           .getSnapshot()
-          .then((fresh) => applyIncomingSnapshot(fresh, { source: 'http', startSeq }))
+          .then((fresh) =>
+            applyIncomingSnapshot(
+              fresh,
+              isWatchdogGap ? { source: 'http' } : { source: 'http', startSeq },
+            ),
+          )
           .catch(() => null);
       }
     };

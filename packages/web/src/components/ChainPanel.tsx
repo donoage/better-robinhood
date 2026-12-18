@@ -735,6 +735,7 @@ export const ChainPanel = React.memo<ChainPanelProps>(
             isLiveMode={isLiveMode}
             isFrozenQuotes={isFrozenQuotes}
             isStaleTransition={isStaleTransition}
+            isChainLoading={isChainLoading}
             ticketQty={ticketQty}
             orderType={orderType}
             tradableOptionIds={tradableOptionIds}

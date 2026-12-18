@@ -2,6 +2,7 @@
   "name": "@better-robinhood/desktop",
   "version": "0.1.0",
   "description": "Cross-platform desktop wrapper (macOS & Windows) for Better Robinhood",
+  "author": "Better Robinhood Contributors",
   "main": "./dist/main.js",
   "type": "module",
   "scripts": {
@@ -9,14 +10,14 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "stage:runtime": "node ./scripts/stage-runtime.mjs",
     "dev": "npm run build && electron ./dist/main.js",
-    "package:mac": "npm run build && npm run stage:runtime && electron-builder --mac --config ./electron-builder.yml",
-    "package:win": "npm run build && npm run stage:runtime && electron-builder --win --config ./electron-builder.yml"
+    "package:mac": "npm run build && npm run stage:runtime && electron-builder --mac --publish never --config ./electron-builder.yml",
+    "package:win": "npm run build && npm run stage:runtime && electron-builder --win --publish never --config ./electron-builder.yml"
   },
   "dependencies": {
     "electron-updater": "^6.6.2"
   },
   "devDependencies": {
-    "electron": "^35.2.0",
+    "electron": "35.7.5",
     "electron-builder": "^26.0.12"
   }
 }

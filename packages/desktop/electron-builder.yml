@@ -1,6 +1,7 @@
 appId: com.betterrobinhood.desktop
 productName: Better Robinhood
 copyright: Copyright © 2026 Better Robinhood Contributors
+electronVersion: 35.7.5
 directories:
   output: release
 files:

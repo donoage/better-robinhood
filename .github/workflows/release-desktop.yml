@@ -26,7 +26,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-14
+          - runner: macos-latest
             arch: arm64
           - runner: macos-15-intel
             arch: x64
@@ -74,7 +74,7 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           CSC_IDENTITY_AUTO_DISCOVERY: ${{ secrets.APPLE_CSC_LINK != '' && 'true' || 'false' }}
-        run: npx electron-builder --mac --${{ matrix.arch }} --config ./electron-builder.yml
+        run: npx electron-builder --mac --${{ matrix.arch }} --publish never --config ./electron-builder.yml
 
       - uses: actions/upload-artifact@v4
         with:
@@ -129,7 +129,7 @@ jobs:
         env:
           WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
-        run: npx electron-builder --win --x64 --config ./electron-builder.yml
+        run: npx electron-builder --win --x64 --publish never --config ./electron-builder.yml
 
       - uses: actions/upload-artifact@v4
         with:

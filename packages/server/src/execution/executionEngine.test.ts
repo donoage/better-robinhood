@@ -6796,4 +6796,542 @@ describe('ExecutionEngine & SqliteLedger Pass-1 Hardening + Best-Price SMART Cha
 
     ledger.close();
   });
+
+  it('watchPendingCancelSettlement fast-settles non-terminal cancel responses to CANCELLED within 250ms and aborts cleanly on shutdown', async () => {
+    const clock = new FakeClock(OPEN_MARKET_NOW_MS);
+    const ledger = new SqliteLedger(':memory:');
+    ledger.saveRiskPolicy({ ...DEFAULT_RISK_POLICY, mode: 'LIVE' }, clock.now());
+
+    const localId = 'loc-fast-cancel-1';
+    const brokerOrderId = 'brk-fast-cancel-1';
+    ledger.insertOrder({
+      id: localId,
+      refId: '99999999-9999-4999-8999-999999999991',
+      payloadHash: 'hash-fast-cancel-1',
+      brokerOrderId,
+      parentOrderId: null,
+      sagaId: null,
+      accountNumber: 'ACCT-A',
+      optionId: 'opt-fast-cancel-1',
+      contractLabel: 'SPY 600C',
+      action: 'BTO',
+      orderType: 'limit',
+      side: 'buy',
+      positionEffect: 'open',
+      quantity: 1,
+      filledQuantity: 0,
+      limitPriceSubCents: 20_000,
+      multiplier: 100,
+      state: 'ACCEPTED_WORKING',
+      rejectReason: null,
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    });
+
+    let cachedOrders: BrokerOrder[] = [
+      {
+        brokerOrderId,
+        refId: '99999999-9999-4999-8999-999999999991',
+        accountNumber: 'ACCT-A',
+        chainSymbol: 'SPY',
+        legs: [{ optionId: 'opt-fast-cancel-1', side: 'buy', positionEffect: 'open', ratioQuantity: 1 }],
+        isMultiLeg: false,
+        quantity: 1,
+        processedQuantity: 0,
+        remainingQuantity: 1,
+        limitPriceSubCents: 20_000,
+        orderType: 'limit',
+        timeInForce: 'gfd',
+        state: 'confirmed',
+        isReplaceable: false,
+        createdAtMs: clock.now(),
+        updatedAtMs: clock.now(),
+      },
+    ];
+
+    let fetchCount = 0;
+    const optimisticSpy = vi.fn();
+    const stateMutatedSpy = vi.fn();
+    const mcpClient = {
+      getTransportState: () => 'READY' as const,
+      cancelOptionOrder: vi.fn(async () => ({ cancelled: true as const, brokerOrderId })),
+      getOptionOrderById: vi.fn(async () => {
+        fetchCount += 1;
+        return {
+          ...cachedOrders[0]!,
+          state: fetchCount >= 1 ? 'cancelled' : 'pending_cancel',
+          remainingQuantity: fetchCount >= 1 ? 0 : 1,
+          updatedAtMs: clock.now(),
+        };
+      }),
+      getOptionOrders: vi.fn(async () => cachedOrders),
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const stateProvider: BrokerStateProvider = {
+      getAccounts: () => [],
+      getActiveAccountNumber: () => 'ACCT-A',
+      getPortfolio: () => null,
+      getOptionPositions: () => [],
+      getBrokerOrders: () => cachedOrders,
+      getQuote: () => null,
+      upsertQuote: () => {},
+      updateBrokerOrders: (orders) => {
+        cachedOrders = orders;
+      },
+      updateOptionPositions: () => {},
+    };
+
+    const engine = new ExecutionEngine({
+      ledger,
+      mcpClient,
+      stateProvider,
+      clock,
+      onOptimisticStateChanged: optimisticSpy,
+      onStateMutated: stateMutatedSpy,
+    });
+
+    await engine.cancelOrder(brokerOrderId);
+    expect(ledger.findOrderById(localId)?.state).toBe('CANCEL_REQUESTED');
+    expect(cachedOrders[0]?.state).toBe('pending_cancel');
+    expect(optimisticSpy).toHaveBeenCalledTimes(1);
+    expect(stateMutatedSpy).toHaveBeenCalledTimes(1);
+
+    // Advance virtual clock by 250ms: background watcher confirms terminal CANCELLED immediately
+    await clock.advance(250);
+    await new Promise<void>((r) => setImmediate(r));
+    expect(fetchCount).toBe(1);
+    expect(ledger.findOrderById(localId)?.state).toBe('CANCELLED');
+    expect(cachedOrders[0]?.state).toBe('cancelled');
+    expect(optimisticSpy).toHaveBeenCalledTimes(2);
+    expect(stateMutatedSpy).toHaveBeenCalledTimes(2);
+
+    // Verify abortAllActiveChases cleanly cancels an IN-FLIGHT pending-cancel watcher so no fetch runs after advance
+    const brokerOrderId2 = 'brk-fast-cancel-2';
+    cachedOrders = [
+      ...cachedOrders,
+      {
+        ...cachedOrders[0]!,
+        brokerOrderId: brokerOrderId2,
+        refId: '99999999-9999-4999-8999-999999999992',
+        state: 'confirmed',
+        remainingQuantity: 1,
+      },
+    ];
+    await engine.cancelOrder(brokerOrderId2);
+    engine.abortAllActiveChases();
+    await clock.advance(500);
+    await new Promise<void>((r) => setImmediate(r));
+    expect(fetchCount).toBe(1);
+    ledger.close();
+  });
+
+  it('flattenPosition disarms triggers before cancelling orders, finalizes ghost local closing orders, deep-scans locked orders past page 3, and settles already-terminal cancels', async () => {
+    const ledger = new SqliteLedger(':memory:');
+    ledger.saveRiskPolicy({ ...DEFAULT_RISK_POLICY, mode: 'LIVE' }, OPEN_MARKET_NOW_MS);
+    const clock = new FakeClock(OPEN_MARKET_NOW_MS);
+    const rateGovernor = new RateGovernor();
+    const optionId = 'opt-flatten-all-1';
+
+    const quote = makeQuote({
+      optionId,
+      symbol: 'SPXW',
+      bidSubCents: 50_000,
+      askSubCents: 52_000,
+      markSubCents: 51_000,
+      quoteAsOfMs: clock.now(),
+    });
+    const makePos = (overrides: Partial<OptionPosition> = {}): OptionPosition => ({
+      optionId,
+      chainId: 'chain-spxw',
+      accountNumber: 'ACCT-A',
+      symbol: 'SPXW',
+      strikeSubCents: 72_900_000,
+      expirationDate: '2026-12-18',
+      optionType: 'put',
+      positionType: 'long',
+      quantity: 3,
+      availableQty: 1,
+      workingCloseQty: 2,
+      collateralHeldQty: 0,
+      pendingExerciseQty: 0,
+      averageCostPerShareSubCents: 55_000,
+      multiplier: 100,
+      minTicks: PENNY_MIN_TICKS,
+      bidSubCents: 50_000,
+      askSubCents: 52_000,
+      markSubCents: 51_000,
+      lastTradeSubCents: 51_000,
+      priorCloseSubCents: 50_000,
+      unrealizedPnlCents: -120_000,
+      unrealizedPnlPct: -7.3,
+      marketValueCents: 1_530_000,
+      quoteAsOfMs: clock.now(),
+      dte: 1,
+      tradable: true,
+      ...overrides,
+    });
+
+    const events: string[] = [];
+    const restingCloseOrder: BrokerOrder = {
+      brokerOrderId: 'brk-flat-resting-1',
+      refId: 'aaaaaaaa-1111-4111-8111-111111111111',
+      accountNumber: 'ACCT-A',
+      chainSymbol: 'SPXW',
+      state: 'confirmed',
+      limitPriceSubCents: 60_000,
+      orderType: 'limit',
+      timeInForce: 'gfd',
+      quantity: 2,
+      processedQuantity: 0,
+      remainingQuantity: 2,
+      isMultiLeg: false,
+      isReplaceable: false,
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+      legs: [{ optionId, side: 'sell', positionEffect: 'close', ratioQuantity: 1 }],
+    };
+
+    // Track the resting STC locally in SQLite so we prove ghost local closing order is finalized before Step 6
+    const localRestingId = 'local-flat-resting-1';
+    ledger.insertOrder({
+      id: localRestingId,
+      refId: 'aaaaaaaa-1111-4111-8111-111111111111',
+      payloadHash: 'hash-flat-resting-1',
+      brokerOrderId: restingCloseOrder.brokerOrderId,
+      parentOrderId: null,
+      sagaId: null,
+      accountNumber: 'ACCT-A',
+      optionId,
+      contractLabel: 'SPXW 2026-12-18 $7290P',
+      action: 'STC',
+      side: 'sell',
+      positionEffect: 'close',
+      quantity: 2,
+      filledQuantity: 0,
+      limitPriceSubCents: 60_000,
+      multiplier: 100,
+      orderType: 'limit',
+      state: 'ACCEPTED_WORKING',
+      rejectReason: null,
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    });
+
+    let brokerPositions: OptionPosition[] = [makePos()];
+    let brokerOrders: BrokerOrder[] = [restingCloseOrder];
+    let restingCancelled = false;
+
+    const getOptionOrdersSpy = vi.fn(
+      async (
+        _acct: string,
+        _lane?: RequestLane,
+        _opts?: { maxPages?: number; stateGroup?: 'open' | 'closed' },
+      ) => {
+        if (!restingCancelled) {
+          return [restingCloseOrder];
+        }
+        // After cancel ACK, broker drops the order from open orders list
+        return [];
+      },
+    );
+
+    const cancelOptionOrderSpy = vi.fn(
+      async (brokerOrderId: string): Promise<BrokerOrder | { cancelled: true; brokerOrderId: string }> => {
+        events.push(`cancel:${brokerOrderId}`);
+        restingCancelled = true;
+        brokerPositions = [makePos({ availableQty: 3, workingCloseQty: 0 })];
+        // Return ack-only payload without BrokerOrder so Step 3 must finalize local ledger & cache
+        return { cancelled: true as const, brokerOrderId };
+      },
+    );
+
+    const placeOptionOrderSpy = vi.fn(async (params: { quantity: number; side: string }) => {
+      events.push(`place:${params.side}:${params.quantity}`);
+      const filled: BrokerOrder = {
+        brokerOrderId: 'brk-flat-close-all',
+        refId: 'bbbbbbbb-2222-4222-8222-222222222222',
+        accountNumber: 'ACCT-A',
+        chainSymbol: 'SPXW',
+        state: 'filled',
+        limitPriceSubCents: 49_900,
+        orderType: 'limit',
+        timeInForce: 'gfd',
+        quantity: params.quantity,
+        processedQuantity: params.quantity,
+        remainingQuantity: 0,
+        isMultiLeg: false,
+        isReplaceable: false,
+        createdAtMs: clock.now(),
+        updatedAtMs: clock.now(),
+        legs: [{ optionId, side: 'sell', positionEffect: 'close', ratioQuantity: 1 }],
+      };
+      return filled;
+    });
+
+    const mcpClient = {
+      getTransportState: () => 'READY' as const,
+      getOptionQuotes: vi.fn(async () => new Map([[optionId, { ...quote, quoteAsOfMs: clock.now() }]])),
+      getOptionPositions: vi.fn(async () => brokerPositions),
+      getOptionOrders: getOptionOrdersSpy,
+      getOptionOrderById: vi.fn(async () => null),
+      cancelOptionOrder: cancelOptionOrderSpy,
+      placeOptionOrder: placeOptionOrderSpy,
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const stateProvider: BrokerStateProvider = {
+      getAccounts: () => [
+        {
+          accountNumber: 'ACCT-A',
+          type: 'margin',
+          brokerageAccountType: 'individual',
+          agenticAllowed: true,
+          optionLevel: 'option_level_3',
+          state: 'active',
+        },
+      ],
+      getActiveAccountNumber: () => 'ACCT-A',
+      getPortfolio: () => null,
+      getOptionPositions: () => brokerPositions,
+      getBrokerOrders: () => brokerOrders,
+      getQuote: () => ({ ...quote, quoteAsOfMs: clock.now() }),
+      upsertQuote: () => {},
+      updateBrokerOrders: (orders) => {
+        brokerOrders = orders;
+      },
+      updateOptionPositions: (positions) => {
+        brokerPositions = positions;
+      },
+    };
+
+    const engine = new ExecutionEngine({
+      ledger,
+      mcpClient,
+      stateProvider,
+      rateGovernor,
+      clock,
+      sagaPollDelayMs: 20,
+    });
+
+    // 1. Pre-validation failure (frozen quote) must NEVER call onBeforeCancelOrders
+    const beforeCancelFrozenSpy = vi.fn(() => 2);
+    const frozenQuote = { ...quote, quoteAsOfMs: clock.now() - 60_000 };
+    (mcpClient.getOptionQuotes as ReturnType<typeof vi.fn>).mockResolvedValueOnce(
+      new Map([[optionId, frozenQuote]]),
+    );
+    stateProvider.getQuote = () => frozenQuote;
+    await expect(
+      engine.flattenPosition(
+        { accountNumber: 'ACCT-A', optionId, aggressionTicks: 1 },
+        { onBeforeCancelOrders: beforeCancelFrozenSpy },
+      ),
+    ).rejects.toThrow(/frozen quote/i);
+    expect(beforeCancelFrozenSpy).not.toHaveBeenCalled();
+
+    // Restore fresh quote
+    stateProvider.getQuote = () => ({ ...quote, quoteAsOfMs: clock.now() });
+
+    // 2. Full flatten with preOrders resting STC + local ledger row: disarms triggers -> cancels resting STC ->
+    //    finalizes ghost local order (ack-only cancel, broker drops from open list) -> unlocks all 3x -> sells all 3x!
+    const res = await engine.flattenPosition(
+      { accountNumber: 'ACCT-A', optionId, aggressionTicks: 1 },
+      {
+        onBeforeCancelOrders: () => {
+          events.push('disarm-triggers');
+          return 2;
+        },
+      },
+    );
+
+    expect(res.haltedForManual).toBe(false);
+    expect(res.alreadyFlat).toBe(false);
+    expect(res.qtyClosed).toBe(3);
+    expect(res.cancelledOrdersCount).toBe(1);
+    expect(res.cancelledTriggersCount).toBe(2);
+    expect(events).toEqual([
+      'disarm-triggers',
+      'cancel:brk-flat-resting-1',
+      'place:sell:3',
+    ]);
+    expect(ledger.findOrderById(localRestingId)?.state).toBe('CANCELLED');
+
+    // 3. External resting STC order (NOT in local SQLite, past bounded page 3):
+    //    availableQty=1 < quantity=3 triggers maxPages:10 deep-scan -> discovers & cancels it -> sells all 3x!
+    events.length = 0;
+    const externalOrder: BrokerOrder = {
+      ...restingCloseOrder,
+      brokerOrderId: 'brk-flat-external-page4',
+      refId: 'dddddddd-4444-4444-8444-444444444444',
+    };
+    let externalCancelled = false;
+    brokerPositions = [makePos({ quantity: 3, availableQty: 1, workingCloseQty: 2 })];
+    brokerOrders = [];
+    getOptionOrdersSpy.mockImplementation(
+      async (_acct: string, _lane?: RequestLane, opts?: { maxPages?: number }) => {
+        if (!externalCancelled) {
+          if ((opts?.maxPages ?? 3) <= 3) return [];
+          events.push('deep-scan');
+          return [externalOrder];
+        }
+        return [];
+      },
+    );
+    cancelOptionOrderSpy.mockImplementationOnce(async (brokerOrderId: string) => {
+      events.push(`cancel:${brokerOrderId}`);
+      externalCancelled = true;
+      brokerPositions = [makePos({ quantity: 3, availableQty: 3, workingCloseQty: 0 })];
+      return { ...externalOrder, state: 'cancelled', remainingQuantity: 0 };
+    });
+    const resDeep = await engine.flattenPosition(
+      { accountNumber: 'ACCT-A', optionId, aggressionTicks: 1 },
+      {
+        onBeforeCancelOrders: () => {
+          events.push('disarm-triggers');
+          return 1;
+        },
+      },
+    );
+    expect(resDeep.haltedForManual).toBe(false);
+    expect(resDeep.qtyClosed).toBe(3);
+    expect(resDeep.cancelledOrdersCount).toBe(1);
+    expect(resDeep.cancelledTriggersCount).toBe(1);
+    expect(events).toEqual([
+      'deep-scan',
+      'disarm-triggers',
+      'cancel:brk-flat-external-page4',
+      'place:sell:3',
+    ]);
+
+    // 4a. Cancel rejecting with "This order was not cancelled." resolves via authoritative closed-orders lookup
+    //     so a racing FILL is accurately accounted for (zero duplicate sell / zero ledger corruption!)
+    brokerPositions = [makePos({ quantity: 2, availableQty: 1, workingCloseQty: 1 })];
+    const racingFillOrder: BrokerOrder = {
+      ...restingCloseOrder,
+      brokerOrderId: 'brk-flat-racing-fill',
+      refId: 'cccccccc-3333-4333-8333-333333333333',
+      quantity: 1,
+      processedQuantity: 0,
+      remainingQuantity: 1,
+    };
+    const filledRacingOrder: BrokerOrder = {
+      ...racingFillOrder,
+      state: 'filled',
+      processedQuantity: 1,
+      remainingQuantity: 0,
+    };
+    brokerOrders = [racingFillOrder];
+    getOptionOrdersSpy.mockImplementation(
+      async (_acct: string, _lane?: RequestLane, opts?: { stateGroup?: 'open' | 'closed' }) => {
+        if (opts?.stateGroup === 'closed') {
+          return [filledRacingOrder];
+        }
+        if (opts?.stateGroup === 'open') {
+          return [racingFillOrder];
+        }
+        return [];
+      },
+    );
+    cancelOptionOrderSpy.mockRejectedValueOnce(
+      new McpToolError('cancel_option_order', 'This order was not cancelled.', {
+        isDeterministicReject: true,
+      }),
+    );
+    (mcpClient.getOptionPositions as ReturnType<typeof vi.fn>)
+      .mockResolvedValueOnce([makePos({ quantity: 2, availableQty: 1, workingCloseQty: 1 })])
+      .mockResolvedValue([makePos({ quantity: 1, availableQty: 1, workingCloseQty: 0 })]);
+
+    const resRacingFill = await engine.flattenPosition({
+      accountNumber: 'ACCT-A',
+      optionId,
+      aggressionTicks: 1,
+    });
+    expect(resRacingFill.haltedForManual).toBe(false);
+    // 2 held - 1 filled during cancel = only 1 remaining contract sold (never double-closes 2!)
+    expect(resRacingFill.qtyClosed).toBe(1);
+    expect(resRacingFill.cancelledOrdersCount).toBe(1);
+
+    // 4b. Cancel rejecting with "This order was not cancelled." when broker NEVER returns the authoritative
+    //     terminal order MUST halt for manual verification (never guess zero-fill CANCELLED) and warn about disarmed triggers!
+    brokerPositions = [makePos({ quantity: 2, availableQty: 1, workingCloseQty: 1 })];
+    (mcpClient.getOptionPositions as ReturnType<typeof vi.fn>).mockResolvedValue(brokerPositions);
+    const unseenTerminalOrder: BrokerOrder = {
+      ...restingCloseOrder,
+      brokerOrderId: 'brk-flat-unseen-terminal',
+      refId: 'eeeeeeee-5555-4555-8555-555555555555',
+      quantity: 1,
+      remainingQuantity: 1,
+    };
+    brokerOrders = [unseenTerminalOrder];
+    getOptionOrdersSpy.mockImplementation(
+      async (_acct: string, _lane?: RequestLane, opts?: { stateGroup?: 'open' | 'closed' }) => {
+        if (opts?.stateGroup === 'open') return [unseenTerminalOrder];
+        return [];
+      },
+    );
+    cancelOptionOrderSpy.mockRejectedValueOnce(
+      new McpToolError('cancel_option_order', 'This order was not cancelled.', {
+        isDeterministicReject: true,
+      }),
+    );
+    const haltUnseenPromise = engine.flattenPosition(
+      { accountNumber: 'ACCT-A', optionId, aggressionTicks: 1 },
+      { onBeforeCancelOrders: () => 2 },
+    );
+    for (let i = 0; i < 6; i++) {
+      await clock.advance(25);
+    }
+    const haltUnseenRes = await haltUnseenPromise;
+    expect(haltUnseenRes.haltedForManual).toBe(true);
+    expect(haltUnseenRes.reason).toContain('brk-flat-unseen-terminal');
+    expect(haltUnseenRes.reason).toContain('2 armed triggers were disarmed');
+    expect(haltUnseenRes.cancelledTriggersCount).toBe(2);
+
+    // 5a. Mixed-case optionId flatten matches prePos/orders/guards/case-sensitive quoteCache cleanly end-to-end
+    brokerPositions = [makePos({ quantity: 2, availableQty: 2, workingCloseQty: 0 })];
+    brokerOrders = [];
+    (mcpClient.getOptionPositions as ReturnType<typeof vi.fn>).mockResolvedValue(brokerPositions);
+    getOptionOrdersSpy.mockResolvedValue([]);
+    const origGetQuote = stateProvider.getQuote;
+    stateProvider.getQuote = (id: string) =>
+      id === quote.optionId ? { ...quote, quoteAsOfMs: clock.now() } : null;
+    try {
+      const resMixedCase = await engine.flattenPosition({
+        accountNumber: 'ACCT-A',
+        optionId: optionId.toUpperCase(),
+        aggressionTicks: 1,
+      });
+      expect(resMixedCase.haltedForManual).toBe(false);
+      expect(resMixedCase.qtyClosed).toBe(2);
+    } finally {
+      stateProvider.getQuote = origGetQuote;
+    }
+
+    // 5b. Post-Step-2 domain error preserves original class (GuardRejectedError with .evaluation, NOT bare Error -> HTTP 500) with disarm note
+    brokerPositions = [makePos({ quantity: 2, availableQty: 2, workingCloseQty: 0 })];
+    const origGetPositions = stateProvider.getOptionPositions;
+    let guardSimFlipped = false;
+    stateProvider.getOptionPositions = () =>
+      guardSimFlipped ? [makePos({ quantity: 2, availableQty: 0, workingCloseQty: 2 })] : brokerPositions;
+    let caughtDomainErr: unknown = null;
+    try {
+      await engine.flattenPosition(
+        { accountNumber: 'ACCT-A', optionId, aggressionTicks: 1 },
+        {
+          onBeforeCancelOrders: () => {
+            guardSimFlipped = true;
+            return 1;
+          },
+        },
+      );
+    } catch (err) {
+      caughtDomainErr = err;
+    } finally {
+      stateProvider.getOptionPositions = origGetPositions;
+    }
+    expect(caughtDomainErr).toBeInstanceOf(GuardRejectedError);
+    expect((caughtDomainErr as GuardRejectedError).evaluation).toBeDefined();
+    expect((caughtDomainErr as Error).message).toContain('1 armed trigger was disarmed');
+
+    rateGovernor.dispose();
+    ledger.close();
+  });
 });

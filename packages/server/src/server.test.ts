@@ -5448,4 +5448,143 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     const empty = await cache.getSeries('QQQ', '5minute', '24_5', 0, 500);
     expect(empty).toEqual({ bars: [], coverage: null });
   });
+
+  it('GET /api/v1/charts/option-candles supports bounds, falls back to regular when non-regular returns empty, and stitches live mark', async () => {
+    const fixedNow = Date.UTC(2026, 11, 18, 15, 0, 0); // Fri 10:00 ET (RTH)
+    const sim = new FakeRobinhoodMcpServer({ port: 0, nowMs: fixedNow, devBypassToken: 'opt-candle-tok' });
+    const addr = await sim.start();
+    stopCallbacks.push(() => sim.stop());
+
+    const tokenStore = new InMemoryTokenStore({
+      accessToken: 'opt-candle-tok',
+      refreshToken: null,
+      expiresAtMs: fixedNow + 86_400_000 * 5,
+      clientId: 'sim-client',
+      redirectUri: 'http://127.0.0.1:41973/oauth/callback',
+      issuer: addr.baseUrl,
+    });
+    const clock = new FakeClock(fixedNow);
+    const ctx = createApp({
+      port: 0,
+      mcpUrl: addr.mcpUrl,
+      isSimServer: true,
+      dbPath: ':memory:',
+      tokenStore,
+      clock,
+      staticDir: null,
+      disableBackgroundPolling: true,
+      ignoreMarketClosed: true,
+      logLevel: 'silent',
+    });
+    stopCallbacks.push(() => ctx.close());
+
+    const liveMarkDollars = 19.75;
+    const seedPos = [...sim.getSeedBrokerState().optionPositions.values()][0]!;
+    expect(seedPos).toBeTruthy();
+    const seedQuote = sim.getSeedBrokerState().quotes.get(seedPos.optionId);
+    if (seedQuote) {
+      seedQuote.markSubCents = Math.round(liveMarkDollars * 10_000);
+      seedQuote.bidSubCents = Math.round((liveMarkDollars - 0.1) * 10_000);
+      seedQuote.askSubCents = Math.round((liveMarkDollars + 0.1) * 10_000);
+      seedQuote.updatedAtMs = fixedNow;
+    }
+
+    let initDone = false;
+    const initP = ctx.initializeConnection().then(() => {
+      initDone = true;
+    });
+    while (!initDone) {
+      await new Promise<void>((r) => setImmediate(r));
+      if (!initDone && clock.pendingCount() > 0) await clock.advance(50);
+    }
+    await initP;
+    const bootRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/bootstrap',
+      headers: { host: '127.0.0.1:41973' },
+      payload: { code: ctx.getInitialBootCode() },
+    });
+    expect(bootRes.statusCode).toBe(200);
+    const setCookie = bootRes.headers['set-cookie'];
+    const sessionCookie = (Array.isArray(setCookie) ? setCookie[0]! : String(setCookie)).split(';')[0]!;
+    const csrfToken = (bootRes.json() as { csrfToken: string }).csrfToken;
+    const authHeaders = {
+      host: '127.0.0.1:41973',
+      origin: 'http://127.0.0.1:41973',
+      cookie: sessionCookie,
+      'x-csrf-token': csrfToken,
+    };
+
+    const snap = ctx.buildSnapshot();
+    const firstOpt = snap.optionPositions.find((p) => p.optionId === seedPos.optionId)!;
+    expect(firstOpt).toBeTruthy();
+
+    // Intercept get_option_historicals to return empty on bounds='24_5' and bars on fallback bounds='regular'
+    const rawHistCalls: Array<Record<string, unknown>> = [];
+    const internalClient = ctx.mcpClient as unknown as {
+      callToolRaw: (
+        name: string,
+        args: Record<string, unknown>,
+        opts?: Record<string, unknown>,
+      ) => Promise<unknown>;
+    };
+    const origCallToolRaw = internalClient.callToolRaw.bind(internalClient);
+    internalClient.callToolRaw = async (name, args, opts) => {
+      if (name === 'get_option_historicals') {
+        rawHistCalls.push({ ...args });
+        if (args['bounds'] === '24_5') {
+          return { results: [{ id: firstOpt.optionId, data_points: [] }] };
+        }
+        const bucketSec = Math.floor(Math.floor(fixedNow / 1000) / 300) * 300;
+        return {
+          results: [
+            {
+              id: firstOpt.optionId,
+              data_points: [
+                {
+                  begins_at: new Date((bucketSec - 300) * 1000).toISOString(),
+                  open_price: '12.00',
+                  high_price: '12.50',
+                  low_price: '11.80',
+                  close_price: '12.20',
+                  volume: 42,
+                },
+                {
+                  begins_at: new Date(bucketSec * 1000).toISOString(),
+                  open_price: '12.20',
+                  high_price: '12.60',
+                  low_price: '12.10',
+                  close_price: '12.40',
+                  volume: 55,
+                },
+              ],
+            },
+          ],
+        };
+      }
+      return origCallToolRaw(name, args, opts);
+    };
+
+    const res = await ctx.app.inject({
+      method: 'GET',
+      url: `/api/v1/charts/option-candles?optionId=${encodeURIComponent(firstOpt.optionId)}&interval=5minute&bounds=24_5`,
+      headers: authHeaders,
+    });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as {
+      ok: boolean;
+      optionId: string;
+      interval: string;
+      bounds: string;
+      bars: Array<{ timeSec: number; open: number; high: number; low: number; close: number; volume: number }>;
+    };
+    expect(body.ok).toBe(true);
+    expect(body.bounds).toBe('24_5');
+    expect(body.bars).toHaveLength(2);
+    // Verified fallback: first tried bounds='24_5', then retried bounds='regular'
+    expect(rawHistCalls.map((c) => c['bounds'])).toEqual(['24_5', 'regular']);
+    // Latest bar close & high stitched from live quoteCache mark ($19.75)
+    expect(body.bars[1]!.close).toBeCloseTo(liveMarkDollars, 2);
+    expect(body.bars[1]!.high).toBeCloseTo(liveMarkDollars, 2);
+  });
 });

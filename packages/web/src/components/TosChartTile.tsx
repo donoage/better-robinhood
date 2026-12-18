@@ -1378,11 +1378,11 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
           <button
             type="button"
             onClick={() => onToggleMaximize(timeframeId)}
-            title={isMaximized ? 'Restore grid' : `Maximize ${timeframeLabel} chart`}
+            title={isMaximized ? 'Restore grid' : `Expand / Maximize ${timeframeLabel} chart`}
             aria-label={
               isMaximized
                 ? `Restore grid from ${timeframeLabel}`
-                : `Maximize ${timeframeLabel} chart`
+                : `Expand ${timeframeLabel} chart`
             }
             className={`h-[20px] px-1.5 rounded-[3px] border font-mono-num text-compact font-semibold leading-none inline-flex items-center justify-center gap-1 whitespace-nowrap shrink-0 transition-colors ${
               isMaximized
@@ -1399,7 +1399,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
             ) : (
               <Maximize2 className="w-3 h-3 shrink-0" strokeWidth={1.6} aria-hidden="true" />
             )}
-            <span>{isMaximized ? 'Restore' : 'Max'}</span>
+            <span>{isMaximized ? 'Restore' : 'Expand'}</span>
           </button>
         </div>
       </div>

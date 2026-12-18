@@ -566,19 +566,22 @@ class CockpitApiClient {
   public async getOptionCandles(
     optionId: string,
     interval: ChartInterval | string = '5minute',
+    bounds: ChartBounds = 'regular',
     signal?: AbortSignal,
-  ): Promise<{ ok: true; optionId: string; interval: string; bars: CandleBar[] }> {
+  ): Promise<{ ok: true; optionId: string; interval: string; bounds: ChartBounds; bars: CandleBar[] }> {
     const trimmed = optionId.trim();
     if (!trimmed) {
-      return { ok: true, optionId: '', interval: String(interval), bars: [] };
+      return { ok: true, optionId: '', interval: String(interval), bounds, bars: [] };
     }
     const query = new URLSearchParams();
     query.set('optionId', trimmed);
     query.set('interval', String(interval));
+    query.set('bounds', bounds);
     const res = await this.request<{
       ok?: boolean;
       optionId?: string;
       interval?: string;
+      bounds?: ChartBounds;
       bars?: unknown[];
     }>(`/api/v1/charts/option-candles?${query.toString()}`, {
       method: 'GET',
@@ -594,6 +597,7 @@ class CockpitApiClient {
       ok: true,
       optionId: res?.optionId ?? trimmed,
       interval: res?.interval ?? String(interval),
+      bounds: res?.bounds ?? bounds,
       bars,
     };
   }
@@ -737,7 +741,12 @@ class CockpitApiClient {
     });
   }
 
-  public async cancelOrder(brokerOrderId: string): Promise<{ ok?: boolean }> {
+  public async cancelOrder(brokerOrderId: string): Promise<{
+    ok?: boolean;
+    brokerOrderId?: string;
+    brokerState?: string | null;
+    order?: LocalOrderRecord | null;
+  }> {
     return this.request(`/api/v1/orders/${encodeURIComponent(brokerOrderId)}/cancel`, {
       method: 'POST',
       body: {},
@@ -758,6 +767,8 @@ class CockpitApiClient {
     haltedForManual?: boolean;
     reason?: string;
     qtyClosed?: number;
+    cancelledOrdersCount?: number;
+    cancelledTriggersCount?: number;
     order?: LocalOrderRecord;
   }> {
     return this.request('/api/v1/orders/flatten', {

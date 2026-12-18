@@ -547,21 +547,22 @@ export class SqliteLedger {
   ): LocalOrderRecord[] {
     const terminals = [...TERMINAL_ORDER_STATES];
     const placeholders = terminals.map(() => '?').join(', ');
+    const trimmedOptId = optionId.trim();
     const rows = accountNumber
       ? (this.db
           .prepare(
             `SELECT * FROM orders
-             WHERE option_id = ? AND account_number = ? AND state NOT IN (${placeholders})
+             WHERE LOWER(TRIM(option_id)) = LOWER(?) AND account_number = ? AND state NOT IN (${placeholders})
              ORDER BY created_at_ms ASC`,
           )
-          .all(optionId, accountNumber, ...terminals) as Record<string, unknown>[])
+          .all(trimmedOptId, accountNumber, ...terminals) as Record<string, unknown>[])
       : (this.db
           .prepare(
             `SELECT * FROM orders
-             WHERE option_id = ? AND state NOT IN (${placeholders})
+             WHERE LOWER(TRIM(option_id)) = LOWER(?) AND state NOT IN (${placeholders})
              ORDER BY created_at_ms ASC`,
           )
-          .all(optionId, ...terminals) as Record<string, unknown>[]);
+          .all(trimmedOptId, ...terminals) as Record<string, unknown>[]);
     const records = rows.map(rowToOrder);
     if (!excludeOrderIds || excludeOrderIds.size === 0) return records;
     return records.filter((r) => !excludeOrderIds.has(r.id));
@@ -574,17 +575,18 @@ export class SqliteLedger {
   ): LocalOrderRecord[] {
     const lockingList = [...CONTRACT_LOCKING_STATES];
     const placeholders = lockingList.map(() => '?').join(', ');
+    const trimmedOptId = optionId.trim();
     const rows = accountNumber
       ? (this.db
           .prepare(
-            `SELECT * FROM orders WHERE option_id = ? AND account_number = ? AND state IN (${placeholders}) ORDER BY created_at_ms ASC`,
+            `SELECT * FROM orders WHERE LOWER(TRIM(option_id)) = LOWER(?) AND account_number = ? AND state IN (${placeholders}) ORDER BY created_at_ms ASC`,
           )
-          .all(optionId, accountNumber, ...lockingList) as Record<string, unknown>[])
+          .all(trimmedOptId, accountNumber, ...lockingList) as Record<string, unknown>[])
       : (this.db
           .prepare(
-            `SELECT * FROM orders WHERE option_id = ? AND state IN (${placeholders}) ORDER BY created_at_ms ASC`,
+            `SELECT * FROM orders WHERE LOWER(TRIM(option_id)) = LOWER(?) AND state IN (${placeholders}) ORDER BY created_at_ms ASC`,
           )
-          .all(optionId, ...lockingList) as Record<string, unknown>[]);
+          .all(trimmedOptId, ...lockingList) as Record<string, unknown>[]);
     const records = rows.map(rowToOrder);
     if (!excludeOrderIds || excludeOrderIds.size === 0) return records;
     return records.filter((r) => !excludeOrderIds.has(r.id));
@@ -606,21 +608,22 @@ export class SqliteLedger {
   ): LocalOrderRecord[] {
     const terminals = [...TERMINAL_ORDER_STATES];
     const placeholders = terminals.map(() => '?').join(', ');
+    const trimmedOptId = optionId.trim();
     const rows = accountNumber
       ? (this.db
           .prepare(
             `SELECT * FROM orders
-             WHERE option_id = ? AND account_number = ? AND position_effect = 'close' AND state NOT IN (${placeholders})
+             WHERE LOWER(TRIM(option_id)) = LOWER(?) AND account_number = ? AND position_effect = 'close' AND state NOT IN (${placeholders})
              ORDER BY created_at_ms ASC`,
           )
-          .all(optionId, accountNumber, ...terminals) as Record<string, unknown>[])
+          .all(trimmedOptId, accountNumber, ...terminals) as Record<string, unknown>[])
       : (this.db
           .prepare(
             `SELECT * FROM orders
-             WHERE option_id = ? AND position_effect = 'close' AND state NOT IN (${placeholders})
+             WHERE LOWER(TRIM(option_id)) = LOWER(?) AND position_effect = 'close' AND state NOT IN (${placeholders})
              ORDER BY created_at_ms ASC`,
           )
-          .all(optionId, ...terminals) as Record<string, unknown>[]);
+          .all(trimmedOptId, ...terminals) as Record<string, unknown>[]);
     const records = rows.map(rowToOrder);
     if (!excludeOrderIds || excludeOrderIds.size === 0) return records;
     return records.filter((r) => !excludeOrderIds.has(r.id));
@@ -847,21 +850,24 @@ export class SqliteLedger {
   }
 
   listActiveSagasForOption(optionId: string, accountNumber?: string): SagaRecord[] {
+    const trimmedOptId = optionId.trim();
     const rows = accountNumber
       ? (this.db
           .prepare(
-            "SELECT * FROM sagas WHERE option_id = ? AND account_number = ? AND state = 'RUNNING' ORDER BY created_at_ms ASC",
+            "SELECT * FROM sagas WHERE LOWER(TRIM(option_id)) = LOWER(?) AND account_number = ? AND state = 'RUNNING' ORDER BY created_at_ms ASC",
           )
-          .all(optionId, accountNumber) as Record<string, unknown>[])
+          .all(trimmedOptId, accountNumber) as Record<string, unknown>[])
       : (this.db
-          .prepare("SELECT * FROM sagas WHERE option_id = ? AND state = 'RUNNING' ORDER BY created_at_ms ASC")
-          .all(optionId) as Record<string, unknown>[]);
+          .prepare(
+            "SELECT * FROM sagas WHERE LOWER(TRIM(option_id)) = LOWER(?) AND state = 'RUNNING' ORDER BY created_at_ms ASC",
+          )
+          .all(trimmedOptId) as Record<string, unknown>[]);
     return rows.map(rowToSaga);
   }
 
   hasRunningSaga(optionId: string, excludeSagaId?: string, accountNumber?: string): boolean {
-    const conditions = ['option_id = ?', "state = 'RUNNING'"];
-    const params: SQLInputValue[] = [optionId];
+    const conditions = ['LOWER(TRIM(option_id)) = LOWER(?)', "state = 'RUNNING'"];
+    const params: SQLInputValue[] = [optionId.trim()];
     if (accountNumber) {
       conditions.push('account_number = ?');
       params.push(accountNumber);
@@ -877,8 +883,12 @@ export class SqliteLedger {
   }
 
   hasRunningFlattenSaga(optionId: string, excludeSagaId?: string, accountNumber?: string): boolean {
-    const conditions = ['option_id = ?', "saga_type = 'FLATTEN'", "state = 'RUNNING'"];
-    const params: SQLInputValue[] = [optionId];
+    const conditions = [
+      'LOWER(TRIM(option_id)) = LOWER(?)',
+      "saga_type = 'FLATTEN'",
+      "state = 'RUNNING'",
+    ];
+    const params: SQLInputValue[] = [optionId.trim()];
     if (accountNumber) {
       conditions.push('account_number = ?');
       params.push(accountNumber);
@@ -1092,6 +1102,18 @@ export class SqliteLedger {
     const rows = this.db
       .prepare("SELECT * FROM price_triggers WHERE status = 'TRIGGERED' ORDER BY created_at_ms ASC")
       .all() as Record<string, unknown>[];
+    return rows.map((r) => this.rowToPriceTrigger(r));
+  }
+
+  findCancelledOcoPriceTriggersForContract(
+    accountNumber: string,
+    optionId: string,
+  ): PriceTrigger[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM price_triggers WHERE status = 'CANCELLED_OCO' AND account_number = ? AND LOWER(TRIM(option_id)) = LOWER(?) ORDER BY created_at_ms ASC",
+      )
+      .all(accountNumber, optionId.trim()) as Record<string, unknown>[];
     return rows.map((r) => this.rowToPriceTrigger(r));
   }
 

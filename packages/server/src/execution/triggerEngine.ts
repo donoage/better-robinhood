@@ -230,10 +230,17 @@ export class TriggerEngine {
     const triggerRole: TriggerRole = req.triggerRole ?? 'EXIT';
     const isEntry = triggerRole === 'ENTRY_BUY' || triggerRole === 'ENTRY_SELL';
 
+    const reqOptLower = req.optionId.trim().toLowerCase();
     const pos =
-      positions.find((p) => p.optionId === req.optionId && p.accountNumber === req.accountNumber) ??
+      positions.find(
+        (p) =>
+          p.optionId.trim().toLowerCase() === reqOptLower &&
+          p.accountNumber === req.accountNumber,
+      ) ?? null;
+    const quote =
+      this.getQuote?.(pos?.optionId ?? req.optionId) ??
+      (pos ? this.getQuote?.(req.optionId) : null) ??
       null;
-    const quote = this.getQuote?.(req.optionId) ?? null;
 
     if (req.exitStyle === 'MKT' && !this.ledger.getRiskPolicy().allowMarketOrders) {
       throw new ExecutionError(
@@ -681,17 +688,20 @@ export class TriggerEngine {
     onlyEntry = false,
   ): PriceTrigger[] {
     const now = this.clock.now();
+    const targetOptionIdLower = optionId.trim().toLowerCase();
     const cancelled: PriceTrigger[] = [];
+    let sealedOcoCount = 0;
     this.ledger.runImmediateTransaction(() => {
       const candidates = [
         ...this.ledger.findArmedPriceTriggers(),
-        ...(onlyEntry
-          ? this.ledger
-              .findTriggeredPriceTriggers()
-              .filter((t) => !t.firedOrderId)
-          : []),
+        ...this.ledger.findTriggeredPriceTriggers().filter((t) => !t.firedOrderId),
       ].filter((t) => {
-        if (t.accountNumber !== accountNumber || t.optionId !== optionId) return false;
+        if (
+          t.accountNumber !== accountNumber ||
+          t.optionId.trim().toLowerCase() !== targetOptionIdLower
+        ) {
+          return false;
+        }
         if (onlyEntry) {
           return t.triggerRole === 'ENTRY_BUY' || t.triggerRole === 'ENTRY_SELL';
         }
@@ -700,13 +710,37 @@ export class TriggerEngine {
       for (const t of candidates) {
         const updated = this.ledger.updatePriceTrigger(t.id, {
           status: 'CANCELLED',
-          statusReason: 'Cancelled automatically after position flatten',
+          statusReason: onlyEntry
+            ? 'Cancelled automatically after position flatten'
+            : 'Cancelled automatically by position flatten',
           updatedAtMs: now,
         });
         if (updated) {
           cancelled.push(updated);
           this.lastEvalPriceMap.delete(t.id);
           this.warnedMarketDisabledIds.delete(t.id);
+        }
+      }
+      // Also permanently seal any CANCELLED_OCO siblings on this contract to CANCELLED so
+      // reconcileOnStartup / restoreCancelledOcoSiblings can never resurrect them after Flatten
+      // (excluded from returned armed count so operator notices accurately report disarmed active triggers).
+      const ocoSiblings = this.ledger
+        .findCancelledOcoPriceTriggersForContract(accountNumber, optionId)
+        .filter((t) =>
+          onlyEntry ? t.triggerRole === 'ENTRY_BUY' || t.triggerRole === 'ENTRY_SELL' : true,
+        );
+      for (const sib of ocoSiblings) {
+        const sealed = this.ledger.updatePriceTrigger(sib.id, {
+          status: 'CANCELLED',
+          statusReason: onlyEntry
+            ? 'Cancelled automatically after position flatten'
+            : 'Cancelled automatically by position flatten',
+          updatedAtMs: now,
+        });
+        if (sealed) {
+          sealedOcoCount += 1;
+          this.lastEvalPriceMap.delete(sib.id);
+          this.warnedMarketDisabledIds.delete(sib.id);
         }
       }
       if (cancelled.length > 0) {
@@ -717,7 +751,7 @@ export class TriggerEngine {
           refId: null,
           orderId: null,
           payload: {
-            reason: 'POST_FLATTEN_ENTRY_DISARM',
+            reason: onlyEntry ? 'POST_FLATTEN_ENTRY_DISARM' : 'FLATTEN_DISARM_ALL',
             accountNumber,
             optionId,
             cancelledIds: cancelled.map((c) => c.id),
@@ -725,7 +759,7 @@ export class TriggerEngine {
         });
       }
     });
-    if (cancelled.length > 0) {
+    if (cancelled.length > 0 || sealedOcoCount > 0) {
       this.onTriggersChanged?.();
     }
     return cancelled;
@@ -963,7 +997,7 @@ export class TriggerEngine {
     const fallbackPosByKey = new Map<string, OptionPosition>();
     if (positions) {
       for (const p of positions) {
-        fallbackPosByKey.set(`${p.accountNumber}:${p.optionId}`, p);
+        fallbackPosByKey.set(`${p.accountNumber}:${p.optionId.trim().toLowerCase()}`, p);
       }
     }
 
@@ -986,6 +1020,7 @@ export class TriggerEngine {
       // If `getPositions(accountNumber)` returns `null` (positions not freshly loaded for this account),
       // skip flat-check and evaluation — NEVER declare CANCELLED_FLAT on unloaded account state!
       let pos: OptionPosition | null = null;
+      const triggerOptLower = trigger.optionId.trim().toLowerCase();
       if (this.getPositions) {
         const acctPositions = this.getPositions(trigger.accountNumber);
         if (acctPositions === null) {
@@ -993,16 +1028,21 @@ export class TriggerEngine {
         }
         pos =
           acctPositions.find(
-            (p) => p.accountNumber === trigger.accountNumber && p.optionId === trigger.optionId,
+            (p) =>
+              p.accountNumber === trigger.accountNumber &&
+              p.optionId.trim().toLowerCase() === triggerOptLower,
           ) ?? null;
       } else {
         if (positions === null) {
           continue;
         }
-        pos = fallbackPosByKey.get(`${trigger.accountNumber}:${trigger.optionId}`) ?? null;
+        pos = fallbackPosByKey.get(`${trigger.accountNumber}:${triggerOptLower}`) ?? null;
       }
 
-      const optQuote = this.getQuote?.(trigger.optionId) ?? null;
+      const optQuote =
+        this.getQuote?.(trigger.optionId) ??
+        (pos ? this.getQuote?.(pos.optionId) : null) ??
+        null;
 
       if (!isEntry && (!pos || pos.quantity <= 0 || pos.positionType !== trigger.positionType)) {
         // Position manually closed — auto-disarm so exit trigger never misfires!
@@ -1266,7 +1306,7 @@ export class TriggerEngine {
       // head-of-line blocking during correlated stop-loss cascades.
       const byOptionId = new Map<string, typeof toFire>();
       for (const item of toFire) {
-        const key = item.trigger.optionId;
+        const key = item.trigger.optionId.trim().toLowerCase();
         let group = byOptionId.get(key);
         if (!group) {
           group = [];
@@ -1307,6 +1347,7 @@ export class TriggerEngine {
     trigger: PriceTrigger,
     fallbackPos: OptionPosition | null,
   ): { state: 'loaded'; position: OptionPosition | null } | { state: 'unloaded' } {
+    const triggerOptLower = trigger.optionId.trim().toLowerCase();
     if (this.getPositions) {
       const liveList = this.getPositions(trigger.accountNumber);
       if (liveList === null) {
@@ -1314,7 +1355,9 @@ export class TriggerEngine {
       }
       const found =
         liveList.find(
-          (p) => p.accountNumber === trigger.accountNumber && p.optionId === trigger.optionId,
+          (p) =>
+            p.accountNumber === trigger.accountNumber &&
+            p.optionId.trim().toLowerCase() === triggerOptLower,
         ) ?? null;
       return { state: 'loaded', position: found };
     }
@@ -1322,7 +1365,9 @@ export class TriggerEngine {
       const liveList = this.executionEngine.getOptionPositions(trigger.accountNumber);
       const found =
         liveList.find(
-          (p) => p.accountNumber === trigger.accountNumber && p.optionId === trigger.optionId,
+          (p) =>
+            p.accountNumber === trigger.accountNumber &&
+            p.optionId.trim().toLowerCase() === triggerOptLower,
         ) ?? null;
       return { state: 'loaded', position: found };
     }
@@ -1516,6 +1561,12 @@ export class TriggerEngine {
           maxQuantity: wantsFullExit ? undefined : desiredQty,
           refId,
         });
+        const latestFlatRow = this.ledger.findPriceTriggerById(trigger.id);
+        if (latestFlatRow?.status === 'CANCELLED') {
+          this.lastEvalPriceMap.delete(trigger.id);
+          this.warnedMarketDisabledIds.delete(trigger.id);
+          return;
+        }
         const flatOrderState = flatRes.order?.state;
         const flatPendingResolution =
           flatOrderState !== undefined && CONTRACT_LOCKING_STATES.has(flatOrderState);
@@ -1638,6 +1689,13 @@ export class TriggerEngine {
           ...(isStopLoss ? { smartFastPace: true } : {}),
         },
       });
+
+      const latestExitRow = this.ledger.findPriceTriggerById(trigger.id);
+      if (latestExitRow?.status === 'CANCELLED') {
+        this.lastEvalPriceMap.delete(trigger.id);
+        this.warnedMarketDisabledIds.delete(trigger.id);
+        return;
+      }
 
       const orderPendingResolution =
         res.order.state !== undefined && CONTRACT_LOCKING_STATES.has(res.order.state);
@@ -1969,6 +2027,13 @@ export class TriggerEngine {
           ackCollarOverride: false,
         },
       });
+
+      const latestEntryRow = this.ledger.findPriceTriggerById(trigger.id);
+      if (latestEntryRow?.status === 'CANCELLED') {
+        this.lastEvalPriceMap.delete(trigger.id);
+        this.warnedMarketDisabledIds.delete(trigger.id);
+        return;
+      }
 
       const orderPendingResolution =
         res.order.state !== undefined && CONTRACT_LOCKING_STATES.has(res.order.state);

@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import {
   computeDte,
   getMarketSessionStatus,
+  getTickForPrice,
   parseDecimalToSubCents,
   resolveIndexQuoteSymbol,
   SUBCENTS_PER_DOLLAR,
@@ -12,9 +13,15 @@ import {
   type TriggerCondition,
   type TriggerExitStyle,
 } from '@better-robinhood/shared';
-import { AlertTriangle, Crosshair, ShieldAlert, Trash2, X, Zap } from 'lucide-react';
-import { formatContractLabel } from '../utils/format';
+import { AlertTriangle, Crosshair, Minus, Plus, ShieldAlert, Trash2, X, Zap } from 'lucide-react';
+import { formatContractLabel, formatSubCentsPlain } from '../utils/format';
 import { TickerLogo } from './TickerLogo';
+import {
+  formatTrailBps,
+  TRAIL_DOLLAR_PRESETS,
+  TRAIL_PERCENT_PRESETS,
+  type TrailUnit,
+} from './tradeLadderLogic';
 
 export interface PriceTriggerPopoverProps {
   position: OptionPosition;
@@ -27,9 +34,11 @@ export interface PriceTriggerPopoverProps {
   onClose: () => void;
 }
 
-type TriggerMode = 'oco' | 'single';
+type TriggerMode = 'oco' | 'trail' | 'single';
 
 const PCT_PRESETS = [0.5, 1, 2] as const;
+const OPTION_TP_PCT_PRESETS_LONG = [25, 50, 100] as const;
+const OPTION_TP_PCT_PRESETS_SHORT = [25, 50, 75] as const;
 const INDEX_OPTION_SYMBOLS = new Set<string>([
   'SPX',
   'SPXW',
@@ -123,6 +132,10 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
   const [exitPercent, setExitPercent] = useState<50 | 100>(100);
   const [exitStyle, setExitStyle] = useState<TriggerExitStyle>('SMART');
   const [confirmTicks, setConfirmTicks] = useState<1 | 2>(1);
+  const [trailUnit, setTrailUnit] = useState<TrailUnit>('percent');
+  const [trailPercentInput, setTrailPercentInput] = useState<string>('10');
+  const [trailDollarInput, setTrailDollarInput] = useState<string>('0.15');
+  const [trailTpStr, setTrailTpStr] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -189,8 +202,95 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
   const slSubCents = safeParsePrice(slStr);
   const singleSubCents = safeParsePrice(singleTargetStr);
 
+  const isShort = position.positionType === 'short';
+  const optionMarkSubCents =
+    position.markSubCents > 0
+      ? position.markSubCents
+      : position.bidSubCents > 0 && position.askSubCents > 0
+        ? Math.round((position.bidSubCents + position.askSubCents) / 2)
+        : 0;
+  const optionTickSubCents = getTickForPrice(
+    Math.max(100, optionMarkSubCents),
+    position.minTicks,
+  );
+
+  const parsedTrailPercentBps = useMemo(() => {
+    const trimmed = trailPercentInput.trim().replace(/%$/, '');
+    if (!trimmed) return null;
+    const num = Number(trimmed);
+    if (!Number.isFinite(num) || num <= 0) return null;
+    return Math.round(num * 100);
+  }, [trailPercentInput]);
+
+  const parsedTrailDollarSubCents = safeParsePrice(trailDollarInput);
+  const parsedTrailTpSubCents = safeParsePrice(trailTpStr);
+
+  const trailInitialStopSubCents = useMemo(() => {
+    if (optionMarkSubCents <= 0) return null;
+    let offset = 0;
+    if (trailUnit === 'percent') {
+      if (
+        parsedTrailPercentBps === null ||
+        parsedTrailPercentBps < 100 ||
+        parsedTrailPercentBps > 9000
+      ) {
+        return null;
+      }
+      offset = Math.max(100, Math.round(optionMarkSubCents * (parsedTrailPercentBps / 10_000)));
+    } else {
+      if (parsedTrailDollarSubCents === null || parsedTrailDollarSubCents <= 0) return null;
+      offset = parsedTrailDollarSubCents;
+    }
+    return isShort
+      ? optionMarkSubCents + offset
+      : Math.max(100, optionMarkSubCents - offset);
+  }, [
+    optionMarkSubCents,
+    trailUnit,
+    parsedTrailPercentBps,
+    parsedTrailDollarSubCents,
+    isShort,
+  ]);
+
   // Detect invalid/malformed inputs, inverted OCO stop/target ordering, and already-breached levels
   const validationWarning = useMemo(() => {
+    if (triggerMode === 'trail') {
+      if (optionMarkSubCents <= 0) {
+        return `Live option mark unavailable for ${contractLabel} — refresh before arming a trailing stop.`;
+      }
+      if (trailUnit === 'percent') {
+        if (parsedTrailPercentBps === null || parsedTrailPercentBps < 100 || parsedTrailPercentBps > 9000) {
+          return 'Enter a trailing stop percentage between 1% and 90%.';
+        }
+      } else {
+        if (parsedTrailDollarSubCents === null) {
+          return 'Enter a valid positive dollar trail offset (e.g. 0.15).';
+        }
+        if (!isShort && parsedTrailDollarSubCents >= optionMarkSubCents) {
+          return `Dollar trail ($${subCentsToInput(parsedTrailDollarSubCents)}) must be less than current option mark ($${subCentsToInput(optionMarkSubCents)}).`;
+        }
+      }
+      if (
+        !isShort &&
+        trailInitialStopSubCents !== null &&
+        trailInitialStopSubCents >= optionMarkSubCents
+      ) {
+        return `Option mark ($${subCentsToInput(optionMarkSubCents)}) is too low to place a trailing stop below current mark.`;
+      }
+      if (trailTpStr.trim().length > 0 && parsedTrailTpSubCents === null) {
+        return 'Enter a valid positive option Mark Take Profit price (or leave blank).';
+      }
+      if (parsedTrailTpSubCents !== null) {
+        if (!isShort && parsedTrailTpSubCents <= optionMarkSubCents) {
+          return `Option Take Profit ($${subCentsToInput(parsedTrailTpSubCents)}) must be above current mark ($${subCentsToInput(optionMarkSubCents)}).`;
+        }
+        if (isShort && parsedTrailTpSubCents >= optionMarkSubCents) {
+          return `Short Take Profit ($${subCentsToInput(parsedTrailTpSubCents)}) must be below current mark ($${subCentsToInput(optionMarkSubCents)}).`;
+        }
+      }
+      return null;
+    }
+
     if (triggerMode === 'single') {
       if (singleTargetStr.trim().length > 0 && singleSubCents === null) {
         return `Enter a valid positive ${underlyingQuoteSymbol} target price.`;
@@ -239,6 +339,15 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
     }
     return null;
   }, [
+    contractLabel,
+    optionMarkSubCents,
+    trailUnit,
+    parsedTrailPercentBps,
+    parsedTrailDollarSubCents,
+    trailInitialStopSubCents,
+    trailTpStr,
+    parsedTrailTpSubCents,
+    isShort,
     underlyingPriceSubCents,
     underlyingQuoteSymbol,
     triggerMode,
@@ -273,7 +382,11 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
     position.tradable &&
     !submitting &&
     !validationWarning &&
-    (triggerMode === 'single' ? singleSubCents !== null : tpSubCents !== null || slSubCents !== null);
+    (triggerMode === 'trail'
+      ? trailInitialStopSubCents !== null
+      : triggerMode === 'single'
+        ? singleSubCents !== null
+        : tpSubCents !== null || slSubCents !== null);
 
   const handleArm = async () => {
     setErrorMsg(null);
@@ -283,36 +396,57 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
     }
 
     const req: CreatePriceTriggerRequest =
-      triggerMode === 'single'
+      triggerMode === 'trail'
         ? {
             accountNumber: position.accountNumber,
             optionId: position.optionId,
+            priceBasis: 'OPTION_MARK',
+            triggerRole: 'EXIT',
             exitPercent,
             exitStyle,
             confirmTicks,
-            condition: singleCondition,
-            targetUnderlyingSubCents: singleSubCents,
+            condition: isShort ? 'GTE' : 'LTE',
+            ...(trailUnit === 'percent'
+              ? { trailPercentBps: parsedTrailPercentBps }
+              : { trailOffsetSubCents: parsedTrailDollarSubCents }),
+            ...(parsedTrailTpSubCents
+              ? {
+                  takeProfitUnderlyingSubCents: parsedTrailTpSubCents,
+                  takeProfitCondition: isShort ? 'LTE' : 'GTE',
+                }
+              : {}),
             allowImmediateTrigger: false,
           }
-        : {
-            accountNumber: position.accountNumber,
-            optionId: position.optionId,
-            exitPercent,
-            exitStyle,
-            confirmTicks,
-            takeProfitUnderlyingSubCents: tpSubCents,
-            takeProfitCondition: tpSubCents ? tpCondition : undefined,
-            stopLossUnderlyingSubCents: slSubCents,
-            stopLossCondition: slSubCents ? slCondition : undefined,
-            allowImmediateTrigger: false,
-          };
+        : triggerMode === 'single'
+          ? {
+              accountNumber: position.accountNumber,
+              optionId: position.optionId,
+              exitPercent,
+              exitStyle,
+              confirmTicks,
+              condition: singleCondition,
+              targetUnderlyingSubCents: singleSubCents,
+              allowImmediateTrigger: false,
+            }
+          : {
+              accountNumber: position.accountNumber,
+              optionId: position.optionId,
+              exitPercent,
+              exitStyle,
+              confirmTicks,
+              takeProfitUnderlyingSubCents: tpSubCents,
+              takeProfitCondition: tpSubCents ? tpCondition : undefined,
+              stopLossUnderlyingSubCents: slSubCents,
+              stopLossCondition: slSubCents ? slCondition : undefined,
+              allowImmediateTrigger: false,
+            };
 
     setSubmitting(true);
     try {
       await onCreateTrigger(req);
       onClose();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to arm underlying price trigger');
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to arm automated exit trigger');
     } finally {
       setSubmitting(false);
     }
@@ -368,7 +502,10 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
                 </span>
               )}
             </div>
-            <div className="mt-1 flex items-center gap-2 text-data font-mono-num">
+            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-data font-mono-num">
+              <span className="text-2xs uppercase tracking-wider font-sans font-semibold px-1.5 py-px rounded bg-[#D4A14B]/14 border border-[#D4A14B]/35 text-[#E8C684]">
+                Auto-Exit
+              </span>
               <span className="text-[#9AA1AC]">
                 Spot:{' '}
                 <strong className="text-[#E8EAEE]">
@@ -376,8 +513,15 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
                 </strong>
               </span>
               <span className="text-[#686F7B]">·</span>
+              <span className="text-[#9AA1AC]">
+                Mark:{' '}
+                <strong className="text-[#E8EAEE]">
+                  {optionMarkSubCents > 0 ? `$${formatSubCentsPlain(optionMarkSubCents)}` : '—'}
+                </strong>
+              </span>
+              <span className="text-[#686F7B]">·</span>
               <span className={bullishExposure ? 'text-[#33B8AB]' : 'text-[#DE6E62]'}>
-                {bullishExposure ? 'Bullish Δ (TP ≥ / SL ≤)' : 'Bearish Δ (TP ≤ / SL ≥)'}
+                {bullishExposure ? 'Bullish Δ' : 'Bearish Δ'}
               </span>
             </div>
           </div>
@@ -426,40 +570,293 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
             </div>
           )}
 
-          {/* Mode Toggle: OCO Bracket vs Single Trigger */}
-          <div className="grid grid-cols-2 gap-1 p-1 rounded-[4px] bg-[#181A1E] border border-white/[0.075]">
+          {/* Mode Toggle: OCO Bracket vs Trailing Stop (% / $) vs Single Price Trigger */}
+          <div className="grid grid-cols-3 gap-1 p-1 rounded-[4px] bg-[#181A1E] border border-white/[0.075]">
             <button
               type="button"
+              data-testid="trigger-mode-oco-btn"
               onClick={() => {
                 setTriggerMode('oco');
                 setErrorMsg(null);
               }}
-              className={`py-1.5 rounded-[4px] font-medium transition-colors ${
+              className={`py-1.5 px-1 rounded-[4px] text-data font-medium whitespace-nowrap transition-colors ${
                 triggerMode === 'oco'
                   ? 'bg-[#E8EAEE] text-[#141517] font-semibold'
                   : 'text-[#9AA1AC] hover:text-[#E8EAEE] hover:bg-white/[0.05]'
               }`}
             >
-              OCO Bracket (TP + SL)
+              OCO Bracket
             </button>
             <button
               type="button"
+              data-testid="trigger-mode-trail-btn"
+              onClick={() => {
+                setTriggerMode('trail');
+                setErrorMsg(null);
+              }}
+              className={`py-1.5 px-1 rounded-[4px] text-data font-medium whitespace-nowrap transition-colors ${
+                triggerMode === 'trail'
+                  ? 'bg-[#D4A14B] text-[#141517] font-semibold'
+                  : 'text-[#E8C684] hover:text-[#F5DFAF] hover:bg-[#D4A14B]/12'
+              }`}
+            >
+              Trailing Stop
+            </button>
+            <button
+              type="button"
+              data-testid="trigger-mode-single-btn"
               onClick={() => {
                 setTriggerMode('single');
                 setErrorMsg(null);
               }}
-              className={`py-1.5 rounded-[4px] font-medium transition-colors ${
+              className={`py-1.5 px-1 rounded-[4px] text-data font-medium whitespace-nowrap transition-colors ${
                 triggerMode === 'single'
                   ? 'bg-[#E8EAEE] text-[#141517] font-semibold'
                   : 'text-[#9AA1AC] hover:text-[#E8EAEE] hover:bg-white/[0.05]'
               }`}
             >
-              Single Price Trigger
+              Single Price
             </button>
           </div>
 
           {/* Price Inputs & Directional Quick Presets */}
-          {triggerMode === 'oco' ? (
+          {triggerMode === 'trail' ? (
+            <div className="space-y-3">
+              {/* Trailing Stop Offset (% or $) on Option Mark */}
+              <div className="rounded-[4px] bg-[#181A1E] border border-[#D4A14B]/35 p-2.5 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-data font-semibold text-[#E8C684]">
+                    Trailing Stop (Option Mark {isShort ? '≥' : '≤'})
+                  </span>
+                  <div
+                    role="group"
+                    aria-label="Trailing stop unit"
+                    className="inline-flex items-center bg-[#141517] border border-white/[0.09] rounded-[4px] p-0.5 h-6 shrink-0"
+                  >
+                    <button
+                      type="button"
+                      data-testid="trail-unit-percent"
+                      aria-pressed={trailUnit === 'percent'}
+                      onClick={() => {
+                        setTrailUnit('percent');
+                        setErrorMsg(null);
+                      }}
+                      className={`px-2 h-full rounded-[3px] text-compact font-mono-num font-bold transition-colors ${
+                        trailUnit === 'percent'
+                          ? 'bg-[#D4A14B] text-[#141517]'
+                          : 'text-[#9AA1AC] hover:text-[#E8EAEE]'
+                      }`}
+                    >
+                      %
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="trail-unit-dollar"
+                      aria-pressed={trailUnit === 'dollar'}
+                      onClick={() => {
+                        setTrailUnit('dollar');
+                        setErrorMsg(null);
+                      }}
+                      className={`px-2 h-full rounded-[3px] text-compact font-mono-num font-bold transition-colors ${
+                        trailUnit === 'dollar'
+                          ? 'bg-[#D4A14B] text-[#141517]'
+                          : 'text-[#9AA1AC] hover:text-[#E8EAEE]'
+                      }`}
+                    >
+                      $
+                    </button>
+                  </div>
+                </div>
+
+                {/* Preset Pills (5% / 10% / 15% / 20% / 25%  or  $0.05 .. $0.50) */}
+                <div className="grid grid-cols-5 gap-1">
+                  {trailUnit === 'percent'
+                    ? TRAIL_PERCENT_PRESETS.map((presetBps) => {
+                        const active = parsedTrailPercentBps === presetBps;
+                        return (
+                          <button
+                            key={presetBps}
+                            type="button"
+                            onClick={() => {
+                              setTrailPercentInput(String(presetBps / 100));
+                              setErrorMsg(null);
+                            }}
+                            className={`h-6 rounded-[4px] font-mono-num text-compact font-semibold border transition-colors ${
+                              active
+                                ? 'bg-[#352814] border-[#D4A14B]/55 text-[#E8C684]'
+                                : 'bg-[#1E2025] border-white/[0.075] text-[#9AA1AC] hover:text-[#E8EAEE] hover:bg-[#262930]'
+                            }`}
+                          >
+                            {formatTrailBps(presetBps)}
+                          </button>
+                        );
+                      })
+                    : TRAIL_DOLLAR_PRESETS.map((presetSc) => {
+                        const active = parsedTrailDollarSubCents === presetSc;
+                        return (
+                          <button
+                            key={presetSc}
+                            type="button"
+                            onClick={() => {
+                              setTrailDollarInput(subCentsToInput(presetSc));
+                              setErrorMsg(null);
+                            }}
+                            className={`h-6 rounded-[4px] font-mono-num text-compact font-semibold border transition-colors ${
+                              active
+                                ? 'bg-[#352814] border-[#D4A14B]/55 text-[#E8C684]'
+                                : 'bg-[#1E2025] border-white/[0.075] text-[#9AA1AC] hover:text-[#E8EAEE] hover:bg-[#262930]'
+                            }`}
+                          >
+                            ${formatSubCentsPlain(presetSc)}
+                          </button>
+                        );
+                      })}
+                </div>
+
+                {/* Custom Input + -/+ Stepper */}
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    aria-label="Decrease trail amount"
+                    onClick={() => {
+                      if (trailUnit === 'percent') {
+                        const nextBps = Math.max(100, (parsedTrailPercentBps ?? 1000) - 100);
+                        setTrailPercentInput(String(nextBps / 100));
+                      } else {
+                        const curSc = parsedTrailDollarSubCents ?? 1500;
+                        const step = curSc > optionTickSubCents ? optionTickSubCents : 100;
+                        const nextSc = Math.max(100, curSc - step);
+                        setTrailDollarInput(subCentsToInput(nextSc));
+                      }
+                      setErrorMsg(null);
+                    }}
+                    className="h-8 w-8 rounded-[4px] bg-[#1E2025] border border-white/[0.09] text-[#E8EAEE] hover:bg-[#262930] inline-flex items-center justify-center shrink-0"
+                  >
+                    <Minus className="w-3.5 h-3.5" />
+                  </button>
+                  <div className="relative flex-1">
+                    {trailUnit === 'dollar' && (
+                      <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[#858C98] font-mono-num">
+                        $
+                      </span>
+                    )}
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      aria-label={
+                        trailUnit === 'percent' ? 'Trailing stop percent' : 'Trailing stop dollars'
+                      }
+                      value={trailUnit === 'percent' ? trailPercentInput : trailDollarInput}
+                      onChange={(e) => {
+                        if (trailUnit === 'percent') {
+                          setTrailPercentInput(e.target.value);
+                        } else {
+                          setTrailDollarInput(e.target.value);
+                        }
+                        setErrorMsg(null);
+                      }}
+                      placeholder={trailUnit === 'percent' ? '10' : '0.15'}
+                      className={`w-full h-8 ${
+                        trailUnit === 'dollar' ? 'pl-6 pr-2.5' : 'pl-2.5 pr-7'
+                      } rounded-[4px] bg-[#141517] border border-white/[0.09] font-mono-num text-[#E8EAEE] placeholder:text-[#686F7B] focus:border-[#D4A14B]/55 focus:outline-none`}
+                    />
+                    {trailUnit === 'percent' && (
+                      <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#E8C684] font-mono-num font-semibold">
+                        %
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Increase trail amount"
+                    onClick={() => {
+                      if (trailUnit === 'percent') {
+                        const nextBps = Math.min(9000, (parsedTrailPercentBps ?? 1000) + 100);
+                        setTrailPercentInput(String(nextBps / 100));
+                      } else {
+                        const nextSc = (parsedTrailDollarSubCents ?? 1500) + optionTickSubCents;
+                        setTrailDollarInput(subCentsToInput(nextSc));
+                      }
+                      setErrorMsg(null);
+                    }}
+                    className="h-8 w-8 rounded-[4px] bg-[#1E2025] border border-white/[0.09] text-[#E8EAEE] hover:bg-[#262930] inline-flex items-center justify-center shrink-0"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {/* Live Initial Stop Preview */}
+                <div className="rounded-[4px] bg-[#141517] border border-white/[0.075] px-2.5 py-1.5 flex items-center justify-between gap-2 font-mono-num text-data">
+                  <span className="text-[#9AA1AC]">
+                    Live Mark{' '}
+                    <strong className="text-[#E8EAEE]">
+                      {optionMarkSubCents > 0 ? `$${formatSubCentsPlain(optionMarkSubCents)}` : '—'}
+                    </strong>
+                  </span>
+                  <span className="text-[#E8C684] font-semibold">
+                    Initial Stop:{' '}
+                    {trailInitialStopSubCents !== null
+                      ? `${isShort ? '≥' : '≤'} $${formatSubCentsPlain(trailInitialStopSubCents)}`
+                      : '—'}
+                  </span>
+                </div>
+                <p className="text-compact text-[#858C98] leading-snug">
+                  Tracks live option Mark — automatically ratchets {isShort ? 'down as Mark falls' : 'up as Mark rises'} and exits if Mark pulls back by your trail.
+                </p>
+              </div>
+
+              {/* Optional Paired Take-Profit on Option Mark (OCO) */}
+              <div className="rounded-[4px] bg-[#181A1E] border border-[#26A69A]/25 p-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-data font-semibold text-[#33B8AB]">
+                    Optional Take Profit (Mark {isShort ? '≤' : '≥'})
+                  </span>
+                  <div className="flex items-center gap-1">
+                    {(isShort ? OPTION_TP_PCT_PRESETS_SHORT : OPTION_TP_PCT_PRESETS_LONG).map(
+                      (pct) => (
+                        <button
+                          key={`opt-tp-${pct}`}
+                          type="button"
+                          disabled={optionMarkSubCents <= 0}
+                          onClick={() => {
+                            const mult = isShort ? 1 - pct / 100 : 1 + pct / 100;
+                            const targetSc = Math.max(100, Math.round(optionMarkSubCents * mult));
+                            setTrailTpStr(subCentsToInput(targetSc));
+                            setErrorMsg(null);
+                          }}
+                          className="px-1.5 py-0.5 rounded-[4px] bg-[#163834] border border-[#26A69A]/35 text-[#A7E6DF] hover:bg-[#1D4943] font-mono-num text-compact transition-colors disabled:opacity-40"
+                        >
+                          {isShort ? `-${pct}%` : `+${pct}%`}
+                        </button>
+                      ),
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1">
+                    <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-[#858C98] font-mono-num">
+                      $
+                    </span>
+                    <input
+                      type="text"
+                      inputMode="decimal"
+                      aria-label="Optional option mark take profit"
+                      value={trailTpStr}
+                      onChange={(e) => {
+                        setTrailTpStr(e.target.value);
+                        setErrorMsg(null);
+                      }}
+                      placeholder="Leave blank for pure trailing stop"
+                      className="w-full h-8 pl-6 pr-2.5 rounded-[4px] bg-[#141517] border border-white/[0.09] font-mono-num text-[#E8EAEE] placeholder:text-[#686F7B] focus:border-[#26A69A]/55 focus:outline-none"
+                    />
+                  </div>
+                  <span className="font-mono-num text-data min-w-[60px] text-right text-[#33B8AB]">
+                    {formatPctAway(parsedTrailTpSubCents, optionMarkSubCents) ?? '—'}
+                  </span>
+                </div>
+              </div>
+            </div>
+          ) : triggerMode === 'oco' ? (
             <div className="space-y-3">
               {/* Take Profit Input */}
               <div className="rounded-[4px] bg-[#181A1E] border border-[#26A69A]/30 p-2.5 space-y-2">
@@ -724,10 +1121,11 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
           {/* Action Footer */}
           <div className="flex items-center justify-between gap-2 pt-1">
             <span className="text-compact text-[#9AA1AC] bg-[#181A1E] border border-white/[0.075] rounded-[4px] px-2 py-1">
-              Evaluated in local BFF every ~1.5s — keep Mac awake
+              Checked locally every ~1.5s while app is running — keep computer awake
             </span>
             <button
               type="button"
+              data-testid="arm-trigger-btn"
               disabled={!canSubmit}
               onClick={() => void handleArm()}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[6px] bg-[#D4A14B] text-[#141517] hover:bg-[#DFB162] font-display font-bold whitespace-nowrap transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
@@ -735,9 +1133,13 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
               <Zap className="w-3.5 h-3.5 text-[#141517]" />
               {submitting
                 ? 'Arming…'
-                : triggerMode === 'oco' && tpSubCents && slSubCents
-                  ? 'Arm OCO Bracket'
-                  : 'Arm Trigger'}
+                : triggerMode === 'trail'
+                  ? parsedTrailTpSubCents
+                    ? 'Arm Trail + TP OCO'
+                    : 'Arm Trailing Stop'
+                  : triggerMode === 'oco' && tpSubCents && slSubCents
+                    ? 'Arm OCO Bracket'
+                    : 'Arm Trigger'}
             </button>
           </div>
 
@@ -752,10 +1154,30 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
               </div>
               <div className="space-y-1.5">
                 {armedTriggers.map((trig) => {
-                  const away = formatPctAway(
-                    trig.targetUnderlyingSubCents,
-                    underlyingPriceSubCents,
-                  );
+                  const isOptionMark = trig.priceBasis === 'OPTION_MARK';
+                  const isTrail =
+                    trig.trailOffsetSubCents != null || trig.trailPercentBps != null;
+                  const refSpotSubCents = isOptionMark
+                    ? optionMarkSubCents > 0
+                      ? optionMarkSubCents
+                      : (trig.lastObservedUnderlyingSubCents ?? null)
+                    : underlyingPriceSubCents;
+                  const away = formatPctAway(trig.targetUnderlyingSubCents, refSpotSubCents);
+                  const trailBadgeText =
+                    trig.trailPercentBps != null && trig.trailPercentBps > 0
+                      ? `TRAIL ${formatTrailBps(trig.trailPercentBps)}`
+                      : trig.trailOffsetSubCents != null && trig.trailOffsetSubCents > 0
+                        ? `TRAIL ${trig.positionType === 'short' ? '+' : '-'}$${formatSubCentsPlain(trig.trailOffsetSubCents)}`
+                        : null;
+                  const isExit = !trig.triggerRole || trig.triggerRole === 'EXIT';
+                  const trigProfitsOnRise = isOptionMark
+                    ? trig.positionType === 'long'
+                    : bullishExposure;
+                  const isFavorableDir = isExit
+                    ? trigProfitsOnRise
+                      ? trig.condition === 'GTE'
+                      : trig.condition === 'LTE'
+                    : trig.condition === 'GTE';
                   const isBusy = cancellingId === trig.id || trig.status === 'TRIGGERED';
                   return (
                     <div
@@ -763,16 +1185,26 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
                       className="rounded-[4px] bg-[#181A1E] border border-[#D4A14B]/30 px-2.5 py-2 flex items-center justify-between gap-2"
                     >
                       <div className="min-w-0">
-                        <div className="flex items-center gap-1.5 font-mono-num text-xs font-semibold text-[#E8EAEE]">
+                        <div className="flex flex-wrap items-center gap-1.5 font-mono-num text-xs font-semibold text-[#E8EAEE]">
                           <span
                             className={
-                              trig.condition === 'GTE' ? 'text-[#33B8AB]' : 'text-[#DE6E62]'
+                              isTrail
+                                ? 'text-[#E8C684]'
+                                : isFavorableDir
+                                  ? 'text-[#33B8AB]'
+                                  : 'text-[#DE6E62]'
                             }
                           >
-                            {resolveIndexQuoteSymbol(trig.underlyingSymbol)} {trig.condition === 'GTE' ? '≥' : '≤'} $
+                            {isOptionMark ? 'Mark' : resolveIndexQuoteSymbol(trig.underlyingSymbol)}{' '}
+                            {trig.condition === 'GTE' ? '≥' : '≤'} $
                             {subCentsToInput(trig.targetUnderlyingSubCents)}
                           </span>
                           {away && <span className="text-compact text-[#9AA1AC]">({away})</span>}
+                          {trailBadgeText && (
+                            <span className="text-2xs px-1 py-px rounded-[3px] bg-[#352814] border border-[#D4A14B]/45 text-[#E8C684]">
+                              {trailBadgeText}
+                            </span>
+                          )}
                           {trig.status === 'TRIGGERED' && (
                             <span className="text-2xs px-1 py-px rounded-[3px] bg-[#163834] border border-[#26A69A]/40 text-[#A7E6DF]">
                               FIRING
@@ -787,6 +1219,15 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
                         <div className="text-compact font-mono-num text-[#9AA1AC] mt-0.5">
                           Exit {trig.exitPercent}% · {trig.exitStyle} ·{' '}
                           {trig.confirmTicks === 1 ? '1st Touch' : `${trig.confirmTicks} Ticks`}
+                          {isTrail &&
+                            trig.trailWatermarkSubCents != null &&
+                            trig.trailWatermarkSubCents > 0 && (
+                              <span className="text-[#E8C684]">
+                                {' '}
+                                · {trig.positionType === 'short' ? 'Low' : 'Peak'} $
+                                {formatSubCentsPlain(trig.trailWatermarkSubCents)}
+                              </span>
+                            )}
                           {trig.consecutiveHits > 0 && (
                             <span className="text-[#E8C684]">
                               {' '}

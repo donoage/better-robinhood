@@ -96,16 +96,24 @@ export interface QuickTicketProps {
 
 const DETERMINISTIC_PREVIEW_BLOCK_CODES: ReadonlySet<string> = new Set([
   'READ_ONLY_MODE',
+  'AGENTIC_TRADING_DISABLED',
   'MARKET_CLOSED',
   'PRE_MARKET_MARKET_ORDER_BLOCKED',
   'EXTENDED_HOURS_MARKET_ORDER_BLOCKED',
   'CONTRACT_EXPIRED',
   'ZERO_DTE_ACK_REQUIRED',
   'WIDE_SPREAD_ACK_REQUIRED',
+  'SHORT_OPTIONS_DISABLED',
   'NO_LONG_POSITION_TO_CLOSE',
+  'EXCEEDS_AVAILABLE_LONG_QTY',
   'NO_SHORT_POSITION_TO_CLOSE',
+  'EXCEEDS_AVAILABLE_SHORT_QTY',
   'CONFLICTING_OPEN_SIDE_EXISTING_LONG',
   'CONFLICTING_OPEN_SIDE_EXISTING_SHORT',
+  'INSUFFICIENT_OPTIONS_BUYING_POWER',
+  'MAX_ORDER_NOTIONAL_EXCEEDED',
+  'MAX_DAILY_OPEN_NOTIONAL_EXCEEDED',
+  'MAX_CONTRACTS_EXCEEDED',
 ]);
 
 const SHARED_SECONDARY_PREVIEW_BLOCK_CODES: ReadonlySet<string> = new Set([
@@ -270,6 +278,7 @@ export const QuickTicket = React.memo(
       const [localStarredOverride, setLocalStarredOverride] = useState<Record<string, boolean>>({});
       const [submitting, setSubmitting] = useState(false);
       const [preview, setPreview] = useState<GuardEvaluation | null>(null);
+      const previewScopeKeyRef = useRef<string>('');
       const [confirmEnableLive, setConfirmEnableLive] = useState(false);
       const [hasScrollBelow, setHasScrollBelow] = useState(false);
 
@@ -822,6 +831,12 @@ export const QuickTicket = React.memo(
         );
       }, [qOptionId, snapshot?.localOrders, activeAccountNumber]);
 
+      const bpPreviewState = !snapshot?.portfolio
+        ? 'BP_NONE'
+        : (action === 'BTO' || action === 'STO') && bpImpactCents > optBpCents
+          ? 'BP_LOW'
+          : 'BP_OK';
+
       const previewEnvKey = [
         isLiveMode ? 'LIVE' : 'RO',
         isAccountTradable ? 'TRADABLE' : 'ACCT_RO',
@@ -838,7 +853,7 @@ export const QuickTicket = React.memo(
         policy?.spreadWarningBps ?? 500,
         effectiveCaps?.maxOrderNotionalCents ?? 0,
         effectiveCaps?.maxContractsPerOrder ?? -1,
-        optBpCents,
+        bpPreviewState,
         snapshot?.dailyOpenNotionalUsedCents ?? 0,
         heldLongQty,
         heldShortQty,
@@ -865,13 +880,20 @@ export const QuickTicket = React.memo(
         return () => clearTimeout(t);
       }, [preview]);
 
-      // Fast debounced local server guardrail preview (<1ms local check, zero idle storm!)
+      // Fast debounced local server guardrail preview (<1ms local check, zero idle storm, stale-while-revalidate = zero flashing!)
       useEffect(() => {
         if (!currentIntent || submitting || hasContractLock) {
-          if (!currentIntent || (hasContractLock && !submitting)) setPreview(null);
+          if (!currentIntent || (hasContractLock && !submitting)) {
+            previewScopeKeyRef.current = '';
+            setPreview(null);
+          }
           return;
         }
-        setPreview(null);
+        const scopeKey = `${currentIntent.accountNumber}:${currentIntent.optionId}:${currentIntent.action}:${currentIntent.orderType}`;
+        if (previewScopeKeyRef.current !== scopeKey) {
+          previewScopeKeyRef.current = scopeKey;
+          setPreview(null);
+        }
         const controller = new AbortController();
         const timer = setTimeout(() => {
           void cockpitApi
@@ -944,6 +966,15 @@ export const QuickTicket = React.memo(
         }
         if (
           (action === 'BTO' || action === 'STO') &&
+          snapshot?.portfolio &&
+          bpImpactCents > optBpCents
+        ) {
+          return action === 'STO'
+            ? `Estimated collateral ${formatCentsDisplay(collateralCents)} exceeds options buying power ${formatCentsDisplay(optBpCents)}.`
+            : `Order notional ${formatCentsDisplay(sizingNotionalCents)} exceeds options buying power ${formatCentsDisplay(optBpCents)}.`;
+        }
+        if (
+          (action === 'BTO' || action === 'STO') &&
           effectiveCaps &&
           bpImpactCents > effectiveCaps.maxOrderNotionalCents
         ) {
@@ -973,6 +1004,10 @@ export const QuickTicket = React.memo(
         requiresWideSpreadAck,
         ackWideSpread,
         effectiveCaps,
+        snapshot?.portfolio,
+        optBpCents,
+        collateralCents,
+        sizingNotionalCents,
         bpImpactCents,
         preview,
       ]);
@@ -1017,6 +1052,15 @@ export const QuickTicket = React.memo(
         }
         if (
           (action === 'BTO' || action === 'STO') &&
+          snapshot?.portfolio &&
+          secondaryBpImpactCents > optBpCents
+        ) {
+          return action === 'STO'
+            ? `Estimated collateral ${formatCentsDisplay(secondaryBpImpactCents)} exceeds options buying power ${formatCentsDisplay(optBpCents)}.`
+            : `Order notional ${formatCentsDisplay(secondaryBpImpactCents)} exceeds options buying power ${formatCentsDisplay(optBpCents)}.`;
+        }
+        if (
+          (action === 'BTO' || action === 'STO') &&
           effectiveCaps &&
           secondaryBpImpactCents > effectiveCaps.maxOrderNotionalCents
         ) {
@@ -1051,6 +1095,8 @@ export const QuickTicket = React.memo(
         requiresWideSpreadAck,
         ackWideSpread,
         effectiveCaps,
+        snapshot?.portfolio,
+        optBpCents,
         secondaryBpImpactCents,
         isQuoteExtendedOrAllHours,
         preview,
@@ -1785,10 +1831,10 @@ export const QuickTicket = React.memo(
                     label: 'SMART ⚡',
                     tip: 'Best-Price Auto-Walk: starts at MID and walks smoothly to touch (Hotkey: S)',
                   },
-                  { id: 'limit', label: 'LMT', tip: 'Exact pinned limit price (Hotkey: L)' },
+                  { id: 'limit', label: 'Limit', tip: 'Exact pinned limit price (Hotkey: L)' },
                   {
                     id: 'market',
-                    label: 'MKT',
+                    label: 'Market',
                     tip: 'Instant market order at NBBO (Hotkey: K)',
                   },
                 ] as const
@@ -1829,12 +1875,12 @@ export const QuickTicket = React.memo(
                   <AlertTriangle className="w-3.5 h-3.5 text-[#D1594D] shrink-0" />
                   <span>▼ SELL TO OPEN (SHORT)</span>
                 </div>
-                <div className="font-mono-num text-[#C6CCD5] flex items-center justify-between gap-2">
-                  <span>
+                <div className="font-mono-num text-[#C6CCD5] flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+                  <span className="whitespace-nowrap">
                     Credit <strong className="text-[#E8EAEE]">{formatCentsDisplay(notionalCents)}</strong>
                   </span>
-                  <span>
-                    Est. Collat{' '}
+                  <span className="whitespace-nowrap">
+                    Est. Collateral{' '}
                     <strong className="text-[#E6C27D]">{formatCentsDisplay(collateralCents)}</strong>
                   </span>
                 </div>
@@ -1898,9 +1944,9 @@ export const QuickTicket = React.memo(
                     )}
                   </div>
                 </div>
-                {/* Second subline: Live NBBO Chase + Touch alongside pace pill & +MKT toggle */}
-                <div className="flex items-center justify-between gap-1.5 text-compact text-[#858C98]">
-                  <div className="flex items-center gap-1 min-w-0 truncate">
+                {/* Second subline: Live NBBO Chase + Touch alongside pace pill & MKT fallback toggle */}
+                <div className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1 text-compact text-[#858C98]">
+                  <div className="flex items-center gap-1 min-w-0">
                     <span className="truncate">
                       {quote.overnightMarkOnly
                         ? 'NBBO paused · No spread walk'
@@ -1917,19 +1963,19 @@ export const QuickTicket = React.memo(
                       </span>
                     )}
                   </div>
-                  <div className="flex items-center gap-1 shrink-0">
+                  <div className="flex items-center gap-1 shrink-0 ml-auto">
                     <button
                       type="button"
                       aria-pressed={smartFastPace}
                       onClick={handleToggleSmartFastPace}
-                      title="Toggle SMART adaptive pace (Auto adapts dwell to spread width & live latency vs Fast Auto)"
-                      className={`h-5 px-1.5 rounded-[4px] text-compact font-semibold transition-colors ${
+                      title="SMART walk speed: Auto adapts dwell to spread & latency; Fast walks more aggressively"
+                      className={`h-5 px-1.5 rounded-[4px] text-compact font-semibold whitespace-nowrap transition-colors ${
                         smartFastPace
                           ? 'bg-[#E8EAEE] text-[#141517] font-bold'
                           : 'bg-[#1E2025] text-[#9AA1AC] hover:text-[#E8EAEE] hover:bg-[#262930]'
                       }`}
                     >
-                      {smartFastPace ? 'Fast Auto' : 'Auto'}
+                      {smartFastPace ? 'Pace: Fast' : 'Pace: Auto'}
                     </button>
                     <button
                       type="button"
@@ -1939,15 +1985,15 @@ export const QuickTicket = React.memo(
                       title={
                         !allowMarketOrders
                           ? 'Market orders are disabled in Risk Settings'
-                          : "Optionally fall back to MKT order if final SMART walk step doesn't fill"
+                          : 'If final SMART limit step does not fill, automatically fall back to a Market order'
                       }
-                      className={`h-5 px-1.5 rounded-[4px] text-compact font-semibold transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                      className={`h-5 px-1.5 rounded-[4px] text-compact font-semibold whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                         effectiveSmartFallbackToMarket
                           ? 'bg-[#D4A14B]/18 text-[#E6C27D] border border-[#D4A14B]/35'
                           : 'bg-[#1E2025] text-[#858C98] hover:text-[#E8EAEE] hover:bg-[#262930]'
                       }`}
                     >
-                      +MKT
+                      MKT Fallback
                     </button>
                   </div>
                 </div>
@@ -2195,7 +2241,8 @@ export const QuickTicket = React.memo(
                         <>
                           <span className="text-white/20">·</span>
                           <span
-                            className={`font-semibold ${
+                            title="Estimated Probability of Profit at expiration"
+                            className={`font-semibold shrink-0 ${
                               payoffSummary.popPct >= 50
                                 ? 'text-[#33B8AB]'
                                 : payoffSummary.popPct >= 35
@@ -2210,8 +2257,11 @@ export const QuickTicket = React.memo(
                       {payoffSummary && (
                         <>
                           <span className="text-white/20">·</span>
-                          <span className="text-[#9AA1AC] truncate">
-                            BE{' '}
+                          <span
+                            title="Underlying breakeven price at expiration"
+                            className="text-[#9AA1AC] whitespace-nowrap"
+                          >
+                            Breakeven{' '}
                             <strong className="text-[#E8EAEE]">
                               ${payoffSummary.breakeven.toFixed(2)}
                             </strong>
@@ -2540,6 +2590,7 @@ export const QuickTicket = React.memo(
                   holdDurationMs={220}
                   disabled={secondaryDisabled}
                   disabledTitle={secondaryBlockReason ?? undefined}
+                  idleTitle={`Override with an immediate Market ${actionMeta.verb.toLowerCase()} order for ${quantity}× ${quote.symbol}`}
                   executingLabel="MKT…"
                   dataTestId="ticket-mkt-btn"
                   className="w-[74px] shrink-0 !h-10 !px-2 !rounded-[6px] font-mono-num font-bold text-xs"
@@ -2566,6 +2617,7 @@ export const QuickTicket = React.memo(
                   holdDurationMs={action === 'STO' ? 220 : 160}
                   disabled={secondaryDisabled}
                   disabledTitle={secondaryBlockReason ?? undefined}
+                  idleTitle={`Override with a SMART Auto-Walk ${actionMeta.verb.toLowerCase()} order for ${quantity}× ${quote.symbol}`}
                   executingLabel="SMART…"
                   dataTestId="ticket-mkt-btn"
                   className="w-[78px] shrink-0 !h-10 !px-2 !rounded-[6px] font-mono-num font-bold text-xs"

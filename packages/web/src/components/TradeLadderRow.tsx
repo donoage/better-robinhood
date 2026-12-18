@@ -7,6 +7,7 @@ import {
   getTriggerChipKind,
   getTriggerChipQtyLabel,
   getTriggerTooltip,
+  LADDER_GRID_COLUMNS,
   type ExtendedPriceTrigger,
   type LadderSide,
   type MovingLadderItem,
@@ -99,6 +100,15 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
     onIntentWarm,
   }) => {
     const priceText = formatSubCentsPlain(rowPrice);
+    const roundedPnlDollars =
+      tickOpenPnlDollars !== null && Number.isFinite(tickOpenPnlDollars)
+        ? Math.round(tickOpenPnlDollars)
+        : null;
+    const showSplitPricePnl = roundedPnlDollars !== null || isAvgRow;
+    const avgTooltip =
+      roundedPnlDollars !== null && roundedPnlDollars !== 0
+        ? `Position Avg Cost $${formatSubCentsPlain(avgCostSubCents)} (row P&L ${formatCompactSignedDollars(roundedPnlDollars)})`
+        : `Position Avg Cost $${formatSubCentsPlain(avgCostSubCents)} · Breakeven ($0)`;
 
     return (
       <div
@@ -112,7 +122,7 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
             onRowMoveClick(rowPrice);
           }
         }}
-        className={`grid items-stretch min-h-[29px] transition-colors ${
+        className={`grid items-stretch min-h-[22px] transition-colors ${
           isDragTarget
             ? 'bg-[#D4A14B]/20 ring-1 ring-inset ring-[#D4A14B]/65'
             : isMoveSourceRow
@@ -121,10 +131,10 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
                 ? 'bg-white/[0.05]'
                 : 'hover:bg-white/[0.025]'
         } ${isMovingActive ? 'cursor-pointer' : ''}`}
-        style={{ gridTemplateColumns: '64px 1fr 80px 1fr 64px' }}
+        style={{ gridTemplateColumns: LADDER_GRID_COLUMNS }}
       >
         {/* COL 1: BUY WORKING ORDERS & BUY STOPS */}
-        <div className="px-0.5 py-0.5 flex flex-col items-center justify-center gap-0.5 border-r border-white/[0.05]">
+        <div className="px-0.5 py-[2px] flex flex-col items-center justify-center gap-0.5 border-r border-white/[0.05]">
           {rowBuyOrders.map((order) => {
             const label = `LMT ${order.remainingQuantity}`;
             const item: MovingLadderItem = {
@@ -144,7 +154,7 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
                 onDragEnd={onEndDragItem}
                 onClick={(e) => onToggleMoveItem(e, item)}
                 title={`Buy ${label} @ $${priceText} — Drag or click to move`}
-                className={`w-full h-[20px] px-1 rounded-[4px] font-mono-num text-2xs font-bold inline-flex items-center justify-between gap-0.5 cursor-grab active:cursor-grabbing border transition-colors ${
+                className={`w-full h-[18px] px-1 rounded-[4px] font-mono-num text-2xs font-bold inline-flex items-center justify-between gap-0.5 cursor-grab active:cursor-grabbing border transition-colors ${
                   isSelectedToMove
                     ? 'bg-[#26A69A] text-[#141517] border-[#E8EAEE]'
                     : 'bg-[#163834] text-[#A7E6DF] border-[#26A69A]/45 hover:bg-[#1D4943]'
@@ -184,7 +194,7 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
                 onDragEnd={onEndDragItem}
                 onClick={(e) => onToggleMoveItem(e, item)}
                 title={getTriggerTooltip(trigger, 'Buy', label, rowPrice)}
-                className={`w-full h-[20px] px-1 rounded-[4px] font-mono-num text-2xs font-bold inline-flex items-center justify-between gap-0.5 cursor-grab active:cursor-grabbing border transition-colors ${
+                className={`w-full h-[18px] px-1 rounded-[4px] font-mono-num text-2xs font-bold inline-flex items-center justify-between gap-0.5 cursor-grab active:cursor-grabbing border transition-colors ${
                   isSelectedToMove
                     ? 'bg-[#D4A14B] text-[#141517] border-[#E8EAEE]'
                     : kind === 'TRL'
@@ -255,56 +265,59 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
           </span>
         </button>
 
-        {/* COL 3: CENTER PRICE COLUMN */}
+        {/* COL 3: CENTER PRICE COLUMN (single-line Price + P&L / AVG) */}
         <div
-          className={`relative px-1 flex flex-col items-center justify-center leading-tight border-r border-white/[0.06] ${
+          data-ladder-price-cell="true"
+          className={`relative min-w-0 overflow-hidden px-1.5 flex items-center leading-none border-l-2 border-r border-r-white/[0.06] whitespace-nowrap ${
+            showSplitPricePnl ? 'justify-between gap-1' : 'justify-center'
+          } ${
             isMarkRow
-              ? 'border-l-2 border-l-[#D4A14B] bg-[#1E2025]'
+              ? 'border-l-[#D4A14B] bg-[#1E2025]'
               : isBidRow
-                ? 'border-l-2 border-l-[#26A69A] bg-[#162221]'
+                ? 'border-l-[#26A69A] bg-[#162221]'
                 : isAskRow
-                  ? 'border-l-2 border-l-[#D1594D] bg-[#221919]'
-                  : 'bg-[#181A1E]'
+                  ? 'border-l-[#D1594D] bg-[#221919]'
+                  : 'border-l-transparent bg-[#181A1E]'
           }`}
         >
-          <div className="flex items-center justify-center gap-0.5 w-full">
+          <span
+            data-ladder-price-val="true"
+            className={`font-mono-num text-data leading-none tracking-tight shrink-0 ${
+              isMarkRow
+                ? 'font-bold text-[#E8EAEE]'
+                : isBidRow
+                  ? 'font-bold text-[#33B8AB]'
+                  : isAskRow
+                    ? 'font-bold text-[#DE6E62]'
+                    : isLastRow
+                      ? 'font-semibold text-[#E8EAEE]'
+                      : 'font-medium text-[#A9B0BC]'
+            }`}
+          >
+            ${priceText}
+          </span>
+          {isAvgRow ? (
             <span
-              className={`font-mono-num text-data tracking-tight ${
-                isMarkRow
-                  ? 'font-bold text-[#E8EAEE]'
-                  : isBidRow
-                    ? 'font-bold text-[#33B8AB]'
-                    : isAskRow
-                      ? 'font-bold text-[#DE6E62]'
-                      : isLastRow
-                        ? 'font-semibold text-[#E8EAEE]'
-                        : 'font-medium text-[#A9B0BC]'
-              }`}
+              data-ladder-pnl-val="true"
+              title={avgTooltip}
+              className="px-1 py-px rounded-[3px] font-mono-num text-2xs font-bold bg-[#D4A14B]/18 text-[#E8C684] leading-none shrink-0"
             >
-              ${priceText}
+              AVG
             </span>
-            {isAvgRow && (
-              <span
-                title={`Position Avg Cost $${formatSubCentsPlain(avgCostSubCents)}`}
-                className="px-1 py-px rounded-[3px] font-mono-num text-2xs font-bold bg-[#D4A14B]/18 text-[#E8C684] leading-none"
-              >
-                AVG
-              </span>
-            )}
-          </div>
-          {tickOpenPnlDollars !== null && (
+          ) : roundedPnlDollars !== null ? (
             <span
-              className={`font-mono-num text-2xs leading-none mt-0.5 ${
-                tickOpenPnlDollars > 0
-                  ? 'text-[#33B8AB]/85'
-                  : tickOpenPnlDollars < 0
-                    ? 'text-[#DE6E62]/85'
+              data-ladder-pnl-val="true"
+              className={`font-mono-num text-compact leading-none shrink-0 ${
+                roundedPnlDollars > 0
+                  ? 'text-[#33B8AB]/90'
+                  : roundedPnlDollars < 0
+                    ? 'text-[#DE6E62]/90'
                     : 'text-[#686F7B]'
               }`}
             >
-              {formatCompactSignedDollars(tickOpenPnlDollars)}
+              {formatCompactSignedDollars(roundedPnlDollars)}
             </span>
-          )}
+          ) : null}
         </div>
 
         {/* COL 4: ASK CLICKABLE DEPTH COLUMN */}
@@ -355,7 +368,7 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
         </button>
 
         {/* COL 5: SELL WORKING ORDERS & SELL STOPS */}
-        <div className="px-0.5 py-0.5 flex flex-col items-center justify-center gap-0.5">
+        <div className="px-0.5 py-[2px] flex flex-col items-center justify-center gap-0.5">
           {rowSellOrders.map((order) => {
             const label = `LMT ${order.remainingQuantity}`;
             const item: MovingLadderItem = {
@@ -375,7 +388,7 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
                 onDragEnd={onEndDragItem}
                 onClick={(e) => onToggleMoveItem(e, item)}
                 title={`Sell ${label} @ $${priceText} — Drag or click to move`}
-                className={`w-full h-[20px] px-1 rounded-[4px] font-mono-num text-2xs font-bold inline-flex items-center justify-between gap-0.5 cursor-grab active:cursor-grabbing border transition-colors ${
+                className={`w-full h-[18px] px-1 rounded-[4px] font-mono-num text-2xs font-bold inline-flex items-center justify-between gap-0.5 cursor-grab active:cursor-grabbing border transition-colors ${
                   isSelectedToMove
                     ? 'bg-[#D1594D] text-[#141517] border-[#E8EAEE]'
                     : 'bg-[#3B1E1C] text-[#F2BCB6] border-[#D1594D]/45 hover:bg-[#4C2623]'
@@ -415,7 +428,7 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
                 onDragEnd={onEndDragItem}
                 onClick={(e) => onToggleMoveItem(e, item)}
                 title={getTriggerTooltip(trigger, 'Sell', label, rowPrice)}
-                className={`w-full h-[20px] px-1 rounded-[4px] font-mono-num text-2xs font-bold inline-flex items-center justify-between gap-0.5 cursor-grab active:cursor-grabbing border transition-colors ${
+                className={`w-full h-[18px] px-1 rounded-[4px] font-mono-num text-2xs font-bold inline-flex items-center justify-between gap-0.5 cursor-grab active:cursor-grabbing border transition-colors ${
                   isSelectedToMove
                     ? 'bg-[#D4A14B] text-[#141517] border-[#E8EAEE]'
                     : kind === 'TRL'

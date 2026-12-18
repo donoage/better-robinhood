@@ -24,7 +24,7 @@ import {
   type Time,
   type UTCTimestamp,
 } from 'lightweight-charts';
-import { SUBCENTS_PER_DOLLAR } from '@better-robinhood/shared';
+import { isGthCurbEligibleSymbol, SUBCENTS_PER_DOLLAR } from '@better-robinhood/shared';
 import {
   computeEma,
   computeIntradayVwap,
@@ -98,6 +98,15 @@ export interface TilePriceLineSpec {
 export interface MultiChartTileProps {
   slotIndex: number;
   symbol: string;
+  seriesKey?: string;
+  testId?: string;
+  displayLabel?: string;
+  displayBadge?: string;
+  badgeTone?: 'call' | 'put';
+  watermarkText?: string;
+  referenceCloseSubCents?: number | null;
+  readOnlySymbol?: boolean;
+  emptyStateText?: string;
   interval: ChartInterval;
   bounds: ChartBounds;
   bars: readonly CandleBar[];
@@ -155,6 +164,15 @@ function toChartLineStyle(style: TilePriceLineSpec['lineStyle']): LineStyle {
 const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
   slotIndex,
   symbol,
+  seriesKey,
+  testId,
+  displayLabel,
+  displayBadge,
+  badgeTone,
+  watermarkText,
+  referenceCloseSubCents,
+  readOnlySymbol = false,
+  emptyStateText,
   interval,
   bounds,
   bars,
@@ -171,6 +189,9 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
   onPickChartTrigger,
   onToggleMaximize,
 }) => {
+  const effectiveSeriesKey = seriesKey ?? symbol;
+  const effectiveLabel = displayLabel ?? symbol;
+  const effectiveWatermark = watermarkText ?? displayLabel ?? symbol;
   const [editingSymbol, setEditingSymbol] = useState(false);
   const [symbolDraft, setSymbolDraft] = useState(symbol);
   const [chartStyle, setChartStyle] = useState<'candles' | 'area'>('candles');
@@ -218,6 +239,8 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
   syncBusRef.current = syncBus;
   const symbolRef = useRef(symbol);
   symbolRef.current = symbol;
+  const watermarkTextRef = useRef(effectiveWatermark);
+  watermarkTextRef.current = effectiveWatermark;
   const intervalRef = useRef(interval);
   intervalRef.current = interval;
   const boundsRef = useRef(bounds);
@@ -275,10 +298,16 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       : lastBar && Number.isFinite(lastBar.close)
         ? lastBar.close
         : null;
-  const refOpen = useMemo(
+  const sessionRefOpen = useMemo(
     () => computeSessionReferenceOpen(sanitizedBars, interval),
     [sanitizedBars, interval],
   );
+  const refOpen =
+    referenceCloseSubCents != null &&
+    Number.isFinite(referenceCloseSubCents) &&
+    referenceCloseSubCents > 0
+      ? referenceCloseSubCents / SUBCENTS_PER_DOLLAR
+      : sessionRefOpen;
   const chgPct =
     displaySpot !== null &&
     Number.isFinite(displaySpot) &&
@@ -360,9 +389,9 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
         vertAlign: 'center',
         lines: [
           {
-            text: symbolRef.current,
+            text: watermarkTextRef.current,
             color: palette.watermark,
-            fontSize: 42,
+            fontSize: watermarkTextRef.current.length > 6 ? 26 : 42,
             fontStyle: 'bold',
             fontFamily: "'Geist', 'Inter', system-ui, sans-serif",
           },
@@ -970,9 +999,9 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     watermarkRef.current?.applyOptions({
       lines: [
         {
-          text: symbolRef.current,
+          text: watermarkTextRef.current,
           color: palette.watermark,
-          fontSize: 42,
+          fontSize: watermarkTextRef.current.length > 6 ? 26 : 42,
           fontStyle: 'bold',
           fontFamily: "'Geist', 'Inter', system-ui, sans-serif",
         },
@@ -991,15 +1020,15 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     watermarkRef.current?.applyOptions({
       lines: [
         {
-          text: symbol,
+          text: effectiveWatermark,
           color: palette.watermark,
-          fontSize: 42,
+          fontSize: effectiveWatermark.length > 6 ? 26 : 42,
           fontStyle: 'bold',
           fontFamily: "'Geist', 'Inter', system-ui, sans-serif",
         },
       ],
     });
-  }, [symbol]);
+  }, [symbol, effectiveSeriesKey, effectiveWatermark]);
 
   // Toggle Candles | Area series visibility with zero chart rebuild
   useEffect(() => {
@@ -1070,7 +1099,10 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     const normalizedForSync: CandleBar[] = new Array(sanitizedBars.length);
 
     const palette = getOpenMarketChartPalette(isPaper);
-    const allowLiveMutation = canMutateLiveCandle(symbol, interval, bounds, Date.now());
+    const isContractSeries = Boolean(seriesKey?.startsWith('opt:'));
+    const liveMutationBounds: ChartBounds =
+      isContractSeries && !isGthCurbEligibleSymbol(symbol) ? 'regular' : bounds;
+    const allowLiveMutation = canMutateLiveCandle(symbol, interval, liveMutationBounds, Date.now());
     for (let i = 0; i < sanitizedBars.length; i++) {
       const b = sanitizedBars[i]!;
       const t = b.timeSec as UTCTimestamp;
@@ -1139,7 +1171,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     // Only auto-fit time scale on first hydration for a given symbol/interval/bounds
     // Leave RIGHT_OFFSET_BARS breathing room on the right so live candle is never glued to the price scale!
     // Guard across the next rAF so initial hydration never hijacks sibling tiles' zoom/pan.
-    const contextKey = `${symbol}:${interval}:${bounds}`;
+    const contextKey = `${effectiveSeriesKey}:${interval}:${bounds}`;
     if (fittedContextKeyRef.current !== contextKey) {
       fittedContextKeyRef.current = contextKey;
       try {
@@ -1195,7 +1227,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
         suppressRangeEmitRef.current = false;
       }
     }
-  }, [sanitizedBars, symbol, interval, bounds, isPaper]);
+  }, [sanitizedBars, symbol, effectiveSeriesKey, interval, bounds, isPaper]);
 
   // Compute & apply VWAP only when toggled on
   useEffect(() => {
@@ -1250,7 +1282,12 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
   // Realtime quote ticks: update ONLY the latest active-session bar via candleSeries.update() (120fps, preserves zoom/pan!)
   useEffect(() => {
     if (!liveSpotSubCents || liveSpotSubCents <= 0) return;
-    if (!canMutateLiveCandle(symbolRef.current, intervalRef.current, boundsRef.current, Date.now())) {
+    const isContractSeries = Boolean(seriesKey?.startsWith('opt:'));
+    const liveMutationBounds: ChartBounds =
+      isContractSeries && !isGthCurbEligibleSymbol(symbolRef.current)
+        ? 'regular'
+        : boundsRef.current;
+    if (!canMutateLiveCandle(symbolRef.current, intervalRef.current, liveMutationBounds, Date.now())) {
       return;
     }
     const candleSeries = candleSeriesRef.current;
@@ -1350,7 +1387,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     }
   };
 
-  const isUltraCompactTile = tileWidth > 0 && tileWidth < 250;
+  const isUltraCompactTile = tileWidth > 0 && tileWidth < 305;
   const isCompactTile = tileWidth < 410;
   const isTightTile = tileWidth < 620;
 
@@ -1358,9 +1395,9 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
 
   return (
     <div
-      data-testid={`chart-tile-${symbol}`}
+      data-testid={testId ?? `chart-tile-${symbol}`}
       onPointerDown={(e) => {
-        if (e.button !== 0 || isLinkedActive || pickMode) {
+        if (readOnlySymbol || e.button !== 0 || isLinkedActive || pickMode) {
           tilePointerDownRef.current = null;
           return;
         }
@@ -1374,7 +1411,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       onPointerUp={(e) => {
         const start = tilePointerDownRef.current;
         tilePointerDownRef.current = null;
-        if (!start || e.button !== 0 || isLinkedActive || pickMode) return;
+        if (readOnlySymbol || !start || e.button !== 0 || isLinkedActive || pickMode) return;
         const dx = e.clientX - start.x;
         const dy = e.clientY - start.y;
         if (dx * dx + dy * dy <= 36) {
@@ -1412,7 +1449,38 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       >
         {/* Left: Editable Ticker + Live Spot & %Chg + Imperative OHLCV Readout */}
         <div className="flex items-center gap-1 min-w-0 flex-1 overflow-hidden">
-          {editingSymbol ? (
+          {readOnlySymbol ? (
+            <div
+              title={displayBadge ? `${effectiveLabel} (${displayBadge})` : effectiveLabel}
+              className={`h-5 ${
+                isUltraCompactTile ? 'px-1 text-data' : 'px-1.5 text-xs'
+              } rounded-[3px] font-display font-bold tracking-tight shrink-0 inline-flex items-center gap-1 whitespace-nowrap ${
+                badgeTone === 'call'
+                  ? isPaper
+                    ? 'bg-[#1E8A7E]/[0.12] text-[#14655C] border border-[#1E8A7E]/30'
+                    : 'bg-[#26A69A]/[0.14] text-[#64CFC4] border border-[#26A69A]/30'
+                  : badgeTone === 'put'
+                    ? isPaper
+                      ? 'bg-[#C44E43]/[0.12] text-[#9E3930] border border-[#C44E43]/30'
+                      : 'bg-[#D1594D]/[0.14] text-[#EDA199] border border-[#D1594D]/30'
+                    : isPaper
+                      ? 'bg-[#181A1E]/[0.09] text-[#181A1E]'
+                      : 'bg-white/[0.09] text-[#E8EAEE]'
+              }`}
+            >
+              <TickerLogo symbol={symbol} size={14} />
+              <span>{effectiveLabel}</span>
+              {displayBadge && !isCompactTile && (
+                <span
+                  className={`font-mono-num text-2xs font-medium ${
+                    isPaper ? 'text-[#5C626E]' : 'text-[#9BA1AE]'
+                  }`}
+                >
+                  {displayBadge}
+                </span>
+              )}
+            </div>
+          ) : editingSymbol ? (
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -1529,7 +1597,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
             <>
               <div
                 role="group"
-                aria-label={`Chart style for ${symbol}`}
+                aria-label={`Chart style for ${effectiveLabel}`}
                 className={`flex items-center rounded-[3px] p-[1px] mr-0.5 ${
                   isPaper
                     ? 'bg-[#181A1E]/[0.06] border border-[#181A1E]/[0.08]'
@@ -1539,7 +1607,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
                 <button
                   type="button"
                   onClick={() => setChartStyle('candles')}
-                  aria-label={`Candles chart for ${symbol}`}
+                  aria-label={`Candles chart for ${effectiveLabel}`}
                   aria-pressed={chartStyle === 'candles'}
                   title="Candlestick chart"
                   className={`h-[18px] px-1.5 rounded-[2px] font-mono-num text-compact font-semibold inline-flex items-center justify-center whitespace-nowrap transition-colors ${
@@ -1557,7 +1625,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
                 <button
                   type="button"
                   onClick={() => setChartStyle('area')}
-                  aria-label={`Area chart for ${symbol}`}
+                  aria-label={`Area chart for ${effectiveLabel}`}
                   aria-pressed={chartStyle === 'area'}
                   title="Area line chart"
                   className={`h-[18px] px-1.5 rounded-[2px] font-mono-num text-compact font-semibold inline-flex items-center justify-center whitespace-nowrap transition-colors ${
@@ -1610,11 +1678,11 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
             </>
           )}
 
-          {!isUltraCompactTile && (
+          {!readOnlySymbol && !isUltraCompactTile && (
             <button
               type="button"
               onClick={() => onLinkToChain(symbol, true)}
-              title={`Sync Option Chain & Quick Ticket to ${symbol}`}
+              title={`Load ${symbol} into Option Chain & Order Ticket`}
               aria-label={`Link ${symbol} to option chain`}
               className={`h-5 px-1.5 rounded-[3px] font-mono-num text-compact font-semibold inline-flex items-center whitespace-nowrap transition-colors ${
                 isLinkedActive
@@ -1626,15 +1694,15 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
                     : 'text-[#7E8591] hover:text-[#E8EAEE] hover:bg-white/[0.06]'
               }`}
             >
-              Chain
+              → Chain
             </button>
           )}
 
-          {!isUltraCompactTile && hasTradablePosition && (
+          {!readOnlySymbol && !isUltraCompactTile && hasTradablePosition && (
             <button
               type="button"
               onClick={() => setPickMode((p) => !p)}
-              title={`Click any price on ${symbol} chart to set price alert (or Shift+Click anytime)`}
+              title={`Click any price on ${symbol} chart to set automated TP/SL exit order (or Shift+Click anytime)`}
               aria-label={`Pick trigger price on ${symbol} chart`}
               className={`h-5 px-1.5 rounded-[3px] font-mono-num text-compact font-semibold inline-flex items-center whitespace-nowrap transition-colors ${
                 pickMode
@@ -1646,22 +1714,22 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
                     : 'text-[#C9A255]/85 hover:text-[#C9A255] hover:bg-[#C9A255]/[0.12]'
               }`}
             >
-              {pickMode ? 'Pick' : 'Alert'}
+              {pickMode ? 'Cancel' : 'TP/SL'}
             </button>
           )}
 
           <button
             type="button"
             onClick={() => onToggleMaximize(slotIndex)}
-            title={isMaximized ? 'Restore multi-chart grid' : `Maximize ${symbol} chart (1×1)`}
-            aria-label={isMaximized ? `Restore grid from ${symbol}` : `Maximize ${symbol} chart`}
+            title={isMaximized ? 'Restore multi-chart grid' : `Expand ${effectiveLabel} chart to full view`}
+            aria-label={isMaximized ? `Restore grid from ${effectiveLabel}` : `Expand ${effectiveLabel} chart`}
             className={`h-5 px-1.5 rounded-[3px] font-mono-num text-compact font-semibold inline-flex items-center justify-center whitespace-nowrap transition-colors ${
               isPaper
                 ? 'text-[#646A75] hover:text-[#181A1E] hover:bg-[#181A1E]/[0.08]'
                 : 'text-[#7E8591] hover:text-[#E8EAEE] hover:bg-white/[0.08]'
             }`}
           >
-            {isMaximized ? 'Grid' : 'Max'}
+            {isMaximized ? 'Grid' : 'Expand'}
           </button>
         </div>
       </div>
@@ -1679,7 +1747,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
                 : 'bg-[#181A1E]/95 border-[#C9A255]/50 text-[#E8CE96]'
             }`}
           >
-            Click any price level on {symbol} to set Alert · Esc to cancel
+            Click any price level on {symbol} to set automated TP/SL exit · Esc to cancel
           </div>
         )}
 
@@ -1710,7 +1778,11 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
                   />
                 )}
               </div>
-              <span>{isLoading ? `Loading ${symbol} candles…` : `No bars for ${symbol}`}</span>
+              <span>
+                {isLoading
+                  ? `Loading ${effectiveLabel} candles…`
+                  : emptyStateText ?? `No bars for ${effectiveLabel}`}
+              </span>
             </div>
           </div>
         )}
@@ -1723,6 +1795,15 @@ export const MultiChartTile = React.memo(MultiChartTileInner, (prev, next) => {
   return (
     prev.slotIndex === next.slotIndex &&
     prev.symbol === next.symbol &&
+    prev.seriesKey === next.seriesKey &&
+    prev.testId === next.testId &&
+    prev.displayLabel === next.displayLabel &&
+    prev.displayBadge === next.displayBadge &&
+    prev.badgeTone === next.badgeTone &&
+    prev.watermarkText === next.watermarkText &&
+    prev.referenceCloseSubCents === next.referenceCloseSubCents &&
+    prev.readOnlySymbol === next.readOnlySymbol &&
+    prev.emptyStateText === next.emptyStateText &&
     prev.interval === next.interval &&
     prev.bounds === next.bounds &&
     prev.bars === next.bars &&

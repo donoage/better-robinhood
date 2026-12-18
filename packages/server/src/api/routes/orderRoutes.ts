@@ -165,7 +165,14 @@ export function registerOrderRoutes(
           code: 'ACCOUNT_MISMATCH',
         });
       }
-      const res = await executionEngine.flattenPosition(parsed);
+      let postFlattenCancelledTriggers = 0;
+      const res = await executionEngine.flattenPosition(parsed, {
+        onBeforeCancelOrders: !parsed.maxQuantity
+          ? () =>
+              triggerEngine.cancelTriggersForContract(parsed.accountNumber, parsed.optionId, false)
+                .length
+          : undefined,
+      });
       const orderState = res.order?.state;
       const orderFailed =
         orderState === 'REJECTED' ||
@@ -176,10 +183,20 @@ export function registerOrderRoutes(
       const statusCode = res.haltedForManual ? 409 : orderFailed ? 422 : 200;
       const ok = !res.haltedForManual && !orderFailed;
       if (ok && !parsed.maxQuantity) {
-        // After a confirmed full flatten, disarm any armed/firing ENTRY_* triggers on this contract so they cannot reopen it
-        triggerEngine.cancelTriggersForContract(parsed.accountNumber, parsed.optionId, true);
+        // Belt-and-suspenders sweep: disarm any armed/pre-order triggers on this contract (covers alreadyFlat or mid-flight arms)
+        postFlattenCancelledTriggers = triggerEngine.cancelTriggersForContract(
+          parsed.accountNumber,
+          parsed.optionId,
+          false,
+        ).length;
       }
-      const errorMsg = ok
+      const totalCancelledTriggers =
+        (res.cancelledTriggersCount ?? 0) + postFlattenCancelledTriggers;
+      const responsePayload =
+        totalCancelledTriggers > 0
+          ? { ...res, cancelledTriggersCount: totalCancelledTriggers }
+          : res;
+      const rawErrorMsg = ok
         ? undefined
         : (res.reason ??
           res.order?.rejectReason ??
@@ -188,9 +205,19 @@ export function registerOrderRoutes(
             : orderState
               ? `Flatten order ended in ${orderState}`
               : 'Flatten did not complete'));
+      const errorMsg =
+        rawErrorMsg && totalCancelledTriggers > 0 && !/disarmed/i.test(rawErrorMsg)
+          ? `${rawErrorMsg} Note: ${totalCancelledTriggers} armed ${
+              totalCancelledTriggers === 1 ? 'trigger was' : 'triggers were'
+            } disarmed — re-arm TP/SL if still open.`
+          : rawErrorMsg;
       return reply
         .code(statusCode)
-        .send(errorMsg ? { ok, error: errorMsg, ...res } : { ok, ...res });
+        .send(
+          errorMsg
+            ? { ok, error: errorMsg, ...responsePayload }
+            : { ok, ...responsePayload },
+        );
     } catch (err) {
       return sendDomainError(reply, err);
     }

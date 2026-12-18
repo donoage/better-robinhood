@@ -1086,6 +1086,10 @@ html[data-theme="paper"] :is([class^="border-white/"], [class*=" border-white/"]
   border-color: var(--border-hairline);
 }
 
+html[data-theme="paper"] :is([class^="border-r-white/"], [class*=" border-r-white/"]) {
+  border-right-color: var(--border-hairline);
+}
+
 html[data-theme="paper"] :is([class^="divide-white/"], [class*=" divide-white/"]) > :not([hidden]) ~ :not([hidden]) {
   border-color: var(--border-hairline);
 }

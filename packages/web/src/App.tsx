@@ -1,6 +1,7 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   computeSideFavorableMidSubCents,
+  computeSpreadBps,
   CONTRACT_LOCKING_STATES,
   getEasternParts,
   isTightOneTickSpread,
@@ -142,6 +143,7 @@ class LazyBladeErrorBoundary extends React.Component<
 const THEME_STORAGE_KEY = 'rh_cockpit_theme_v1';
 const EMPTY_OPTION_POSITIONS: readonly OptionPosition[] = [];
 const EMPTY_PRICE_TRIGGERS: readonly PriceTrigger[] = [];
+const EMPTY_BROKER_ORDERS: readonly BrokerOrder[] = [];
 
 const WORKING_STATES = WORKING_ORDER_STATE_SET;
 
@@ -150,6 +152,36 @@ const FLATTEN_BLOCKING_STATES: ReadonlySet<OrderState> = new Set([
   'RECONCILING',
   'NEEDS_MANUAL_INTERVENTION',
 ]);
+
+function formatFlattenToastDetail(
+  res: {
+    cancelledOrdersCount?: number;
+    cancelledTriggersCount?: number;
+    qtyClosed?: number;
+  },
+  fallbackClosingText: string,
+): string {
+  const cancelledParts: string[] = [];
+  const ordCount = res.cancelledOrdersCount ?? 0;
+  const trigCount = res.cancelledTriggersCount ?? 0;
+  if (ordCount > 0) {
+    cancelledParts.push(`${ordCount} ${ordCount === 1 ? 'order' : 'orders'}`);
+  }
+  if (trigCount > 0) {
+    cancelledParts.push(`${trigCount} ${trigCount === 1 ? 'trigger' : 'triggers'}`);
+  }
+  const closePart =
+    typeof res.qtyClosed === 'number' && res.qtyClosed > 0
+      ? `closing ${res.qtyClosed}×.`
+      : fallbackClosingText;
+  if (cancelledParts.length > 0) {
+    return `Cancelled ${cancelledParts.join(' & ')} · ${closePart}`;
+  }
+  if (res.cancelledOrdersCount !== undefined || res.cancelledTriggersCount !== undefined) {
+    return closePart.charAt(0).toUpperCase() + closePart.slice(1);
+  }
+  return `Cancelled working orders & triggers · ${closePart}`;
+}
 
 function getFlattenFailureReason(res: {
   ok?: boolean;
@@ -2440,6 +2472,105 @@ export const App: React.FC = () => {
     [handleSubmitOrder, isFrozenQuotes, pushToast],
   );
 
+  const handleQuickBuy = useCallback(
+    async (pos: OptionPosition, qty: number, peg: ExitPeg) => {
+      const snap = snapshotRef.current;
+      const activeAccountNumber = snap?.activeAccountNumber;
+      if (!snap || !activeAccountNumber || snap.policy.mode !== 'LIVE') {
+        pushToast('warning', 'Quick Buy Blocked', 'Enable LIVE mode with an active account first.');
+        return;
+      }
+      const activeAcct = snap.accounts.find((a) => a.accountNumber === activeAccountNumber);
+      if ((activeAcct && !activeAcct.agenticAllowed) || !pos.tradable) {
+        pushToast('warning', 'Read-Only Account', 'Switch to Agentic account to route orders.');
+        return;
+      }
+      if (isFrozenQuotes) {
+        pushToast('warning', 'Quotes Frozen', 'Refresh telemetry before routing orders.');
+        return;
+      }
+      if (pos.overnightMarkOnly) {
+        handleAddToPosition(pos);
+        pushToast(
+          'warning',
+          'GTH Overnight Open Requires Confirmation',
+          'NBBO bid/ask is paused outside RTH — confirm opening order in the Order Blade.',
+        );
+        return;
+      }
+      let ack0dte = pos.dte > 0 || !snap.policy.require0dteAck;
+      if (!ack0dte) {
+        try {
+          const today = getEasternParts(snap.serverNowMs || Date.now()).dateStr;
+          ack0dte = window.sessionStorage.getItem(`rh_cockpit_0dte_ack_${today}`) === 'true';
+        } catch {
+          ack0dte = false;
+        }
+      }
+      if (!ack0dte) {
+        handleAddToPosition(pos);
+        pushToast(
+          'warning',
+          'Acknowledge 0DTE Risk First',
+          'Check the 0DTE risk confirmation once for today in the Order Blade before buying.',
+        );
+        return;
+      }
+      const spreadBps = computeSpreadBps(pos.bidSubCents, pos.askSubCents);
+      if (spreadBps >= snap.policy.spreadWarningBps) {
+        handleAddToPosition(pos);
+        pushToast(
+          'warning',
+          `Wide Spread (${(spreadBps / 100).toFixed(1)}%)`,
+          'Loaded in Order Blade — confirm wide-spread opening order there.',
+        );
+        return;
+      }
+      const buyOrderType: OrderExecutionType =
+        peg === 'MKT' ? 'market' : peg === 'SMART' ? 'smart_chase' : 'limit';
+      const rawPx =
+        peg === 'BID'
+          ? pos.bidSubCents
+          : peg === 'ASK' || peg === 'MKT'
+            ? pos.askSubCents
+            : computeSideFavorableMidSubCents(
+                'buy',
+                pos.bidSubCents,
+                pos.askSubCents,
+                pos.minTicks,
+              );
+      const limitPriceSubCents = roundToTick(
+        rawPx > 0 ? rawPx : pos.markSubCents,
+        pos.minTicks,
+        'nearest',
+      );
+      const intent: SingleLegOrderIntent = {
+        accountNumber: pos.accountNumber,
+        optionId: pos.optionId,
+        symbol: pos.symbol,
+        strikeSubCents: pos.strikeSubCents,
+        expirationDate: pos.expirationDate,
+        optionType: pos.optionType,
+        action: 'BTO',
+        orderType: buyOrderType,
+        quantity: Math.max(1, Math.trunc(qty)),
+        limitPriceSubCents,
+        timeInForce: 'gfd',
+        marketHours: 'regular_hours',
+        skipBrokerReview: true,
+        ack0dte,
+        ackWideSpread: false,
+        ackCollarOverride: false,
+        smartMaxSteps: smartFastPaceRef.current ? 2 : 3,
+        smartFastPace: smartFastPaceRef.current,
+        smartFallbackToMarket:
+          smartFallbackToMarketRef.current && (snap.policy.allowMarketOrders ?? true),
+      };
+      await handleSubmitOrder(generateUuidV4(), intent);
+    },
+    [handleAddToPosition, handleSubmitOrder, isFrozenQuotes, pushToast],
+  );
+
   const handleQuickExit = useCallback(
     async (pos: OptionPosition, qty: number, peg: ExitPeg) => {
       const action: OptionAction = pos.positionType === 'short' ? 'BTC' : 'STC';
@@ -2532,7 +2663,7 @@ export const App: React.FC = () => {
           pushToast(
             'warning',
             `Flattening ${pos.symbol}`,
-            'Cancelling working orders & closing remaining qty.',
+            formatFlattenToastDetail(res, 'closing remaining qty.'),
           );
         }
       } catch (err) {
@@ -2596,7 +2727,7 @@ export const App: React.FC = () => {
           pushToast(
             'warning',
             `Flattening ${Math.abs(heldQty)}× ${label}`,
-            'Cancelling working orders & closing full contract position.',
+            formatFlattenToastDetail(res, 'closing full contract position.'),
           );
         }
       } catch (err) {
@@ -2769,19 +2900,64 @@ export const App: React.FC = () => {
       });
       try {
         soundEngine.playCancel();
-        await cockpitApi.cancelOrder(brokerOrderId);
-        pushToast('info', 'Cancel Requested', `Order ${brokerOrderId.slice(0, 8)}…`);
+        const res = await cockpitApi.cancelOrder(brokerOrderId);
+        const rawBrokerState = res?.brokerState?.toLowerCase() ?? null;
+        const terminalState: 'CANCELLED' | 'FILLED' | 'REJECTED' | null =
+          res?.order?.state === 'CANCELLED' || rawBrokerState === 'cancelled' || rawBrokerState === 'canceled'
+            ? 'CANCELLED'
+            : res?.order?.state === 'FILLED' || rawBrokerState === 'filled'
+              ? 'FILLED'
+              : res?.order?.state === 'REJECTED' || rawBrokerState === 'rejected' || rawBrokerState === 'failed'
+                ? 'REJECTED'
+                : null;
+        setSnapshot((cur) => {
+          if (!cur) return cur;
+          return {
+            ...cur,
+            brokerOrders: cur.brokerOrders.map((o) => {
+              if (o.brokerOrderId !== brokerOrderId) return o;
+              if (terminalState === 'CANCELLED') {
+                return { ...o, state: 'cancelled', remainingQuantity: 0 };
+              }
+              if (terminalState === 'FILLED') {
+                return {
+                  ...o,
+                  state: 'filled',
+                  processedQuantity: o.quantity,
+                  remainingQuantity: 0,
+                };
+              }
+              if (terminalState === 'REJECTED') {
+                return { ...o, state: 'rejected', remainingQuantity: 0 };
+              }
+              // Never downgrade an already-terminal order (e.g. settled via WS before HTTP resolved) back to pending_cancel
+              if (!WORKING_STATES.has(o.state.toLowerCase()) || o.remainingQuantity <= 0) {
+                return o;
+              }
+              return { ...o, state: 'pending_cancel' };
+            }),
+          };
+        });
+        if (terminalState === 'CANCELLED') {
+          pushToast('info', 'Order Cancelled', `Order ${brokerOrderId.slice(0, 8)}…`);
+        } else if (terminalState === 'FILLED') {
+          pushToast('info', 'Order Already Filled', `Order ${brokerOrderId.slice(0, 8)}…`);
+        } else if (terminalState === 'REJECTED') {
+          pushToast('info', 'Order Already Rejected', `Order ${brokerOrderId.slice(0, 8)}…`);
+        } else {
+          pushToast('info', 'Cancel Requested', `Order ${brokerOrderId.slice(0, 8)}… settling`);
+        }
       } catch (err) {
+        soundEngine.playReject();
+        pushToast('error', 'Cancel Failed', err instanceof Error ? err.message : undefined);
+      } finally {
+        pendingCancelInFlightRef.current.delete(brokerOrderId);
         setPendingCancels((prev) => {
           if (!prev.has(brokerOrderId)) return prev;
           const next = new Set(prev);
           next.delete(brokerOrderId);
           return next;
         });
-        soundEngine.playReject();
-        pushToast('error', 'Cancel Failed', err instanceof Error ? err.message : undefined);
-      } finally {
-        pendingCancelInFlightRef.current.delete(brokerOrderId);
       }
     },
     [pushToast],
@@ -3391,55 +3567,57 @@ export const App: React.FC = () => {
         </div>
       ) : null}
 
-      {/* Workspace Views:
+      {/* Compact <1100px 3-Tab Switcher (Desk only — sits above workspace & toast stack) */}
+      {workspaceView === 'desk' && (
+        <div className="relative z-10 min-[1100px]:hidden shrink-0 px-1.5 pt-1.5">
+          <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-[#141517] border border-white/[0.075] text-xs">
+            <button
+              type="button"
+              onClick={() => setCompactTab('chain')}
+              className={`py-1.5 rounded-md font-display font-semibold flex items-center justify-center gap-1 transition-colors ${
+                compactTab === 'chain'
+                  ? 'bg-[#F4F5F7] text-[#141517]'
+                  : 'text-[#9BA1AE] hover:text-[#F4F5F7]'
+              }`}
+            >
+              <span>
+                {leftPaneView === 'ladder'
+                  ? 'TOS Ladder'
+                  : `Chain (${snapshot?.activeChain?.symbol ?? 'SPY'})`}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setCompactTab('holdings')}
+              className={`py-1.5 rounded-md font-display font-semibold flex items-center justify-center gap-1 transition-colors ${
+                compactTab === 'holdings'
+                  ? 'bg-[#F4F5F7] text-[#141517]'
+                  : 'text-[#9BA1AE] hover:text-[#F4F5F7]'
+              }`}
+            >
+              <span>Chart &amp; Holdings ({snapshot?.optionPositions.length ?? 0})</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setCompactTab('order')}
+              className={`py-1.5 rounded-md font-display font-semibold flex items-center justify-center gap-1 transition-colors ${
+                compactTab === 'order'
+                  ? 'bg-[#F4F5F7] text-[#141517]'
+                  : 'text-[#9BA1AE] hover:text-[#F4F5F7]'
+              }`}
+            >
+              <span>Order Blade</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Workspace Views + Top-Right Notifications (anchored below all top banners & tabs):
           - Desk (default 3-Col): Full-Height Left Option Chain | Resizable Center (Hero Chart 60% + Holdings/Watchlist 40%) | Right Order Blade
           - ToS Grid: ThinkOrSwim Flexible Grid (9 Timeframes + 3 Active Traders + Collapsible Watchlist & Tape Rail) */}
-      {workspaceView === 'desk' ? (
-        <>
-          {/* Compact <1100px 3-Tab Switcher (Half-Screen Beside Another Window) */}
-          <div className="relative z-10 min-[1100px]:hidden shrink-0 px-1.5 pt-1.5">
-            <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-[#141517] border border-white/[0.075] text-xs">
-              <button
-                type="button"
-                onClick={() => setCompactTab('chain')}
-                className={`py-1.5 rounded-md font-display font-semibold flex items-center justify-center gap-1 transition-colors ${
-                  compactTab === 'chain'
-                    ? 'bg-[#F4F5F7] text-[#141517]'
-                    : 'text-[#9BA1AE] hover:text-[#F4F5F7]'
-                }`}
-              >
-                <span>
-                  {leftPaneView === 'ladder'
-                    ? 'TOS Ladder'
-                    : `Chain (${snapshot?.activeChain?.symbol ?? 'SPY'})`}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setCompactTab('holdings')}
-                className={`py-1.5 rounded-md font-display font-semibold flex items-center justify-center gap-1 transition-colors ${
-                  compactTab === 'holdings'
-                    ? 'bg-[#F4F5F7] text-[#141517]'
-                    : 'text-[#9BA1AE] hover:text-[#F4F5F7]'
-                }`}
-              >
-                <span>Chart &amp; Holdings ({snapshot?.optionPositions.length ?? 0})</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setCompactTab('order')}
-                className={`py-1.5 rounded-md font-display font-semibold flex items-center justify-center gap-1 transition-colors ${
-                  compactTab === 'order'
-                    ? 'bg-[#F4F5F7] text-[#141517]'
-                    : 'text-[#9BA1AE] hover:text-[#F4F5F7]'
-                }`}
-              >
-                <span>Order Blade</span>
-              </button>
-            </div>
-          </div>
-
-          {/* 3-Column Active Desk Workstation: Left Full-Height Chain | Center Chart + Holdings | Right Order Blade */}
+      <div className="relative flex-1 min-h-0 flex flex-col">
+        {workspaceView === 'desk' ? (
+          /* 3-Column Active Desk Workstation: Left Full-Height Chain | Center Chart + Holdings | Right Order Blade */
           <main
             ref={deskMainRef}
             className="relative z-10 flex-1 min-h-0 p-1.5 flex overflow-hidden"
@@ -3588,6 +3766,8 @@ export const App: React.FC = () => {
                         optionPositions={snapshot?.optionPositions ?? EMPTY_OPTION_POSITIONS}
                         priceTriggers={snapshot?.priceTriggers ?? EMPTY_PRICE_TRIGGERS}
                         selectedContractLevels={selectedContractLevels}
+                        selectedQuote={liveSelectedQuote}
+                        workingOrders={snapshot?.brokerOrders ?? EMPTY_BROKER_ORDERS}
                         focusSymbolRequest={chartFocusRequest}
                         onConsumeFocusRequest={handleConsumeChartFocusRequest}
                         onLinkToChain={handleLinkChartToChain}
@@ -3637,6 +3817,7 @@ export const App: React.FC = () => {
                     onSelectContractFromPosition={handleSelectContractFromPosition}
                     onAddToPosition={handleAddToPosition}
                     onSelectOrderContract={handleSelectOrderContract}
+                    onQuickBuy={handleQuickBuy}
                     onQuickExit={handleQuickExit}
                     onFlattenPosition={handleFlattenPosition}
                     onFlattenAllPositions={handleFlattenAllPositions}
@@ -3715,8 +3896,7 @@ export const App: React.FC = () => {
               </div>
             </div>
           </main>
-        </>
-      ) : (
+        ) : (
         /* ThinkOrSwim Flexible Grid: 2/4/6 Paired Pods + Collapsible Watchlist & Tape Rail */
         <main className="relative z-10 flex-1 min-h-0 min-w-0 flex overflow-hidden">
           <LazyBladeErrorBoundary
@@ -3752,7 +3932,9 @@ export const App: React.FC = () => {
             </Suspense>
           </LazyBladeErrorBoundary>
         </main>
-      )}
+        )}
+        <ToastStack toasts={toasts} onDismiss={dismissToast} />
+      </div>
 
       {/* Chart-Picked / Dock Price Trigger Popover */}
       {chartTriggerTarget &&
@@ -3850,7 +4032,6 @@ export const App: React.FC = () => {
           <ShortcutsModal open={helpModalOpen} onClose={() => setHelpModalOpen(false)} />
         </Suspense>
       )}
-      <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </div>
   );
 };

@@ -62,7 +62,7 @@ export {
 
 export function isCancelAlreadyTerminalError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  return /already\s+(?:filled|cancel|closed|executed|completed|terminal)|cannot\s+be\s+cancel|not\s+cancell?able|was\s+not\s+cancell?ed/i.test(
+  return /already\s+(?:been\s+)?(?:filled|cancel|closed|executed|completed|terminal)|order\s+is\s+(?:already\s+)?(?:filled|cancel|closed)|no\s+longer\s+(?:open|active|working)|cannot\s+be\s+cancel|not\s+cancell?able|was\s+not\s+cancell?ed/i.test(
     msg,
   );
 }
@@ -357,6 +357,8 @@ export interface FlattenResult {
   haltedForManual: boolean;
   reason?: string;
   qtyClosed: number;
+  cancelledOrdersCount?: number;
+  cancelledTriggersCount?: number;
   order?: LocalOrderRecord;
 }
 
@@ -383,6 +385,9 @@ export class ExecutionEngine {
   private readonly clock: Clock;
   private readonly ignoreMarketClosed: boolean;
   private static readonly PATH_B_BACKOFF_MS = [60, 100, 150, 200] as const;
+  private static readonly CANCEL_SETTLE_BACKOFF_MS = [250, 400, 650, 1_000, 1_500] as const;
+  private static readonly FLATTEN_CANCEL_BACKOFF_MS = [150, 300, 500, 800, 1_200, 1_500] as const;
+  private static readonly FLATTEN_CONVERGE_BACKOFF_MS = [150, 300, 500, 1_000] as const;
 
   private readonly reconcilePollDelayMs: number;
   private readonly customSagaPollDelayMs: number | undefined;
@@ -396,6 +401,7 @@ export class ExecutionEngine {
   private readonly orderSubmitCancelEpoch = new Map<string, number>();
   private readonly orderTelemetry = new Map<string, OrderTelemetryContext>();
   private readonly activeReplaceControllers = new Map<string, Set<AbortController>>();
+  private readonly activeCancelWatchers = new Map<string, AbortController>();
   private readonly activeReconciles = new Set<string>();
   private startupReconciling = false;
   private brokerRttEwmaMs = 0;
@@ -436,6 +442,22 @@ export class ExecutionEngine {
       return this.customSagaPollDelayMs;
     }
     const schedule = ExecutionEngine.PATH_B_BACKOFF_MS;
+    return schedule[Math.min(Math.max(0, attempt), schedule.length - 1)]!;
+  }
+
+  private getFlattenCancelPollDelayMs(attempt: number): number {
+    if (this.customSagaPollDelayMs !== undefined) {
+      return this.customSagaPollDelayMs;
+    }
+    const schedule = ExecutionEngine.FLATTEN_CANCEL_BACKOFF_MS;
+    return schedule[Math.min(Math.max(0, attempt), schedule.length - 1)]!;
+  }
+
+  private getFlattenConvergePollDelayMs(attempt: number): number {
+    if (this.customSagaPollDelayMs !== undefined) {
+      return this.customSagaPollDelayMs;
+    }
+    const schedule = ExecutionEngine.FLATTEN_CONVERGE_BACKOFF_MS;
     return schedule[Math.min(Math.max(0, attempt), schedule.length - 1)]!;
   }
 
@@ -617,7 +639,7 @@ export class ExecutionEngine {
   }
 
   private getEffectiveCancelEpoch(optionId: string): number {
-    return (this.cancelEpochs.get(optionId) ?? 0) + this.globalCancelEpoch;
+    return (this.cancelEpochs.get(optionId.trim().toLowerCase()) ?? 0) + this.globalCancelEpoch;
   }
 
   private clearOrderSubmitEpochIfTerminal(order: LocalOrderRecord | null | undefined): void {
@@ -629,16 +651,79 @@ export class ExecutionEngine {
 
   abortAllActiveChases(): void {
     this.bumpCancelEpoch();
+    for (const controller of this.activeCancelWatchers.values()) {
+      controller.abort();
+    }
+    this.activeCancelWatchers.clear();
+  }
+
+  private watchPendingCancelSettlement(brokerOrderId: string, accountNumber: string): void {
+    if (!accountNumber || this.activeCancelWatchers.has(brokerOrderId)) return;
+    if (this.mcpClient.getTransportState() !== 'READY') return;
+
+    const controller = new AbortController();
+    this.activeCancelWatchers.set(brokerOrderId, controller);
+
+    void (async () => {
+      try {
+        for (const delayMs of ExecutionEngine.CANCEL_SETTLE_BACKOFF_MS) {
+          await this.clock.sleep(delayMs, controller.signal);
+          if (controller.signal.aborted || this.mcpClient.getTransportState() !== 'READY') {
+            return;
+          }
+          const cached = this.stateProvider
+            .getBrokerOrders(accountNumber)
+            .find((o) => o.brokerOrderId === brokerOrderId);
+          const local = this.ledger.findOrderByBrokerOrderId(brokerOrderId);
+          const brokerAlreadyTerminal = cached !== undefined && !isBrokerOrderOpen(cached);
+          const localAlreadyTerminal = !local || TERMINAL_ORDER_STATES.has(local.state);
+          if ((brokerAlreadyTerminal || !cached) && localAlreadyTerminal) {
+            return;
+          }
+          const latest = await this.fetchSingleBrokerOrder(brokerOrderId, accountNumber, {
+            syncToLedger: true,
+            skipListFallback: false,
+          }).catch(() => null);
+          if (controller.signal.aborted) return;
+          if (latest && !isBrokerOrderOpen(latest)) {
+            this.notifyOptimisticStateChanged();
+            this.onStateMutated?.();
+            return;
+          }
+          if (!latest) {
+            const cachedAfter = this.stateProvider
+              .getBrokerOrders(accountNumber)
+              .find((o) => o.brokerOrderId === brokerOrderId);
+            const localAfter = this.ledger.findOrderByBrokerOrderId(brokerOrderId);
+            const droppedOrTerminal =
+              (!cachedAfter || !isBrokerOrderOpen(cachedAfter)) &&
+              (!localAfter || TERMINAL_ORDER_STATES.has(localAfter.state));
+            if (droppedOrTerminal) {
+              this.notifyOptimisticStateChanged();
+              this.onStateMutated?.();
+              return;
+            }
+          }
+        }
+      } catch {
+        // AbortError on shutdown or transient failure; periodic poller remains authoritative fallback.
+      } finally {
+        if (this.activeCancelWatchers.get(brokerOrderId) === controller) {
+          this.activeCancelWatchers.delete(brokerOrderId);
+        }
+      }
+    })();
   }
 
   private bumpCancelEpoch(optionId?: string): void {
     if (optionId) {
-      this.cancelEpochs.set(optionId, (this.cancelEpochs.get(optionId) ?? 0) + 1);
-      const controllers = this.activeReplaceControllers.get(optionId);
+      const key = optionId.trim().toLowerCase();
+      this.cancelEpochs.set(key, (this.cancelEpochs.get(key) ?? 0) + 1);
+      const controllers = this.activeReplaceControllers.get(key);
       if (controllers) {
         for (const ac of controllers) ac.abort();
         controllers.clear();
-        this.activeReplaceControllers.delete(optionId);
+        this.activeReplaceControllers.delete(key);
       }
     } else {
       this.globalCancelEpoch += 1;
@@ -684,20 +769,26 @@ export class ExecutionEngine {
     freshPositions: OptionPosition[],
   ): OptionPosition[] {
     const existingPositions = this.stateProvider.getOptionPositions(accountNumber);
+    const targetOptionIdLower = targetOptionId.trim().toLowerCase();
     // Strictly isolate updates to `targetOptionId` ONLY so concurrent operations on sibling contracts
     // (e.g. Flatten All) can NEVER overwrite or resurrect a sibling position even when the broker
     // ignores `option_ids` and returns a full position snapshot.
     const targetPos =
       freshPositions.find(
-        (p) => p.optionId === targetOptionId && p.accountNumber === accountNumber && p.quantity > 0,
+        (p) =>
+          p.optionId.trim().toLowerCase() === targetOptionIdLower &&
+          p.accountNumber === accountNumber &&
+          p.quantity > 0,
       ) ??
-      freshPositions.find((p) => p.optionId === targetOptionId && p.quantity > 0) ??
+      freshPositions.find(
+        (p) => p.optionId.trim().toLowerCase() === targetOptionIdLower && p.quantity > 0,
+      ) ??
       null;
 
     const merged: OptionPosition[] = [];
     let replaced = false;
     for (const p of existingPositions) {
-      if (p.optionId === targetOptionId) {
+      if (p.optionId.trim().toLowerCase() === targetOptionIdLower) {
         if (targetPos && !replaced) {
           merged.push(targetPos);
           replaced = true;
@@ -746,7 +837,10 @@ export class ExecutionEngine {
       );
       this.stateProvider.updateOptionPositions(mergedPositions, params.accountNumber);
 
-      const pos = mergedPositions.find((p) => p.optionId === params.optionId);
+      const targetOptLower = params.optionId.trim().toLowerCase();
+      const pos = mergedPositions.find(
+        (p) => p.optionId.trim().toLowerCase() === targetOptLower,
+      );
       if (!pos || pos.availableQty >= params.requiredAvailableQty) {
         return;
       }
@@ -757,16 +851,17 @@ export class ExecutionEngine {
   }
 
   private registerReplaceController(optionId: string, controller: AbortController): () => void {
-    let set = this.activeReplaceControllers.get(optionId);
+    const key = optionId.trim().toLowerCase();
+    let set = this.activeReplaceControllers.get(key);
     if (!set) {
       set = new Set();
-      this.activeReplaceControllers.set(optionId, set);
+      this.activeReplaceControllers.set(key, set);
     }
     set.add(controller);
     return () => {
       set.delete(controller);
-      if (set.size === 0 && this.activeReplaceControllers.get(optionId) === set) {
-        this.activeReplaceControllers.delete(optionId);
+      if (set.size === 0 && this.activeReplaceControllers.get(key) === set) {
+        this.activeReplaceControllers.delete(key);
       }
     };
   }
@@ -778,7 +873,14 @@ export class ExecutionEngine {
     lane: RequestLane = RequestLane.URGENT_TRADING,
   ): Promise<OptionContractQuote | null> {
     const policy = this.ledger.getRiskPolicy();
-    const existing = this.stateProvider.getQuote(optionId);
+    const targetOptLower = optionId.trim().toLowerCase();
+    const pos = this.stateProvider
+      .getOptionPositions(accountNumber)
+      .find((p) => p.optionId.trim().toLowerCase() === targetOptLower);
+    const canonicalId = pos?.optionId ?? optionId;
+    const existing =
+      this.stateProvider.getQuote(canonicalId) ??
+      (canonicalId !== optionId ? this.stateProvider.getQuote(optionId) : null);
     const now = this.clock.now();
     const freshThresholdMs = maxAgeMs ?? policy.staleQuoteWarningMs;
     if (existing && now - existing.quoteAsOfMs <= freshThresholdMs) {
@@ -791,15 +893,14 @@ export class ExecutionEngine {
 
     try {
       const hints = new Map<string, OptionInstrumentInfo>();
-      const cachedInst = this.stateProvider.getInstrumentHint?.(optionId);
+      const cachedInst =
+        this.stateProvider.getInstrumentHint?.(canonicalId) ??
+        (canonicalId !== optionId ? this.stateProvider.getInstrumentHint?.(optionId) : undefined);
       if (cachedInst && cachedInst.symbol !== 'UNKNOWN') {
-        hints.set(optionId, cachedInst);
+        hints.set(canonicalId, cachedInst);
       } else {
-        const pos = this.stateProvider
-          .getOptionPositions(accountNumber)
-          .find((p) => p.optionId === optionId);
         if (pos && pos.symbol !== 'UNKNOWN') {
-          hints.set(optionId, {
+          hints.set(canonicalId, {
             optionId: pos.optionId,
             chainId: pos.chainId,
             symbol: pos.symbol,
@@ -813,7 +914,7 @@ export class ExecutionEngine {
             ...(pos.settleOnOpen !== undefined ? { settleOnOpen: pos.settleOnOpen } : {}),
           });
         } else if (existing && existing.symbol !== 'UNKNOWN') {
-          hints.set(optionId, {
+          hints.set(canonicalId, {
             optionId: existing.optionId,
             chainId: existing.chainId,
             symbol: existing.symbol,
@@ -829,19 +930,30 @@ export class ExecutionEngine {
         }
       }
       const fetched = await this.mcpClient.getOptionQuotes(
-        [optionId],
+        [canonicalId],
         lane,
         hints.size > 0 ? hints : undefined,
       );
-      const fresh = fetched.get(optionId) ?? null;
+      let fresh = fetched.get(canonicalId) ?? fetched.get(optionId) ?? null;
+      if (!fresh) {
+        for (const q of fetched.values()) {
+          if (q.optionId.trim().toLowerCase() === targetOptLower) {
+            fresh = q;
+            break;
+          }
+        }
+      }
       if (fresh) {
         this.stateProvider.upsertQuote(fresh);
-        return this.stateProvider.getQuote(optionId) ?? fresh;
+        return this.stateProvider.getQuote(fresh.optionId) ?? fresh;
       }
     } catch {
       // Fall back to existing quote so guardrails properly report stale/frozen
     }
-    return this.stateProvider.getQuote(optionId);
+    return (
+      this.stateProvider.getQuote(canonicalId) ??
+      (canonicalId !== optionId ? this.stateProvider.getQuote(optionId) : null)
+    );
   }
 
   private buildGuardEvaluation(
@@ -857,10 +969,15 @@ export class ExecutionEngine {
     const rawPortfolio = this.stateProvider.getPortfolio();
     const portfolio =
       rawPortfolio && rawPortfolio.accountNumber === intent.accountNumber ? rawPortfolio : null;
+    const intentOptLower = intent.optionId.trim().toLowerCase();
     const position =
       this.stateProvider
         .getOptionPositions(intent.accountNumber)
-        .find((p) => p.optionId === intent.optionId && p.accountNumber === intent.accountNumber) ??
+        .find(
+          (p) =>
+            p.optionId.trim().toLowerCase() === intentOptLower &&
+            p.accountNumber === intent.accountNumber,
+        ) ??
       null;
     const brokerOrders = this.stateProvider.getBrokerOrders(intent.accountNumber);
     const lockingLocalOrders = this.ledger.findLockingOrdersByOptionId(
@@ -934,8 +1051,9 @@ export class ExecutionEngine {
     if (mode === 'replace' && filledDelta <= 0) return;
 
     const existingPositions = this.stateProvider.getOptionPositions(accountNumber);
+    const targetOptLower = optionId.trim().toLowerCase();
     const posIdx = existingPositions.findIndex(
-      (p) => p.optionId === optionId && p.accountNumber === accountNumber,
+      (p) => p.optionId.trim().toLowerCase() === targetOptLower && p.accountNumber === accountNumber,
     );
 
     if (posIdx < 0) {
@@ -2336,7 +2454,7 @@ export class ExecutionEngine {
   async cancelOrder(
     brokerOrderId: string,
     internalOpts?: { suppressStateMutated?: boolean; suppressOptimisticBroadcast?: boolean },
-  ): Promise<{ brokerOrderId: string; order: LocalOrderRecord | null }> {
+  ): Promise<{ brokerOrderId: string; brokerState: string | null; order: LocalOrderRecord | null }> {
     const correlationId = randomUUID();
     const localOrder = this.ledger.findOrderByBrokerOrderId(brokerOrderId);
     const brokerOrder = this.stateProvider
@@ -2392,7 +2510,7 @@ export class ExecutionEngine {
         ).catch(() => null);
         if (alreadyTerminal) {
           const mapped = OrderFSM.mapBrokerOrderState(alreadyTerminal);
-          if (mapped === 'FILLED' || mapped === 'CANCELLED') {
+          if (mapped === 'FILLED' || mapped === 'CANCELLED' || mapped === 'REJECTED') {
             const syncedLocal = localOrder ? this.ledger.findOrderById(localOrder.id) : null;
             if (!internalOpts?.suppressOptimisticBroadcast) {
               this.notifyOptimisticStateChanged();
@@ -2400,7 +2518,7 @@ export class ExecutionEngine {
             if (!internalOpts?.suppressStateMutated) {
               this.onStateMutated?.();
             }
-            return { brokerOrderId, order: syncedLocal };
+            return { brokerOrderId, brokerState: alreadyTerminal.state, order: syncedLocal };
           }
         }
       }
@@ -2415,7 +2533,9 @@ export class ExecutionEngine {
         if (
           isCancelAlreadyTerminalError(err) &&
           recovered &&
-          (recovered.state === 'FILLED' || recovered.state === 'CANCELLED')
+          (recovered.state === 'FILLED' ||
+            recovered.state === 'CANCELLED' ||
+            recovered.state === 'REJECTED')
         ) {
           if (!internalOpts?.suppressOptimisticBroadcast) {
             this.notifyOptimisticStateChanged();
@@ -2423,19 +2543,29 @@ export class ExecutionEngine {
           if (!internalOpts?.suppressStateMutated) {
             this.onStateMutated?.();
           }
-          return { brokerOrderId, order: recovered };
+          return { brokerOrderId, brokerState: recovered.state.toLowerCase(), order: recovered };
         }
       }
       throw err;
     }
 
+    let resolvedBrokerState: string | null = null;
+    let cancelConfirmedTerminal = false;
     if ('state' in cancelResp && accountNumber) {
       this.upsertBrokerOrderInCache(cancelResp, accountNumber);
+      resolvedBrokerState = cancelResp.state;
+      cancelConfirmedTerminal = !isBrokerOrderOpen(cancelResp);
+    } else if ('state' in cancelResp) {
+      resolvedBrokerState = cancelResp.state;
+      cancelConfirmedTerminal = !isBrokerOrderOpen(cancelResp);
     } else if (accountNumber) {
       const existingBroker = this.stateProvider
         .getBrokerOrders(accountNumber)
         .find((o) => o.brokerOrderId === brokerOrderId);
-      if (existingBroker && existingBroker.state.toLowerCase() !== 'pending_cancel') {
+      if (existingBroker && !isBrokerOrderOpen(existingBroker)) {
+        resolvedBrokerState = existingBroker.state;
+        cancelConfirmedTerminal = true;
+      } else if (existingBroker && existingBroker.state.toLowerCase() !== 'pending_cancel') {
         this.upsertBrokerOrderInCache(
           {
             ...existingBroker,
@@ -2444,6 +2574,9 @@ export class ExecutionEngine {
           },
           accountNumber,
         );
+        resolvedBrokerState = 'pending_cancel';
+      } else if (existingBroker) {
+        resolvedBrokerState = existingBroker.state;
       }
     }
     let updatedLocal = localOrder ? this.ledger.findOrderById(localOrder.id) : null;
@@ -2460,13 +2593,17 @@ export class ExecutionEngine {
       }
     }
 
+    if (!cancelConfirmedTerminal && accountNumber) {
+      this.watchPendingCancelSettlement(brokerOrderId, accountNumber);
+    }
+
     if (!internalOpts?.suppressOptimisticBroadcast) {
       this.notifyOptimisticStateChanged();
     }
     if (!internalOpts?.suppressStateMutated) {
       this.onStateMutated?.();
     }
-    return { brokerOrderId, order: updatedLocal };
+    return { brokerOrderId, brokerState: resolvedBrokerState, order: updatedLocal };
   }
 
   async cancelAllOrders(accountNumber?: string): Promise<CancelAllResult> {
@@ -3364,14 +3501,14 @@ export class ExecutionEngine {
 
   async flattenPosition(
     rawReq: OrderFlattenRequest & { refId?: string },
-    internalOpts?: { refId?: string },
+    internalOpts?: { refId?: string; onBeforeCancelOrders?: () => number | void },
   ): Promise<FlattenResult> {
     return this.withUrgentSaga(() => this.flattenPositionInternal(rawReq, internalOpts));
   }
 
   private async flattenPositionInternal(
     rawReq: OrderFlattenRequest & { refId?: string },
-    internalOpts?: { refId?: string },
+    internalOpts?: { refId?: string; onBeforeCancelOrders?: () => number | void },
   ): Promise<FlattenResult> {
     const req = OrderFlattenRequestSchema.parse(rawReq);
     const explicitRefId = internalOpts?.refId ?? rawReq.refId;
@@ -3437,7 +3574,7 @@ export class ExecutionEngine {
       const hasCancelRequestedLock = cancelRequestedLocks.length > 0;
       return { hasReplaceSaga, hasReplacingLock, hasCancelRequestedLock, cancelRequestedLocks };
     };
-    for (let wait = 0; wait < 6; wait++) {
+    for (let wait = 0; wait < 7; wait++) {
       if (this.ledger.hasRunningFlattenSaga(req.optionId, undefined, req.accountNumber)) {
         break;
       }
@@ -3484,7 +3621,13 @@ export class ExecutionEngine {
           break;
         }
       }
-      await this.clock.sleep(this.getSagaPollDelayMs(wait));
+      if (wait < 6) {
+        await this.clock.sleep(
+          lockState.hasCancelRequestedLock
+            ? this.getFlattenCancelPollDelayMs(wait)
+            : this.getSagaPollDelayMs(wait),
+        );
+      }
     }
 
     const now = this.clock.now();
@@ -3518,6 +3661,12 @@ export class ExecutionEngine {
       });
     });
 
+    let cancelledTriggersCount = 0;
+    const formatDisarmNote = (n: number): string =>
+      n > 0
+        ? ` Note: ${n} armed ${n === 1 ? 'trigger was' : 'triggers were'} disarmed — re-arm TP/SL if still open.`
+        : '';
+
     try {
       // 1. Pre-cancel snapshot of target position (option_ids-filtered to isolate concurrent Flatten-All calls),
       //    open orders, AND live quote concurrently on Lane 0.
@@ -3542,6 +3691,14 @@ export class ExecutionEngine {
           RequestLane.URGENT_TRADING,
         ),
       ]);
+      const targetOptionIdLower = req.optionId.trim().toLowerCase();
+      const cachedOpenTouchingBeforeMerge = this.stateProvider
+        .getBrokerOrders(req.accountNumber)
+        .filter(
+          (o) =>
+            isBrokerOrderOpen(o) &&
+            o.legs.some((l) => l.optionId.trim().toLowerCase() === targetOptionIdLower),
+        );
       const mergedPrePositions = this.mergeFilteredPositions(
         req.accountNumber,
         req.optionId,
@@ -3551,7 +3708,10 @@ export class ExecutionEngine {
       this.mergeOpenBrokerOrdersIntoCache(preOrders, req.accountNumber);
       this.syncBrokerOrdersToLedger(preOrders);
 
-      const prePos = mergedPrePositions.find((p) => p.optionId === req.optionId) ?? null;
+      const prePos =
+        mergedPrePositions.find(
+          (p) => p.optionId.trim().toLowerCase() === targetOptionIdLower,
+        ) ?? null;
       if (!prePos || prePos.quantity <= 0) {
         this.ledger.updateSaga(sagaId, {
           state: 'COMPLETED',
@@ -3561,11 +3721,13 @@ export class ExecutionEngine {
         return { sagaId, alreadyFlat: true, haltedForManual: false, qtyClosed: 0 };
       }
 
+      const canonicalOptionId = prePos.optionId;
       // Pre-validate market session, expiration, fresh non-frozen quote, and transport
       // BEFORE cancelling any resting protective orders!
       const preValidateNow = this.clock.now();
       if (!this.ignoreMarketClosed) {
-        const preQuote = this.stateProvider.getQuote(req.optionId);
+        const preQuote =
+          this.stateProvider.getQuote(canonicalOptionId) ?? this.stateProvider.getQuote(req.optionId);
         const market = getMarketSessionStatus(
           preValidateNow,
           prePos.symbol,
@@ -3603,7 +3765,7 @@ export class ExecutionEngine {
           this.clock.now() - preQuoteInitial.quoteAsOfMs > policy.frozenQuoteBlockMs)
           ? preQuoteInitial
           : await this.ensureFreshQuote(
-              req.optionId,
+              canonicalOptionId,
               req.accountNumber,
               flattenQuoteMaxAgeMs,
               RequestLane.URGENT_TRADING,
@@ -3637,7 +3799,9 @@ export class ExecutionEngine {
       // Identify ALL open orders touching this optionId (BOTH sells AND buys!),
       // including any locally-tracked non-terminal orders with a brokerOrderId not yet reflected in preOrders!
       const openTouchingOrders: BrokerOrder[] = preOrders.filter(
-        (o) => isBrokerOrderOpen(o) && o.legs.some((l) => l.optionId === req.optionId),
+        (o) =>
+          isBrokerOrderOpen(o) &&
+          o.legs.some((l) => l.optionId.trim().toLowerCase() === targetOptionIdLower),
       );
       const seenBrokerIds = new Set(preOrders.map((o) => o.brokerOrderId));
       const unmatchedLocalOrders = this.ledger
@@ -3667,12 +3831,80 @@ export class ExecutionEngine {
           updatedAtMs: lo.updatedAtMs,
         });
       }
+
+      // Deep-scan fallback: if broker position reports contracts locked by open closing orders
+      // beyond what bounded 3-page preOrders discovered (e.g. older resting order past page 3),
+      // scan deeper and verify previously cached open orders so zero locking orders are missed.
+      const expectedUnencumberedPre = Math.max(
+        0,
+        prePos.quantity - prePos.collateralHeldQty - prePos.pendingExerciseQty,
+      );
+      const brokerLockedQty = Math.max(0, expectedUnencumberedPre - prePos.availableQty);
+      const countClosingTouchQty = (orders: readonly BrokerOrder[]): number => {
+        let total = 0;
+        for (const o of orders) {
+          if (!isBrokerOrderOpen(o)) continue;
+          for (const l of o.legs) {
+            if (
+              l.optionId.trim().toLowerCase() === targetOptionIdLower &&
+              l.positionEffect === 'close'
+            ) {
+              total += Math.max(0, o.remainingQuantity) * Math.max(1, l.ratioQuantity);
+            }
+          }
+        }
+        return total;
+      };
+      let usedDeepScan = false;
+      if (brokerLockedQty > 0 && countClosingTouchQty(openTouchingOrders) < brokerLockedQty) {
+        usedDeepScan = true;
+        try {
+          const deepOrders = await this.mcpClient.getOptionOrders(
+            req.accountNumber,
+            RequestLane.URGENT_TRADING,
+            { stateGroup: 'open', maxPages: 10 },
+          );
+          this.mergeOpenBrokerOrdersIntoCache(deepOrders, req.accountNumber);
+          this.syncBrokerOrdersToLedger(deepOrders);
+          for (const o of deepOrders) {
+            if (
+              !seenBrokerIds.has(o.brokerOrderId) &&
+              isBrokerOrderOpen(o) &&
+              o.legs.some((l) => l.optionId.trim().toLowerCase() === targetOptionIdLower)
+            ) {
+              seenBrokerIds.add(o.brokerOrderId);
+              openTouchingOrders.push(o);
+            }
+          }
+        } catch {
+          // Best-effort deep scan; fall through to cached verification
+        }
+        if (countClosingTouchQty(openTouchingOrders) < brokerLockedQty) {
+          for (const cached of cachedOpenTouchingBeforeMerge) {
+            if (seenBrokerIds.has(cached.brokerOrderId)) continue;
+            const single = await this.fetchSingleBrokerOrder(
+              cached.brokerOrderId,
+              req.accountNumber,
+              { skipListFallback: true },
+            );
+            if (
+              single &&
+              isBrokerOrderOpen(single) &&
+              single.legs.some((l) => l.optionId.trim().toLowerCase() === targetOptionIdLower)
+            ) {
+              seenBrokerIds.add(single.brokerOrderId);
+              openTouchingOrders.push(single);
+            }
+          }
+        }
+      }
+
       const preProcessedMap = new Map<
         string,
         { preProcessed: number; side: 'buy' | 'sell'; ratioQuantity: number }
       >();
       for (const o of openTouchingOrders) {
-        const leg = o.legs.find((l) => l.optionId === req.optionId)!;
+        const leg = o.legs.find((l) => l.optionId.trim().toLowerCase() === targetOptionIdLower)!;
         preProcessedMap.set(o.brokerOrderId, {
           preProcessed: o.processedQuantity,
           side: leg.side,
@@ -3680,11 +3912,17 @@ export class ExecutionEngine {
         });
       }
 
-      // 2. Preempt active ReplaceSagas and cancel ALL open orders on this optionId,
-      //    inspecting cancel return payloads directly to avoid redundant status polling!
+      // 2. Disarm armed local triggers (TP/SL/Trail/Entry) on this contract, preempt active ReplaceSagas,
+      //    and cancel ALL open broker orders on this optionId BEFORE submitting the closing order!
+      const rawCancelledTriggers = internalOpts?.onBeforeCancelOrders?.();
+      cancelledTriggersCount =
+        typeof rawCancelledTriggers === 'number' && Number.isFinite(rawCancelledTriggers)
+          ? Math.max(0, Math.trunc(rawCancelledTriggers))
+          : 0;
       this.bumpCancelEpoch(req.optionId);
       const finalOrderStateById = new Map<string, BrokerOrder>();
       const cancelSucceededIds = new Set<string>();
+      const alreadyTerminalCancelErrorIds = new Set<string>();
       if (openTouchingOrders.length > 0) {
         const cancelResults = await Promise.allSettled(
           openTouchingOrders.map((o) =>
@@ -3700,6 +3938,14 @@ export class ExecutionEngine {
             if (terminal) {
               finalOrderStateById.set(targetId, terminal);
             }
+          } else if (
+            outcome &&
+            outcome.status === 'rejected' &&
+            isCancelAlreadyTerminalError(outcome.reason)
+          ) {
+            // Broker rejected cancel as already terminal (could be FILLED OR CANCELLED!):
+            // require an authoritative terminal BrokerOrder record in Step 3 so fill deltas are never lost!
+            alreadyTerminalCancelErrorIds.add(targetId);
           }
         }
       }
@@ -3722,8 +3968,36 @@ export class ExecutionEngine {
             }
           ).getOptionOrderById === 'function';
 
+        const mergeOpenAndClosedOrders = (
+          openOrders: BrokerOrder[],
+          closedOrders: BrokerOrder[],
+        ): BrokerOrder[] => {
+          const byId = new Map<string, BrokerOrder>();
+          for (const lo of openOrders) {
+            byId.set(lo.brokerOrderId, lo);
+          }
+          for (const co of closedOrders) {
+            const prev = byId.get(co.brokerOrderId);
+            if (!prev || TERMINAL_ORDER_STATES.has(OrderFSM.mapBrokerOrderState(co))) {
+              byId.set(co.brokerOrderId, co);
+            }
+          }
+          const combined = [...byId.values()];
+          this.mergeOpenBrokerOrdersIntoCache(
+            combined.filter((o) => isBrokerOrderOpen(o)),
+            req.accountNumber,
+          );
+          for (const co of closedOrders) {
+            if (TERMINAL_ORDER_STATES.has(OrderFSM.mapBrokerOrderState(co))) {
+              this.upsertBrokerOrderInCache(co, req.accountNumber);
+            }
+          }
+          this.syncBrokerOrdersToLedger(combined);
+          return combined;
+        };
+
         if (!allTerminal) {
-          for (let poll = 0; poll < 6; poll++) {
+          for (let poll = 0; poll < 7; poll++) {
             const remainingPending = pendingOrders.filter((target) => {
               const cur = finalOrderStateById.get(target.brokerOrderId);
               return !cur || !TERMINAL_ORDER_STATES.has(OrderFSM.mapBrokerOrderState(cur));
@@ -3757,18 +4031,29 @@ export class ExecutionEngine {
               }
 
               if (missingTargets.length > 0) {
-                const latestOrders = await this.mcpClient.getOptionOrders(
-                  req.accountNumber,
-                  RequestLane.URGENT_TRADING,
-                  { maxPages: 1 },
+                const [openOutcome, closedOutcome] = await Promise.allSettled([
+                  this.mcpClient.getOptionOrders(req.accountNumber, RequestLane.URGENT_TRADING, {
+                    stateGroup: 'open',
+                    maxPages: usedDeepScan ? 10 : 3,
+                  }),
+                  this.mcpClient.getOptionOrders(req.accountNumber, RequestLane.URGENT_TRADING, {
+                    stateGroup: 'closed',
+                    maxPages: 3,
+                  }),
+                ]);
+                if (openOutcome.status === 'rejected') {
+                  throw openOutcome.reason;
+                }
+                const latestOrders = mergeOpenAndClosedOrders(
+                  openOutcome.value,
+                  closedOutcome.status === 'fulfilled' ? closedOutcome.value : [],
                 );
-                this.stateProvider.updateBrokerOrders(latestOrders, req.accountNumber);
-                this.syncBrokerOrdersToLedger(latestOrders);
 
                 for (const target of missingTargets) {
                   const current = latestOrders.find((o) => o.brokerOrderId === target.brokerOrderId);
                   if (!current) {
-                    // NEVER assume an order is terminal if its cancel call failed and broker hasn't confirmed it!
+                    // NEVER assume an order is terminal if its cancel call failed (including already-terminal
+                    // rejects where the order could have FILLED!) and broker hasn't returned the authoritative record!
                     if (!cancelSucceededIds.has(target.brokerOrderId)) {
                       pollAllTerminal = false;
                     }
@@ -3781,13 +4066,23 @@ export class ExecutionEngine {
                 }
               }
             } else {
-              const latestOrders = await this.mcpClient.getOptionOrders(
-                req.accountNumber,
-                RequestLane.URGENT_TRADING,
-                { maxPages: 1 },
+              const [openOutcome, closedOutcome] = await Promise.allSettled([
+                this.mcpClient.getOptionOrders(req.accountNumber, RequestLane.URGENT_TRADING, {
+                  stateGroup: 'open',
+                  maxPages: usedDeepScan ? 10 : 3,
+                }),
+                this.mcpClient.getOptionOrders(req.accountNumber, RequestLane.URGENT_TRADING, {
+                  stateGroup: 'closed',
+                  maxPages: 3,
+                }),
+              ]);
+              if (openOutcome.status === 'rejected') {
+                throw openOutcome.reason;
+              }
+              const latestOrders = mergeOpenAndClosedOrders(
+                openOutcome.value,
+                closedOutcome.status === 'fulfilled' ? closedOutcome.value : [],
               );
-              this.stateProvider.updateBrokerOrders(latestOrders, req.accountNumber);
-              this.syncBrokerOrdersToLedger(latestOrders);
 
               for (const target of remainingPending) {
                 let current = latestOrders.find((o) => o.brokerOrderId === target.brokerOrderId);
@@ -3798,7 +4093,8 @@ export class ExecutionEngine {
                     })) ?? undefined;
                 }
                 if (!current) {
-                  // NEVER assume an order is terminal if its cancel call failed and broker hasn't confirmed it!
+                  // NEVER assume an order is terminal if its cancel call failed (including already-terminal
+                  // rejects where the order could have FILLED!) and broker hasn't returned the authoritative record!
                   if (!cancelSucceededIds.has(target.brokerOrderId)) {
                     pollAllTerminal = false;
                   }
@@ -3814,7 +4110,9 @@ export class ExecutionEngine {
               allTerminal = true;
               break;
             }
-            await this.clock.sleep(this.getSagaPollDelayMs(poll));
+            if (poll < 6) {
+              await this.clock.sleep(this.getFlattenCancelPollDelayMs(poll));
+            }
           }
         }
 
@@ -3822,16 +4120,22 @@ export class ExecutionEngine {
           const openIds = openTouchingOrders
             .filter((target) => {
               const cur = finalOrderStateById.get(target.brokerOrderId);
-              if (!cur) return !cancelSucceededIds.has(target.brokerOrderId);
+              if (!cur) {
+                return !cancelSucceededIds.has(target.brokerOrderId);
+              }
               return !TERMINAL_ORDER_STATES.has(OrderFSM.mapBrokerOrderState(cur));
             })
             .map((target) => target.brokerOrderId);
-          const reason = `Touching order(s) did not confirm cancellation in time (${openIds.join(', ') || 'unknown'}). Halted for manual verification to prevent accidental flip/over-close.`;
+          const reason = `Touching order(s) did not confirm cancellation in time (${openIds.join(', ') || 'unknown'}). Halted for manual verification to prevent accidental flip/over-close.${formatDisarmNote(cancelledTriggersCount)}`;
           const haltNow = this.clock.now();
           this.ledger.runInTransaction(() => {
             this.ledger.updateSaga(sagaId, {
               state: 'NEEDS_MANUAL_INTERVENTION',
-              context: { reason, openBrokerOrderIds: openIds },
+              context: {
+                reason,
+                openBrokerOrderIds: openIds,
+                cancelledTriggersCount,
+              },
               updatedAtMs: haltNow,
             });
             this.ledger.appendAuditEvent({
@@ -3840,7 +4144,12 @@ export class ExecutionEngine {
               correlationId,
               refId: null,
               orderId: null,
-              payload: { sagaId, optionId: req.optionId, openBrokerOrderIds: openIds },
+              payload: {
+                sagaId,
+                optionId: req.optionId,
+                openBrokerOrderIds: openIds,
+                cancelledTriggersCount,
+              },
             });
           });
           this.emitToast('error', `Flatten Halted: ${prePos.symbol}`, reason);
@@ -3851,28 +4160,58 @@ export class ExecutionEngine {
             haltedForManual: true,
             reason,
             qtyClosed: 0,
+            cancelledOrdersCount: openTouchingOrders.length - openIds.length,
+            cancelledTriggersCount,
           };
         }
 
-        // If an unmatched local order's cancel was ACKed (`{ cancelled: true }`) without a BrokerOrder payload
-        // and the broker no longer reports it open, finalize it to CANCELLED so Step 6 guardrails aren't blocked.
-        for (const [boId, localRec] of unmatchedLocalByBrokerId.entries()) {
+        // If any cancelled touching order's cancel was explicitly ACKed (`{ cancelled: true }`)
+        // without returning a full BrokerOrder payload and the broker no longer reports it open,
+        // finalize its local ledger row to CANCELLED and clear any stale open entry from stateProvider
+        // so Step 6 guardrails never see a ghost working close order!
+        const cacheClearedBrokerIds = new Set<string>();
+        for (const target of openTouchingOrders) {
+          const boId = target.brokerOrderId;
           if (!finalOrderStateById.has(boId) && cancelSucceededIds.has(boId)) {
-            const latestLocal = this.ledger.findOrderById(localRec.id);
-            if (
-              latestLocal &&
-              !TERMINAL_ORDER_STATES.has(latestLocal.state) &&
-              OrderFSM.canTransition(latestLocal.state, 'CANCELLED')
-            ) {
-              const finalized = this.ledger.updateOrder(latestLocal.id, {
-                state: 'CANCELLED',
-                updatedAtMs: this.clock.now(),
-              });
-              if (finalized) {
-                this.onOrderUpdate?.(finalized);
-                this.clearOrderSubmitEpochIfTerminal(finalized);
+            cacheClearedBrokerIds.add(boId);
+            const localRec =
+              unmatchedLocalByBrokerId.get(boId) ?? this.ledger.findOrderByBrokerOrderId(boId);
+            if (localRec) {
+              const latestLocal = this.ledger.findOrderById(localRec.id);
+              if (
+                latestLocal &&
+                !TERMINAL_ORDER_STATES.has(latestLocal.state) &&
+                OrderFSM.canTransition(latestLocal.state, 'CANCELLED')
+              ) {
+                const finalized = this.ledger.updateOrder(latestLocal.id, {
+                  state: 'CANCELLED',
+                  updatedAtMs: this.clock.now(),
+                });
+                if (finalized) {
+                  this.onOrderUpdate?.(finalized);
+                  this.clearOrderSubmitEpochIfTerminal(finalized);
+                }
               }
             }
+          }
+        }
+        if (cacheClearedBrokerIds.size > 0) {
+          const cachedNow = this.stateProvider.getBrokerOrders(req.accountNumber);
+          let cacheChanged = false;
+          const nextCached = cachedNow.map((o) => {
+            if (cacheClearedBrokerIds.has(o.brokerOrderId) && isBrokerOrderOpen(o)) {
+              cacheChanged = true;
+              return {
+                ...o,
+                state: 'cancelled',
+                remainingQuantity: 0,
+                updatedAtMs: this.clock.now(),
+              };
+            }
+            return o;
+          });
+          if (cacheChanged) {
+            this.stateProvider.updateBrokerOrders(nextCached, req.accountNumber);
           }
         }
 
@@ -3896,7 +4235,11 @@ export class ExecutionEngine {
       //    otherwise poll get_option_positions up to 4 times until broker position converges to expectedQty
       //    (running ensureFreshQuote in parallel when preQuote age exceeds 50% of flattenQuoteMaxAgeMs).
       const cancelledClosingOrder = openTouchingOrders.some((o) =>
-        o.legs.some((l) => l.optionId === req.optionId && l.positionEffect === 'close'),
+        o.legs.some(
+          (l) =>
+            l.optionId.trim().toLowerCase() === targetOptionIdLower &&
+            l.positionEffect === 'close',
+        ),
       );
       const preExpectedUnencumbered = Math.max(
         0,
@@ -3925,15 +4268,18 @@ export class ExecutionEngine {
               req.accountNumber,
               RequestLane.URGENT_TRADING,
               undefined,
-              [req.optionId],
+              [canonicalOptionId],
             );
             const mergedPositions = this.mergeFilteredPositions(
               req.accountNumber,
-              req.optionId,
+              canonicalOptionId,
               positions,
             );
             this.stateProvider.updateOptionPositions(mergedPositions, req.accountNumber);
-            latestPos = mergedPositions.find((p) => p.optionId === req.optionId) ?? null;
+            latestPos =
+              mergedPositions.find(
+                (p) => p.optionId.trim().toLowerCase() === targetOptionIdLower,
+              ) ?? null;
             const latestQty = latestPos?.quantity ?? 0;
             const expectedUnencumbered = latestPos
               ? Math.max(0, expectedQty - latestPos.collateralHeldQty - latestPos.pendingExerciseQty)
@@ -3949,7 +4295,7 @@ export class ExecutionEngine {
               break;
             }
             if (attempt < 4) {
-              await this.clock.sleep(this.getSagaPollDelayMs(attempt));
+              await this.clock.sleep(this.getFlattenConvergePollDelayMs(attempt));
             }
           }
         };
@@ -3957,7 +4303,7 @@ export class ExecutionEngine {
           convergePositions(),
           shouldParallelRefreshQuote
             ? this.ensureFreshQuote(
-                req.optionId,
+                canonicalOptionId,
                 req.accountNumber,
                 Math.floor(flattenQuoteMaxAgeMs * 0.5),
                 RequestLane.URGENT_TRADING,
@@ -3979,10 +4325,18 @@ export class ExecutionEngine {
           (positionType === 'short' && sellFilledDelta > 0);
 
         if (hasUnexpectedOpeningFill || (latestPos && latestPos.positionType !== positionType)) {
-          const reason = `Position divergence after cancel with opening fills (expected=${expectedQty}, broker=${latestQty}, buyDelta=${buyFilledDelta}, sellDelta=${sellFilledDelta}). Halted for manual verification.`;
+          const reason = `Position divergence after cancel with opening fills (expected=${expectedQty}, broker=${latestQty}, buyDelta=${buyFilledDelta}, sellDelta=${sellFilledDelta}). Halted for manual verification.${formatDisarmNote(cancelledTriggersCount)}`;
           this.ledger.updateSaga(sagaId, {
             state: 'NEEDS_MANUAL_INTERVENTION',
-            context: { preQty, expectedQty, latestQty, buyFilledDelta, sellFilledDelta, reason },
+            context: {
+              preQty,
+              expectedQty,
+              latestQty,
+              buyFilledDelta,
+              sellFilledDelta,
+              cancelledTriggersCount,
+              reason,
+            },
             updatedAtMs: this.clock.now(),
           });
           this.ledger.appendAuditEvent({
@@ -4001,6 +4355,8 @@ export class ExecutionEngine {
             haltedForManual: true,
             reason,
             qtyClosed: 0,
+            cancelledOrdersCount: openTouchingOrders.length,
+            cancelledTriggersCount,
           };
         }
 
@@ -4024,25 +4380,51 @@ export class ExecutionEngine {
 
       if (qtyToClose <= 0) {
         if (closeableBeforeHolds > 0 && latestPos && latestPos.quantity > 0) {
-          const reason =
-            'No unencumbered contracts available to close (held for collateral or pending exercise)';
+          const reason = `No unencumbered contracts available to close (held for collateral or pending exercise).${formatDisarmNote(cancelledTriggersCount)}`;
           this.ledger.updateSaga(sagaId, {
             state: 'NEEDS_MANUAL_INTERVENTION',
-            context: { reason, latestQty: latestPos.quantity, sellFilledDelta, buyFilledDelta },
+            context: {
+              reason,
+              latestQty: latestPos.quantity,
+              sellFilledDelta,
+              buyFilledDelta,
+              cancelledTriggersCount,
+            },
             updatedAtMs: this.clock.now(),
           });
           this.emitToast('error', 'Flatten Blocked · Contracts Encumbered', reason);
           this.onStateMutated?.();
-          return { sagaId, alreadyFlat: false, haltedForManual: true, qtyClosed: 0, reason };
+          return {
+            sagaId,
+            alreadyFlat: false,
+            haltedForManual: true,
+            qtyClosed: 0,
+            cancelledOrdersCount: openTouchingOrders.length,
+            cancelledTriggersCount,
+            reason,
+          };
         }
         this.ledger.updateSaga(sagaId, {
           state: 'COMPLETED',
-          context: { reason: 'Position already closed during cancel phase', sellFilledDelta, buyFilledDelta },
+          context: {
+            reason: 'Position already closed during cancel phase',
+            sellFilledDelta,
+            buyFilledDelta,
+            cancelledOrdersCount: openTouchingOrders.length,
+            cancelledTriggersCount,
+          },
           updatedAtMs: this.clock.now(),
         });
         this.emitToast('info', 'Already Flat', `${prePos.symbol} closed during open-order cancellation.`);
         this.onStateMutated?.();
-        return { sagaId, alreadyFlat: true, haltedForManual: false, qtyClosed: 0 };
+        return {
+          sagaId,
+          alreadyFlat: true,
+          haltedForManual: false,
+          qtyClosed: 0,
+          cancelledOrdersCount: openTouchingOrders.length,
+          cancelledTriggersCount,
+        };
       }
 
       // 6. Compute tick-valid marketable limit closing price (STC for long, BTC for short)
@@ -4052,7 +4434,7 @@ export class ExecutionEngine {
         this.clock.now() - candidateQuote.quoteAsOfMs <= flattenQuoteMaxAgeMs
           ? candidateQuote
           : await this.ensureFreshQuote(
-              req.optionId,
+              canonicalOptionId,
               req.accountNumber,
               flattenQuoteMaxAgeMs,
               RequestLane.URGENT_TRADING,
@@ -4109,7 +4491,7 @@ export class ExecutionEngine {
           : 'regular_hours';
       const flattenIntent: SingleLegOrderIntent = {
         accountNumber: req.accountNumber,
-        optionId: req.optionId,
+        optionId: canonicalOptionId,
         symbol: freshQuote.symbol,
         strikeSubCents: freshQuote.strikeSubCents,
         expirationDate: freshQuote.expirationDate,
@@ -4145,6 +4527,8 @@ export class ExecutionEngine {
             qtyToClose,
             qtyClosed: effectiveQtyClosed,
             limitPriceSubCents,
+            cancelledOrdersCount: openTouchingOrders.length,
+            cancelledTriggersCount,
             orderId: submitRes.order.id,
             orderState: submitRes.order.state,
             rejectReason: submitRes.order.rejectReason ?? null,
@@ -4164,6 +4548,8 @@ export class ExecutionEngine {
             qtyToClose,
             qtyClosed: effectiveQtyClosed,
             limitPriceSubCents,
+            cancelledOrdersCount: openTouchingOrders.length,
+            cancelledTriggersCount,
             sellFilledDelta,
             buyFilledDelta,
             converged,
@@ -4178,17 +4564,28 @@ export class ExecutionEngine {
         alreadyFlat: false,
         haltedForManual: false,
         reason: orderRejected
-          ? (submitRes.order.rejectReason ?? `Flatten order ${submitRes.order.state}`)
+          ? `${submitRes.order.rejectReason ?? `Flatten order ${submitRes.order.state}`}${formatDisarmNote(cancelledTriggersCount)}`
           : undefined,
         qtyClosed: effectiveQtyClosed,
+        cancelledOrdersCount: openTouchingOrders.length,
+        cancelledTriggersCount,
         order: submitRes.order,
       };
     } catch (err) {
+      const baseErrMsg = err instanceof Error ? err.message : String(err);
+      const errWithNote = `${baseErrMsg}${formatDisarmNote(cancelledTriggersCount)}`;
       this.ledger.updateSaga(sagaId, {
         state: 'FAILED',
-        context: { error: err instanceof Error ? err.message : String(err) },
+        context: { error: errWithNote, cancelledTriggersCount },
         updatedAtMs: this.clock.now(),
       });
+      if (cancelledTriggersCount > 0) {
+        if (err instanceof Error) {
+          err.message = errWithNote;
+          throw err;
+        }
+        throw new Error(errWithNote);
+      }
       throw err;
     }
   }

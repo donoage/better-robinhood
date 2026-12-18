@@ -15,7 +15,6 @@ import {
   isAllHoursIndexOrderEligible,
   PENNY_MIN_TICKS,
   roundToTick,
-  stepPriceByTicks,
   WORKING_ORDER_STATE_SET,
   type BrokerOrder,
   type CockpitSnapshot,
@@ -39,6 +38,7 @@ import {
 import { cockpitApi } from '../api/client';
 import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
 import { TickerLogo } from './TickerLogo';
+import { buildLadderPriceRows } from './tradeLadderLogic';
 import {
   formatClockTime,
   formatCompactDollars,
@@ -132,7 +132,8 @@ interface EquityLadderRow {
 
 const OPTION_QTY_PRESETS = [1, 5, 10, 25] as const;
 const EQUITY_QTY_PRESETS = [100, 300, 500] as const;
-const LADDER_HALF_ROWS = 40; // 81 tick-aligned rungs: fills full height in 2×1, 2×2, 2×3, and maximized views
+const LADDER_HALF_ROWS = 80; // 161 tick-aligned option rungs: deep range above & below mark in 2×1, 2×2, 2×3, and maximized views
+const EQUITY_L2_MAX_LEVELS = 40; // Keep L2 depth-bar normalization & imbalance telemetry capped at 40 levels per side
 const DEFAULT_DOM_SPLIT_PCT = 62;
 const MIN_DOM_SPLIT_PCT = 35;
 const MAX_DOM_SPLIT_PCT = 80;
@@ -502,22 +503,28 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       };
     }, [contractWorkingOrders, minTicks, roundedMarkSubCents]);
 
-    // Full tick-aligned price ladder for Option DOM (81 rungs centered on live mark/anchor)
+    // Full tick-aligned price ladder for Option DOM (161 rungs centered on live mark/anchor, O(N) incremental)
     const hasOptionQuote = mode === 'option' && Boolean(quote);
+    const belowTickSubCents = minTicks.belowTickSubCents;
+    const aboveTickSubCents = minTicks.aboveTickSubCents;
+    const cutoffPriceSubCents = minTicks.cutoffPriceSubCents;
     const optionLadderPrices = useMemo(() => {
       if (!hasOptionQuote) return [] as number[];
       const center = anchorSubCents > 0 ? anchorSubCents : roundedMarkSubCents || minTickFloor;
-      const seen = new Set<number>();
-      const rows: number[] = [];
-      for (let offset = LADDER_HALF_ROWS; offset >= -LADDER_HALF_ROWS; offset--) {
-        const px = stepPriceByTicks(center, offset, minTicks) as number;
-        if (!seen.has(px)) {
-          seen.add(px);
-          rows.push(px);
-        }
-      }
-      return rows;
-    }, [hasOptionQuote, anchorSubCents, roundedMarkSubCents, minTicks, minTickFloor]);
+      return buildLadderPriceRows(
+        center,
+        { belowTickSubCents, aboveTickSubCents, cutoffPriceSubCents },
+        LADDER_HALF_ROWS,
+      );
+    }, [
+      hasOptionQuote,
+      anchorSubCents,
+      roundedMarkSubCents,
+      belowTickSubCents,
+      aboveTickSubCents,
+      cutoffPriceSubCents,
+      minTickFloor,
+    ]);
 
     const optionCenterPrice = useMemo(() => {
       if (optionLadderPrices.length === 0) return 0;
@@ -571,10 +578,10 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       const rawAsks = (matchedEquityBook?.asks ?? []).filter((a) => a.priceSubCents > 0);
       const descBids = [...rawBids]
         .sort((a, b) => b.priceSubCents - a.priceSubCents)
-        .slice(0, LADDER_HALF_ROWS);
+        .slice(0, EQUITY_L2_MAX_LEVELS);
       const ascAsks = [...rawAsks]
         .sort((a, b) => a.priceSubCents - b.priceSubCents)
-        .slice(0, LADDER_HALF_ROWS);
+        .slice(0, EQUITY_L2_MAX_LEVELS);
       let maxQty = 1;
       let totalBid = 0;
       let totalAsk = 0;
@@ -634,8 +641,8 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       const avgPx = equityPosition?.averageCostSubCents ?? 0;
 
       if (sortedEquityBids.length > 0 || sortedEquityAsks.length > 0) {
-        const topAsksDesc = sortedEquityAsks.slice(0, LADDER_HALF_ROWS).reverse();
-        const topBidsDesc = sortedEquityBids.slice(0, LADDER_HALF_ROWS);
+        const topAsksDesc = [...sortedEquityAsks].reverse();
+        const topBidsDesc = sortedEquityBids;
 
         const bestAskPx = sortedEquityAsks[0]?.priceSubCents ?? 0;
         const bestBidPx = sortedEquityBids[0]?.priceSubCents ?? 0;
@@ -897,7 +904,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         return 'FROZEN';
       }
       if (!isAccountTradable) {
-        return 'Primary RO';
+        return 'Read-Only';
       }
       return null;
     }, [mode, quote, activeAccountNumber, isLiveMode, isFrozenQuotes, isAccountTradable]);
@@ -1129,12 +1136,8 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         flashStatus('info', 'Equity L2 · View Only (option orders only)');
         return;
       }
-      if (!isLiveMode) {
-        flashStatus('warn', 'READ-ONLY');
-        return;
-      }
       if (!isAccountTradable) {
-        flashStatus('warn', 'Primary RO');
+        flashStatus('warn', 'Read-Only');
         return;
       }
       if (contractWorkingOrders.length === 0) {
@@ -1156,7 +1159,6 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
     }, [
       mode,
       flashStatus,
-      isLiveMode,
       isAccountTradable,
       contractWorkingOrders,
       onCancelOrder,
@@ -1165,12 +1167,8 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
     const handleCancelSingleOrder = useCallback(
       async (e: React.MouseEvent, brokerOrderId: string) => {
         e.stopPropagation();
-        if (!isLiveMode) {
-          flashStatus('warn', 'READ-ONLY');
-          return;
-        }
         if (!isAccountTradable) {
-          flashStatus('warn', 'Primary RO');
+          flashStatus('warn', 'Read-Only');
           return;
         }
         if (busyRef.current) return;
@@ -1186,7 +1184,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           setBusy(false);
         }
       },
-      [isLiveMode, isAccountTradable, onCancelOrder, flashStatus],
+      [isAccountTradable, onCancelOrder, flashStatus],
     );
 
     const executeFlattenNow = useCallback(
@@ -1416,7 +1414,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         ? position?.unrealizedPnlCents ?? null
         : equityPosition?.totalPnlCents ?? null;
 
-    const secondaryTelemetryLabel = mode === 'equity' ? 'P/L Day' : 'Val';
+    const secondaryTelemetryLabel = mode === 'equity' ? 'P/L Day' : 'Value';
     const secondaryTelemetryCents =
       mode === 'equity'
         ? equityPosition?.dayPnlCents ?? null
@@ -1612,24 +1610,34 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
               disabled={busy}
               onPointerDown={handleIntentWarmQuote}
               onClick={() => handleMarketButtonClick('buy')}
-              className="h-[22px] px-1 rounded-[4px] bg-[#163834] hover:bg-[#1D4943] active:bg-[#122D2A] border border-[#26A69A]/45 text-[#A7E6DF] font-display text-compact font-semibold tracking-tight whitespace-nowrap disabled:opacity-45 transition-colors"
+              title={
+                template === 'SMART' && mode === 'option'
+                  ? 'Buy via SMART Auto-Walk (starts at MID and walks to Ask)'
+                  : 'Buy at Market price'
+              }
+              className="h-[22px] min-w-0 px-1 rounded-[4px] bg-[#163834] hover:bg-[#1D4943] active:bg-[#122D2A] border border-[#26A69A]/45 text-[#A7E6DF] font-display text-compact font-semibold tracking-tight whitespace-nowrap overflow-hidden truncate disabled:opacity-45 transition-colors"
             >
-              {template === 'SMART' && mode === 'option' ? 'Buy SMRT' : 'Buy MKT'}
+              {template === 'SMART' && mode === 'option' ? 'Buy SMART' : 'Buy MKT'}
             </button>
             <button
               type="button"
               disabled={busy}
               onPointerDown={handleIntentWarmQuote}
               onClick={() => handleMarketButtonClick('sell')}
-              className="h-[22px] px-1 rounded-[4px] bg-[#3B1E1C] hover:bg-[#4C2623] active:bg-[#2F1715] border border-[#D1594D]/45 text-[#F2BCB6] font-display text-compact font-semibold tracking-tight whitespace-nowrap disabled:opacity-45 transition-colors"
+              title={
+                template === 'SMART' && mode === 'option'
+                  ? 'Sell via SMART Auto-Walk (starts at MID and walks to Bid)'
+                  : 'Sell at Market price'
+              }
+              className="h-[22px] min-w-0 px-1 rounded-[4px] bg-[#3B1E1C] hover:bg-[#4C2623] active:bg-[#2F1715] border border-[#D1594D]/45 text-[#F2BCB6] font-display text-compact font-semibold tracking-tight whitespace-nowrap overflow-hidden truncate disabled:opacity-45 transition-colors"
             >
-              {template === 'SMART' && mode === 'option' ? 'Sell SMRT' : 'Sell MKT'}
+              {template === 'SMART' && mode === 'option' ? 'Sell SMART' : 'Sell MKT'}
             </button>
             <button
               type="button"
               disabled={busy}
               onClick={() => void handleCancelAllClick()}
-              className="h-[22px] px-1 rounded-[4px] bg-[#1E2025] hover:bg-[#262930] border border-white/[0.09] text-[#CFD4DC] font-display text-compact font-medium tracking-tight whitespace-nowrap disabled:opacity-45 transition-colors"
+              className="h-[22px] min-w-0 px-1 rounded-[4px] bg-[#1E2025] hover:bg-[#262930] border border-white/[0.09] text-[#CFD4DC] font-display text-compact font-medium tracking-tight whitespace-nowrap overflow-hidden truncate disabled:opacity-45 transition-colors"
             >
               Cancel{contractWorkingOrders.length > 0 ? ` (${contractWorkingOrders.length})` : ''}
             </button>
@@ -1638,7 +1646,8 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
               disabled={busy}
               onPointerDown={handleIntentWarmQuote}
               onClick={handleFlattenClick}
-              className="h-[22px] px-1 rounded-[4px] bg-[#332714] hover:bg-[#43331A] border border-[#D4A14B]/40 text-[#E6C27D] font-display text-compact font-semibold tracking-tight whitespace-nowrap disabled:opacity-45 transition-colors"
+              title="Cancel working orders & armed TP/SL triggers on this contract, then close full position"
+              className="h-[22px] min-w-0 px-1 rounded-[4px] bg-[#332714] hover:bg-[#43331A] border border-[#D4A14B]/40 text-[#E6C27D] font-display text-compact font-semibold tracking-tight whitespace-nowrap overflow-hidden truncate disabled:opacity-45 transition-colors"
             >
               Flatten
             </button>
@@ -1741,11 +1750,12 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
               )}
               <select
                 aria-label="Order template"
+                title="Order style: Standard (Market / exact Limit) or SMART (auto-walk Mid to Touch)"
                 value={template}
                 onChange={(e) => setTemplate(e.target.value as OrderTemplate)}
                 className="h-[20px] pl-1.5 pr-5 rounded-[4px] bg-[#141517] border border-white/[0.09] font-mono-num text-compact font-medium text-[#D8DDE6] focus:outline-none focus:border-[#26A69A]/50"
               >
-                <option value="Single">Single</option>
+                <option value="Single">Standard</option>
                 <option value="SMART">SMART</option>
               </select>
 
@@ -1780,7 +1790,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                     onChange={(e) => setAckWideSpread(e.target.checked)}
                     className="w-3 h-3 shrink-0"
                   />
-                  <span>{quote?.overnightMarkOnly ? 'Ack GTH' : 'Ack spread'}</span>
+                  <span>{quote?.overnightMarkOnly ? 'Allow GTH' : 'Allow Spread'}</span>
                 </label>
               )}
             </div>
@@ -1799,8 +1809,11 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                   FROZEN
                 </span>
               ) : !isAccountTradable ? (
-                <span className="px-1.5 py-px rounded-[4px] bg-[#D4A14B]/14 border border-[#D4A14B]/35 font-mono-num text-2xs font-semibold text-[#E6C27D] whitespace-nowrap">
-                  Primary RO
+                <span
+                  title="Primary account is read-only over Robinhood MCP — switch to Agentic account to trade"
+                  className="px-1.5 py-px rounded-[4px] bg-[#D4A14B]/14 border border-[#D4A14B]/35 font-mono-num text-2xs font-semibold text-[#E6C27D] whitespace-nowrap"
+                >
+                  Read-Only
                 </span>
               ) : null}
 
@@ -1886,7 +1899,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                     }}
                     className="px-1.5 py-px rounded-[4px] bg-[#332714] border border-[#D4A14B]/45 text-[#E6C27D] font-semibold text-2xs"
                   >
-                    Ack 0DTE
+                    Allow 0DTE
                   </button>
                 )}
                 {statusPill.offerWideSpreadAck && (
@@ -1898,7 +1911,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                     }}
                     className="px-1.5 py-px rounded-[4px] bg-[#332714] border border-[#D4A14B]/45 text-[#E6C27D] font-semibold text-2xs"
                   >
-                    {quote?.overnightMarkOnly ? 'Ack GTH' : 'Ack Spread'}
+                    {quote?.overnightMarkOnly ? 'Allow GTH' : 'Allow Spread'}
                   </button>
                 )}
                 <button
@@ -1915,8 +1928,12 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
 
         {/* 3. Position Telemetry Row — compact non-truncating metrics */}
         <div className="shrink-0 h-[22px] px-2 bg-[#141517] border-b border-white/[0.075] flex items-center justify-between gap-1.5 font-mono-num text-compact tabular-nums overflow-hidden">
-          <span className="text-[#858C98] whitespace-nowrap">
-            B/S:{' '}
+          <span
+            title="Working Buy / Sell orders on this contract"
+            className="text-[#858C98] whitespace-nowrap"
+          >
+            <span className="hidden @[270px]:inline">Orders</span>
+            <span className="@[270px]:hidden">Ord</span>:{' '}
             <span className="text-[#33B8AB] font-semibold">{workingBuyCount}</span>/
             <span className="text-[#DE6E62] font-semibold">{workingSellCount}</span>
           </span>
@@ -1946,7 +1963,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                 ? `${secondaryTelemetryLabel}: ${formatCompactDollars(secondaryTelemetryCents, mode === 'equity')}`
                 : secondaryTelemetryLabel
             }
-            className="hidden @[300px]:inline text-[#858C98] whitespace-nowrap"
+            className="hidden @[340px]:inline text-[#858C98] whitespace-nowrap"
           >
             {secondaryTelemetryLabel}:{' '}
             <span
@@ -2120,6 +2137,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                           </div>
                         ) : (
                           optionLadderPrices.map((rowPrice) => {
+                            const rowPriceText = formatSubCentsPlain(rowPrice);
                             const isBid =
                               !quote.overnightMarkOnly &&
                               safeBidSubCents > 0 &&
@@ -2196,7 +2214,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                                   ) : (
                                     <button
                                       type="button"
-                                      aria-label={`Buy limit at ${formatSubCentsPlain(rowPrice)}`}
+                                      aria-label={`Buy limit at ${rowPriceText}`}
                                       onPointerDown={handleIntentWarmQuote}
                                       onClick={(e) => handleDomCellClick(e, rowPrice, 'buy')}
                                       className="w-full h-full hover:bg-[#26A69A]/18 text-transparent hover:text-[#64CFC4] text-2xs font-semibold transition-colors"
@@ -2239,7 +2257,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                                           : 'text-[#B8BFC9]'
                                   }`}
                                 >
-                                  {formatSubCentsPlain(rowPrice)}
+                                  {rowPriceText}
                                 </div>
 
                                 {/* Ask Size + Translucent Coral Depth Bar */}
@@ -2286,7 +2304,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                                   ) : (
                                     <button
                                       type="button"
-                                      aria-label={`Sell limit at ${formatSubCentsPlain(rowPrice)}`}
+                                      aria-label={`Sell limit at ${rowPriceText}`}
                                       onPointerDown={handleIntentWarmQuote}
                                       onClick={(e) => handleDomCellClick(e, rowPrice, 'sell')}
                                       className="w-full h-full hover:bg-[#D1594D]/18 text-transparent hover:text-[#EDA199] text-2xs font-semibold transition-colors"

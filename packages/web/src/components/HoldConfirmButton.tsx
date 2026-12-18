@@ -10,6 +10,7 @@ export interface HoldConfirmButtonProps {
   confirmLabel?: React.ReactNode;
   executingLabel?: React.ReactNode;
   holdHint?: string;
+  idleTitle?: string;
   disabled?: boolean;
   disabledTitle?: string;
   requireHoldEvenWhenOneClick?: boolean;
@@ -139,6 +140,7 @@ export const HoldConfirmButton: React.FC<HoldConfirmButtonProps> = React.memo(
     confirmLabel,
     executingLabel,
     holdHint,
+    idleTitle,
     disabled = false,
     disabledTitle,
     requireHoldEvenWhenOneClick = false,
@@ -201,10 +203,17 @@ export const HoldConfirmButton: React.FC<HoldConfirmButtonProps> = React.memo(
             : isExecuting
               ? 'Dispatching order…'
               : effectiveMode === 'ARMED_HOLD'
-                ? holdHint ?? `Hold ${holdDurationMs}ms to send immediately`
+                ? holdHint ??
+                  (idleTitle
+                    ? `${idleTitle} · Hold ${holdDurationMs}ms to send`
+                    : `Hold ${holdDurationMs}ms to send immediately`)
                 : effectiveMode === 'SAFE'
-                  ? 'Click once to arm confirmation, click again to send'
-                  : 'Armed 1-Click — fires immediately'
+                  ? idleTitle
+                    ? `${idleTitle} · Click once to confirm, again to send`
+                    : 'Click once to arm confirmation, click again to send'
+                  : idleTitle
+                    ? `${idleTitle} · 1-Click immediate send`
+                    : 'Armed 1-Click — fires immediately'
         }
         data-testid={dataTestId}
         className={`relative inline-flex items-center justify-center gap-1.5 font-medium border select-none overflow-hidden transition-colors duration-150 shrink-0 ${SIZE_CLASSES[size]} ${stateClass} ${shimmerClass} ${className}`}

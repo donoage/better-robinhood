@@ -3311,6 +3311,8 @@ export class OfficialRobinhoodMcpClient {
     interval: string,
     startTime: string,
     lane: RequestLane = RequestLane.INTERACTIVE,
+    bounds: ChartBounds = 'regular',
+    signal?: AbortSignal,
   ): Promise<CandleBar[]> {
     const trimmed = optionId.trim();
     if (!trimmed || !this.hasTool('get_option_historicals')) return [];
@@ -3318,108 +3320,139 @@ export class OfficialRobinhoodMcpClient {
     const safeLane = lane === RequestLane.URGENT_TRADING ? RequestLane.INTERACTIVE : lane;
     const wants15Min = interval === '15minute';
     const upstreamInterval = wants15Min ? '5minute' : interval;
-    const flooredStartTime = floorIsoToMinute(startTime);
+    const MAX_BARS = 2_000;
 
-    const args = this.filterArgsBySchema('get_option_historicals', {
-      instrument_ids: [trimmed],
-      start_time: flooredStartTime,
-      interval: upstreamInterval,
-      bounds: 'regular',
-    });
-    const raw = await this.callToolRaw('get_option_historicals', args, {
-      lane: safeLane,
-      coalesceKey: `get_option_historicals:${trimmed}:${upstreamInterval}:${flooredStartTime}`,
-      idempotent: true,
-    });
+    const fetchForBounds = async (
+      reqBounds: ChartBounds,
+      reqStartTime: string,
+    ): Promise<CandleBar[]> => {
+      const flooredStartTime = floorIsoToMinute(reqStartTime);
+      const args = this.filterArgsBySchema('get_option_historicals', {
+        instrument_ids: [trimmed],
+        start_time: flooredStartTime,
+        interval: upstreamInterval,
+        bounds: reqBounds,
+      });
+      const raw = await this.callToolRaw('get_option_historicals', args, {
+        lane: safeLane,
+        coalesceKey: `get_option_historicals:${trimmed}:${upstreamInterval}:${reqBounds}:${flooredStartTime}`,
+        idempotent: true,
+        signal,
+      });
 
-    const items = extractArray(raw, ['results', 'historicals', 'data']);
-    let rawBars: unknown[] = [];
-    if (items.length > 0) {
-      const matched =
-        items.find((entry) => {
-          if (!entry || typeof entry !== 'object') return false;
-          const r = entry as Record<string, unknown>;
-          const id = extractOptionId(r);
-          return id === trimmed;
-        }) ?? items[0];
-      if (matched && typeof matched === 'object') {
-        const r = matched as Record<string, unknown>;
-        const nested = r['bars'] ?? r['data_points'] ?? r['historicals'] ?? r['candles'];
-        if (Array.isArray(nested)) {
-          rawBars = nested;
-        } else if ('begins_at' in r || 'open_price' in r || 'open' in r) {
-          rawBars = items;
-        }
-      }
-    }
-
-    const byTime = new Map<number, CandleBar>();
-    for (const rawBar of rawBars) {
-      if (!rawBar || typeof rawBar !== 'object') continue;
-      const b = rawBar as Record<string, unknown>;
-      const rawTs = b['begins_at'] ?? b['timestamp'] ?? b['time'] ?? b['timeSec'];
-      let timeSec = 0;
-      if (typeof rawTs === 'number' && Number.isFinite(rawTs)) {
-        timeSec = rawTs < 10_000_000_000 ? Math.floor(rawTs) : Math.floor(rawTs / 1000);
-      } else if (typeof rawTs === 'string' && rawTs.trim() !== '') {
-        const parsedMs = Date.parse(rawTs);
-        if (Number.isFinite(parsedMs)) {
-          timeSec = Math.floor(parsedMs / 1000);
-        } else {
-          const asNum = Number(rawTs);
-          if (Number.isFinite(asNum)) {
-            timeSec = asNum < 10_000_000_000 ? Math.floor(asNum) : Math.floor(asNum / 1000);
+      const items = extractArray(raw, ['results', 'historicals', 'data']);
+      let rawBars: unknown[] = [];
+      if (items.length > 0) {
+        const matched =
+          items.find((entry) => {
+            if (!entry || typeof entry !== 'object') return false;
+            const r = entry as Record<string, unknown>;
+            const id = extractOptionId(r);
+            return id === trimmed;
+          }) ?? items[0];
+        if (matched && typeof matched === 'object') {
+          const r = matched as Record<string, unknown>;
+          const nested = r['bars'] ?? r['data_points'] ?? r['historicals'] ?? r['candles'];
+          if (Array.isArray(nested)) {
+            rawBars = nested;
+          } else if ('begins_at' in r || 'open_price' in r || 'open' in r) {
+            rawBars = items;
           }
         }
       }
 
-      const open = toNumber(b['open_price'] ?? b['open'], 0);
-      const high = toNumber(b['high_price'] ?? b['high'], 0);
-      const low = toNumber(b['low_price'] ?? b['low'], 0);
-      const close = toNumber(b['close_price'] ?? b['close'], 0);
-      const volume = Math.max(0, toNumber(b['volume'], 0));
-      if (!Number.isInteger(timeSec) || timeSec <= 0 || open <= 0 || high <= 0 || low <= 0 || close <= 0) {
-        continue;
-      }
-      byTime.set(timeSec, {
-        timeSec,
-        open,
-        high: Math.max(high, open, close),
-        low: Math.min(low, open, close),
-        close,
-        volume,
-      });
-    }
-
-    let sorted = [...byTime.values()].sort((a, b) => a.timeSec - b.timeSec);
-
-    // Per Robinhood MCP schema: there is no '15minute' bar — request '5minute' and aggregate every 3 bars
-    if (wants15Min && sorted.length > 0) {
-      const buckets = new Map<number, CandleBar>();
-      for (const bar of sorted) {
-        const bucketSec = Math.floor(bar.timeSec / 900) * 900;
-        const existing = buckets.get(bucketSec);
-        if (!existing) {
-          buckets.set(bucketSec, {
-            timeSec: bucketSec,
-            open: bar.open,
-            high: bar.high,
-            low: bar.low,
-            close: bar.close,
-            volume: bar.volume,
-          });
-        } else {
-          existing.high = Math.max(existing.high, bar.high);
-          existing.low = Math.min(existing.low, bar.low);
-          existing.close = bar.close;
-          existing.volume += bar.volume;
+      const byTime = new Map<number, CandleBar>();
+      for (const rawBar of rawBars) {
+        if (!rawBar || typeof rawBar !== 'object') continue;
+        const b = rawBar as Record<string, unknown>;
+        const rawTs = b['begins_at'] ?? b['timestamp'] ?? b['time'] ?? b['timeSec'];
+        let timeSec = 0;
+        if (typeof rawTs === 'number' && Number.isFinite(rawTs)) {
+          timeSec = rawTs < 10_000_000_000 ? Math.floor(rawTs) : Math.floor(rawTs / 1000);
+        } else if (typeof rawTs === 'string' && rawTs.trim() !== '') {
+          const parsedMs = Date.parse(rawTs);
+          if (Number.isFinite(parsedMs)) {
+            timeSec = Math.floor(parsedMs / 1000);
+          } else {
+            const asNum = Number(rawTs);
+            if (Number.isFinite(asNum)) {
+              timeSec = asNum < 10_000_000_000 ? Math.floor(asNum) : Math.floor(asNum / 1000);
+            }
+          }
         }
+
+        const open = toNumber(b['open_price'] ?? b['open'], 0);
+        const high = toNumber(b['high_price'] ?? b['high'], 0);
+        const low = toNumber(b['low_price'] ?? b['low'], 0);
+        const close = toNumber(b['close_price'] ?? b['close'], 0);
+        const volume = Math.max(0, toNumber(b['volume'], 0));
+        if (!Number.isInteger(timeSec) || timeSec <= 0 || open <= 0 || high <= 0 || low <= 0 || close <= 0) {
+          continue;
+        }
+        byTime.set(timeSec, {
+          timeSec,
+          open,
+          high: Math.max(high, open, close),
+          low: Math.min(low, open, close),
+          close,
+          volume,
+        });
       }
-      sorted = [...buckets.values()].sort((a, b) => a.timeSec - b.timeSec);
+
+      let sorted = [...byTime.values()].sort((a, b) => a.timeSec - b.timeSec);
+
+      // Per Robinhood MCP schema: there is no '15minute' bar — request '5minute' and aggregate every 3 bars
+      if (wants15Min && sorted.length > 0) {
+        const buckets = new Map<number, CandleBar>();
+        for (const bar of sorted) {
+          const bucketSec = Math.floor(bar.timeSec / 900) * 900;
+          const existing = buckets.get(bucketSec);
+          if (!existing) {
+            buckets.set(bucketSec, {
+              timeSec: bucketSec,
+              open: bar.open,
+              high: bar.high,
+              low: bar.low,
+              close: bar.close,
+              volume: bar.volume,
+            });
+          } else {
+            existing.high = Math.max(existing.high, bar.high);
+            existing.low = Math.min(existing.low, bar.low);
+            existing.close = bar.close;
+            existing.volume += bar.volume;
+          }
+        }
+        sorted = [...buckets.values()].sort((a, b) => a.timeSec - b.timeSec);
+      }
+
+      return sorted.length > MAX_BARS ? sorted.slice(-MAX_BARS) : sorted;
+    };
+
+    try {
+      const primary = await fetchForBounds(bounds, startTime);
+      if (primary.length > 0 || bounds === 'regular') {
+        return primary;
+      }
+    } catch (err) {
+      if (
+        bounds === 'regular' ||
+        err instanceof AuthRequiredError ||
+        err instanceof RateLimitError ||
+        err instanceof AbortError ||
+        signal?.aborted
+      ) {
+        throw err;
+      }
+      // Fall through to 'regular' bounds if upstream rejects extended/24_5 on standard equity options
     }
 
-    const MAX_BARS = 240;
-    return sorted.length > MAX_BARS ? sorted.slice(-MAX_BARS) : sorted;
+    const fallbackStart = computeHistoricalStartIso(
+      this.clock.now(),
+      interval as ChartInterval,
+      'regular',
+    );
+    return fetchForBounds('regular', fallbackStart);
   }
 
   async getPendingTradeApprovalsCount(

@@ -2472,5 +2472,261 @@ describe('TriggerEngine (Underlying Price Exits & OCO Brackets)', () => {
 
       ledger.close();
     });
+
+    it('cancelTriggersForContract(onlyEntry=false) cancels ARMED + pre-order TRIGGERED EXIT and ENTRY triggers case-insensitively without touching sibling contracts', () => {
+      const clock = new FakeClock(1_797_270_000_000);
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+      const mock = makeMockExec();
+
+      const posA = makePosition({ optionId: 'OPT-FLAT-AAA', symbol: 'SPXW', quantity: 2, availableQty: 2 });
+      const posB = makePosition({ optionId: 'OPT-SIBLING-BBB', symbol: 'SPXW', quantity: 1, availableQty: 1 });
+      const quotes = new Map<string, OptionContractQuote>([
+        [posA.optionId, makeQuote({ optionId: posA.optionId, symbol: 'SPXW', markSubCents: 50_000, quoteAsOfMs: clock.now() })],
+        [posB.optionId, makeQuote({ optionId: posB.optionId, symbol: 'SPXW', markSubCents: 40_000, quoteAsOfMs: clock.now() })],
+      ]);
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: mock.engine,
+        clock,
+        getQuote: (id) => quotes.get(id) ?? null,
+      });
+
+      // Armed EXIT stop + armed trailing stop + pre-order TRIGGERED exit on posA, plus an armed EXIT on sibling posB
+      const [exitStop] = te.createTriggers(
+        {
+          accountNumber: posA.accountNumber,
+          optionId: posA.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          exitPercent: 50,
+          exitStyle: 'SMART',
+          condition: 'LTE',
+          targetUnderlyingSubCents: 45_000,
+          confirmTicks: 1,
+        },
+        [posA, posB],
+        7_000_000,
+      );
+      const [trailStop] = te.createTriggers(
+        {
+          accountNumber: posA.accountNumber,
+          optionId: posA.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          condition: 'LTE',
+          trailPercentBps: 1500,
+          confirmTicks: 1,
+        },
+        [posA, posB],
+        7_000_000,
+      );
+      const [triggeredExit] = te.createTriggers(
+        {
+          accountNumber: posA.accountNumber,
+          optionId: posA.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          exitPercent: 50,
+          exitStyle: 'SMART',
+          condition: 'LTE',
+          targetUnderlyingSubCents: 44_000,
+          confirmTicks: 1,
+        },
+        [posA, posB],
+        7_000_000,
+      );
+      ledger.updatePriceTrigger(triggeredExit!.id, {
+        status: 'TRIGGERED',
+        updatedAtMs: clock.now(),
+      });
+      const [siblingStop] = te.createTriggers(
+        {
+          accountNumber: posB.accountNumber,
+          optionId: posB.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          condition: 'LTE',
+          targetUnderlyingSubCents: 35_000,
+          confirmTicks: 1,
+        },
+        [posA, posB],
+        7_000_000,
+      );
+
+      // Call with lowercase optionId to verify case-insensitive match
+      const cancelled = te.cancelTriggersForContract(posA.accountNumber, 'opt-flat-aaa', false);
+      expect(cancelled).toHaveLength(3);
+      expect(ledger.findPriceTriggerById(exitStop!.id)?.status).toBe('CANCELLED');
+      expect(ledger.findPriceTriggerById(trailStop!.id)?.status).toBe('CANCELLED');
+      expect(ledger.findPriceTriggerById(triggeredExit!.id)?.status).toBe('CANCELLED');
+      // Sibling contract on the same chain remains protected!
+      expect(ledger.findPriceTriggerById(siblingStop!.id)?.status).toBe('ARMED');
+
+      ledger.close();
+    });
+
+    it('cancelTriggersForContract during an in-flight OCO trigger exit does NOT resurrect the cancelled OCO sibling when submitOrder returns CANCELLED', async () => {
+      const clock = new FakeClock(1_797_270_000_000);
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+
+      const pos = makePosition({ optionId: 'opt-oco-race-flat', symbol: 'SPXW', quantity: 2, availableQty: 2 });
+      const quote = makeQuote({
+        optionId: pos.optionId,
+        symbol: 'SPXW',
+        bidSubCents: 49_000,
+        askSubCents: 51_000,
+        markSubCents: 50_000,
+        quoteAsOfMs: clock.now(),
+      });
+
+      let resolveSubmit!: () => void;
+      const submitOrder = vi.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveSubmit = () =>
+              resolve({
+                order: {
+                  id: 'ord-preempted-oco',
+                  refId: 'ref-preempted-oco',
+                  payloadHash: 'h',
+                  brokerOrderId: 'brk-preempted-oco',
+                  parentOrderId: null,
+                  sagaId: null,
+                  accountNumber: pos.accountNumber,
+                  optionId: pos.optionId,
+                  contractLabel: 'SPXW',
+                  action: 'STC' as const,
+                  orderType: 'smart_chase' as const,
+                  side: 'sell' as const,
+                  positionEffect: 'close' as const,
+                  quantity: 2,
+                  filledQuantity: 0,
+                  limitPriceSubCents: 49_000,
+                  multiplier: 100,
+                  state: 'CANCELLED' as const,
+                  rejectReason: null,
+                  createdAtMs: clock.now(),
+                  updatedAtMs: clock.now(),
+                },
+                replayed: false,
+                latencyMs: 15,
+              });
+          }),
+      );
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: { submitOrder } as unknown as ExecutionEngine,
+        clock,
+        ignoreMarketClosed: true,
+        getPositions: () => [pos],
+        getQuote: () => quote,
+      });
+
+      // Arm OCO bracket (TP + SL)
+      const created = te.createTriggers(
+        {
+          accountNumber: pos.accountNumber,
+          optionId: pos.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          confirmTicks: 1,
+          takeProfitUnderlyingSubCents: 60_000,
+          stopLossUnderlyingSubCents: 45_000,
+        },
+        [pos],
+        7_000_000,
+      );
+      expect(created).toHaveLength(2);
+      const tp = created.find((t) => t.condition === 'GTE')!;
+      const sl = created.find((t) => t.condition === 'LTE')!;
+
+      // Mark drops to $4.40 -> SL fires (TRIGGERED, firedOrderId=null) and TP moves to CANCELLED_OCO
+      quote.markSubCents = 44_000;
+      const evalPromise = te.evaluateTick(new Map(), [pos], livePolicy, pos.accountNumber, 'oco-race-1');
+      await Promise.resolve();
+      await new Promise<void>((r) => setImmediate(r));
+      expect(ledger.findPriceTriggerById(sl.id)?.status).toBe('TRIGGERED');
+      expect(ledger.findPriceTriggerById(tp.id)?.status).toBe('CANCELLED_OCO');
+
+      // Concurrent Flatten disarms all triggers on the contract while SL's submitOrder is in flight
+      const disarmed = te.cancelTriggersForContract(pos.accountNumber, pos.optionId, false);
+      expect(disarmed.map((d) => d.id)).toContain(sl.id);
+      expect(ledger.findPriceTriggerById(sl.id)?.status).toBe('CANCELLED');
+
+      // Now preempted submitOrder resolves with CANCELLED -> SL stays CANCELLED and TP MUST NOT resurrect to ARMED!
+      resolveSubmit();
+      await evalPromise;
+      expect(ledger.findPriceTriggerById(sl.id)?.status).toBe('CANCELLED');
+      expect(ledger.findPriceTriggerById(tp.id)?.status).toBe('CANCELLED');
+
+      // Also verify reconcileOnStartup cannot resurrect a CANCELLED_OCO sibling whose firing leg had firedOrderId set
+      quote.markSubCents = 50_000;
+      const created2 = te.createTriggers(
+        {
+          accountNumber: pos.accountNumber,
+          optionId: pos.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          confirmTicks: 1,
+          takeProfitUnderlyingSubCents: 60_000,
+          stopLossUnderlyingSubCents: 45_000,
+        },
+        [pos],
+        7_000_000,
+      );
+      const tp2 = created2.find((t) => t.condition === 'GTE')!;
+      const sl2 = created2.find((t) => t.condition === 'LTE')!;
+      ledger.insertOrder({
+        id: 'ord-fired-oco-2',
+        refId: 'ref-fired-oco-2',
+        payloadHash: 'h2',
+        brokerOrderId: 'brk-fired-oco-2',
+        parentOrderId: null,
+        sagaId: null,
+        accountNumber: pos.accountNumber,
+        optionId: pos.optionId,
+        contractLabel: 'SPXW',
+        action: 'STC',
+        orderType: 'limit',
+        side: 'sell',
+        positionEffect: 'close',
+        quantity: 2,
+        filledQuantity: 0,
+        limitPriceSubCents: 44_000,
+        multiplier: 100,
+        state: 'CANCELLED',
+        rejectReason: null,
+        createdAtMs: clock.now(),
+        updatedAtMs: clock.now(),
+      });
+      ledger.updatePriceTrigger(sl2.id, {
+        status: 'TRIGGERED',
+        firedOrderId: 'ord-fired-oco-2',
+        updatedAtMs: clock.now(),
+      });
+      ledger.updatePriceTrigger(tp2.id, { status: 'CANCELLED_OCO', updatedAtMs: clock.now() });
+
+      // Flatten seals tp2 from CANCELLED_OCO -> CANCELLED (without counting it in armed disarm count)
+      const sealedRes = te.cancelTriggersForContract(pos.accountNumber, pos.optionId, false);
+      expect(sealedRes).toHaveLength(0);
+      expect(ledger.findPriceTriggerById(tp2.id)?.status).toBe('CANCELLED');
+
+      // reconcileOnStartup finalizes sl2 -> FAILED, and tp2 MUST remain CANCELLED (never resurrected to ARMED!)
+      te.reconcileOnStartup();
+      expect(ledger.findPriceTriggerById(sl2.id)?.status).toBe('FAILED');
+      expect(ledger.findPriceTriggerById(tp2.id)?.status).toBe('CANCELLED');
+
+      ledger.close();
+    });
   });
 });

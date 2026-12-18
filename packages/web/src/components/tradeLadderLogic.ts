@@ -1,7 +1,9 @@
 import {
+  stepPriceByTicks,
   SUBCENTS_PER_DOLLAR,
   type BrokerOrder,
   type CreatePriceTriggerRequest,
+  type MinTicks,
   type OptionAction,
   type OptionPosition,
   type PriceTrigger,
@@ -70,8 +72,71 @@ export interface MovingLadderItem {
 export const QTY_PRESETS = [1, 2, 5, 10, 25] as const;
 export const TRAIL_DOLLAR_PRESETS = [500, 1000, 1500, 2500, 5000] as const;
 export const TRAIL_PERCENT_PRESETS = [500, 1000, 1500, 2000, 2500] as const;
-export const LADDER_HALF_TICKS = 20;
-export const LADDER_TOTAL_ROWS = LADDER_HALF_TICKS * 2 + 1; // 41 rows
+export const LADDER_HALF_TICKS = 100;
+export const LADDER_EXPAND_STEP_TICKS = 50;
+export const LADDER_MAX_EXTRA_TICKS = 400;
+export const LADDER_GRID_COLUMNS = '64px 1fr 122px 1fr 64px';
+
+/**
+ * Generates strictly descending, unique, tick-aligned ladder prices around `anchorSubCents` in O(N).
+ * Clamps cleanly at the option's minimum tick floor and redistributes any base-range downward shortfall
+ * (when anchored near $0.01) to the upper side without spilling unfulfilled extra downward steps upward.
+ */
+export function buildLadderPriceRows(
+  anchorSubCents: number,
+  minTicks: MinTicks,
+  halfTicks: number = LADDER_HALF_TICKS,
+  extraAbove = 0,
+  extraBelow = 0,
+): number[] {
+  if (!Number.isFinite(anchorSubCents) || anchorSubCents <= 0) return [];
+  const safeHalf = Math.max(1, Math.trunc(halfTicks));
+  const targetBelow = safeHalf + Math.max(0, Math.trunc(extraBelow));
+
+  const below: number[] = [];
+  let cursorDown = anchorSubCents;
+  for (let i = 0; i < targetBelow; i++) {
+    const next = stepPriceByTicks(cursorDown, -1, minTicks);
+    if (next >= cursorDown) break;
+    below.push(next);
+    cursorDown = next;
+  }
+
+  const shortfallBelow = Math.max(0, safeHalf - below.length);
+  const targetAbove = safeHalf + Math.max(0, Math.trunc(extraAbove)) + shortfallBelow;
+  const above: number[] = [];
+  let cursorUp = anchorSubCents;
+  for (let i = 0; i < targetAbove; i++) {
+    const next = stepPriceByTicks(cursorUp, 1, minTicks);
+    if (next <= cursorUp) break;
+    above.push(next);
+    cursorUp = next;
+  }
+
+  above.reverse();
+  return [...above, anchorSubCents, ...below];
+}
+
+/**
+ * Counts how many valid tick steps remain below `minPriceSubCents` (capped at `maxSteps`).
+ */
+export function countRemainingTicksBelow(
+  minPriceSubCents: number,
+  minTicks: MinTicks,
+  maxSteps: number = LADDER_EXPAND_STEP_TICKS,
+): number {
+  if (!Number.isFinite(minPriceSubCents) || minPriceSubCents <= 0) return 0;
+  const limit = Math.max(0, Math.trunc(maxSteps));
+  let cursor = minPriceSubCents;
+  let count = 0;
+  for (let i = 0; i < limit; i++) {
+    const next = stepPriceByTicks(cursor, -1, minTicks);
+    if (next >= cursor) break;
+    count += 1;
+    cursor = next;
+  }
+  return count;
+}
 
 export function formatCompactSignedDollars(dollars: number): string {
   if (!Number.isFinite(dollars)) return '';

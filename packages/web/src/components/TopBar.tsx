@@ -338,6 +338,11 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     useEffect(() => {
       if (openMenu === null) return;
       const onDocClick = (e: MouseEvent) => {
+        const targetEl =
+          e.target instanceof Element ? e.target : (e.target as Node | null)?.parentElement ?? null;
+        if (targetEl?.closest('[data-toast-stack]')) {
+          return;
+        }
         if (menuContainerRef.current && !menuContainerRef.current.contains(e.target as Node)) {
           setOpenMenu(null);
           setConfirmLiveStep(false);
@@ -431,7 +436,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
 
     const armedTriggersTooltip = useMemo(() => {
       if (armedTriggers.length === 0) {
-        return `${armedTriggerCount} armed underlying price trigger${armedTriggerCount === 1 ? '' : 's'}`;
+        return `${armedTriggerCount} armed TP/SL auto-exit trigger${armedTriggerCount === 1 ? '' : 's'}`;
       }
       const lines = armedTriggers.map(
         (t) =>
@@ -439,7 +444,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             t.targetUnderlyingSubCents / SUBCENTS_PER_DOLLAR
           ).toFixed(2)} (${t.exitPercent}% ${t.exitStyle})`,
       );
-      return `Armed Underlying Triggers (${armedTriggers.length}):\n${lines.join('\n')}`;
+      return `Armed TP/SL Auto-Exits (${armedTriggers.length}):\n${lines.join('\n')}`;
     }, [armedTriggers, armedTriggerCount]);
 
     const mcpStatusMeta = (() => {
@@ -503,7 +508,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     return (
       <header
         ref={menuContainerRef}
-        className={`relative z-30 h-[46px] shrink-0 px-2.5 flex items-center justify-between gap-2 bg-[#141517] border-b border-b-white/[0.075] transition-colors ${
+        className={`relative z-40 h-[46px] shrink-0 px-2.5 flex items-center justify-between gap-2 bg-[#141517] border-b border-b-white/[0.075] transition-colors ${
           isOneClick
             ? 'border-t-2 border-t-[#D1594D]'
             : isArmed
@@ -531,6 +536,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
           <div className="relative shrink-0">
             <button
               type="button"
+              title="Switch between READ-ONLY and LIVE execution mode or change connected Robinhood account"
               onClick={() => {
                 setConfirmLiveStep(false);
                 setOpenMenu((m) => (m === 'mode' ? null : 'mode'));
@@ -759,7 +765,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   id: 'tos' as const,
                   label: 'ToS Grid',
                   Icon: LayoutGrid,
-                  tip: 'ThinkOrSwim Flexible Grid: 9 Timeframes + 3 Active Traders + Tape (Alt+2)',
+                  tip: 'ToS Grid: 2, 4, or 6 paired Chart + Active Trader pods (Alt+2)',
                 },
               ]
             ).map(({ id, label, Icon, tip }) => {
@@ -793,6 +799,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                 <>
                   <span>·</span>
                   <span
+                    title="Pattern Day Trades used in rolling 5-day window (3 max under $25k)"
                     className={
                       activeAccount.dayTradeCount >= 3
                         ? 'text-[#D4A14B] font-semibold'
@@ -906,13 +913,13 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             </div>
           </div>
 
-          {/* Live VIX / SPX Index Pulse from Robinhood MCP (shown on >=1440px, zero 1280 overlap) */}
+          {/* Live VIX / SPX Index Pulse from Robinhood MCP (shown on >=1520px so TRIG/Cooldown pills never clip VIX at 1440px) */}
           {snapshot?.marketPulse && snapshot.marketPulse.length > 0 && (() => {
             const vix = snapshot.marketPulse.find((p) => p.symbol === 'VIX');
             const spx = snapshot.marketPulse.find((p) => p.symbol === 'SPX');
             if (!vix && !spx) return null;
             return (
-              <div className="hidden min-[1440px]:flex items-center gap-3 shrink-0 whitespace-nowrap">
+              <div className="hidden min-[1520px]:flex items-center gap-3 shrink-0 whitespace-nowrap">
                 <div className="w-px h-5 bg-white/[0.08] shrink-0" aria-hidden="true" />
                 {vix && (
                   <div
@@ -982,14 +989,14 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
 
         {/* Group 3 (Right): Flat Matte Action Strip (Theme + Search ⌘K + MCP/Tools + SAFE/ARMED + CANCEL ALL) */}
         <div className="flex items-center gap-1 min-[1180px]:gap-1.5 shrink-0">
-          {/* OpenMarket Dark / Paper Theme Toggle */}
+          {/* Dark / Light Color Theme Toggle */}
           {onToggleTheme && (
             <button
               type="button"
               data-testid="theme-toggle-btn"
               onClick={onToggleTheme}
-              aria-label={themeMode === 'dark' ? 'Switch to Paper theme' : 'Switch to Dark theme'}
-              title="Switch between OpenMarket Dark and Warm Paper theme"
+              aria-label={themeMode === 'dark' ? 'Switch to Light theme' : 'Switch to Dark theme'}
+              title="Switch between Dark and Light color theme"
               className="h-7 px-1.5 lg:px-2 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7] flex items-center justify-center gap-1 text-data font-display font-medium active:scale-[0.98] transition-all duration-150 shrink-0 whitespace-nowrap"
             >
               {themeMode === 'dark' ? (
@@ -997,7 +1004,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               ) : (
                 <Moon className="w-3 h-3 shrink-0" strokeWidth={1.65} aria-hidden="true" />
               )}
-              <span className="hidden lg:inline">{themeMode === 'dark' ? 'Paper' : 'Dark'}</span>
+              <span className="hidden lg:inline">{themeMode === 'dark' ? 'Light' : 'Dark'}</span>
             </button>
           )}
 
@@ -1063,11 +1070,15 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   title="Robinhood MCP rate-limit cooldown active — background polling paused, cancels remain active"
                   className="inline-flex items-center px-1 py-0.5 rounded bg-[#D4A14B]/20 border border-[#D4A14B]/45 text-[#D4A14B] text-compact font-mono-num font-bold leading-none shrink-0"
                 >
-                  RL
+                  <span className="hidden xl:inline">Cooldown</span>
+                  <span className="xl:hidden">RL</span>
                 </span>
               )}
               {armedTriggerCount > 0 && (
-                <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#D4A14B]/14 border border-[#D4A14B]/35 text-[#D4A14B] text-compact font-mono-num font-bold leading-none shrink-0">
+                <span
+                  title={armedTriggersTooltip}
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#D4A14B]/14 border border-[#D4A14B]/35 text-[#D4A14B] text-compact font-mono-num font-bold leading-none shrink-0"
+                >
                   <span>TRIG</span>
                   <span>{armedTriggerCount}</span>
                 </span>
@@ -1077,7 +1088,9 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   title="Pending Robinhood manual trade approvals — confirm in your Robinhood app"
                   className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#D4A14B]/20 border border-[#D4A14B]/45 text-[#D4A14B] text-compact font-mono-num font-bold leading-none shrink-0"
                 >
-                  <span>APP {snapshot?.pendingApprovalsCount}</span>
+                  <span className="hidden xl:inline">Approve</span>
+                  <span className="xl:hidden">APP</span>
+                  <span>{snapshot?.pendingApprovalsCount}</span>
                 </span>
               )}
               <span className="hidden min-[1180px]:inline text-[#7A8190]">·</span>
@@ -1195,7 +1208,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                     <div className="flex items-center justify-between text-data font-semibold text-[#E9D7B2]">
                       <span className="inline-flex items-center gap-1">
                         <Zap className="w-3 h-3 text-[#D4A14B]" />
-                        <span>Armed Price Triggers</span>
+                        <span>Armed TP/SL Auto-Exits</span>
                       </span>
                       <span className="font-mono-num text-[#D4A14B]">{armedTriggerCount}</span>
                     </div>
@@ -1538,8 +1551,8 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                         <span className="text-compact text-[#E06D61]">Opt-In</span>
                       </div>
                       <div className="text-data text-[#9BA1AE] mt-0.5">
-                        Instant single-click dispatch (Snap BID/ASK &amp; Flat All still require
-                        Hold 220ms).
+                        Instant single-click dispatch (Snap BID/ASK 220ms &amp; Close All 300ms
+                        still require Hold).
                       </div>
                     </button>
 

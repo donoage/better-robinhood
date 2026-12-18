@@ -132,7 +132,7 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
               }`}
             />
             <span className="uppercase tracking-wider font-semibold text-[#8F95A0] truncate">
-              {isSwitchingAccount ? 'Switching account…' : 'Book Flat'}
+              {isSwitchingAccount ? 'Switching account…' : 'No Open Positions'}
             </span>
           </div>
           {!isSwitchingAccount && (
@@ -157,14 +157,14 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
       isFlatteningAll ||
       metrics.tradableCount === 0;
     const flattenDisabledTitle = isFlatteningAll
-      ? 'Flattening open option positions…'
+      ? 'Closing open option positions…'
       : !isLiveMode
-        ? 'Switch from READ-ONLY to LIVE to flatten positions'
+        ? 'Switch from READ-ONLY to LIVE to close positions'
         : safetyMode === 'SAFE'
-          ? 'ARM execution in top bar to Flatten All (300ms hold)'
+          ? 'ARM execution in top bar to Close All (300ms hold)'
           : isFrozenQuotes
-            ? 'Quotes frozen — refresh before flattening'
-            : 'No tradable option positions to flatten';
+            ? 'Quotes frozen — refresh before closing'
+            : 'No tradable option positions to close';
 
     return (
       <div className="shrink-0 border-t border-white/[0.075] bg-[#141517] px-2.5 py-1.5 select-none">
@@ -205,7 +205,7 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
               title={`Net Options Market Value: ${formatCentsDisplay(metrics.netMarketValueCents)}`}
             >
               <div className="text-2xs uppercase tracking-wider text-[#646A75] font-semibold whitespace-nowrap">
-                Options Val
+                Options Value
               </div>
               <div className="font-mono-num text-xs leading-tight font-semibold text-[#E8EAEE] whitespace-nowrap">
                 {formatCentsDisplay(metrics.netMarketValueCents)}
@@ -261,14 +261,14 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
             requireHoldEvenWhenOneClick={true}
             disabled={flattenDisabled}
             disabledTitle={flattenDisabledTitle}
-            holdHint={`Hold 300ms to cancel resting orders & flatten all ${metrics.tradableCount} tradable option position${metrics.tradableCount === 1 ? '' : 's'}`}
+            holdHint={`Hold 300ms to cancel resting orders & close all ${metrics.tradableCount} tradable option position${metrics.tradableCount === 1 ? '' : 's'}`}
             label={
               <span className="font-display font-semibold tracking-tight text-data">
-                Flat All
+                Close All
               </span>
             }
-            confirmLabel="Flat All"
-            executingLabel="Flattening…"
+            confirmLabel="Close All"
+            executingLabel="Closing…"
             onExecute={onFlattenAll}
             className="shrink-0"
             dataTestId="flatten-all-btn"

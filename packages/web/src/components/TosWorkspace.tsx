@@ -2338,6 +2338,9 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
               aria-label="ToS grid pod count"
               className="h-6 p-0.5 rounded bg-[#1B1D21] border border-white/[0.075] inline-flex items-center gap-0.5 shrink-0"
             >
+              <span className="hidden min-[1280px]:inline text-2xs uppercase tracking-wider font-display font-semibold text-[#7A8190] px-1 select-none">
+                Pods
+              </span>
               {([2, 4, 6] as const).map((count) => (
                 <button
                   key={count}
@@ -2365,15 +2368,16 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
             >
               {(
                 [
-                  { id: 'regular' as const, label: 'RTH' },
-                  { id: 'extended' as const, label: 'EXT' },
-                  { id: '24_5' as const, label: '24/5' },
+                  { id: 'regular' as const, label: 'RTH', tip: 'Regular Trading Hours (9:30 AM – 4:00 PM ET)' },
+                  { id: 'extended' as const, label: 'EXT', tip: 'Extended Hours (Pre-Market + After-Hours)' },
+                  { id: '24_5' as const, label: '24H', tip: '24-Hour Market (Sun 8 PM – Fri 8 PM ET)' },
                 ]
               ).map((opt) => (
                 <button
                   key={opt.id}
                   type="button"
                   aria-pressed={bounds === opt.id}
+                  title={opt.tip}
                   onClick={() => handleChangeBounds(opt.id)}
                   className={`h-5 px-1.5 rounded text-compact font-mono-num font-semibold active:scale-[0.98] transition-all duration-150 ${
                     bounds === opt.id
@@ -2391,7 +2395,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
               type="button"
               aria-pressed={showStudies}
               onClick={handleToggleStudies}
-              title="Toggle RSI + MACD lower studies"
+              title="Toggle RSI(14) & MACD(12,26,9) lower panes"
               className={`h-6 px-1.5 rounded border text-compact font-display font-semibold inline-flex items-center gap-1 shrink-0 whitespace-nowrap active:scale-[0.98] transition-all duration-150 ${
                 showStudies
                   ? 'bg-[#26A69A]/14 border-[#26A69A]/35 text-[#4DC4B8]'

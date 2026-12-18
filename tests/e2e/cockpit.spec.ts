@@ -323,8 +323,16 @@ test.describe('Robinhood Options Cockpit E2E Suite', () => {
     const submitResp = await submitResponsePromise;
     expect(submitResp.status()).toBe(201);
 
-    // Toast confirms routed / filled order, and new LONG 1x position settles in Holdings
-    await expect(page.locator('[aria-live="polite"]')).toContainText(/Order Routed|Filled|BTO/i);
+    // Toast confirms routed / filled order at top-right below TopBar, and new LONG 1x position settles in Holdings
+    const toastStack = page.getByTestId('toast-stack');
+    await expect(toastStack).toContainText(/Order Routed|Filled|BTO/i);
+    const headerBox = await header.boundingBox();
+    const toastBox = await toastStack.boundingBox();
+    expect(headerBox).not.toBeNull();
+    expect(toastBox).not.toBeNull();
+    expect(toastBox!.y).toBeGreaterThanOrEqual(headerBox!.y + headerBox!.height);
+    expect(toastBox!.y).toBeLessThan(200);
+    expect(toastBox!.x + toastBox!.width).toBeGreaterThanOrEqual(1440 - 32);
     const holdings = page.locator('section[aria-label="Live Holdings and Instant Exit Ladder"]');
     await expect(holdings.getByText('LONG 1x')).toBeVisible();
 
@@ -823,7 +831,36 @@ test.describe('Robinhood Options Cockpit E2E Suite', () => {
     await expect(oneClickBtn).toBeVisible();
     await expect(oneClickBtn).not.toContainText(/09:|10:/);
 
-    // Load held QQQ 520P into the Order Blade -> verify qty defaults to 1 (not 4!) -> switch Left Pane to TOS Ladder -> arm Trailing Stop (1-click, no confirm!)
+    // Verify LONG 4x QQQ 520P row renders Sell 1 alongside Sell 2 and Sell 4 under BID peg, and 1-click Sell 1 fills immediately to LONG 3x without duplicate Sell 1
+    await holdings
+      .getByRole('group', { name: 'Quick order type' })
+      .getByRole('button', { name: 'BID', exact: true })
+      .click();
+    const qqqRow = holdings
+      .locator('[data-testid^="holdings-option-row-"]')
+      .filter({ hasText: '520P' })
+      .filter({ hasText: 'LONG 4x' })
+      .first();
+    await expect(qqqRow).toBeVisible();
+    await expect(qqqRow.getByRole('button', { name: 'Sell 1', exact: true })).toHaveCount(1);
+    await expect(qqqRow.getByRole('button', { name: 'Sell 2', exact: true })).toHaveCount(1);
+    await expect(qqqRow.getByRole('button', { name: 'Sell 4', exact: true })).toHaveCount(1);
+    const sell1RespPromise = page.waitForResponse(
+      (res) => isOrderSubmitUrl(res.url()) && res.request().method() === 'POST',
+    );
+    await qqqRow.getByRole('button', { name: 'Sell 1', exact: true }).click();
+    expect([200, 201]).toContain((await sell1RespPromise).status());
+    const qqqRow3x = holdings
+      .locator('[data-testid^="holdings-option-row-"]')
+      .filter({ hasText: '520P' })
+      .filter({ hasText: 'LONG 3x' })
+      .first();
+    await expect(qqqRow3x).toBeVisible({ timeout: 10_000 });
+    await expect(qqqRow3x.getByRole('button', { name: 'Sell 1', exact: true })).toHaveCount(1);
+    await expect(qqqRow3x.getByRole('button', { name: 'Sell 3', exact: true })).toHaveCount(1);
+    await expect(qqqRow3x.getByRole('button', { name: 'Sell 2', exact: true })).toHaveCount(0);
+
+    // Load held QQQ 520P into the Order Blade -> verify qty defaults to 1 (not 3!) -> switch Left Pane to TOS Ladder -> arm Trailing Stop (1-click, no confirm!)
     await holdings.locator('span').filter({ hasText: /^520P$/ }).first().click();
     const bladeQtyInput = page.locator('section[aria-label="Order Execution Blade"] input[aria-label="Order quantity"]');
     if (await bladeQtyInput.isVisible()) {
@@ -832,6 +869,65 @@ test.describe('Robinhood Options Cockpit E2E Suite', () => {
     await page.getByTestId('left-pane-ladder').click();
     const ladderSection = page.locator('section[aria-label="Active Trader Price Ladder"]');
     await expect(ladderSection).toBeVisible();
+    // Single-line compact price/P&L rows across ALL rows (incl. Mark/Bid/Ask/AVG) with zero overflow & aligned header
+    const ladderRows = ladderSection.locator('[data-ladder-price]');
+    await expect(ladderRows.first()).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    const ladderLayout = await ladderSection.evaluate((sec) => {
+      const headerPrice = sec.querySelector<HTMLElement>('[data-ladder-header-price]');
+      const headerRect = headerPrice?.getBoundingClientRect() ?? null;
+      const rows = Array.from(sec.querySelectorAll<HTMLElement>('[data-ladder-price]'));
+      let maxRowHeight = 0;
+      let overflowCells = 0;
+      let badSingleLine = 0;
+      let splitRowsChecked = 0;
+      let headerMismatch = 0;
+
+      for (const r of rows) {
+        maxRowHeight = Math.max(maxRowHeight, r.getBoundingClientRect().height);
+        const cell = r.querySelector<HTMLElement>('[data-ladder-price-cell]');
+        const priceEl = r.querySelector<HTMLElement>('[data-ladder-price-val]');
+        const pnlEl = r.querySelector<HTMLElement>('[data-ladder-pnl-val]');
+        if (!cell || !priceEl) {
+          overflowCells += 1;
+          continue;
+        }
+        const cellRect = cell.getBoundingClientRect();
+        if (headerRect && (Math.abs(headerRect.left - cellRect.left) > 1.5 || Math.abs(headerRect.right - cellRect.right) > 1.5)) {
+          headerMismatch += 1;
+        }
+        const priceRect = priceEl.getBoundingClientRect();
+        if (pnlEl) {
+          splitRowsChecked += 1;
+          const pnlRect = pnlEl.getBoundingClientRect();
+          // Must sit strictly side-by-side on one horizontal line inside cell bounds
+          const sameLine = Math.abs(priceRect.top + priceRect.height / 2 - (pnlRect.top + pnlRect.height / 2)) <= 2.5;
+          const noOverlap = priceRect.right <= pnlRect.left - 1;
+          if (!sameLine || !noOverlap) badSingleLine += 1;
+          if (priceRect.left < cellRect.left + 1 || pnlRect.right > cellRect.right - 1) {
+            overflowCells += 1;
+          }
+        } else if (priceRect.left < cellRect.left + 1 || priceRect.right > cellRect.right - 1) {
+          overflowCells += 1;
+        }
+      }
+      return {
+        headerFound: Boolean(headerRect),
+        rowCount: rows.length,
+        maxRowHeight,
+        overflowCells,
+        badSingleLine,
+        splitRowsChecked,
+        headerMismatch,
+      };
+    });
+    expect(ladderLayout.headerFound).toBe(true);
+    expect(ladderLayout.rowCount).toBeGreaterThanOrEqual(100);
+    expect(ladderLayout.maxRowHeight).toBeLessThanOrEqual(24);
+    expect(ladderLayout.overflowCells).toBe(0);
+    expect(ladderLayout.badSingleLine).toBe(0);
+    expect(ladderLayout.splitRowsChecked).toBe(ladderLayout.rowCount);
+    expect(ladderLayout.headerMismatch).toBe(0);
     // QuickTicket Order Blade remains visible on the right alongside Left-Pane TOS Ladder!
     await expect(page.locator('section[aria-label="Order Execution Blade"]')).toBeVisible();
     await ladderSection.getByRole('button', { name: 'TRAIL', exact: true }).click();
@@ -1086,6 +1182,249 @@ test.describe('Robinhood Options Cockpit E2E Suite', () => {
     await expect(page.getByTestId('tos-workspace')).toHaveCount(0);
     await page.keyboard.press('Alt+2');
     await expect(page.getByTestId('tos-workspace')).toBeVisible();
+
+    clean.assertClean();
+  });
+
+  test('12. Side-by-side Contract Chart + toggle, Holdings Buy 1 scale-in, immediate resting-order Cancel, and stable QuickTicket BP guardrail', async ({
+    page,
+  }) => {
+    const clean = attachCleanlinessListeners(page);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(baseUrl);
+
+    const header = page.locator('header');
+    await expect(header.getByText('MCP LIVE')).toBeVisible();
+    await page.getByTestId('workspace-btn-desk').click();
+
+    const heroChart = page.locator('section[aria-label="Hero Live Chart"]');
+    const holdings = page.locator('section[aria-label="Live Holdings and Instant Exit Ladder"]');
+    const ticket = page.locator('section[aria-label="Order Execution Blade"]');
+
+    // 1. Contract chart renders side-by-side beside the underlying chart with a live canvas & splitter
+    const contractTile = heroChart.getByTestId('contract-chart-tile');
+    await expect(contractTile).toBeVisible({ timeout: 10_000 });
+    await expect(contractTile.locator('canvas').first()).toBeVisible();
+    const contractResize = heroChart.getByTestId('desk-contract-chart-resize');
+    await expect(contractResize).toBeVisible();
+
+    const underlyingBox = await heroChart.locator('[data-testid^="chart-tile-"]').first().boundingBox();
+    const contractBox = await contractTile.boundingBox();
+    expect(underlyingBox && contractBox).toBeTruthy();
+    expect(contractBox!.x).toBeGreaterThan(underlyingBox!.x + 50);
+
+    // Toggle Contract chart off and back on
+    const toggleContractBtn = heroChart.getByTestId('toggle-contract-chart-btn');
+    await expect(toggleContractBtn).toHaveAttribute('aria-pressed', 'true');
+    await toggleContractBtn.click();
+    await expect(toggleContractBtn).toHaveAttribute('aria-pressed', 'false');
+    await expect(contractTile).toHaveCount(0);
+    await toggleContractBtn.click();
+    await expect(toggleContractBtn).toHaveAttribute('aria-pressed', 'true');
+    await expect(contractTile).toBeVisible();
+
+    // Ensure LIVE mode + SAFE 2-step mode so Test 12 is deterministic both standalone and after Test 10/11
+    const enableLiveBtn = ticket.getByRole('button', { name: /Enable LIVE/i });
+    if ((await enableLiveBtn.count()) > 0 && (await enableLiveBtn.first().isVisible())) {
+      await enableLiveBtn.first().click();
+      await expect(enableLiveBtn).toHaveCount(0, { timeout: 5_000 });
+    }
+    await header.getByRole('button', { name: 'Configure execution safety mode' }).click();
+    await header.getByRole('button', { name: /SAFE \(Default 2-Step\)/i }).click();
+
+    // 2. Open a 1x LONG position via QuickTicket (ASK limit so it fills immediately in sim), then scale in with Holdings Buy 1
+    await ticket.getByRole('button', { name: 'Buy', exact: true }).click();
+    await ticket.getByRole('button', { name: 'Limit', exact: true }).click();
+    const zeroDteCheckbox = ticket.getByRole('checkbox');
+    if ((await zeroDteCheckbox.count()) > 0 && (await zeroDteCheckbox.first().isVisible())) {
+      await zeroDteCheckbox.first().click();
+    }
+    await ticket.getByRole('button', { name: /ASK/i }).first().click();
+
+    const submitBtn = ticket.getByTestId('ticket-submit-btn');
+    const openRespPromise = page.waitForResponse(
+      (res) => isOrderSubmitUrl(res.url()) && res.request().method() === 'POST',
+    );
+    await confirmSafeTwoStepClick(submitBtn, /CONFIRM/i);
+    expect([200, 201]).toContain((await openRespPromise).status());
+
+    // Verify Holdings renders a tradable LONG row with emerald Buy 1 button, then click Buy 1 -> increments LONG Nx by +1
+    const buy1Btn = holdings.locator('[data-testid^="holdings-row-buy1-"]').first();
+    await expect(buy1Btn).toBeVisible({ timeout: 10_000 });
+    const buy1TestId = (await buy1Btn.getAttribute('data-testid')) ?? '';
+    const targetOptionId = buy1TestId.replace('holdings-row-buy1-', '');
+    const row = holdings.getByTestId(`holdings-option-row-${targetOptionId}`);
+    const beforeRowText = (await row.textContent()) ?? '';
+    const beforeQtyMatch = beforeRowText.match(/LONG\s+(\d+)x/i);
+    expect(beforeQtyMatch, `Expected LONG Nx badge in row: ${beforeRowText}`).not.toBeNull();
+    const beforeQty = Number(beforeQtyMatch![1]);
+
+    // Switch Order peg to ASK and click Buy 1 -> increments position to LONG (beforeQty + 1)x
+    await holdings
+      .getByRole('group', { name: 'Quick order type' })
+      .getByRole('button', { name: 'ASK', exact: true })
+      .click();
+    const buy1RespPromise = page.waitForResponse(
+      (res) => isOrderSubmitUrl(res.url()) && res.request().method() === 'POST',
+    );
+    await confirmSafeTwoStepClick(buy1Btn, /BTO 1/i);
+    expect([200, 201]).toContain((await buy1RespPromise).status());
+    await expect(row).toContainText(`LONG ${beforeQty + 1}x`, { timeout: 10_000 });
+
+    const shotDir = process.env['TOS_SCREENSHOT_DIR'];
+    if (shotDir) {
+      await page.screenshot({ path: `${shotDir}/desk-contract-buy1-1440x900.png` });
+    }
+
+    // 3. Submit a passive resting limit buy (BID minus 2 ticks: below bid so it rests working, within price collar) and verify 1-click Cancel settles cleanly
+    // Dismiss any top-right toast overlapping QuickTicket's top Buy/Limit controls before clicking
+    const dismissToasts = page.locator('button[aria-label="Dismiss notification"]');
+    while ((await dismissToasts.count()) > 0 && (await dismissToasts.first().isVisible())) {
+      await dismissToasts.first().click();
+    }
+    await ticket.getByRole('button', { name: 'Buy', exact: true }).click();
+    await ticket.getByRole('button', { name: 'Limit', exact: true }).click();
+    await ticket.getByRole('button', { name: /BID/i }).first().click();
+    const decTickBtn = ticket.locator('button[aria-label="Decrease 1 tick"]');
+    await decTickBtn.click();
+    await decTickBtn.click();
+    const workingTab = holdings.getByRole('tab', { name: /^Working/i });
+    const beforeWorkingText = (await workingTab.textContent()) ?? 'Working 0';
+    const beforeWorkingCount = Number(beforeWorkingText.match(/(\d+)/)?.[1] ?? '0');
+
+    const passiveRespPromise = page.waitForResponse(
+      (res) => isOrderSubmitUrl(res.url()) && res.request().method() === 'POST',
+    );
+    await confirmSafeTwoStepClick(submitBtn, /CONFIRM/i);
+    expect([200, 201]).toContain((await passiveRespPromise).status());
+    await expect(workingTab).toContainText(new RegExp(`Working\\s*${beforeWorkingCount + 1}`), {
+      timeout: 10_000,
+    });
+
+    await workingTab.click();
+    const cancelRowBtn = holdings.getByRole('button', { name: /^Cancel$/i }).first();
+    await expect(cancelRowBtn).toBeVisible({ timeout: 10_000 });
+    const cancelRespPromise = page.waitForResponse(
+      (res) => res.url().includes('/cancel') && res.request().method() === 'POST',
+    );
+    await cancelRowBtn.click();
+    expect((await cancelRespPromise).status()).toBe(200);
+    await expect(workingTab).toContainText(new RegExp(`Working\\s*${beforeWorkingCount}`), {
+      timeout: 10_000,
+    });
+
+    // 4. Arm & disarm a 15% Option-Mark Trailing Stop directly from Holdings TP/SL popover
+    await holdings.getByRole('tab', { name: /^Options/i }).click();
+    const rowTpslBtn = row.getByRole('button', { name: /Set underlying price trigger/i });
+    await expect(rowTpslBtn).toBeVisible();
+    await rowTpslBtn.click();
+
+    const triggerDialog = page.getByRole('dialog', { name: /Underlying price triggers/i });
+    await expect(triggerDialog).toBeVisible();
+    await triggerDialog.getByTestId('trigger-mode-trail-btn').click();
+    await expect(triggerDialog.getByTestId('trail-unit-percent')).toHaveAttribute('aria-pressed', 'true');
+    await triggerDialog.getByRole('button', { name: '15%', exact: true }).click();
+    await expect(triggerDialog.getByText(/Initial Stop:\s*≤\s*\$/i)).toBeVisible();
+
+    if (shotDir) {
+      await page.screenshot({ path: `${shotDir}/trail-popover-1440x900.png` });
+    }
+
+    const trailCreatePromise = page.waitForResponse(
+      (res) => res.url().includes('/api/v1/triggers') && res.request().method() === 'POST',
+    );
+    await triggerDialog.getByTestId('arm-trigger-btn').click();
+    const trailCreateResp = await trailCreatePromise;
+    expect(trailCreateResp.status()).toBe(201);
+    const createdPayload = (await trailCreateResp.json()) as {
+      triggers?: Array<{ priceBasis?: string; trailPercentBps?: number | null }>;
+    };
+    expect(createdPayload.triggers?.[0]?.priceBasis).toBe('OPTION_MARK');
+    expect(createdPayload.triggers?.[0]?.trailPercentBps).toBe(1500);
+
+    // Holdings rail displays crisp TRL 15% + Mark <= $... (NOT underlying spot -99%!)
+    await expect(row.getByText('TRL 15%')).toBeVisible({ timeout: 10_000 });
+    await expect(row.getByText(/^Mark$/)).toBeVisible();
+
+    if (shotDir) {
+      await page.screenshot({ path: `${shotDir}/trail-armed-rail-1440x900.png` });
+    }
+
+    // Disarm the trailing stop cleanly via the rail's 1-click × button
+    const trailCancelPromise = page.waitForResponse(
+      (res) => res.url().includes('/api/v1/triggers/') && res.request().method() === 'DELETE',
+    );
+    await row.locator('button[title*="Cancel trigger TRL 15%"]').click();
+    expect((await trailCancelPromise).status()).toBe(200);
+    await expect(row.getByText('TRL 15%')).toHaveCount(0, { timeout: 10_000 });
+
+    // 4b. Verify Flatten cancels BOTH an existing resting order AND an armed exit trigger on this contract, then sells all
+    await rowTpslBtn.click();
+    await expect(triggerDialog).toBeVisible();
+    await triggerDialog.getByTestId('trigger-mode-trail-btn').click();
+    await triggerDialog.getByRole('button', { name: '15%', exact: true }).click();
+    const rearmTrailPromise = page.waitForResponse(
+      (res) => res.url().includes('/api/v1/triggers') && res.request().method() === 'POST',
+    );
+    await triggerDialog.getByTestId('arm-trigger-btn').click();
+    expect((await rearmTrailPromise).status()).toBe(201);
+    await expect(row.getByText('TRL 15%')).toBeVisible({ timeout: 10_000 });
+
+    // Place a passive resting limit buy on the same contract so both a working broker order + armed trigger exist
+    while ((await dismissToasts.count()) > 0 && (await dismissToasts.first().isVisible())) {
+      await dismissToasts.first().click();
+    }
+    await ticket.getByRole('button', { name: 'Buy', exact: true }).click();
+    await ticket.getByRole('button', { name: 'Limit', exact: true }).click();
+    await ticket.getByRole('button', { name: /BID/i }).first().click();
+    await decTickBtn.click();
+    await decTickBtn.click();
+    const restingOrderPromise = page.waitForResponse(
+      (res) => isOrderSubmitUrl(res.url()) && res.request().method() === 'POST',
+    );
+    await confirmSafeTwoStepClick(submitBtn, /CONFIRM/i);
+    expect([200, 201]).toContain((await restingOrderPromise).status());
+    await expect(workingTab).toContainText(new RegExp(`Working\\s*${beforeWorkingCount + 1}`), {
+      timeout: 10_000,
+    });
+
+    // Click Flatten on the Holdings row -> cancels existing order + armed TRL 15% trigger, then sells full position
+    const flattenBtn = row.getByTestId(`holdings-row-flatten-${targetOptionId}`);
+    await expect(flattenBtn).toBeVisible();
+    const flattenRespPromise = page.waitForResponse(
+      (res) => res.url().includes('/api/v1/orders/flatten') && res.request().method() === 'POST',
+    );
+    await confirmSafeTwoStepClick(flattenBtn, new RegExp(`FLATTEN\\s+${beforeQty + 1}`, 'i'));
+    const flattenResp = await flattenRespPromise;
+    expect(flattenResp.status()).toBe(200);
+    const flattenBody = (await flattenResp.json()) as {
+      ok?: boolean;
+      qtyClosed?: number;
+      cancelledOrdersCount?: number;
+      cancelledTriggersCount?: number;
+    };
+    expect(flattenBody.ok).toBe(true);
+    expect(flattenBody.cancelledOrdersCount).toBeGreaterThanOrEqual(1);
+    expect(flattenBody.cancelledTriggersCount).toBeGreaterThanOrEqual(1);
+    expect(flattenBody.qtyClosed).toBe(beforeQty + 1);
+
+    await expect(row).toHaveCount(0, { timeout: 10_000 });
+    await expect(workingTab).toContainText(new RegExp(`Working\\s*${beforeWorkingCount}`), {
+      timeout: 10_000,
+    });
+
+    // Verify TopBar Mode popover remains interactive above top-right toasts while a toast is visible
+    await expect(page.getByTestId('toast-stack')).toBeVisible();
+    await header.getByRole('button', { name: 'Configure execution safety mode' }).click();
+    await expect(header.getByRole('button', { name: /SAFE \(Default 2-Step\)/i })).toBeVisible();
+    await header.getByRole('button', { name: /SAFE \(Default 2-Step\)/i }).click();
+
+    // 5. Verify QuickTicket local guardrails immediately block oversized opening qty without flashing
+    const qtyInput = ticket.locator('input[aria-label="Contract quantity"]');
+    await qtyInput.fill('500');
+    await qtyInput.press('Enter');
+    await expect(ticket.getByText(/exceeds (?:options buying power|order cap|max contracts)/i)).toBeVisible();
+    await expect(submitBtn).toBeDisabled();
 
     clean.assertClean();
   });

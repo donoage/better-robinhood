@@ -46,6 +46,7 @@ import {
   formatSubCentsPlain,
   usePriceFlashRef,
 } from '../utils/format';
+import { formatTrailBps } from './tradeLadderLogic';
 import { HoldConfirmButton } from './HoldConfirmButton';
 import { PortfolioGreeksFooter } from './PortfolioGreeksFooter';
 import {
@@ -84,6 +85,7 @@ export interface HoldingsPanelProps {
   onSelectContractFromPosition: (pos: OptionPosition) => void;
   onAddToPosition: (pos: OptionPosition) => void;
   onSelectOrderContract: (order: BrokerOrder) => void;
+  onQuickBuy?: (pos: OptionPosition, qty: number, peg: ExitPeg) => Promise<void>;
   onQuickExit: (pos: OptionPosition, qty: number, peg: ExitPeg) => Promise<void>;
   onFlattenPosition: (pos: OptionPosition) => Promise<void>;
   onFlattenAllPositions: () => Promise<void>;
@@ -226,6 +228,19 @@ function computeExitPrice(pos: OptionPosition, peg: ExitPeg): number {
   );
 }
 
+function computeBuyPrice(pos: OptionPosition, peg: ExitPeg): number {
+  if (peg === 'BID') {
+    const raw = pos.bidSubCents > 0 ? pos.bidSubCents : pos.markSubCents;
+    return roundToTick(raw, pos.minTicks, 'nearest');
+  }
+  if (peg === 'ASK' || peg === 'MKT') {
+    const raw = pos.askSubCents > 0 ? pos.askSubCents : pos.markSubCents;
+    return roundToTick(raw, pos.minTicks, 'nearest');
+  }
+  const mid = computeSideFavorableMidSubCents('buy', pos.bidSubCents, pos.askSubCents, pos.minTicks);
+  return mid > 0 ? mid : roundToTick(pos.markSubCents, pos.minTicks, 'nearest');
+}
+
 const WATCHLIST_WIDTH_STORAGE_KEY = 'rh_cockpit_watchlist_width_px_v1';
 const DEFAULT_WATCHLIST_WIDTH_PX = 216;
 const MIN_WATCHLIST_WIDTH_PX = 160;
@@ -315,7 +330,7 @@ function partitionPositionTriggers(triggers: readonly PriceTrigger[]): {
   const pairs: OcoPairModel[] = [];
   const usedIds = new Set<string>();
 
-  // 1. Pair triggers sharing an explicit ocoGroupId
+  // 1. Pair triggers sharing an explicit ocoGroupId (must share priceBasis)
   const byGroup = new Map<string, PriceTrigger[]>();
   for (const tr of triggers) {
     if (!tr.ocoGroupId) continue;
@@ -326,29 +341,37 @@ function partitionPositionTriggers(triggers: readonly PriceTrigger[]): {
   for (const [groupId, group] of byGroup.entries()) {
     const lte = group.find((t) => t.condition === 'LTE');
     const gte = group.find((t) => t.condition === 'GTE');
-    if (lte && gte && lte.targetUnderlyingSubCents < gte.targetUnderlyingSubCents) {
+    if (
+      lte &&
+      gte &&
+      (lte.priceBasis ?? 'UNDERLYING') === (gte.priceBasis ?? 'UNDERLYING') &&
+      lte.targetUnderlyingSubCents < gte.targetUnderlyingSubCents
+    ) {
       pairs.push({ key: `oco-${groupId}`, lte, gte, isOcoGroup: true });
       usedIds.add(lte.id);
       usedIds.add(gte.id);
     }
   }
 
-  // 2. Pair single opposite-sided triggers (one LTE + one GTE) into a visual range bar
+  // 2. Pair single opposite-sided triggers sharing the same priceBasis into a visual range bar
   const remaining = triggers.filter((t) => !usedIds.has(t.id));
-  const remLte = remaining.filter((t) => t.condition === 'LTE');
-  const remGte = remaining.filter((t) => t.condition === 'GTE');
-  if (remLte.length === 1 && remGte.length === 1) {
-    const lte = remLte[0]!;
-    const gte = remGte[0]!;
-    if (lte.targetUnderlyingSubCents < gte.targetUnderlyingSubCents) {
-      pairs.push({
-        key: `pair-${lte.id}-${gte.id}`,
-        lte,
-        gte,
-        isOcoGroup: false,
-      });
-      usedIds.add(lte.id);
-      usedIds.add(gte.id);
+  for (const basis of ['UNDERLYING', 'OPTION_MARK'] as const) {
+    const basisRem = remaining.filter((t) => (t.priceBasis ?? 'UNDERLYING') === basis);
+    const remLte = basisRem.filter((t) => t.condition === 'LTE');
+    const remGte = basisRem.filter((t) => t.condition === 'GTE');
+    if (remLte.length === 1 && remGte.length === 1) {
+      const lte = remLte[0]!;
+      const gte = remGte[0]!;
+      if (lte.targetUnderlyingSubCents < gte.targetUnderlyingSubCents) {
+        pairs.push({
+          key: `pair-${lte.id}-${gte.id}`,
+          lte,
+          gte,
+          isOcoGroup: false,
+        });
+        usedIds.add(lte.id);
+        usedIds.add(gte.id);
+      }
     }
   }
 
@@ -396,10 +419,14 @@ const PositionTriggersRail = React.memo<PositionTriggersRailProps>(
       <div className="space-y-1" onClick={(e) => e.stopPropagation()}>
         {pairs.map((pair) => {
           const { lte, gte, isOcoGroup } = pair;
+          const isOptionMarkPair = lte.priceBasis === 'OPTION_MARK';
           const lowTarget = lte.targetUnderlyingSubCents;
           const highTarget = gte.targetUnderlyingSubCents;
-          const spot =
-            underlyingSpotSubCents > 0
+          const spot = isOptionMarkPair
+            ? pos.markSubCents > 0
+              ? pos.markSubCents
+              : (lte.lastObservedUnderlyingSubCents ?? gte.lastObservedUnderlyingSubCents ?? 0)
+            : underlyingSpotSubCents > 0
               ? underlyingSpotSubCents
               : (lte.lastObservedUnderlyingSubCents ?? gte.lastObservedUnderlyingSubCents ?? 0);
           const hasSpot = spot > 0;
@@ -410,10 +437,36 @@ const PositionTriggersRail = React.memo<PositionTriggersRailProps>(
           const lowDistPct = hasSpot ? ((lowTarget - spot) / spot) * 100 : null;
           const highDistPct = hasSpot ? ((highTarget - spot) / spot) * 100 : null;
 
-          const leftLabel = bullishExposure ? 'SL' : 'TP';
-          const rightLabel = bullishExposure ? 'TP' : 'SL';
-          const leftColor = bullishExposure ? 'text-[#D1594D]' : 'text-[#26A69A]';
-          const rightColor = bullishExposure ? 'text-[#26A69A]' : 'text-[#D1594D]';
+          const lteIsTrail = lte.trailOffsetSubCents != null || lte.trailPercentBps != null;
+          const gteIsTrail = gte.trailOffsetSubCents != null || gte.trailPercentBps != null;
+          const formatTrailLegLabel = (tr: PriceTrigger) =>
+            tr.trailPercentBps != null && tr.trailPercentBps > 0
+              ? `TRL ${formatTrailBps(tr.trailPercentBps)}`
+              : tr.trailOffsetSubCents != null && tr.trailOffsetSubCents > 0
+                ? `TRL ${tr.positionType === 'short' ? '+' : '-'}$${formatSubCentsPlain(tr.trailOffsetSubCents)}`
+                : 'TRL';
+
+          const profitsOnRise = isOptionMarkPair ? pos.positionType === 'long' : bullishExposure;
+          const leftLabel = lteIsTrail
+            ? formatTrailLegLabel(lte)
+            : profitsOnRise
+              ? 'SL'
+              : 'TP';
+          const rightLabel = gteIsTrail
+            ? formatTrailLegLabel(gte)
+            : profitsOnRise
+              ? 'TP'
+              : 'SL';
+          const leftColor = lteIsTrail
+            ? 'text-[#E8C684]'
+            : profitsOnRise
+              ? 'text-[#D1594D]'
+              : 'text-[#26A69A]';
+          const rightColor = gteIsTrail
+            ? 'text-[#E8C684]'
+            : profitsOnRise
+              ? 'text-[#26A69A]'
+              : 'text-[#D1594D]';
 
           const anyTriggered = lte.status === 'TRIGGERED' || gte.status === 'TRIGGERED';
           const lowArmed = lte.status === 'ARMED';
@@ -429,12 +482,12 @@ const PositionTriggersRail = React.memo<PositionTriggersRailProps>(
                   ? 'bg-[#D4A14B]/[0.12] border-[#D4A14B]/45'
                   : 'bg-[#181A1E] border-[#D4A14B]/24'
               }`}
-              title={`Spot ${pos.symbol} ${hasSpot ? `$${formatSubCentsPlain(spot)}` : '—'} · Exit ${lte.exitPercent}% ${lte.exitStyle}`}
+              title={`${isOptionMarkPair ? 'Option Mark' : `Spot ${pos.symbol}`} ${hasSpot ? `$${formatSubCentsPlain(spot)}` : '—'} · Exit ${lte.exitPercent}% ${lte.exitStyle}`}
             >
               {/* Top labels: SL $592.93 ×   [OCO]   TP $604.91 × */}
               <div className="flex items-center justify-between gap-1 font-mono-num text-compact leading-none">
                 <div className="flex items-center gap-0.5 min-w-0">
-                  <span className={`${leftColor} font-semibold whitespace-nowrap`}>
+                  <span className={`${leftColor} font-semibold truncate`}>
                     {leftLabel} ${formatSubCentsPlain(lowTarget)}
                   </span>
                   <button
@@ -444,7 +497,7 @@ const PositionTriggersRail = React.memo<PositionTriggersRailProps>(
                     title={
                       !lowArmed
                         ? `${leftLabel} trigger already firing — cannot disarm`
-                        : `Cancel trigger ${leftLabel} ${pos.symbol} ≤ $${formatSubCentsPlain(lowTarget)}${
+                        : `Cancel trigger ${leftLabel} ${isOptionMarkPair ? 'Mark' : pos.symbol} ≤ $${formatSubCentsPlain(lowTarget)}${
                             isOcoGroup ? ' (Shift+Click cancels OCO pair)' : ''
                           }`
                     }
@@ -456,6 +509,13 @@ const PositionTriggersRail = React.memo<PositionTriggersRailProps>(
                 </div>
 
                 <span
+                  title={
+                    anyTriggered
+                      ? 'Automated exit trigger firing'
+                      : isOcoGroup
+                        ? 'One-Cancels-Other bracket (Take-Profit + Stop-Loss)'
+                        : 'Dual-sided Take-Profit + Stop-Loss bracket'
+                  }
                   className={`px-1 py-px rounded text-2xs font-bold tracking-wider shrink-0 ${
                     anyTriggered
                       ? 'bg-[#D4A14B]/24 text-[#E8C684] animate-pulse'
@@ -466,7 +526,7 @@ const PositionTriggersRail = React.memo<PositionTriggersRailProps>(
                 </span>
 
                 <div className="flex items-center gap-0.5 min-w-0">
-                  <span className={`${rightColor} font-semibold whitespace-nowrap`}>
+                  <span className={`${rightColor} font-semibold truncate`}>
                     {rightLabel} ${formatSubCentsPlain(highTarget)}
                   </span>
                   <button
@@ -476,7 +536,7 @@ const PositionTriggersRail = React.memo<PositionTriggersRailProps>(
                     title={
                       !highArmed
                         ? `${rightLabel} trigger already firing — cannot disarm`
-                        : `Cancel trigger ${rightLabel} ${pos.symbol} ≥ $${formatSubCentsPlain(highTarget)}${
+                        : `Cancel trigger ${rightLabel} ${isOptionMarkPair ? 'Mark' : pos.symbol} ≥ $${formatSubCentsPlain(highTarget)}${
                             isOcoGroup ? ' (Shift+Click cancels OCO pair)' : ''
                           }`
                     }
@@ -496,7 +556,7 @@ const PositionTriggersRail = React.memo<PositionTriggersRailProps>(
                 <div
                   className="oco-rail-track relative flex-1 h-[4px] rounded-full"
                   style={
-                    bullishExposure
+                    profitsOnRise
                       ? undefined
                       : {
                           background:
@@ -527,8 +587,13 @@ const PositionTriggersRail = React.memo<PositionTriggersRailProps>(
         })}
 
         {singles.map((tr) => {
-          const spot =
-            underlyingSpotSubCents > 0
+          const isOptionMark = tr.priceBasis === 'OPTION_MARK';
+          const isTrail = tr.trailOffsetSubCents != null || tr.trailPercentBps != null;
+          const spot = isOptionMark
+            ? pos.markSubCents > 0
+              ? pos.markSubCents
+              : (tr.lastObservedUnderlyingSubCents ?? 0)
+            : underlyingSpotSubCents > 0
               ? underlyingSpotSubCents
               : (tr.lastObservedUnderlyingSubCents ?? 0);
           const distPct =
@@ -536,24 +601,40 @@ const PositionTriggersRail = React.memo<PositionTriggersRailProps>(
           const condSymbol = tr.condition === 'GTE' ? '≥' : '≤';
           const isTriggered = tr.status === 'TRIGGERED';
           const isBusy = cancellingIds.has(tr.id);
+          const trailTag =
+            tr.trailPercentBps != null && tr.trailPercentBps > 0
+              ? `TRL ${formatTrailBps(tr.trailPercentBps)}`
+              : tr.trailOffsetSubCents != null && tr.trailOffsetSubCents > 0
+                ? `TRL ${tr.positionType === 'short' ? '+' : '-'}$${formatSubCentsPlain(tr.trailOffsetSubCents)}`
+                : null;
+          const basisLabel = isOptionMark ? 'Mark' : tr.underlyingSymbol;
 
           return (
             <div
               key={tr.id}
+              data-testid={`position-trigger-rail-${tr.id}`}
               className={`rounded-md px-2 py-1 border flex items-center justify-between gap-1 font-mono-num text-compact leading-none transition-colors ${
                 isTriggered
                   ? 'bg-[#D4A14B]/[0.12] border-[#D4A14B]/45'
                   : 'bg-[#181A1E] border-[#D4A14B]/24'
               }`}
-              title={`Exit ${tr.exitPercent}% ${tr.exitStyle}${
+              title={`${trailTag ? `${trailTag} · ` : ''}Exit ${tr.exitPercent}% ${tr.exitStyle}${
+                isTrail && tr.trailWatermarkSubCents
+                  ? ` · ${tr.positionType === 'short' ? 'Low' : 'Peak'} $${formatSubCentsPlain(tr.trailWatermarkSubCents)}`
+                  : ''
+              }${
                 tr.confirmTicks > 1 ? ` · ${tr.consecutiveHits}/${tr.confirmTicks} ticks` : ''
               }`}
             >
               <div className="flex items-center gap-1 min-w-0 truncate">
-                <span className="text-[#D4A14B] shrink-0">⚡</span>
-                <span className="text-[#E8EAEE] font-semibold shrink-0">
-                  {tr.underlyingSymbol}
-                </span>
+                {trailTag ? (
+                  <span className="px-1 py-px rounded bg-[#D4A14B]/18 border border-[#D4A14B]/40 text-[#E8C684] text-2xs font-bold shrink-0">
+                    {trailTag}
+                  </span>
+                ) : (
+                  <span className="text-[#D4A14B] shrink-0">⚡</span>
+                )}
+                <span className="text-[#E8EAEE] font-semibold shrink-0">{basisLabel}</span>
                 <span className="text-[#D4A14B] font-bold shrink-0">{condSymbol}</span>
                 <span className="text-[#E8EAEE] font-bold shrink-0">
                   ${formatSubCentsPlain(tr.targetUnderlyingSubCents)}
@@ -594,11 +675,11 @@ const PositionTriggersRail = React.memo<PositionTriggersRailProps>(
                 title={
                   tr.status !== 'ARMED'
                     ? 'Trigger already firing — cannot disarm'
-                    : `Cancel trigger ${tr.underlyingSymbol} ${condSymbol} $${formatSubCentsPlain(
+                    : `Cancel trigger ${trailTag ?? basisLabel} ${condSymbol} $${formatSubCentsPlain(
                         tr.targetUnderlyingSubCents,
                       )}${tr.ocoGroupId ? ' (Shift+Click cancels OCO pair)' : ''}`
                 }
-                aria-label={`Cancel trigger ${tr.underlyingSymbol}`}
+                aria-label={`Cancel trigger ${trailTag ? `${trailTag} ` : isOptionMark ? 'Mark ' : ''}${tr.underlyingSymbol}`}
                 className="min-w-[24px] min-h-[24px] w-6 h-6 rounded bg-white/[0.05] text-[#8F95A0] hover:bg-[#D1594D]/20 hover:text-[#DE6E62] inline-flex items-center justify-center transition-colors disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
               >
                 <X className="w-2.5 h-2.5" />
@@ -793,15 +874,23 @@ const WorkingOrderSubRow = React.memo<WorkingSubRowProps>(
           : isContractLocked
             ? 'Contract locked — order transition in progress'
             : undefined;
-    const walkStepDisabled = Boolean(walkGuardReason) || isBusy;
+    const orderStateLower = order.state.toLowerCase();
+    const isPendingCancelState =
+      orderStateLower === 'pending_cancel' ||
+      orderStateLower === 'pending_cancelled' ||
+      orderStateLower === 'pending_canceled' ||
+      orderStateLower === 'cancelling' ||
+      orderStateLower === 'canceling';
+    const walkStepDisabled = Boolean(walkGuardReason) || isBusy || isPendingCancelState;
     const snapMidDisabled = walkStepDisabled || !hasLiveQuote || alreadyAtMid;
     const snapTouchDisabled = walkStepDisabled || !hasLiveQuote || alreadyAtTouch;
-    const cancelDisabled = isCancelling || !isAccountTradable || isContractLocked;
+    // Cancel MUST NEVER be blocked by isContractLocked — server cancelOrder immediately preempts active sagas!
+    const cancelDisabled = isCancelling || !isAccountTradable;
     const cancelTitle = !isAccountTradable
       ? 'Primary account is read-only — cannot cancel over MCP'
-      : isContractLocked
-        ? 'Order transition already in progress'
-        : 'Cancel working order immediately (1-click)';
+      : isPendingCancelState
+        ? 'Cancel sent to Robinhood — click to re-send & sync broker status'
+        : 'Cancel working order immediately (1-click, preempts active walks)';
 
     return (
       <div
@@ -874,7 +963,11 @@ const WorkingOrderSubRow = React.memo<WorkingSubRowProps>(
                   QUEUED
                 </span>
               )}
-              {isWalking ? (
+              {isPendingCancelState ? (
+                <span className="px-1.5 py-px rounded bg-[#D4A14B]/14 border border-[#D4A14B]/35 text-[#E8C684] font-mono-num text-2xs font-semibold shrink-0 animate-pulse">
+                  Cancelling…
+                </span>
+              ) : isWalking ? (
                 <span className="px-1.5 py-px rounded bg-[#D4A14B]/14 text-[#D4A14B] font-mono-num text-2xs font-semibold shrink-0 animate-pulse">
                   → ${formatSubCentsPlain(pendingWalkPriceSubCents)}
                 </span>
@@ -1086,7 +1179,7 @@ const WorkingOrderSubRow = React.memo<WorkingSubRowProps>(
               className="relative z-10 h-[22px] px-1.5 rounded bg-[#D1594D]/14 border border-[#D1594D]/35 text-[#DE6E62] hover:bg-[#D1594D]/24 hover:text-white text-compact font-medium inline-flex items-center gap-0.5 transition-colors disabled:opacity-45 disabled:cursor-not-allowed shrink-0"
             >
               <X className="w-2.5 h-2.5" />
-              <span>{isCancelling ? '…' : 'Cancel'}</span>
+              <span>{isCancelling ? '…' : isPendingCancelState ? 'Retry' : 'Cancel'}</span>
             </button>
           </div>
         </div>
@@ -1125,6 +1218,7 @@ interface HoldingsContentPaneProps {
   realizedPnlYtdCents: number | null;
   spreadWarningBps: number;
   allowMarketOrders: boolean;
+  serverNowMs: number;
   safetyMode: ExecutionSafetyMode;
   isLiveMode: boolean;
   isFrozenQuotes: boolean;
@@ -1141,6 +1235,7 @@ interface HoldingsContentPaneProps {
   onSelectContractFromPosition: (pos: OptionPosition) => void;
   onAddToPosition: (pos: OptionPosition) => void;
   onSelectOrderContract: (order: BrokerOrder) => void;
+  onQuickBuy?: (pos: OptionPosition, qty: number, peg: ExitPeg) => Promise<void>;
   onQuickExit: (pos: OptionPosition, qty: number, peg: ExitPeg) => Promise<void>;
   onFlattenPosition: (pos: OptionPosition) => Promise<void>;
   onWalkOrder: (
@@ -1179,6 +1274,7 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
     realizedPnlYtdCents,
     spreadWarningBps,
     allowMarketOrders,
+    serverNowMs,
     safetyMode,
     isLiveMode,
     isFrozenQuotes,
@@ -1195,6 +1291,7 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
     onSelectContractFromPosition,
     onAddToPosition,
     onSelectOrderContract,
+    onQuickBuy,
     onQuickExit,
     onFlattenPosition,
     onWalkOrder,
@@ -1309,6 +1406,7 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                 const spreadBps = computeSpreadBps(pos.bidSubCents, pos.askSubCents);
                 const isWideSpread = spreadBps >= spreadWarningBps;
                 const exitPriceSubCents = computeExitPrice(pos, exitPeg);
+                const buyPriceSubCents = computeBuyPrice(pos, exitPeg);
                 const pnlPos = pos.unrealizedPnlCents >= 0;
                 const underlyingSpot =
                   posTriggers.length > 0
@@ -1331,7 +1429,6 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                   Boolean(lockedLocal) ||
                   isPosFlattening ||
                   exitPegBlocked;
-                const fullExitDisabled = buttonsDisabled || pos.availableQty <= 0;
                 const flatDisabled =
                   !isLiveMode ||
                   !pos.tradable ||
@@ -1374,17 +1471,27 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                           : 'No live bid quote for SMART sell — use LIMIT'
                         : undefined);
 
-                const mktBorderCls =
-                  exitPeg === 'MKT' && !buttonsDisabled ? '!border-[#D4A14B]/55' : '';
-
-                // Primary always-visible exit:
-                // - When all qty is working: Flat full position
-                // - When availableQty >= 2 and no working close: partialQty (50% trim, e.g. Cover 1 / Sell 2)
-                // - Otherwise: full availableQty (e.g. Cover 1 / Sell 1)
+                // Always-visible quick exit ladder on open positions:
+                // - When all qty is working: Flatten full position only
+                // - Otherwise: ascending deduplicated quantities [1, halfQty (>1), fullQty (>1)]
+                //   so Sell 1 / Cover 1 is always 1 click away even on 4x+ positions
                 const allQtyWorking = pos.availableQty === 0 && pos.workingCloseQty > 0;
                 const usePartialAsPrimary = pos.workingCloseQty === 0 && pos.availableQty >= 2;
-                const primaryExitQty = usePartialAsPrimary ? partialQty : pos.availableQty;
-                const showSecondaryFullExit = usePartialAsPrimary;
+                const exitQuantities: number[] = [];
+                if (!allQtyWorking) {
+                  if (pos.availableQty >= 1) {
+                    exitQuantities.push(1);
+                  }
+                  if (usePartialAsPrimary && partialQty > 1) {
+                    exitQuantities.push(partialQty);
+                  }
+                  if (pos.availableQty > 1) {
+                    exitQuantities.push(pos.availableQty);
+                  }
+                  if (exitQuantities.length === 0) {
+                    exitQuantities.push(pos.availableQty);
+                  }
+                }
                 const positionValueCents =
                   pos.marketValueCents !== 0
                     ? pos.marketValueCents
@@ -1397,6 +1504,50 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
 
                 const exitTone = isShort ? 'emerald' : 'crimson';
                 const closeActionCode = isShort ? 'BTC' : 'STC';
+                const posSessionNowMs = serverNowMs > 0 ? serverNowMs : Date.now();
+                const posMarketSession = getMarketSessionStatus(
+                  posSessionNowMs,
+                  pos.symbol,
+                  pos.expirationDate,
+                  pos.settleOnOpen,
+                );
+                const isPosExtendedOrAllHours =
+                  posMarketSession.state === 'EXTENDED_CURB' ||
+                  (posMarketSession.state === 'CLOSED' &&
+                    isAllHoursIndexOrderEligible(
+                      posSessionNowMs,
+                      pos.symbol,
+                      pos.expirationDate,
+                      pos.settleOnOpen,
+                    ));
+                const buyMktBlocked =
+                  exitPeg === 'MKT' &&
+                  (!allowMarketOrders ||
+                    isPosExtendedOrAllHours ||
+                    Boolean(pos.overnightMarkOnly) ||
+                    pos.askSubCents <= 0);
+                const buySmartBlocked = exitPeg === 'SMART' && pos.askSubCents <= 0;
+                const buyPegBlocked = buyMktBlocked || buySmartBlocked;
+                const buy1Disabled =
+                  !isLiveMode ||
+                  !pos.tradable ||
+                  isFrozenQuotes ||
+                  Boolean(lockedLocal) ||
+                  isPosFlattening ||
+                  buyPegBlocked;
+                const buy1DisabledReason =
+                  baseDisabledReason ??
+                  (exitPeg === 'MKT' && !allowMarketOrders
+                    ? 'Market orders disabled in Risk Settings'
+                    : exitPeg === 'MKT' && (isPosExtendedOrAllHours || pos.overnightMarkOnly)
+                      ? 'GTH / All-Hours: Market buy disabled outside RTH — switch Order peg to SMART or LMT'
+                      : exitPeg === 'MKT' && pos.askSubCents <= 0
+                        ? 'Cannot market buy with $0.00 ask — use LIMIT'
+                        : buySmartBlocked
+                          ? 'No live ask quote for SMART buy — use LIMIT'
+                          : undefined);
+                const buyMktBorderCls =
+                  exitPeg === 'MKT' && !buy1Disabled ? '!border-[#D4A14B]/55' : '';
 
                 return (
                   <div
@@ -1488,7 +1639,10 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                           </span>
 
                           {allQtyWorking && (
-                            <span className="px-1 py-px rounded bg-[#D4A14B]/[0.14] text-[#D4A14B] font-mono-num text-2xs font-semibold shrink-0 whitespace-nowrap">
+                            <span
+                              title={`${pos.workingCloseQty} contract${pos.workingCloseQty === 1 ? '' : 's'} currently in a working close order`}
+                              className="px-1 py-px rounded bg-[#D4A14B]/[0.14] text-[#D4A14B] font-mono-num text-2xs font-semibold shrink-0 whitespace-nowrap"
+                            >
                               {pos.workingCloseQty} Wkg
                             </span>
                           )}
@@ -1529,11 +1683,11 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                         </div>
                       </div>
 
-                      {/* Line 2: Compact Avg/Mk + NBBO + Greeks  |  All Execution Controls in One Row */}
-                      <div className="flex flex-wrap @[420px]:flex-nowrap items-center justify-between gap-x-1.5 gap-y-1 min-w-0">
+                      {/* Line 2: Compact Avg/Mark + NBBO + Greeks  |  All Execution Controls in One Row */}
+                      <div className="flex flex-wrap @[760px]:flex-nowrap items-center justify-between gap-x-1.5 gap-y-1 min-w-0">
                         <div
                           className="flex items-center gap-1 text-compact text-[#7D8492] font-mono-num whitespace-nowrap overflow-hidden min-w-0"
-                          title={`Avg $${formatSubCentsPlain(pos.averageCostPerShareSubCents)} · Mk $${formatSubCentsPlain(
+                          title={`Avg $${formatSubCentsPlain(pos.averageCostPerShareSubCents)} · Mark $${formatSubCentsPlain(
                             pos.markSubCents,
                           )} · Val ${formatCentsDisplay(positionValueCents)} · Cost ${formatCentsDisplay(
                             costBasisCents,
@@ -1555,7 +1709,7 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                           </span>
                           <span className="text-white/15">·</span>
                           <span>
-                            Mk{' '}
+                            Mark{' '}
                             <PriceFlashCell
                               valueSubCents={pos.markSubCents}
                               contractKey={`${pos.optionId}:mark`}
@@ -1612,7 +1766,7 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                         </div>
 
                         <div
-                          className="flex flex-wrap items-center justify-end gap-1 ml-auto shrink-0 max-w-full"
+                          className="flex flex-wrap items-center justify-end gap-0.5 @[440px]:gap-1 ml-auto shrink-0 max-w-full"
                           onClick={(e) => e.stopPropagation()}
                         >
                           {!pos.tradable ? (
@@ -1621,11 +1775,11 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                             </span>
                           ) : (
                             <>
-                              {/* Labeled Price Alert Trigger Button */}
+                              {/* Automated Take-Profit / Stop-Loss Exit Trigger Button */}
                               <button
                                 type="button"
                                 onClick={() => onToggleTriggerPopover(pos.optionId)}
-                                title="Set Underlying Price Exit / OCO Bracket"
+                                title="Set automated Take-Profit, Stop-Loss, or Trailing Stop (% / $)"
                                 aria-label={`Set underlying price trigger for ${pos.symbol}`}
                                 className={`h-[20px] px-1.5 rounded border font-mono-num text-compact font-semibold inline-flex items-center justify-center whitespace-nowrap transition-colors shrink-0 ${
                                   triggerPopoverOptionId === pos.optionId
@@ -1635,10 +1789,40 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                                       : 'bg-white/[0.03] border-white/[0.08] text-[#8F95A0] group-hover:text-[#E8EAEE] hover:!text-[#D4A14B] hover:!border-[#D4A14B]/45 hover:!bg-[#D4A14B]/10'
                                 }`}
                               >
-                                {posTriggers.length > 0 ? `Alert ${posTriggers.length}` : 'Alert'}
+                                {posTriggers.length > 0 ? `TP/SL ${posTriggers.length}` : 'TP/SL'}
                               </button>
 
-                              {/* Primary + Optional Secondary Exit + Flat */}
+                              {/* Quick Scale-In Buy 1 on LONG positions (uses selected Order peg; MKT opening always enforces Hold 220ms) */}
+                              {!isShort && onQuickBuy && (
+                                <HoldConfirmButton
+                                  mode={safetyMode}
+                                  tone="emerald"
+                                  size="xs"
+                                  className={`!h-[20px] !px-1.5 font-mono-num !text-compact font-semibold ${buyMktBorderCls}`}
+                                  disabled={buy1Disabled}
+                                  disabledTitle={buy1DisabledReason}
+                                  idleTitle={`Buy to open +1 contract using ${exitPeg} order mode`}
+                                  holdDurationMs={exitPeg === 'MKT' ? 220 : 160}
+                                  requireHoldEvenWhenOneClick={exitPeg === 'MKT'}
+                                  label={exitPeg === 'MKT' ? 'Buy 1 MKT' : 'Buy 1'}
+                                  confirmLabel={
+                                    exitPeg === 'MKT'
+                                      ? 'MKT BTO 1'
+                                      : exitPeg === 'SMART'
+                                        ? 'SMART BTO 1'
+                                        : `BTO 1 @ $${formatSubCentsPlain(buyPriceSubCents)}`
+                                  }
+                                  executingLabel="Routing…"
+                                  onWarmStart={() =>
+                                    void cockpitApi.warmQuote(pos.optionId, { source: 'intent' })
+                                  }
+                                  onExecute={() => onQuickBuy(pos, 1, exitPeg)}
+                                  onInteractionActiveChange={onInteractionActiveChange}
+                                  dataTestId={`holdings-row-buy1-${pos.optionId}`}
+                                />
+                              )}
+
+                              {/* Single-unit + Half Trim + Full Exit + Flatten */}
                               {allQtyWorking ? (
                                 <HoldConfirmButton
                                   mode={safetyMode}
@@ -1647,10 +1831,11 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                                   className="!h-[20px] !px-1.5 font-mono-num !text-compact font-bold"
                                   disabled={flatDisabled}
                                   disabledTitle={flatDisabledReason}
+                                  idleTitle={`Cancel working orders & armed TP/SL triggers, then close all ${pos.quantity} contracts`}
                                   holdDurationMs={isShort ? 220 : 160}
                                   requireHoldEvenWhenOneClick={isShort}
-                                  label="Flat"
-                                  confirmLabel={`FLAT ${pos.quantity}`}
+                                  label="Flatten"
+                                  confirmLabel={`FLATTEN ${pos.quantity}`}
                                   executingLabel="Flattening…"
                                   onWarmStart={() =>
                                     void cockpitApi.warmQuote(pos.optionId, { source: 'intent' })
@@ -1661,60 +1846,67 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                                 />
                               ) : (
                                 <>
-                                  <HoldConfirmButton
-                                    mode={safetyMode}
-                                    tone={exitTone}
-                                    size="xs"
-                                    className={`!h-[20px] !px-1.5 !text-compact ${mktBorderCls}`}
-                                    disabled={usePartialAsPrimary ? buttonsDisabled : fullExitDisabled}
-                                    disabledTitle={disabledReason}
-                                    label={formatExitIdleLabel(isShort, primaryExitQty, exitPeg)}
-                                    confirmLabel={
-                                      exitPeg === 'MKT'
-                                        ? `MKT ${closeActionCode} ${primaryExitQty}`
-                                        : exitPeg === 'SMART'
-                                          ? `SMART ${closeActionCode} ${primaryExitQty}`
-                                          : `${closeActionCode} ${primaryExitQty} @ $${formatSubCentsPlain(
-                                              exitPriceSubCents,
-                                            )}`
-                                    }
-                                    executingLabel="Routing…"
-                                    onWarmStart={() =>
-                                      void cockpitApi.warmQuote(pos.optionId, { source: 'intent' })
-                                    }
-                                    onExecute={() => onQuickExit(pos, primaryExitQty, exitPeg)}
-                                    onInteractionActiveChange={onInteractionActiveChange}
-                                  />
-                                  {showSecondaryFullExit && (
-                                    <HoldConfirmButton
-                                      mode={safetyMode}
-                                      tone="slate"
-                                      size="xs"
-                                      className={`!h-[20px] !px-1.5 !text-compact ${
-                                        isShort
-                                          ? 'group-hover:!border-[#26A69A]/40 group-hover:!text-[#2EB5A8]'
-                                          : 'group-hover:!border-[#D1594D]/40 group-hover:!text-[#DE6E62]'
-                                      } ${mktBorderCls}`}
-                                      disabled={fullExitDisabled}
-                                      disabledTitle={disabledReason}
-                                      label={formatExitIdleLabel(isShort, pos.availableQty, exitPeg)}
-                                      confirmLabel={
-                                        exitPeg === 'MKT'
-                                          ? `MKT ${closeActionCode} ${pos.availableQty}`
-                                          : exitPeg === 'SMART'
-                                            ? `SMART ${closeActionCode} ${pos.availableQty}`
-                                            : `${closeActionCode} ${pos.availableQty} @ $${formatSubCentsPlain(
-                                                exitPriceSubCents,
-                                              )}`
-                                      }
-                                      executingLabel="Routing…"
-                                      onWarmStart={() =>
-                                        void cockpitApi.warmQuote(pos.optionId, { source: 'intent' })
-                                      }
-                                      onExecute={() => onQuickExit(pos, pos.availableQty, exitPeg)}
-                                      onInteractionActiveChange={onInteractionActiveChange}
-                                    />
-                                  )}
+                                  {exitQuantities.map((exitQty, idx) => {
+                                    const isPrimaryExitBtn = idx === 0;
+                                    const isFullExitBtn =
+                                      exitQty === pos.availableQty && exitQuantities.length > 1;
+                                    const exitBtnDisabled =
+                                      buttonsDisabled || exitQty <= 0 || exitQty > pos.availableQty;
+                                    const btnMktBorderCls =
+                                      exitPeg === 'MKT' && !exitBtnDisabled
+                                        ? '!border-[#D4A14B]/55'
+                                        : '';
+                                    const exitBtnDisabledTitle =
+                                      disabledReason ??
+                                      (exitQty <= 0
+                                        ? 'No unencumbered contracts available to close'
+                                        : undefined);
+                                    return (
+                                      <HoldConfirmButton
+                                        key={exitQty}
+                                        mode={safetyMode}
+                                        tone={isPrimaryExitBtn ? exitTone : 'slate'}
+                                        size="xs"
+                                        className={
+                                          isPrimaryExitBtn
+                                            ? `!h-[20px] !px-1.5 font-mono-num !text-compact font-semibold ${btnMktBorderCls}`
+                                            : `!h-[20px] !px-1.5 font-mono-num !text-compact ${
+                                                isShort
+                                                  ? 'group-hover:!border-[#26A69A]/40 group-hover:!text-[#2EB5A8]'
+                                                  : 'group-hover:!border-[#D1594D]/40 group-hover:!text-[#DE6E62]'
+                                              } ${btnMktBorderCls}`
+                                        }
+                                        disabled={exitBtnDisabled}
+                                        disabledTitle={exitBtnDisabledTitle}
+                                        idleTitle={
+                                          isFullExitBtn
+                                            ? `${isShort ? 'Buy to close' : 'Sell to close'} all ${exitQty} available contracts using ${exitPeg} exit mode`
+                                            : `${isShort ? 'Buy to close' : 'Sell to close'} ${exitQty} contract${exitQty === 1 ? '' : 's'} using ${exitPeg} exit mode`
+                                        }
+                                        label={formatExitIdleLabel(isShort, exitQty, exitPeg)}
+                                        confirmLabel={
+                                          exitPeg === 'MKT'
+                                            ? `MKT ${closeActionCode} ${exitQty}`
+                                            : exitPeg === 'SMART'
+                                              ? `SMART ${closeActionCode} ${exitQty}`
+                                              : `${closeActionCode} ${exitQty} @ $${formatSubCentsPlain(
+                                                  exitPriceSubCents,
+                                                )}`
+                                        }
+                                        executingLabel="Routing…"
+                                        onWarmStart={() =>
+                                          void cockpitApi.warmQuote(pos.optionId, { source: 'intent' })
+                                        }
+                                        onExecute={() => onQuickExit(pos, exitQty, exitPeg)}
+                                        onInteractionActiveChange={onInteractionActiveChange}
+                                        dataTestId={
+                                          exitQty === 1
+                                            ? `holdings-row-${isShort ? 'cover1' : 'sell1'}-${pos.optionId}`
+                                            : undefined
+                                        }
+                                      />
+                                    );
+                                  })}
                                   <HoldConfirmButton
                                     mode={safetyMode}
                                     tone="crimson"
@@ -1722,10 +1914,11 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                                     className="!h-[20px] !px-1.5 font-mono-num !text-compact font-bold"
                                     disabled={flatDisabled}
                                     disabledTitle={flatDisabledReason}
+                                    idleTitle={`Cancel working orders & armed TP/SL triggers, then close all ${pos.quantity} contracts (1 tick past touch)`}
                                     holdDurationMs={isShort ? 220 : 160}
                                     requireHoldEvenWhenOneClick={isShort}
-                                    label="Flat"
-                                    confirmLabel={`FLAT ${pos.quantity}`}
+                                    label="Flatten"
+                                    confirmLabel={`FLATTEN ${pos.quantity}`}
                                     executingLabel="Flattening…"
                                     onWarmStart={() =>
                                       void cockpitApi.warmQuote(pos.optionId, { source: 'intent' })
@@ -1752,8 +1945,11 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                           {onOpenChartForSymbol && (
                             <button
                               type="button"
-                              onClick={() => onOpenChartForSymbol(pos.symbol)}
-                              title={`Focus ${pos.symbol} chart`}
+                              onClick={() => {
+                                onSelectContractFromPosition(pos);
+                                onOpenChartForSymbol(pos.symbol);
+                              }}
+                              title={`Focus ${pos.symbol} underlying & contract chart`}
                               aria-label={`Open chart for ${pos.symbol}`}
                               className="h-[20px] px-1.5 rounded bg-white/[0.04] hover:bg-white/[0.12] text-[#9BA1AE] hover:text-white font-mono-num text-compact font-semibold inline-flex items-center justify-center whitespace-nowrap transition-colors shrink-0"
                             >
@@ -1915,7 +2111,12 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                           {eq.quantity.toLocaleString('en-US', { maximumFractionDigits: 4 })} sh
                         </span>
                         {!eq.tradable && (
-                          <span className="text-2xs text-[#646A75]">RO</span>
+                          <span
+                            title="Held in read-only Primary account"
+                            className="text-2xs text-[#646A75]"
+                          >
+                            Read-Only
+                          </span>
                         )}
                       </div>
                       <div
@@ -2070,6 +2271,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
     onSelectContractFromPosition,
     onAddToPosition,
     onSelectOrderContract,
+    onQuickBuy,
     onQuickExit,
     onFlattenPosition,
     onFlattenAllPositions,
@@ -2585,14 +2787,14 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
       isFlatteningAll ||
       tradableOptionCount === 0;
     const headerFlatAllDisabledTitle = isFlatteningAll
-      ? 'Flattening open option positions…'
+      ? 'Closing open option positions…'
       : !isLiveMode
-        ? 'Switch from READ-ONLY to LIVE to Flatten All'
+        ? 'Switch from READ-ONLY to LIVE to Close All'
         : safetyMode === 'SAFE'
-          ? 'ARM execution in top bar to Flatten All (300ms hold)'
+          ? 'ARM execution in top bar to Close All (300ms hold)'
           : isFrozenQuotes
-            ? 'Quotes FROZEN — refresh before flattening'
-            : 'No tradable open option positions to flatten';
+            ? 'Quotes FROZEN — refresh before closing'
+            : 'No tradable open option positions to close';
 
     const realizedPnlDayCents = snapshot?.realizedPnl?.dayCents ?? null;
     const realizedPnlYtdCents = snapshot?.realizedPnl?.ytdCents ?? null;
@@ -2668,14 +2870,14 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
                 requireHoldEvenWhenOneClick={true}
                 disabled={headerFlatAllDisabled}
                 disabledTitle={headerFlatAllDisabledTitle}
-                holdHint={`Hold 300ms to cancel resting orders & flatten all ${tradableOptionCount} tradable option position${tradableOptionCount === 1 ? '' : 's'}`}
+                holdHint={`Hold 300ms to cancel resting orders & close all ${tradableOptionCount} tradable option position${tradableOptionCount === 1 ? '' : 's'}`}
                 label={
                   <span className="font-mono-num font-bold text-compact tracking-tight">
-                    Flat All ({tradableOptionCount})
+                    Close All ({tradableOptionCount})
                   </span>
                 }
-                confirmLabel={`Flat All (${tradableOptionCount})`}
-                executingLabel="Flattening…"
+                confirmLabel={`Close All (${tradableOptionCount})`}
+                executingLabel="Closing…"
                 onExecute={onFlattenAllPositions}
                 onInteractionActiveChange={handleInteractionActiveChange}
                 className={`!h-[24px] !px-2 shrink-0 ${
@@ -2715,10 +2917,20 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
           </div>
         )}
 
-        {/* Tier 2 Sub-Toolbar (Options tab): Compact Exit Peg Pills + Sort Dropdown (fits 276px cleanly) */}
+        {/* Tier 2 Sub-Toolbar (Options tab): Clearly Labeled Quick Exit Peg Pills + Sort Dropdown */}
         {activeTab === 'options' && (
           <div className="shrink-0 h-[32px] px-2 border-b border-white/[0.075] bg-[#141517] flex items-center justify-between gap-1 flex-nowrap">
-            <div className="flex items-center gap-0.5 shrink-0 whitespace-nowrap">
+            <div
+              role="group"
+              aria-label="Quick order type"
+              className="flex items-center gap-0.5 shrink-0 whitespace-nowrap"
+            >
+              <span
+                title="Order style used by row Buy 1 & Sell / Cover quick-action buttons"
+                className="hidden @[360px]:inline text-2xs uppercase tracking-wider font-semibold text-[#6E7584] mr-1 select-none"
+              >
+                Order
+              </span>
               {(
                 [
                   { id: 'SMART', label: 'SMART', title: 'Best-Price Auto-Walk: starts at passive mid and walks smoothly to live touch' },
@@ -2806,6 +3018,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
             realizedPnlYtdCents={realizedPnlYtdCents}
             spreadWarningBps={spreadWarningBps}
             allowMarketOrders={allowMarketOrders}
+            serverNowMs={snapshot?.serverNowMs ?? 0}
             safetyMode={safetyMode}
             isLiveMode={isLiveMode}
             isFrozenQuotes={isFrozenQuotes}
@@ -2822,6 +3035,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
             onSelectContractFromPosition={onSelectContractFromPosition}
             onAddToPosition={onAddToPosition}
             onSelectOrderContract={onSelectOrderContract}
+            onQuickBuy={onQuickBuy}
             onQuickExit={onQuickExit}
             onFlattenPosition={onFlattenPosition}
             onWalkOrder={onWalkOrder}

@@ -173,13 +173,13 @@ export const ChainPanel = React.memo<ChainPanelProps>(
       isFlatteningAll ||
       openOptionPositionCount === 0;
     const chainFlatAllDisabledTitle = isFlatteningAll
-      ? 'Flattening open option positions…'
+      ? 'Closing open option positions…'
       : !isLiveMode
-        ? 'Switch from READ-ONLY to LIVE to Flatten All'
+        ? 'Switch from READ-ONLY to LIVE to Close All'
         : safetyMode === 'SAFE'
-          ? 'ARM execution in top bar to Flatten All (300ms hold)'
+          ? 'ARM execution in top bar to Close All (300ms hold)'
           : isFrozenQuotes
-            ? 'Quotes FROZEN — refresh before flattening'
+            ? 'Quotes FROZEN — refresh before closing'
             : 'No tradable open option positions';
 
     const visibleExpirations = useMemo(() => chain?.expirations ?? [], [chain?.expirations]);
@@ -254,14 +254,15 @@ export const ChainPanel = React.memo<ChainPanelProps>(
         <div className="flex items-center bg-[#181A1E] border border-white/[0.075] rounded p-0.5 text-compact">
           {(
             [
-              { id: 'straddle', label: 'C | P' },
-              { id: 'calls', label: 'Calls' },
-              { id: 'puts', label: 'Puts' },
+              { id: 'straddle', label: 'Both', tip: 'Show Calls and Puts side by side' },
+              { id: 'calls', label: 'Calls', tip: 'Show Calls only' },
+              { id: 'puts', label: 'Puts', tip: 'Show Puts only' },
             ] as const
           ).map((m) => (
             <button
               key={m.id}
               type="button"
+              title={m.tip}
               onClick={() => setViewMode(m.id)}
               className={`px-1.5 py-px rounded font-semibold transition-colors ${
                 viewMode === m.id
@@ -277,6 +278,7 @@ export const ChainPanel = React.memo<ChainPanelProps>(
         <div
           role="group"
           aria-label="Strike chain depth"
+          title="Number of strikes shown above and below ATM"
           className="flex items-center bg-[#181A1E] border border-white/[0.075] rounded p-0.5 text-compact font-mono-num"
         >
           {([6, 12, 20, 50] as const).map((r) => (
@@ -310,10 +312,10 @@ export const ChainPanel = React.memo<ChainPanelProps>(
           onClick={onToggleDirectFire}
           title={
             !canArmDirectFire
-              ? 'Switch to LIVE and ARM execution in top bar to enable Direct Ladder Fire'
+              ? 'Switch to LIVE and ARM execution in top bar to enable instant Direct Fire from chain Bid/Ask cells'
               : effectiveDirectFire
-                ? 'Direct Ladder Fire ACTIVE — click to disable'
-                : 'Enable opt-in Direct Ladder Fire on Bid/Ask cells (STO & opening MKT always require Hold 220ms)'
+                ? 'Direct Fire ACTIVE — clicking Bid/Ask in chain sends orders directly (click to disable)'
+                : 'Enable Direct Fire: click Bid/Ask in chain to send order immediately instead of loading ticket (STO & opening MKT always require Hold 220ms)'
           }
           className={`h-[22px] px-1.5 rounded border font-mono-num text-compact font-bold inline-flex items-center gap-0.5 whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
             effectiveDirectFire
@@ -322,7 +324,7 @@ export const ChainPanel = React.memo<ChainPanelProps>(
           }`}
         >
           <Zap className={`w-2.5 h-2.5 ${effectiveDirectFire ? 'text-[#D4A14B]' : ''}`} />
-          <span>Direct</span>
+          <span>Direct Fire</span>
         </button>
 
         {openOptionPositionCount > 0 && onFlattenAllPositions && (
@@ -334,17 +336,17 @@ export const ChainPanel = React.memo<ChainPanelProps>(
             requireHoldEvenWhenOneClick={true}
             disabled={chainFlatAllDisabled}
             disabledTitle={chainFlatAllDisabledTitle}
-            holdHint={`Hold 300ms to cancel resting orders & flatten all ${openOptionPositionCount} tradable option position${openOptionPositionCount === 1 ? '' : 's'}`}
+            holdHint={`Hold 300ms to cancel resting orders & close all ${openOptionPositionCount} tradable option position${openOptionPositionCount === 1 ? '' : 's'}`}
             label={
               <span className="inline-flex items-center gap-0.5 font-mono-num font-bold text-compact tracking-tight">
                 <Zap className="w-2.5 h-2.5 shrink-0" />
                 <span>
-                  Flat<span className="hidden @[480px]:inline"> All</span> ({openOptionPositionCount})
+                  Close<span className="hidden @[480px]:inline"> All</span> ({openOptionPositionCount})
                 </span>
               </span>
             }
-            confirmLabel={`Flat All (${openOptionPositionCount})`}
-            executingLabel="Flat…"
+            confirmLabel={`Close All (${openOptionPositionCount})`}
+            executingLabel="Closing…"
             onExecute={onFlattenAllPositions}
             className={`!h-[22px] !px-1.5 shrink-0 ${
               chainFlatAllDisabled
@@ -698,7 +700,7 @@ export const ChainPanel = React.memo<ChainPanelProps>(
             <span className="font-bold tracking-wider flex items-center gap-1.5 truncate">
               <Zap className="w-2.5 h-2.5 text-[#D4A14B] shrink-0" />
               <span>
-                DIRECT LADDER FIRE · {ticketQty}× {modeTag}
+                DIRECT FIRE · {ticketQty}× {modeTag}
               </span>
               <span className="text-[#D4A14B]/80 font-normal hidden sm:inline">
                 ({safetyMode === 'ARMED_ONE_CLICK' ? '1-Click · STO & Open MKT Hold 220ms' : 'Hold 160ms'})

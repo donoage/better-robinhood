@@ -6,6 +6,7 @@ import {
   getEasternParts,
   getMarketSessionStatus,
   is24HourMarketOpen,
+  isGthCurbEligibleSymbol,
   type CandleBar,
   type ChainSnapshot,
   type ChartBounds,
@@ -931,24 +932,99 @@ export function registerMarketDataRoutes(
       const interval = ChartIntervalSchema.parse(
         typeof q['interval'] === 'string' && q['interval'].trim().length > 0 ? q['interval'].trim() : '5minute',
       );
+      const bounds = ChartBoundsSchema.parse(
+        typeof q['bounds'] === 'string' && q['bounds'].trim().length > 0 ? q['bounds'].trim() : 'regular',
+      );
 
-      const cacheKey = `${optionId}:${interval}`;
+      const cacheKey = `${optionId}:${interval}:${bounds}`;
       const nowMs = clock.now();
+      const stitchLiveOptionMark = (sourceBars: CandleBar[]): CandleBar[] => {
+        if (
+          sourceBars.length === 0 ||
+          interval === 'day' ||
+          interval === 'week' ||
+          interval === 'month'
+        ) {
+          return sourceBars;
+        }
+        const liveQuote = quoteCache.get(optionId);
+        if (!liveQuote || !Number.isFinite(liveQuote.markSubCents) || liveQuote.markSubCents <= 0) {
+          return sourceBars;
+        }
+        const livePrice = liveQuote.markSubCents / SUBCENTS_PER_DOLLAR;
+        if (!Number.isFinite(livePrice) || livePrice <= 0) return sourceBars;
+        const mergeNowMs = clock.now();
+        const effectiveBounds =
+          isGthCurbEligibleSymbol(liveQuote.symbol) || liveQuote.overnightMarkOnly
+            ? bounds
+            : 'regular';
+        const canStitch =
+          isSimServer ||
+          ignoreMarketClosed ||
+          isMarketOpenForChartBounds(mergeNowMs, effectiveBounds, liveQuote.symbol);
+        if (!canStitch) return sourceBars;
+
+        const stepSec = INTERVAL_STEP_SEC[interval] ?? 300;
+        const last = sourceBars[sourceBars.length - 1]!;
+        const quoteAsOfMs = liveQuote.quoteAsOfMs;
+        if (!Number.isFinite(quoteAsOfMs) || quoteAsOfMs < last.timeSec * 1000) {
+          return sourceBars;
+        }
+        if (mergeNowMs - quoteAsOfMs >= Math.max(stepSec * 2, 120) * 1000) {
+          return sourceBars;
+        }
+        const bucketSec = Math.floor(Math.floor(quoteAsOfMs / 1000) / stepSec) * stepSec;
+        if (bucketSec === last.timeSec) {
+          const updatedLast: CandleBar = {
+            ...last,
+            high: Math.max(last.high, livePrice),
+            low: Math.min(last.low, livePrice),
+            close: livePrice,
+          };
+          return [...sourceBars.slice(0, -1), updatedLast];
+        }
+        if (bucketSec === last.timeSec + stepSec) {
+          const open = last.close;
+          const synthetic: CandleBar = {
+            timeSec: bucketSec,
+            open,
+            high: Math.max(open, livePrice),
+            low: Math.min(open, livePrice),
+            close: livePrice,
+            volume: 0,
+          };
+          return [...sourceBars, synthetic];
+        }
+        return sourceBars;
+      };
+
       const cached = optionCandlesCache.get(cacheKey);
       if (cached && nowMs - cached.fetchedAtMs < optionCandlesTtlMs) {
-        return reply.code(200).send({ ok: true, optionId, interval, bars: cached.bars });
+        return reply.code(200).send({
+          ok: true,
+          optionId,
+          interval,
+          bounds,
+          bars: stitchLiveOptionMark(cached.bars),
+        });
       }
 
       if (mcpClient.getTransportState() !== 'READY') {
-        return reply.code(200).send({ ok: true, optionId, interval, bars: cached?.bars ?? [] });
+        return reply.code(200).send({
+          ok: true,
+          optionId,
+          interval,
+          bounds,
+          bars: stitchLiveOptionMark(cached?.bars ?? []),
+        });
       }
 
       let inFlight = optionCandlesInFlight.get(cacheKey);
       if (!inFlight) {
         const reqEpoch = getEnrichmentEpoch();
-        const startTimeIso = computeHistoricalStartIso(nowMs, interval, 'regular');
+        const startTimeIso = computeHistoricalStartIso(nowMs, interval, bounds);
         inFlight = mcpClient
-          .getOptionHistoricals(optionId, interval, startTimeIso, RequestLane.INTERACTIVE)
+          .getOptionHistoricals(optionId, interval, startTimeIso, RequestLane.INTERACTIVE, bounds)
           .then((bars) => {
             if (reqEpoch === getEnrichmentEpoch() && !getIsClosing()) {
               setOptionCandlesCacheEntry(cacheKey, bars, clock.now());
@@ -964,7 +1040,13 @@ export function registerMarketDataRoutes(
       }
 
       const bars = await inFlight;
-      return reply.code(200).send({ ok: true, optionId, interval, bars });
+      return reply.code(200).send({
+        ok: true,
+        optionId,
+        interval,
+        bounds,
+        bars: stitchLiveOptionMark(bars),
+      });
     } catch (err) {
       return sendDomainError(reply, err);
     }

@@ -25,6 +25,8 @@ const CHILD_PREFERENCE_KEYS: ReadonlySet<string> = new Set([
   'exitPeg',
   'deskLayout',
   'deskSlots',
+  'deskShowContractChart',
+  'deskContractSplitPct',
   'wallLayout',
   'wallSlots',
   'chartInterval',

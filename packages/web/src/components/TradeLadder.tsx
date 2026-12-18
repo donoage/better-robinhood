@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   computeDte,
   computeMidSubCents,
@@ -9,7 +9,6 @@ import {
   getTickForPrice,
   isAllHoursIndexOrderEligible,
   roundToTick,
-  stepPriceByTicks,
   WORKING_ORDER_STATE_SET,
   type BrokerOrder,
   type CockpitSnapshot,
@@ -44,13 +43,17 @@ import {
 } from '../utils/format';
 import { TickerLogo } from './TickerLogo';
 import {
+  buildLadderPriceRows,
   computeLadderHoverBadges,
   computeTickOpenPnlDollars,
+  countRemainingTicksBelow,
   formatTrailBps,
   getTriggerColumnSide,
   isPassiveLadderPrice,
+  LADDER_EXPAND_STEP_TICKS,
+  LADDER_GRID_COLUMNS,
   LADDER_HALF_TICKS,
-  LADDER_TOTAL_ROWS,
+  LADDER_MAX_EXTRA_TICKS,
   QTY_PRESETS,
   TRAIL_DOLLAR_PRESETS,
   TRAIL_PERCENT_PRESETS,
@@ -161,8 +164,10 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     const [ackWideSpread, setAckWideSpread] = useState<boolean>(false);
     const [confirmEnableLive, setConfirmEnableLive] = useState<boolean>(false);
 
-    // Anchor price for the 41-tick vertical ladder; kept stable while hovering
+    // Anchor price & dynamic top/bottom expansion for the vertical ladder; kept stable while hovering
     const [anchorSubCents, setAnchorSubCents] = useState<number>(0);
+    const [extraTicksAbove, setExtraTicksAbove] = useState<number>(0);
+    const [extraTicksBelow, setExtraTicksBelow] = useState<number>(0);
     const [isHoveringLadder, setIsHoveringLadder] = useState<boolean>(false);
 
     // Move mode, Drag-and-Drop, and busy/notice states
@@ -188,6 +193,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     const lastOptionIdRef = useRef<string | null>(null);
     const manualAnchorRef = useRef<boolean>(false);
     const pendingScrollBehaviorRef = useRef<ScrollBehavior | null>(null);
+    const pendingPrependScrollHeightRef = useRef<number | null>(null);
     const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     const showNotice = useCallback((tone: 'warn' | 'info' | 'error', text: string) => {
@@ -314,6 +320,9 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       if (nextOptionId !== lastOptionIdRef.current) {
         lastOptionIdRef.current = nextOptionId;
         manualAnchorRef.current = false;
+        pendingPrependScrollHeightRef.current = null;
+        setExtraTicksAbove(0);
+        setExtraTicksBelow(0);
         setMovingItem(null);
         setDraggingItem(null);
         setDragOverPrice(null);
@@ -324,6 +333,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
           pendingScrollBehaviorRef.current = 'auto';
         } else {
           setAnchorSubCents(0);
+          pendingScrollBehaviorRef.current = null;
         }
         return;
       }
@@ -333,16 +343,30 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       }
     }, [quote?.optionId, roundedMarkSubCents, anchorSubCents, isHoveringLadder]);
 
-    // Execute queued scroll-to-center right after anchor rows render
+    // Execute queued scroll-to-center right after contract switch, anchor, or range changes render
     useEffect(() => {
-      const behavior = pendingScrollBehaviorRef.current;
-      if (!behavior || anchorSubCents <= 0) return;
-      pendingScrollBehaviorRef.current = null;
+      if (!pendingScrollBehaviorRef.current || anchorSubCents <= 0) return;
       const raf = window.requestAnimationFrame(() => {
-        scrollToCenterRow(behavior);
+        const queued = pendingScrollBehaviorRef.current;
+        if (!queued) return;
+        pendingScrollBehaviorRef.current = null;
+        scrollToCenterRow(queued);
       });
       return () => window.cancelAnimationFrame(raf);
-    }, [anchorSubCents, scrollToCenterRow]);
+    }, [quote?.optionId, anchorSubCents, extraTicksAbove, extraTicksBelow, scrollToCenterRow]);
+
+    // Preserve visible viewport position when prepending more ticks at the top of the ladder
+    useLayoutEffect(() => {
+      const prevHeight = pendingPrependScrollHeightRef.current;
+      if (prevHeight === null) return;
+      pendingPrependScrollHeightRef.current = null;
+      const container = ladderScrollRef.current;
+      if (!container) return;
+      const delta = container.scrollHeight - prevHeight;
+      if (delta > 0) {
+        container.scrollTop += delta;
+      }
+    }, [extraTicksAbove]);
 
     // Escape key cancels Move Mode
     useEffect(() => {
@@ -391,36 +415,71 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       return minTickFloor;
     }, [quote, anchorSubCents, roundedMarkSubCents, minTickFloor]);
 
-    // Generate 41 unique tick-aligned descending prices around effectiveAnchorSubCents
+    // Generate tick-aligned descending prices around effectiveAnchorSubCents (201 base rows + expandable top/bottom)
+    // Memoized on primitive tick geometry so live quote ticks never rebuild the ladder or P&L map.
+    const hasQuote = Boolean(quote);
+    const belowTickSubCents = minTicks.belowTickSubCents;
+    const aboveTickSubCents = minTicks.aboveTickSubCents;
+    const cutoffPriceSubCents = minTicks.cutoffPriceSubCents;
     const priceRows = useMemo<number[]>(() => {
-      if (!quote || effectiveAnchorSubCents <= 0) return [];
-      const effectiveAnchor = effectiveAnchorSubCents;
-
-      const below: number[] = [];
-      let cursorDown = effectiveAnchor;
-      for (let i = 0; i < LADDER_HALF_TICKS; i++) {
-        const next = stepPriceByTicks(cursorDown, -1, quote.minTicks);
-        if (next >= cursorDown) break;
-        below.push(next);
-        cursorDown = next;
-      }
-
-      const neededAbove = LADDER_TOTAL_ROWS - 1 - below.length;
-      const above: number[] = [];
-      let cursorUp = effectiveAnchor;
-      for (let i = 0; i < neededAbove; i++) {
-        const next = stepPriceByTicks(cursorUp, 1, quote.minTicks);
-        if (next <= cursorUp) break;
-        above.push(next);
-        cursorUp = next;
-      }
-
-      const unique = new Set<number>([...above, effectiveAnchor, ...below]);
-      return Array.from(unique).sort((a, b) => b - a);
-    }, [quote, effectiveAnchorSubCents]);
+      if (!hasQuote || effectiveAnchorSubCents <= 0) return [];
+      return buildLadderPriceRows(
+        effectiveAnchorSubCents,
+        { belowTickSubCents, aboveTickSubCents, cutoffPriceSubCents },
+        LADDER_HALF_TICKS,
+        extraTicksAbove,
+        extraTicksBelow,
+      );
+    }, [
+      hasQuote,
+      effectiveAnchorSubCents,
+      belowTickSubCents,
+      aboveTickSubCents,
+      cutoffPriceSubCents,
+      extraTicksAbove,
+      extraTicksBelow,
+    ]);
 
     const maxLadderPrice = priceRows[0] ?? 0;
     const minLadderPrice = priceRows[priceRows.length - 1] ?? 0;
+    const canExpandAbove = extraTicksAbove < LADDER_MAX_EXTRA_TICKS && maxLadderPrice > 0;
+    const nextExpandBelowCount = useMemo(
+      () =>
+        extraTicksBelow < LADDER_MAX_EXTRA_TICKS && minLadderPrice > minTickFloor
+          ? countRemainingTicksBelow(
+              minLadderPrice,
+              { belowTickSubCents, aboveTickSubCents, cutoffPriceSubCents },
+              Math.min(LADDER_EXPAND_STEP_TICKS, LADDER_MAX_EXTRA_TICKS - extraTicksBelow),
+            )
+          : 0,
+      [
+        extraTicksBelow,
+        minLadderPrice,
+        minTickFloor,
+        belowTickSubCents,
+        aboveTickSubCents,
+        cutoffPriceSubCents,
+      ],
+    );
+    const canExpandBelow = nextExpandBelowCount > 0;
+
+    const handleExpandAbove = useCallback(() => {
+      if (extraTicksAbove >= LADDER_MAX_EXTRA_TICKS) return;
+      manualAnchorRef.current = true;
+      pendingScrollBehaviorRef.current = null;
+      const container = ladderScrollRef.current;
+      if (container) {
+        pendingPrependScrollHeightRef.current = container.scrollHeight;
+      }
+      setExtraTicksAbove((prev) => Math.min(LADDER_MAX_EXTRA_TICKS, prev + LADDER_EXPAND_STEP_TICKS));
+    }, [extraTicksAbove]);
+
+    const handleExpandBelow = useCallback(() => {
+      if (extraTicksBelow >= LADDER_MAX_EXTRA_TICKS) return;
+      manualAnchorRef.current = true;
+      pendingScrollBehaviorRef.current = null;
+      setExtraTicksBelow((prev) => Math.min(LADDER_MAX_EXTRA_TICKS, prev + LADDER_EXPAND_STEP_TICKS));
+    }, [extraTicksBelow]);
 
     // Precompute open P&L per tick price so quote/hover ticks don't recompute across all rows
     const tickOpenPnlByPrice = useMemo<Map<number, number | null>>(() => {
@@ -471,7 +530,6 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
 
     // Follow live mark when not hovering and not manually jumped: re-anchor if mark leaves priceRows
     // (including across $3.00 tick-size cutoffs) or scrolls out of the visible viewport.
-    const hasQuote = Boolean(quote);
     useEffect(() => {
       if (
         !hasQuote ||
@@ -601,20 +659,27 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       (targetPriceSubCents: number) => {
         if (!quote || targetPriceSubCents <= 0) return;
         manualAnchorRef.current = true;
+        pendingPrependScrollHeightRef.current = null;
         const snapped = roundToTick(targetPriceSubCents, quote.minTicks, 'nearest');
-        if (snapped === effectiveAnchorSubCents) {
+        const rangeChanged = extraTicksAbove !== 0 || extraTicksBelow !== 0;
+        if (rangeChanged) {
+          setExtraTicksAbove(0);
+          setExtraTicksBelow(0);
+        }
+        if (snapped === effectiveAnchorSubCents && !rangeChanged) {
           scrollToCenterRow('smooth');
         } else {
           setAnchorSubCents(snapped);
           pendingScrollBehaviorRef.current = 'smooth';
         }
       },
-      [quote, effectiveAnchorSubCents, scrollToCenterRow],
+      [quote, effectiveAnchorSubCents, extraTicksAbove, extraTicksBelow, scrollToCenterRow],
     );
 
     const handleCenterLadder = useCallback(() => {
       if (!quote) return;
       manualAnchorRef.current = false;
+      pendingPrependScrollHeightRef.current = null;
       const target =
         roundedMarkSubCents > 0
           ? roundedMarkSubCents
@@ -623,7 +688,12 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
             : safeAskSubCents > 0
               ? safeAskSubCents
               : minTickFloor;
-      if (target === anchorSubCents) {
+      const rangeChanged = extraTicksAbove !== 0 || extraTicksBelow !== 0;
+      if (rangeChanged) {
+        setExtraTicksAbove(0);
+        setExtraTicksBelow(0);
+      }
+      if (target === anchorSubCents && !rangeChanged) {
         scrollToCenterRow('smooth');
       } else {
         setAnchorSubCents(target);
@@ -636,6 +706,8 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       safeAskSubCents,
       minTickFloor,
       anchorSubCents,
+      extraTicksAbove,
+      extraTicksBelow,
       scrollToCenterRow,
     ]);
 
@@ -1533,8 +1605,8 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
 
     const handleCancelAll = useCallback(async () => {
       if (busyRef.current || totalActiveCount === 0) return;
-      if (!isLiveMode) {
-        showNotice('warn', 'Enable LIVE mode to cancel resting orders/triggers');
+      if (!isAccountTradable) {
+        showNotice('warn', 'Primary account is read-only — switch to Agentic account to cancel');
         return;
       }
       busyRef.current = true;
@@ -1546,7 +1618,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         busyRef.current = false;
         setBusy(false);
       }
-    }, [totalActiveCount, isLiveMode, showNotice, cancelAllOnContract]);
+    }, [totalActiveCount, isAccountTradable, showNotice, cancelAllOnContract]);
 
     const handleFlatten = useCallback(async () => {
       if (!position || position.quantity <= 0 || busyRef.current) return;
@@ -1567,8 +1639,8 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       async (e: React.MouseEvent, brokerOrderId: string) => {
         e.stopPropagation();
         if (busyRef.current) return;
-        if (!isLiveMode) {
-          showNotice('warn', 'Enable LIVE mode to cancel orders');
+        if (!isAccountTradable) {
+          showNotice('warn', 'Primary account is read-only — switch to Agentic account to cancel');
           return;
         }
         busyRef.current = true;
@@ -1581,15 +1653,15 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
           setBusy(false);
         }
       },
-      [isLiveMode, showNotice, movingItem?.id, onCancelOrder],
+      [isAccountTradable, showNotice, movingItem?.id, onCancelOrder],
     );
 
     const handleCancelSingleTrigger = useCallback(
       async (e: React.MouseEvent, triggerId: string) => {
         e.stopPropagation();
         if (busyRef.current) return;
-        if (!isLiveMode) {
-          showNotice('warn', 'Enable LIVE mode to cancel triggers');
+        if (!isAccountTradable) {
+          showNotice('warn', 'Primary account is read-only — switch to Agentic account to cancel');
           return;
         }
         busyRef.current = true;
@@ -1602,7 +1674,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
           setBusy(false);
         }
       },
-      [isLiveMode, showNotice, movingItem?.id, onCancelPriceTrigger],
+      [isAccountTradable, showNotice, movingItem?.id, onCancelPriceTrigger],
     );
 
     const handleHoverWarmQuote = useCallback(() => {
@@ -1926,7 +1998,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     const isLadderLockedRo = !isLiveMode || !isAccountTradable;
     const executionBadge = isLadderLockedRo
       ? {
-          label: 'Locked (RO)',
+          label: 'Read-Only',
           className: 'text-[#D4A14B]',
           title: !isAccountTradable
             ? 'Active account is read-only — switch to Agentic account to trade'
@@ -2044,7 +2116,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                     : 'text-[#858C98] hover:text-[#E8EAEE]'
                 }`}
               >
-                C{callPrice > 0 ? ` ${formatSubCentsPlain(callPrice)}` : ''}
+                Call{callPrice > 0 ? ` $${formatSubCentsPlain(callPrice)}` : ''}
               </button>
               <button
                 type="button"
@@ -2058,7 +2130,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                     : 'text-[#858C98] hover:text-[#E8EAEE]'
                 }`}
               >
-                P{putPrice > 0 ? ` ${formatSubCentsPlain(putPrice)}` : ''}
+                Put{putPrice > 0 ? ` $${formatSubCentsPlain(putPrice)}` : ''}
               </button>
             </div>
 
@@ -2076,7 +2148,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                       : 'px-1 py-px rounded-[4px] font-mono-num text-2xs font-semibold bg-[#D4A14B]/14 text-[#E8C684] border border-[#D4A14B]/35'
                   }
                 >
-                  {isOvernightMarkOnly ? 'GTH 15s' : `${(spreadBps / 100).toFixed(0)}% sp`}
+                  {isOvernightMarkOnly ? 'GTH 15s' : `${(spreadBps / 100).toFixed(0)}% spread`}
                 </span>
               )}
               <span
@@ -2154,7 +2226,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
           <div className="grid grid-cols-3 gap-1">
             <button
               type="button"
-              disabled={busy || totalActiveCount === 0 || !isLiveMode}
+              disabled={busy || totalActiveCount === 0 || !isAccountTradable}
               onClick={() => void handleCancelAll()}
               title="Cancel all working orders & armed option-price triggers on this contract"
               className="h-6 rounded-[4px] border text-data font-medium inline-flex items-center justify-center gap-1 transition-colors bg-[#1E2025] border-white/[0.09] text-[#CFD4DC] hover:bg-[#262930] hover:border-white/[0.18] hover:text-[#E8EAEE] disabled:opacity-40 disabled:cursor-not-allowed"
@@ -2545,7 +2617,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
               </span>
             ) : isLadderLockedRo ? (
               <span className="font-mono-num text-compact text-[#9AA1AC] font-medium">
-                Locked (RO)
+                Read-Only
               </span>
             ) : isFrozenQuotes ? (
               <span className="font-mono-num text-compact text-[#DE6E62] font-medium">
@@ -2566,7 +2638,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
               <ShieldAlert className="w-3 h-3 text-[#D4A14B] shrink-0" />
               <span className="truncate">
                 {!isAccountTradable
-                  ? 'Primary account RO · Ladder locked'
+                  ? 'Primary account Read-Only · Ladder locked'
                   : 'READ-ONLY · Ladder locked'}
               </span>
             </span>
@@ -2588,13 +2660,22 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
 
         {/* 6. 5-COLUMN VERTICAL PRICE LADDER HEADER */}
         <div
-          className="shrink-0 grid items-center border-b border-white/[0.075] bg-[#181A1E] text-compact font-semibold tracking-wider uppercase text-[#858C98] h-6"
-          style={{ gridTemplateColumns: '64px 1fr 80px 1fr 64px' }}
+          data-ladder-header="true"
+          className="shrink-0 grid items-center overflow-y-auto overflow-x-hidden cockpit-scroll [scrollbar-gutter:stable] border-b border-white/[0.075] bg-[#181A1E] text-compact font-semibold tracking-wider uppercase text-[#858C98] h-6"
+          style={{ gridTemplateColumns: LADDER_GRID_COLUMNS }}
         >
-          <div className="text-center text-[#33B8AB]/90">BUY</div>
-          <div className="text-right pr-2 text-[#33B8AB]/90">BID</div>
-          <div className="text-center text-[#C6CCD5]">PRICE</div>
-          <div className="text-left pl-2 text-[#DE6E62]/90">ASK</div>
+          <div className="text-center border-r border-transparent text-[#33B8AB]/90">BUY</div>
+          <div className="text-right pr-2 border-r border-transparent text-[#33B8AB]/90">BID</div>
+          <div
+            data-ladder-header-price="true"
+            className={`px-1.5 border-l-2 border-l-transparent border-r border-transparent flex items-center text-[#C6CCD5] ${
+              hasPosition ? 'justify-between' : 'justify-center'
+            }`}
+          >
+            <span>PRICE</span>
+            {hasPosition && <span className="text-[#858C98]">P&amp;L</span>}
+          </div>
+          <div className="text-left pl-2 border-r border-transparent text-[#DE6E62]/90">ASK</div>
           <div className="text-center text-[#DE6E62]/90">SELL</div>
         </div>
 
@@ -2700,8 +2781,19 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
               handleHoverWarmQuote();
             }}
             onMouseLeave={() => setIsHoveringLadder(false)}
-            className="relative flex-1 min-h-0 overflow-y-auto overflow-x-hidden cockpit-scroll bg-[#141517] divide-y divide-white/[0.04]"
+            className="relative flex-1 min-h-0 overflow-y-auto overflow-x-hidden cockpit-scroll [scrollbar-gutter:stable] bg-[#141517] divide-y divide-white/[0.04]"
           >
+            {canExpandAbove && (
+              <button
+                type="button"
+                data-testid="ladder-expand-above-btn"
+                onClick={handleExpandAbove}
+                className="w-full py-1 px-2 bg-[#181A1E] hover:bg-[#202328] text-compact font-mono-num text-[#9AA1AC] hover:text-[#E8EAEE] flex items-center justify-center gap-1 transition-colors"
+              >
+                <ArrowUp className="w-2.5 h-2.5" />
+                <span>Load +{LADDER_EXPAND_STEP_TICKS} rows above (${formatSubCentsPlain(maxLadderPrice)})</span>
+              </button>
+            )}
             {priceRows.map((rowPrice) => {
               const isMarkRow = roundedMarkSubCents > 0 && rowPrice === roundedMarkSubCents;
               const isAnchorRow = effectiveAnchorSubCents > 0 && rowPrice === effectiveAnchorSubCents;
@@ -2780,6 +2872,21 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                 />
               );
             })}
+            {canExpandBelow && (
+              <button
+                type="button"
+                data-testid="ladder-expand-below-btn"
+                onClick={handleExpandBelow}
+                className="w-full py-1 px-2 bg-[#181A1E] hover:bg-[#202328] text-compact font-mono-num text-[#9AA1AC] hover:text-[#E8EAEE] flex items-center justify-center gap-1 transition-colors"
+              >
+                <ArrowDown className="w-2.5 h-2.5" />
+                <span>
+                  Load +{nextExpandBelowCount} {nextExpandBelowCount === 1 ? 'row' : 'rows'} below ($
+                  {formatSubCentsPlain(minLadderPrice)})
+                </span>
+              </button>
+            )}
+            {offscreenBelowCount > 0 && <div className="h-6 shrink-0" aria-hidden="true" />}
           </div>
 
           {/* Off-screen orders/triggers indicator BELOW viewport (floating overlay — zero row shift) */}
@@ -2797,19 +2904,45 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
           )}
         </div>
 
-        {/* COMPACT FOOTER STATUS LINE */}
-        <div className="shrink-0 px-2.5 py-1 border-t border-white/[0.075] bg-[#181A1E] flex items-center justify-between text-compact font-mono-num text-[#858C98]">
-          <span className="inline-flex items-center gap-1">
-            <Zap className="w-2.5 h-2.5 text-[#D4A14B]" />
-            <span>
+        {/* COMPACT FOOTER STATUS LINE + ALWAYS-ACCESSIBLE RANGE EXPAND CONTROLS */}
+        <div className="shrink-0 px-2.5 py-1 border-t border-white/[0.075] bg-[#181A1E] flex items-center justify-between gap-1.5 text-compact font-mono-num text-[#858C98]">
+          <span className="inline-flex items-center gap-1 min-w-0 truncate">
+            <Zap className="w-2.5 h-2.5 text-[#D4A14B] shrink-0" />
+            <span className="truncate">
               {isOvernightMarkOnly
                 ? `GTH 15s Mark $${formatSubCentsPlain(roundedMarkSubCents)} · NBBO paused`
                 : `Bid $${formatSubCentsPlain(safeBidSubCents)} · Ask $${formatSubCentsPlain(safeAskSubCents)}`}
             </span>
           </span>
-          <span>
-            Tick ${formatSubCentsPlain(getTickForPrice(Math.max(minTickFloor, roundedMarkSubCents), minTicks))}
-          </span>
+          <div className="inline-flex items-center gap-1 shrink-0">
+            {canExpandAbove && (
+              <button
+                type="button"
+                data-testid="ladder-footer-expand-above-btn"
+                onClick={handleExpandAbove}
+                title={`Add +${LADDER_EXPAND_STEP_TICKS} rows above $${formatSubCentsPlain(maxLadderPrice)}`}
+                className="px-1 py-px rounded-[3px] bg-white/[0.04] hover:bg-[#202328] border border-white/[0.08] text-[#9AA1AC] hover:text-[#E8EAEE] inline-flex items-center gap-0.5 transition-colors"
+              >
+                <ArrowUp className="w-2.5 h-2.5" />
+                <span>+{LADDER_EXPAND_STEP_TICKS}</span>
+              </button>
+            )}
+            {canExpandBelow && (
+              <button
+                type="button"
+                data-testid="ladder-footer-expand-below-btn"
+                onClick={handleExpandBelow}
+                title={`Add +${nextExpandBelowCount} rows below $${formatSubCentsPlain(minLadderPrice)}`}
+                className="px-1 py-px rounded-[3px] bg-white/[0.04] hover:bg-[#202328] border border-white/[0.08] text-[#9AA1AC] hover:text-[#E8EAEE] inline-flex items-center gap-0.5 transition-colors"
+              >
+                <ArrowDown className="w-2.5 h-2.5" />
+                <span>+{nextExpandBelowCount}</span>
+              </button>
+            )}
+            <span className="ml-0.5">
+              Tick ${formatSubCentsPlain(getTickForPrice(Math.max(minTickFloor, roundedMarkSubCents), minTicks))}
+            </span>
+          </div>
         </div>
       </section>
     );

@@ -347,25 +347,31 @@ export const PayoffChart: React.FC<PayoffChartProps> = React.memo(
         {/* Compact Telemetry Metrics Header + POP % + Curve|Heat Toggle */}
         <div className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1 text-compact mb-1.5">
           {compactMetrics ? (
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0 font-mono-num text-compact">
-              <span className={`${isPaper ? 'text-[#5C626E]' : 'text-[#8F95A0]'} whitespace-nowrap`}>
-                Max P{' '}
+            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0 font-mono-num text-compact">
+              <span
+                title="Maximum possible profit at expiration"
+                className={`${isPaper ? 'text-[#5C626E]' : 'text-[#8F95A0]'} whitespace-nowrap`}
+              >
+                Profit{' '}
                 <strong className={isPaper ? 'text-[#1E8A7E]' : 'text-[#26A69A]'}>
                   {formatDollar(payoff.maxProfitDollars, '∞')}
                 </strong>
               </span>
               <span className={isPaper ? 'text-[#181A1E]/20' : 'text-white/15'}>·</span>
-              <span className={`${isPaper ? 'text-[#5C626E]' : 'text-[#8F95A0]'} whitespace-nowrap`}>
+              <span
+                title={isSto && collateralCents !== null ? 'Estimated short option collateral' : 'Maximum possible loss at expiration'}
+                className={`${isPaper ? 'text-[#5C626E]' : 'text-[#8F95A0]'} whitespace-nowrap`}
+              >
                 {isSto && collateralCents !== null ? (
                   <>
-                    Collat{' '}
+                    Collateral{' '}
                     <strong className={isPaper ? 'text-[#C44E43]' : 'text-[#DE6E62]'}>
                       {formatCentsDisplay(collateralCents)}
                     </strong>
                   </>
                 ) : (
                   <>
-                    Max R{' '}
+                    Loss{' '}
                     <strong className={isPaper ? 'text-[#C44E43]' : 'text-[#DE6E62]'}>
                       {formatDollar(payoff.maxLossDollars, '∞')}
                     </strong>
@@ -404,11 +410,12 @@ export const PayoffChart: React.FC<PayoffChartProps> = React.memo(
                 </span>
               )}
               <span
+                title="Underlying breakeven price at expiration"
                 className={`font-mono-num text-compact whitespace-nowrap truncate ${
                   isPaper ? 'text-[#5C626E]' : 'text-[#8F95A0]'
                 }`}
               >
-                BE{' '}
+                Breakeven{' '}
                 <strong className={isPaper ? 'text-[#181A1E]' : 'text-[#E8EAEE]'}>
                   ${payoff.breakeven.toFixed(2)}
                 </strong>
@@ -423,7 +430,7 @@ export const PayoffChart: React.FC<PayoffChartProps> = React.memo(
                     isPaper ? 'text-[#5C626E]' : 'text-[#8F95A0]'
                   }`}
                 >
-                  Max P{' '}
+                  Max Profit{' '}
                   <strong className={isPaper ? 'text-[#1E8A7E]' : 'text-[#26A69A]'}>
                     {formatDollar(payoff.maxProfitDollars, '∞')}
                   </strong>
@@ -435,14 +442,14 @@ export const PayoffChart: React.FC<PayoffChartProps> = React.memo(
                 >
                   {isSto && collateralCents !== null ? (
                     <>
-                      Collat{' '}
+                      Collateral{' '}
                       <strong className={isPaper ? 'text-[#C44E43]' : 'text-[#DE6E62]'}>
                         {formatCentsDisplay(collateralCents)}
                       </strong>
                     </>
                   ) : (
                     <>
-                      Max R{' '}
+                      Max Loss{' '}
                       <strong className={isPaper ? 'text-[#C44E43]' : 'text-[#DE6E62]'}>
                         {formatDollar(payoff.maxLossDollars, '∞')}
                       </strong>
@@ -465,6 +472,7 @@ export const PayoffChart: React.FC<PayoffChartProps> = React.memo(
               <button
                 type="button"
                 aria-pressed={viewMode === 'curve'}
+                title="Expiration P&L curve by underlying price"
                 onClick={() => {
                   setViewMode('curve');
                   setHoveredHeatCell(null);
@@ -484,6 +492,7 @@ export const PayoffChart: React.FC<PayoffChartProps> = React.memo(
               <button
                 type="button"
                 aria-pressed={viewMode === 'heat'}
+                title="5×5 P&L heatmap across underlying price & time to expiration"
                 onClick={() => setViewMode('heat')}
                 className={`min-w-[24px] min-h-[24px] px-2 rounded-[3px] inline-flex items-center justify-center transition-colors ${
                   viewMode === 'heat'

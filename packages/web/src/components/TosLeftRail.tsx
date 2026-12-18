@@ -34,11 +34,11 @@ function extractSymbolFromLabel(label: string): string {
 
 const TAPE_THRESHOLD_OPTIONS = [
   { value: 0, label: 'All' },
-  { value: 100, label: '100' },
-  { value: 1_000, label: '1k' },
-  { value: 10_000, label: '10k' },
-  { value: 30_000, label: '30k' },
-  { value: 100_000, label: '100k' },
+  { value: 100, label: '≥100' },
+  { value: 1_000, label: '≥1k' },
+  { value: 10_000, label: '≥10k' },
+  { value: 30_000, label: '≥30k' },
+  { value: 100_000, label: '≥100k' },
 ] as const;
 
 interface WatchlistIndexRow {
@@ -82,28 +82,52 @@ function writePersistedRailSections(sections: readonly [number, number, number])
   }
 }
 
-function getOrderStateTone(state: OrderState): { label: string; cls: string } {
+function getOrderStateTone(state: OrderState): { label: string; title: string; cls: string } {
   switch (state) {
     case 'FILLED':
-      return { label: 'FILLED', cls: 'text-[#64CFC4] bg-[#26A69A]/14 border-[#26A69A]/35' };
+      return {
+        label: 'FILLED',
+        title: 'Order filled',
+        cls: 'text-[#64CFC4] bg-[#26A69A]/14 border-[#26A69A]/35',
+      };
     case 'ACCEPTED_WORKING':
     case 'PARTIALLY_FILLED':
     case 'SUBMITTING':
     case 'RECONCILING':
     case 'REPLACING':
-      return { label: 'WORKING', cls: 'text-[#CFD4DC] bg-white/[0.07] border-white/[0.14]' };
+      return {
+        label: 'WORKING',
+        title: `Order working (${state.replace(/_/g, ' ')})`,
+        cls: 'text-[#CFD4DC] bg-white/[0.07] border-white/[0.14]',
+      };
     case 'AWAITING_BROKER_APPROVAL':
-      return { label: 'APPR', cls: 'text-[#E6C27D] bg-[#D4A14B]/14 border-[#D4A14B]/35' };
+      return {
+        label: 'APPR',
+        title: 'Awaiting manual trade approval in Robinhood app',
+        cls: 'text-[#E6C27D] bg-[#D4A14B]/14 border-[#D4A14B]/35',
+      };
     case 'CANCELLED':
     case 'CANCEL_REQUESTED':
     case 'NOT_FOUND_EXPIRED':
-      return { label: 'CXL', cls: 'text-[#858C98] bg-white/[0.05] border-white/[0.1]' };
+      return {
+        label: 'CXL',
+        title: `Cancelled / expired (${state.replace(/_/g, ' ')})`,
+        cls: 'text-[#858C98] bg-white/[0.05] border-white/[0.1]',
+      };
     case 'REJECTED':
     case 'GUARD_REJECTED':
     case 'NEEDS_MANUAL_INTERVENTION':
-      return { label: 'REJ', cls: 'text-[#EDA199] bg-[#D1594D]/14 border-[#D1594D]/35' };
+      return {
+        label: 'REJ',
+        title: `Order rejected (${state.replace(/_/g, ' ')})`,
+        cls: 'text-[#EDA199] bg-[#D1594D]/14 border-[#D1594D]/35',
+      };
     case 'PREVIEWED':
-      return { label: 'PREV', cls: 'text-[#858C98] bg-white/[0.04] border-white/[0.09]' };
+      return {
+        label: 'PREV',
+        title: 'Order previewed (not yet submitted)',
+        cls: 'text-[#858C98] bg-white/[0.04] border-white/[0.09]',
+      };
   }
 }
 
@@ -234,7 +258,7 @@ const MiniTapeMonitor: React.FC<MiniTapeMonitorProps> = React.memo(
           <div className="flex items-center gap-1 shrink-0">
             <select
               aria-label={`Minimum print size for ${symbol}`}
-              title={`Minimum print size for ${symbol}`}
+              title={`Filter ${symbol} tape by minimum share size`}
               value={minSize}
               onChange={(e) => onChangeMinSize(symbol, Number(e.target.value))}
               className="h-[18px] pl-1 pr-5 rounded-[4px] bg-[#141517] border border-white/[0.09] font-mono-num text-2xs font-medium text-[#CFD4DC] focus:outline-none focus:border-[#26A69A]/50"
@@ -258,6 +282,7 @@ const MiniTapeMonitor: React.FC<MiniTapeMonitorProps> = React.memo(
               <button
                 type="button"
                 aria-label={`Remove ${symbol} tape monitor`}
+                title={`Remove ${symbol} tape monitor`}
                 onClick={() => onRemoveSymbol(symbol)}
                 className="h-[18px] px-1 rounded-[4px] border border-white/[0.08] text-2xs font-mono-num font-medium text-[#858C98] hover:text-[#EDA199] hover:border-[#D1594D]/35 whitespace-nowrap"
               >
@@ -278,7 +303,7 @@ const MiniTapeMonitor: React.FC<MiniTapeMonitorProps> = React.memo(
             {filteredPrints.length === 0 ? (
               <div className="px-2.5 py-1.5 text-center font-mono-num text-2xs text-[#686F7B]">
                 {newestPrints.length > 0 && minSize > 0
-                  ? `No prints ≥ ${formatThresholdLabel(minSize)}`
+                  ? `No prints ${formatThresholdLabel(minSize)}`
                   : 'Waiting for ticks…'}
               </div>
             ) : (
@@ -635,7 +660,10 @@ export const TosLeftRail: React.FC<TosLeftRailProps> = React.memo(
                 <div className="px-2.5 py-1 flex items-center justify-between gap-1.5 bg-[#D4A14B]/[0.09] min-w-0">
                   <div className="flex items-center gap-1.5 min-w-0">
                     <TickerLogo symbol={activeEarnings.symbol} size={12} />
-                    <span className="font-mono-num text-2xs font-medium text-[#E6C27D] truncate">
+                    <span
+                      title={`Upcoming earnings report for ${activeEarnings.symbol}: ${activeEarnings.nextReportDate ?? 'Soon'}${activeEarnings.timing ? ` (${activeEarnings.timing.toUpperCase()})` : ''}`}
+                      className="font-mono-num text-2xs font-medium text-[#E6C27D] truncate"
+                    >
                       {activeEarnings.symbol} ER {activeEarnings.nextReportDate}
                       {activeEarnings.timing ? ` ${activeEarnings.timing}` : ''}
                     </span>
@@ -685,6 +713,7 @@ export const TosLeftRail: React.FC<TosLeftRailProps> = React.memo(
                       <span className="text-[#C6CCD5] truncate">{ord.contractLabel}</span>
                     </div>
                     <span
+                      title={st.title}
                       className={`px-1 py-px rounded-[4px] border text-2xs font-semibold shrink-0 whitespace-nowrap ${st.cls}`}
                     >
                       {st.label}

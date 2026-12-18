@@ -68,12 +68,17 @@ export function sumOpenWorkingCloseQty(
   accountNumber?: string,
 ): number {
   let total = 0;
+  const targetOptLower = optionId.trim().toLowerCase();
   for (const order of brokerOrders) {
     if (accountNumber && order.accountNumber !== accountNumber) continue;
     if (excludeBrokerOrderId && order.brokerOrderId === excludeBrokerOrderId) continue;
     if (!isBrokerOrderOpen(order)) continue;
     for (const leg of order.legs) {
-      if (leg.optionId === optionId && leg.side === closeSide && leg.positionEffect === 'close') {
+      if (
+        leg.optionId.trim().toLowerCase() === targetOptLower &&
+        leg.side === closeSide &&
+        leg.positionEffect === 'close'
+      ) {
         total += order.remainingQuantity * leg.ratioQuantity;
       }
     }
@@ -102,13 +107,20 @@ export function sumUnmatchedLocalCloseQty(
     if (bo.refId) brokerRefIds.add(bo.refId);
   }
   let total = 0;
+  const targetOptLower = optionId.trim().toLowerCase();
   const seenIds = new Set<string>();
   for (const lo of localOrders) {
     if (seenIds.has(lo.id)) continue;
     seenIds.add(lo.id);
     if (accountNumber && lo.accountNumber !== accountNumber) continue;
     if (TERMINAL_ORDER_STATES.has(lo.state)) continue;
-    if (lo.optionId !== optionId || lo.side !== closeSide || lo.positionEffect !== 'close') continue;
+    if (
+      lo.optionId.trim().toLowerCase() !== targetOptLower ||
+      lo.side !== closeSide ||
+      lo.positionEffect !== 'close'
+    ) {
+      continue;
+    }
     if (excludeBrokerOrderId && lo.brokerOrderId === excludeBrokerOrderId) continue;
     if (lo.brokerOrderId && brokerIds.has(lo.brokerOrderId)) continue;
     if (brokerRefIds.has(lo.refId)) continue;
@@ -281,9 +293,10 @@ export function evaluateOrderGuards(input: GuardrailInput): GuardEvaluation {
   }
 
   // 4. Hard contract lock check (non-terminal in-flight mutations on same account + optionId)
+  const intentOptLower = intent.optionId.trim().toLowerCase();
   const activeLocks = lockingLocalOrders.filter(
     (o) =>
-      o.optionId === intent.optionId &&
+      o.optionId.trim().toLowerCase() === intentOptLower &&
       o.accountNumber === intent.accountNumber &&
       CONTRACT_LOCKING_STATES.has(o.state),
   );
@@ -589,7 +602,7 @@ export function evaluateOrderGuards(input: GuardrailInput): GuardEvaluation {
   } else if (intent.action === 'STO') {
     if (
       position &&
-      position.optionId === intent.optionId &&
+      position.optionId.trim().toLowerCase() === intent.optionId.trim().toLowerCase() &&
       position.accountNumber === intent.accountNumber &&
       position.positionType === 'long' &&
       position.quantity > 0
@@ -633,7 +646,7 @@ export function evaluateOrderGuards(input: GuardrailInput): GuardEvaluation {
   } else if (intent.action === 'BTO') {
     if (
       position &&
-      position.optionId === intent.optionId &&
+      position.optionId.trim().toLowerCase() === intent.optionId.trim().toLowerCase() &&
       position.accountNumber === intent.accountNumber &&
       position.positionType === 'short' &&
       position.quantity > 0

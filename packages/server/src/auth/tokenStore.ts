@@ -486,11 +486,13 @@ export function createDefaultTokenStore(opts?: {
   dataDir?: string;
   preferFile?: boolean;
 }): TokenStore {
-  if (opts?.preferFile || process.env['RH_TOKEN_STORE'] === 'file') {
-    return new EncryptedFileTokenStore(opts);
+  const envService = (process.env['RH_KEYCHAIN_SERVICE'] ?? '').trim();
+  const resolvedOpts = envService && !opts?.service ? { ...opts, service: envService } : opts;
+  if (resolvedOpts?.preferFile || process.env['RH_TOKEN_STORE'] === 'file') {
+    return new EncryptedFileTokenStore(resolvedOpts);
   }
   if (process.env['RH_TOKEN_STORE'] === 'memory') {
     return new InMemoryTokenStore();
   }
-  return new KeychainTokenStore(opts);
+  return new KeychainTokenStore(resolvedOpts);
 }

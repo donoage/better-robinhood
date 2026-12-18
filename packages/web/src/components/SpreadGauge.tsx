@@ -245,7 +245,7 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
         }`}
       >
         {/* Top Caption: NBBO Depth + Spread + Active Execution Tag */}
-        <div className="flex items-center justify-between gap-1.5 text-compact whitespace-nowrap">
+        <div className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1 text-compact whitespace-nowrap">
           <div className="flex items-center gap-1.5 min-w-0">
             <span
               className={`uppercase tracking-wider font-semibold text-compact ${
@@ -258,7 +258,9 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
               title={
                 overnightMarkOnly
                   ? 'Live 15s overnight mark from Robinhood 24/5 feed (Robinhood MCP option NBBO pauses outside RTH)'
-                  : undefined
+                  : hasBothSides
+                    ? `Bid-Ask spread: $${(spreadSubCents / SUBCENTS_PER_DOLLAR).toFixed(2)} (${(spreadBps / 100).toFixed(1)}% of mid)`
+                    : undefined
               }
               className={`font-mono-num px-1.5 py-px rounded-[4px] text-compact font-medium ${
                 overnightMarkOnly
@@ -277,7 +279,7 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
               {overnightMarkOnly
                 ? 'NBBO paused'
                 : hasBothSides
-                  ? `Δ $${(spreadSubCents / SUBCENTS_PER_DOLLAR).toFixed(2)} · ${(spreadBps / 100).toFixed(1)}%`
+                  ? `$${(spreadSubCents / SUBCENTS_PER_DOLLAR).toFixed(2)} · ${(spreadBps / 100).toFixed(1)}%`
                   : hasBid
                     ? 'No ask'
                     : hasAsk
@@ -535,7 +537,15 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
             >
               <span>Bid</span>
               {isInteractive && (
-                <span className={isPaper ? 'text-[#7C828D]' : 'text-[#646A75]'}>B</span>
+                <kbd
+                  className={`px-1 py-0 rounded-[3px] border text-2xs leading-tight font-mono-num ${
+                    isPaper
+                      ? 'bg-[#E5E1D7] border-[#181A1E]/[0.14] text-[#5C626E]'
+                      : 'bg-[#141517] border-white/[0.10] text-[#7E8591]'
+                  }`}
+                >
+                  B
+                </kbd>
               )}
             </div>
             <div
@@ -583,7 +593,15 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
             >
               <span>Mid</span>
               {isInteractive && (
-                <span className={isPaper ? 'text-[#7C828D]' : 'text-[#646A75]'}>M</span>
+                <kbd
+                  className={`px-1 py-0 rounded-[3px] border text-2xs leading-tight font-mono-num ${
+                    isPaper
+                      ? 'bg-[#E5E1D7] border-[#181A1E]/[0.14] text-[#5C626E]'
+                      : 'bg-[#141517] border-white/[0.10] text-[#7E8591]'
+                  }`}
+                >
+                  M
+                </kbd>
               )}
             </div>
             <div
@@ -626,7 +644,15 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
               }`}
             >
               {isInteractive ? (
-                <span className={isPaper ? 'text-[#7C828D]' : 'text-[#646A75]'}>A</span>
+                <kbd
+                  className={`px-1 py-0 rounded-[3px] border text-2xs leading-tight font-mono-num ${
+                    isPaper
+                      ? 'bg-[#E5E1D7] border-[#181A1E]/[0.14] text-[#5C626E]'
+                      : 'bg-[#141517] border-white/[0.10] text-[#7E8591]'
+                  }`}
+                >
+                  A
+                </kbd>
               ) : (
                 <span />
               )}
@@ -645,11 +671,12 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
         {/* Sleek Hairline Bid-vs-Ask Size Liquidity Bar */}
         <div className="flex items-center justify-between gap-2 text-compact font-mono-num whitespace-nowrap">
           <span
+            title="Contracts quoted at best Bid"
             className={`font-medium shrink-0 ${
               isPaper ? 'text-[#1E8A7E]' : 'text-[#26A69A]/90'
             }`}
           >
-            {bidSize != null ? bidSize.toLocaleString('en-US') : '—'}
+            {bidSize != null ? `${bidSize.toLocaleString('en-US')} bid` : '—'}
           </span>
 
           {totalSize > 0 ? (
@@ -706,11 +733,12 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
           )}
 
           <span
+            title="Contracts quoted at best Ask"
             className={`font-medium shrink-0 ${
               isPaper ? 'text-[#C44E43]' : 'text-[#DE6E62]/90'
             }`}
           >
-            {askSize != null ? askSize.toLocaleString('en-US') : '—'}
+            {askSize != null ? `${askSize.toLocaleString('en-US')} ask` : '—'}
           </span>
         </div>
       </div>

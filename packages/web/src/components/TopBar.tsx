@@ -1,4 +1,5 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { BetterRobinhoodMark } from './BrandMark';
 import {
   formatCentsDisplay,
   SUBCENTS_PER_DOLLAR,
@@ -198,86 +199,6 @@ const ArmedCountdown: React.FC<{
   );
 });
 ArmedCountdown.displayName = 'ArmedCountdown';
-
-/* ==================== Bespoke OpenMarket-Inspired Ascending Ribbon & Flame-Node Emblem ==================== */
-
-const PrismApexMark: React.FC<{
-  tone: 'sim' | 'oneclick' | 'hold' | 'live' | 'readonly';
-}> = React.memo(({ tone }) => {
-  const uid = useId();
-  const nodeColor = {
-    sim: '#D4A14B',
-    oneclick: '#D1594D',
-    hold: '#D4A14B',
-    live: '#26A69A',
-    readonly: '#26A69A',
-  }[tone];
-
-  return (
-    <svg
-      width={24}
-      height={24}
-      viewBox="0 0 26 26"
-      className="shrink-0 block"
-      aria-hidden="true"
-    >
-      <defs>
-        <linearGradient id={`${uid}-om-bg`} x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stopColor="#1F2126" />
-          <stop offset="100%" stopColor="#141517" />
-        </linearGradient>
-        <linearGradient id={`${uid}-om-ribbon`} x1="12%" y1="88%" x2="88%" y2="14%">
-          <stop offset="0%" stopColor="#D1594D" />
-          <stop offset="34%" stopColor="#D4A14B" />
-          <stop offset="68%" stopColor="#8C7AE6" />
-          <stop offset="100%" stopColor="#26A69A" />
-        </linearGradient>
-        <radialGradient id={`${uid}-om-glow`} cx="78%" cy="22%" r="48%">
-          <stop offset="0%" stopColor={nodeColor} stopOpacity="0.45" />
-          <stop offset="100%" stopColor={nodeColor} stopOpacity="0" />
-        </radialGradient>
-      </defs>
-      {/* Matte rounded badge frame */}
-      <rect
-        x={1.25}
-        y={1.25}
-        width={23.5}
-        height={23.5}
-        rx={6}
-        fill={`url(#${uid}-om-bg)`}
-        stroke="rgba(255,255,255,0.12)"
-        strokeWidth={1}
-      />
-      {/* Soft ambient apex halo */}
-      <circle cx={19.2} cy={7.2} r={7.5} fill={`url(#${uid}-om-glow)`} className="motion-safe:animate-pulse" />
-      {/* Secondary translucent echo ribbon */}
-      <path
-        d="M5.4 19.6 C9.4 18.8, 10.6 13.6, 13.8 12.1 C16.3 10.9, 17.6 9.5, 19.3 7.1"
-        fill="none"
-        stroke={`url(#${uid}-om-ribbon)`}
-        strokeWidth={3.4}
-        strokeLinecap="round"
-        opacity={0.28}
-      />
-      {/* Primary ascending iridescent light ribbon */}
-      <path
-        d="M5.4 19.2 C9.2 18.4, 10.8 13.1, 14.0 11.7 C16.4 10.6, 17.7 9.2, 19.3 7.0"
-        fill="none"
-        stroke={`url(#${uid}-om-ribbon)`}
-        strokeWidth={1.85}
-        strokeLinecap="round"
-      />
-      {/* Glowing 4-point apex flame-node star */}
-      <path
-        d="M19.3 4.2 L20.1 6.2 L22.1 7.0 L20.1 7.8 L19.3 9.8 L18.5 7.8 L16.5 7.0 L18.5 6.2 Z"
-        fill="#F4F5F7"
-        className="motion-safe:animate-pulse"
-      />
-      <circle cx={19.3} cy={7.0} r={1.05} fill={nodeColor} />
-    </svg>
-  );
-});
-PrismApexMark.displayName = 'PrismApexMark';
 
 /* ==================== TopBar Component ==================== */
 
@@ -516,15 +437,17 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               : ''
         }`}
       >
-        {/* Group 1 (Left): Prism Mark + Compact Account/Mode Pill + Instant-Snap Workspace Switcher */}
+        {/* Group 1 (Left): Better Robinhood Mark + Compact Account/Mode Pill + Instant-Snap Workspace Switcher */}
         <div className="flex items-center gap-1.5 min-[1200px]:gap-2 shrink-0">
-          <div className="flex items-center gap-2 min-[1024px]:pr-2 min-[1024px]:border-r min-[1024px]:border-white/[0.075] shrink-0">
-            <PrismApexMark tone={brandTone} />
+          <div
+            title="Better Robinhood"
+            className="flex items-center gap-2 min-[1024px]:pr-2 min-[1024px]:border-r min-[1024px]:border-white/[0.075] shrink-0"
+          >
+            <BetterRobinhoodMark size={24} tone={brandTone} />
             <div className="hidden min-[1560px]:block leading-none">
-              <div className="font-display font-semibold text-xs tracking-[0.04em] text-[#F4F5F7] whitespace-nowrap inline-flex items-center gap-1">
-                <span>APEX</span>
-                <span className="w-1.5 h-1.5 rounded-full bg-[#D1594D] inline-block" aria-hidden="true" />
-                <span className="text-[#9BA1AE] font-medium">RH</span>
+              <div className="font-display font-semibold text-xs tracking-[0.015em] text-[#F4F5F7] whitespace-nowrap inline-flex items-center gap-1">
+                <span className="text-[#26A69A]">Better</span>
+                <span>Robinhood</span>
               </div>
               <div className="text-2xs font-mono-num text-[#7A8190] tracking-wider uppercase whitespace-nowrap mt-0.5">
                 {snapshot?.marketSessionLabel ?? 'TELEMETRY'}
@@ -1443,7 +1366,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                       <span>Enable LIVE to Arm Execution</span>
                     </div>
                     <p className="text-data text-[#9BA1AE] leading-relaxed">
-                      Cockpit is currently in <strong className="text-[#F4F5F7]">READ-ONLY</strong>{' '}
+                      Better Robinhood is currently in <strong className="text-[#F4F5F7]">READ-ONLY</strong>{' '}
                       mode. Enable LIVE order routing on{' '}
                       <strong className="text-white">
                         {maskAccountNumber(activeAccount?.accountNumber)}

@@ -13,6 +13,7 @@ import {
   type DesktopBuildConfig,
   type ReadyIpcMessage,
 } from './security.js';
+import { TRAY_ICON_1X_PNG_B64, TRAY_ICON_2X_PNG_B64 } from './trayIcon.js';
 
 const currentDir = dirname(fileURLToPath(import.meta.url));
 const desktopIpcSecret = randomBytes(24).toString('base64url');
@@ -32,12 +33,20 @@ function resolveServerEntryPath(): string {
 }
 
 function buildTrayIcon() {
-  const svg =
-    '<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18">' +
-    '<rect width="18" height="18" rx="4" fill="#10b981"/>' +
-    '<path d="M5 12.5L9 5.5L13 12.5H5Z" fill="#052e16"/>' +
-    '</svg>';
-  return nativeImage.createFromDataURL(`data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`);
+  const img = nativeImage.createEmpty();
+  img.addRepresentation({
+    scaleFactor: 1,
+    width: 18,
+    height: 18,
+    buffer: Buffer.from(TRAY_ICON_1X_PNG_B64, 'base64'),
+  });
+  img.addRepresentation({
+    scaleFactor: 2,
+    width: 18,
+    height: 18,
+    buffer: Buffer.from(TRAY_ICON_2X_PNG_B64, 'base64'),
+  });
+  return img;
 }
 
 function buildSanitizedChildEnv(config: DesktopBuildConfig): NodeJS.ProcessEnv {

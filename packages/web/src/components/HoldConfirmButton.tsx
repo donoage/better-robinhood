@@ -230,19 +230,19 @@ export const HoldConfirmButton: React.FC<HoldConfirmButtonProps> = React.memo(
         )}
 
         <span
-          className={`relative z-10 inline-flex items-center gap-1.5 whitespace-nowrap ${
+          className={`relative z-10 inline-flex items-center justify-center gap-1.5 min-w-0 max-w-full whitespace-nowrap ${
             isHolding ? palette.holdText : ''
           }`}
         >
           {isExecuting ? (
-            executingLabel ?? label
+            <span className="truncate">{executingLabel ?? label}</span>
           ) : isConfirming ? (
             <>
-              <span>{confirmLabel ?? 'Confirm'}</span>
+              <span className="truncate">{confirmLabel ?? 'Confirm'}</span>
               <span
-                className={`font-mono-num text-data px-1 py-0.5 rounded ${palette.confirmBadge} ${
-                  confirmLocked ? 'opacity-60' : 'opacity-100'
-                }`}
+                className={`font-mono-num shrink-0 px-1 rounded ${
+                  size === 'xs' ? 'text-2xs py-0' : 'text-compact py-0.5'
+                } ${palette.confirmBadge} ${confirmLocked ? 'opacity-60' : 'opacity-100'}`}
               >
                 {confirmRemainingSec}s
               </span>

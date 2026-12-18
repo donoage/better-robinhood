@@ -936,8 +936,10 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
         suppressRangeEmitRef.current = true;
         try {
           if (count > 0) {
+            const fromIdx =
+              count > DEFAULT_INITIAL_VISIBLE_BARS ? count - DEFAULT_INITIAL_VISIBLE_BARS : -1;
             chart.timeScale().setVisibleLogicalRange({
-              from: -1,
+              from: fromIdx,
               to: count - 1 + RIGHT_OFFSET_BARS,
             });
           } else {

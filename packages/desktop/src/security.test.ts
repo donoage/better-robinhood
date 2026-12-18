@@ -10,6 +10,7 @@ import {
   parseReadyIpcLine,
   resolvePlatformUpdateSlug,
 } from './security.js';
+import { TRAY_ICON_1X_PNG_B64, TRAY_ICON_2X_PNG_B64 } from './trayIcon.js';
 
 describe('Desktop shell security guards', () => {
   it('strictly allowlists HTTPS external URLs for OAuth and configured control plane only', () => {
@@ -94,5 +95,19 @@ describe('Desktop shell security guards', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('embeds valid 18x18 (@1x) and 36x36 (@2x) raster PNGs for Electron tray icon', () => {
+    const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const buf1x = Buffer.from(TRAY_ICON_1X_PNG_B64, 'base64');
+    const buf2x = Buffer.from(TRAY_ICON_2X_PNG_B64, 'base64');
+
+    expect(buf1x.subarray(0, 8).equals(pngSignature)).toBe(true);
+    expect(buf1x.readUInt32BE(16)).toBe(18);
+    expect(buf1x.readUInt32BE(20)).toBe(18);
+
+    expect(buf2x.subarray(0, 8).equals(pngSignature)).toBe(true);
+    expect(buf2x.readUInt32BE(16)).toBe(36);
+    expect(buf2x.readUInt32BE(20)).toBe(36);
   });
 });

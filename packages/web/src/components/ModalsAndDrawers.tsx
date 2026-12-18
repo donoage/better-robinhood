@@ -655,7 +655,7 @@ export const ShortcutsModal: React.FC<{ open: boolean; onClose: () => void }> = 
         tabIndex={-1}
         role="dialog"
         aria-modal="true"
-        aria-label="Cockpit Keyboard Shortcuts"
+        aria-label="Better Robinhood Keyboard Shortcuts"
         className="animate-mode-pop w-full max-w-[490px] rounded-[6px] cockpit-elevated border border-white/[0.11] overflow-hidden focus:outline-none"
         onClick={(e) => e.stopPropagation()}
       >
@@ -663,7 +663,7 @@ export const ShortcutsModal: React.FC<{ open: boolean; onClose: () => void }> = 
           <div className="flex items-center gap-2">
             <Keyboard className="w-4 h-4 text-[#E8EAEE]" />
             <h2 className="font-display font-bold text-sm text-[#E8EAEE]">
-              Cockpit Keyboard Shortcuts
+              Better Robinhood Keyboard Shortcuts
             </h2>
           </div>
           <button

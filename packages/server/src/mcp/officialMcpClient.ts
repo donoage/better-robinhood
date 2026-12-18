@@ -421,6 +421,67 @@ export function floorIsoToMinute(isoOrMs: string | number): string {
   return new Date(Math.floor(ms / 60_000) * 60_000).toISOString();
 }
 
+export function floorIsoTo15Minute(isoOrMs: string | number): string {
+  const ms = typeof isoOrMs === 'number' ? isoOrMs : Date.parse(isoOrMs);
+  if (!Number.isFinite(ms)) return typeof isoOrMs === 'string' ? isoOrMs : new Date().toISOString();
+  return new Date(Math.floor(ms / 900_000) * 900_000).toISOString();
+}
+
+export function ceilIsoTo15Minute(isoOrMs: string | number, maxMs?: number): string {
+  const ms = typeof isoOrMs === 'number' ? isoOrMs : Date.parse(isoOrMs);
+  if (!Number.isFinite(ms)) return typeof isoOrMs === 'string' ? isoOrMs : new Date().toISOString();
+  let ceiledMs = Math.ceil(ms / 900_000) * 900_000;
+  if (maxMs !== undefined && Number.isFinite(maxMs) && ceiledMs > maxMs) {
+    ceiledMs = Math.floor(maxMs / 60_000) * 60_000;
+  }
+  return new Date(ceiledMs).toISOString();
+}
+
+/**
+ * Aggregates 5-minute bars (sorted or unsorted) into 15-minute (900s) OHLCV buckets.
+ * Robinhood MCP historical endpoints expose '5minute' rather than native '15minute' bars.
+ */
+export function aggregateFiveMinuteBarsTo15Minute(bars: readonly CandleBar[]): CandleBar[] {
+  if (bars.length === 0) return [];
+  const buckets = new Map<
+    number,
+    { bar: CandleBar; firstTimeSec: number; lastTimeSec: number }
+  >();
+  for (const bar of bars) {
+    const bucketSec = Math.floor(bar.timeSec / 900) * 900;
+    const existing = buckets.get(bucketSec);
+    if (!existing) {
+      buckets.set(bucketSec, {
+        bar: {
+          timeSec: bucketSec,
+          open: bar.open,
+          high: bar.high,
+          low: bar.low,
+          close: bar.close,
+          volume: bar.volume,
+        },
+        firstTimeSec: bar.timeSec,
+        lastTimeSec: bar.timeSec,
+      });
+    } else {
+      if (bar.timeSec < existing.firstTimeSec) {
+        existing.firstTimeSec = bar.timeSec;
+        existing.bar.open = bar.open;
+      }
+      if (bar.timeSec > existing.lastTimeSec) {
+        existing.lastTimeSec = bar.timeSec;
+        existing.bar.close = bar.close;
+      }
+      existing.bar.high = Math.max(existing.bar.high, bar.high);
+      existing.bar.low = Math.min(existing.bar.low, bar.low);
+      existing.bar.volume += bar.volume;
+    }
+  }
+  return [...buckets.values()]
+    .map((entry) => entry.bar)
+    .sort((a, b) => a.timeSec - b.timeSec);
+}
+
 /**
  * Computes a minute-floored ISO start_time for historical candle queries that stays
  * under Robinhood MCP's 5,000-bar cap while walking past weekends onto Friday's session.
@@ -452,7 +513,8 @@ export function computeHistoricalStartIso(
     minute: is24x5 ? 3 : bounds === 'extended' ? 4 : 11,
     '5minute': is24x5 ? 13 : 22,
     '10minute': 22,
-    '15minute': 22,
+    // 15minute is fetched upstream as 5minute and aggregated 3:1, so match 5minute's cap-safe window
+    '15minute': is24x5 ? 13 : 22,
     '30minute': 35,
     hour: 35,
     '4hour': 120,
@@ -479,6 +541,9 @@ export function computeHistoricalStartIso(
         tradingDaysLeft -= 1;
       }
       guard += 1;
+    }
+    if (interval === '15minute') {
+      return floorIsoTo15Minute(cursorMs);
     }
     return floorIsoToMinute(cursorMs);
   }
@@ -2277,7 +2342,11 @@ export class OfficialRobinhoodMcpClient {
       week: 1095 * 86_400_000,         // ~156 intervals
       month: 3650 * 86_400_000,        // ~122 intervals
     };
-    return floorIsoToMinute(nowMs - lookbackMs[interval]);
+    const startMs = nowMs - lookbackMs[interval];
+    if (interval === '15minute') {
+      return new Date(Math.floor(startMs / 900_000) * 900_000).toISOString();
+    }
+    return floorIsoToMinute(startMs);
   }
 
   async getIndexHistoricals(
@@ -2330,13 +2399,26 @@ export class OfficialRobinhoodMcpClient {
         ? getMostRecentRegularSessionCloseMs(nowMs)
         : nowMs;
     const endTimeIso = params.endTimeIso
-      ? floorIsoToMinute(params.endTimeIso)
+      ? wants15Min
+        ? ceilIsoTo15Minute(params.endTimeIso, nowMs)
+        : floorIsoToMinute(params.endTimeIso)
       : isOutsideRthIntraday
-        ? floorIsoToMinute(anchorEndMs)
+        ? wants15Min
+          ? floorIsoTo15Minute(anchorEndMs)
+          : floorIsoToMinute(anchorEndMs)
         : undefined;
-    const startTimeIso = params.startTimeIso
-      ? floorIsoToMinute(params.startTimeIso)
+    let startTimeIso = params.startTimeIso
+      ? wants15Min
+        ? floorIsoTo15Minute(params.startTimeIso)
+        : floorIsoToMinute(params.startTimeIso)
       : this.computeIndexHistoricalStartIso(anchorEndMs, params.interval);
+    if (wants15Min && endTimeIso) {
+      const startMs = Date.parse(startTimeIso);
+      const endMs = Date.parse(endTimeIso);
+      if (Number.isFinite(startMs) && Number.isFinite(endMs) && startMs >= endMs) {
+        startTimeIso = floorIsoTo15Minute(endMs - 900_000);
+      }
+    }
 
     const args = this.filterArgsBySchema('get_index_historicals', {
       instrument_ids: ids,
@@ -2412,20 +2494,13 @@ export class OfficialRobinhoodMcpClient {
       const chosenMap = nonInterp.size > 0 ? nonInterp : allBars;
       let sorted = [...chosenMap.values()].sort((a, b) => a.timeSec - b.timeSec);
       if (wants15Min && sorted.length > 0) {
-        const buckets = new Map<number, CandleBar>();
-        for (const bar of sorted) {
-          const bucketSec = Math.floor(bar.timeSec / 900) * 900;
-          const existing = buckets.get(bucketSec);
-          if (!existing) {
-            buckets.set(bucketSec, { ...bar, timeSec: bucketSec });
-          } else {
-            existing.high = Math.max(existing.high, bar.high);
-            existing.low = Math.min(existing.low, bar.low);
-            existing.close = bar.close;
-            existing.volume += bar.volume;
+        if (endTimeIso) {
+          const endBoundarySec = Math.floor(Date.parse(endTimeIso) / 1000);
+          if (Number.isFinite(endBoundarySec)) {
+            sorted = sorted.filter((bar) => bar.timeSec < endBoundarySec);
           }
         }
-        sorted = [...buckets.values()].sort((a, b) => a.timeSec - b.timeSec);
+        sorted = aggregateFiveMinuteBarsTo15Minute(sorted);
       }
 
       const bars = sorted.length > MAX_BARS ? sorted.slice(-MAX_BARS) : sorted;
@@ -2481,18 +2556,33 @@ export class OfficialRobinhoodMcpClient {
       if (this.capabilities && !this.capabilities.hasEquityHistoricals) return;
 
       const bounds = (params.bounds ?? 'regular') as ChartBounds;
+      const wants15Min = params.interval === '15minute';
+      const upstreamInterval: ChartInterval = wants15Min ? '5minute' : params.interval;
       const nowMs = this.clock.now();
-      const endTimeIso = params.endTimeIso ? floorIsoToMinute(params.endTimeIso) : undefined;
+      const endTimeIso = params.endTimeIso
+        ? wants15Min
+          ? ceilIsoTo15Minute(params.endTimeIso, nowMs)
+          : floorIsoToMinute(params.endTimeIso)
+        : undefined;
       const anchorEndMs = endTimeIso ? Date.parse(endTimeIso) || nowMs : nowMs;
-      const startTimeIso = params.startTimeIso
-        ? floorIsoToMinute(params.startTimeIso)
+      let startTimeIso = params.startTimeIso
+        ? wants15Min
+          ? floorIsoTo15Minute(params.startTimeIso)
+          : floorIsoToMinute(params.startTimeIso)
         : computeHistoricalStartIso(anchorEndMs, params.interval, bounds);
+      if (wants15Min && endTimeIso) {
+        const startMs = Date.parse(startTimeIso);
+        const endMs = Date.parse(endTimeIso);
+        if (Number.isFinite(startMs) && Number.isFinite(endMs) && startMs >= endMs) {
+          startTimeIso = floorIsoTo15Minute(endMs - 900_000);
+        }
+      }
 
       const rawArgs: Record<string, unknown> = {
         symbols: eqSyms,
         start_time: startTimeIso,
         ...(endTimeIso ? { end_time: endTimeIso } : {}),
-        interval: params.interval,
+        interval: upstreamInterval,
         bounds,
       };
       const args = this.filterArgsBySchema('get_equity_historicals', rawArgs);
@@ -2501,7 +2591,7 @@ export class OfficialRobinhoodMcpClient {
 
       const raw = await this.callToolRaw('get_equity_historicals', args, {
         lane: safeLane,
-        coalesceKey: `get_equity_historicals:${sortedKey}:${params.interval}:${bounds}:${startTimeIso}:${endTimeIso ?? 'now'}`,
+        coalesceKey: `get_equity_historicals:${sortedKey}:${upstreamInterval}:${bounds}:${startTimeIso}:${endTimeIso ?? 'now'}`,
         idempotent: true,
       });
 
@@ -2558,7 +2648,16 @@ export class OfficialRobinhoodMcpClient {
           });
         }
 
-        const sortedBars = [...byTime.values()].sort((a, b) => a.timeSec - b.timeSec);
+        let sortedBars = [...byTime.values()].sort((a, b) => a.timeSec - b.timeSec);
+        if (wants15Min && sortedBars.length > 0) {
+          if (endTimeIso) {
+            const endBoundarySec = Math.floor(Date.parse(endTimeIso) / 1000);
+            if (Number.isFinite(endBoundarySec)) {
+              sortedBars = sortedBars.filter((bar) => bar.timeSec < endBoundarySec);
+            }
+          }
+          sortedBars = aggregateFiveMinuteBarsTo15Minute(sortedBars);
+        }
         const bars = sortedBars.length > MAX_BARS ? sortedBars.slice(-MAX_BARS) : sortedBars;
 
         out.set(symbol, {
@@ -3326,7 +3425,9 @@ export class OfficialRobinhoodMcpClient {
       reqBounds: ChartBounds,
       reqStartTime: string,
     ): Promise<CandleBar[]> => {
-      const flooredStartTime = floorIsoToMinute(reqStartTime);
+      const flooredStartTime = wants15Min
+        ? floorIsoTo15Minute(reqStartTime)
+        : floorIsoToMinute(reqStartTime);
       const args = this.filterArgsBySchema('get_option_historicals', {
         instrument_ids: [trimmed],
         start_time: flooredStartTime,
@@ -3403,27 +3504,7 @@ export class OfficialRobinhoodMcpClient {
 
       // Per Robinhood MCP schema: there is no '15minute' bar — request '5minute' and aggregate every 3 bars
       if (wants15Min && sorted.length > 0) {
-        const buckets = new Map<number, CandleBar>();
-        for (const bar of sorted) {
-          const bucketSec = Math.floor(bar.timeSec / 900) * 900;
-          const existing = buckets.get(bucketSec);
-          if (!existing) {
-            buckets.set(bucketSec, {
-              timeSec: bucketSec,
-              open: bar.open,
-              high: bar.high,
-              low: bar.low,
-              close: bar.close,
-              volume: bar.volume,
-            });
-          } else {
-            existing.high = Math.max(existing.high, bar.high);
-            existing.low = Math.min(existing.low, bar.low);
-            existing.close = bar.close;
-            existing.volume += bar.volume;
-          }
-        }
-        sorted = [...buckets.values()].sort((a, b) => a.timeSec - b.timeSec);
+        sorted = aggregateFiveMinuteBarsTo15Minute(sorted);
       }
 
       return sorted.length > MAX_BARS ? sorted.slice(-MAX_BARS) : sorted;

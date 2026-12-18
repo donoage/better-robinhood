@@ -3538,7 +3538,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       }
       const session = getRequestSession(req);
       if (!session) {
-        return reply.code(401).send({ error: 'Local cockpit session required', code: 'SESSION_REQUIRED' });
+        return reply.code(401).send({ error: 'Local session required', code: 'SESSION_REQUIRED' });
       }
       if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
         const headerToken = req.headers['x-csrf-token'];

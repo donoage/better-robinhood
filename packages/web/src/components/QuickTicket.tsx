@@ -2438,7 +2438,7 @@ export const QuickTicket = React.memo(
           </div>
 
           {/* 5. Pinned Bottom Execution Footer: Single Compact Gate Row + Hero Submit Bar */}
-          <div className="shrink-0 px-3.5 py-3 border-t border-white/[0.075] bg-[#181A1E] space-y-2">
+          <div className="shrink-0 px-3 py-2.5 border-t border-white/[0.075] bg-[#181A1E] space-y-2">
             {/* Compact Single Inline Gate / Status Row (ONLY when needed!) */}
             {activeFooterGate === 'readonly' && (
               <div className="px-2.5 py-1.5 rounded-[4px] bg-[#141517] border border-white/[0.09] flex items-center justify-between gap-2 text-data">
@@ -2516,7 +2516,7 @@ export const QuickTicket = React.memo(
               )}
 
             {/* Hero Full-Width Execution Bar: Primary CTA + Compact ⚡ MKT Override */}
-            <div className="h-9 flex items-center gap-1.5" onMouseEnter={handleHoverWarmQuote}>
+            <div className="h-10 flex items-center gap-1.5" onMouseEnter={handleHoverWarmQuote}>
               <HoldConfirmButton
                 key={`primary:${activeAccountNumber}:${qOptionId}:${action}:${orderType}:${quantity}:${pinnedLimitForKey}`}
                 mode={safetyMode}
@@ -2530,7 +2530,7 @@ export const QuickTicket = React.memo(
                 liveShimmer={false}
                 isLiveAccent={isLiveMode}
                 executingLabel="Routing…"
-                className={`flex-1 min-w-0 !h-10 !px-2.5 !rounded-[6px] font-display font-bold tracking-wide text-xs !shadow-none ${
+                className={`flex-1 !shrink min-w-0 !h-10 !px-2 !rounded-[6px] font-display font-bold !tracking-tight !text-data !shadow-none ${
                   isLiveMode && !primaryDisabled
                     ? isBuySide
                       ? '!bg-[#1E7E74] hover:!bg-[#249186] !border-[#26A69A]/55 !text-[#F0FAF9]'
@@ -2540,20 +2540,20 @@ export const QuickTicket = React.memo(
                 dataTestId="ticket-submit-btn"
                 label={
                   submitting ? (
-                    <span>Routing…</span>
+                    <span className="truncate">Routing…</span>
                   ) : kbdConfirmWaiting ? (
-                    <span className="inline-flex items-center gap-1 truncate">
-                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    <span className="inline-flex items-center gap-1 min-w-0 max-w-full">
+                      <CheckCircle2 className="w-3 h-3 shrink-0" />
                       <span className="truncate">
                         ⌘↵ Confirm {action} {quantity}× {quote.symbol}
                       </span>
                     </span>
                   ) : (
-                    <span className="inline-flex items-center gap-1 min-w-0 truncate">
+                    <span className="inline-flex items-center gap-1 min-w-0 max-w-full">
                       {(safetyMode !== 'SAFE' || orderType !== 'limit') && (
-                        <Zap className="w-3.5 h-3.5 shrink-0" />
+                        <Zap className="w-3 h-3 shrink-0" />
                       )}
-                      <span className="truncate">
+                      <span className="truncate tabular-nums">
                         {orderType === 'market'
                           ? 'MKT '
                           : orderType === 'smart_chase'
@@ -2569,18 +2569,12 @@ export const QuickTicket = React.memo(
                     </span>
                   )
                 }
-                confirmLabel={
-                  orderType === 'market'
-                    ? `CONFIRM MKT ${action} ${quantity}× ${quote.symbol}`
-                    : orderType === 'smart_chase'
-                      ? `CONFIRM SMART ${action} ${quantity}× ${quote.symbol}`
-                      : `CONFIRM ${action} ${quantity}× ${quote.symbol}`
-                }
+                confirmLabel={`CONFIRM ${action} ${quantity}× ${quote.symbol}`}
                 onWarmStart={handleIntentWarmQuote}
                 onExecute={() => handleExecute()}
               />
 
-              {/* Compact Secondary Override Capsule (⚡ MKT or ⚡ SMART) */}
+              {/* Compact Secondary Override Capsule (⚡ MKT or ⚡ SMART) — fixed width prevents horizontal layout shift on SAFE confirm */}
               {orderType !== 'market' ? (
                 <HoldConfirmButton
                   key={`secondary-mkt:${activeAccountNumber}:${qOptionId}:${action}:${orderType}:${quantity}`}
@@ -2593,11 +2587,11 @@ export const QuickTicket = React.memo(
                   idleTitle={`Override with an immediate Market ${actionMeta.verb.toLowerCase()} order for ${quantity}× ${quote.symbol}`}
                   executingLabel="MKT…"
                   dataTestId="ticket-mkt-btn"
-                  className="w-[74px] shrink-0 !h-10 !px-2 !rounded-[6px] font-mono-num font-bold text-xs"
+                  className="w-[70px] shrink-0 !h-10 !px-1.5 !rounded-[6px] font-mono-num font-bold !text-data"
                   label={
                     <span className="inline-flex items-center gap-1">
                       <Zap
-                        className={`w-3.5 h-3.5 ${
+                        className={`w-3 h-3 shrink-0 ${
                           secondaryDisabled ? 'text-[#686F7B]' : 'text-[#D4A14B]'
                         }`}
                       />
@@ -2620,11 +2614,11 @@ export const QuickTicket = React.memo(
                   idleTitle={`Override with a SMART Auto-Walk ${actionMeta.verb.toLowerCase()} order for ${quantity}× ${quote.symbol}`}
                   executingLabel="SMART…"
                   dataTestId="ticket-mkt-btn"
-                  className="w-[78px] shrink-0 !h-10 !px-2 !rounded-[6px] font-mono-num font-bold text-xs"
+                  className="w-[84px] shrink-0 !h-10 !px-1.5 !rounded-[6px] font-mono-num font-bold !text-data"
                   label={
                     <span className="inline-flex items-center gap-1">
                       <Zap
-                        className={`w-3.5 h-3.5 ${
+                        className={`w-3 h-3 shrink-0 ${
                           secondaryDisabled ? 'text-[#686F7B]' : 'text-[#D4A14B]'
                         }`}
                       />

@@ -541,7 +541,7 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
             <div className="rounded-[4px] bg-[#352814]/80 border border-[#D4A14B]/35 px-3 py-2 flex items-start gap-2 text-data text-[#E8C684]">
               <AlertTriangle className="w-3.5 h-3.5 text-[#D4A14B] shrink-0 mt-0.5" />
               <span>
-                Cockpit is in <strong className="text-[#E8EAEE]">READ-ONLY</strong>. You can arm levels
+                Better Robinhood is in <strong className="text-[#E8EAEE]">READ-ONLY</strong>. You can arm levels
                 now, but execution requires switching to <strong className="text-[#E8EAEE]">LIVE</strong>{' '}
                 before a trigger fires.
               </span>

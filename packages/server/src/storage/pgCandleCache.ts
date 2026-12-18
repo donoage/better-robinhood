@@ -1,5 +1,7 @@
 import {
   getEasternParts,
+  getMarketSessionStatus,
+  getMostRecentRegularSessionCloseMs,
   type CandleBar,
   type ChartBounds,
   type ChartInterval,
@@ -114,7 +116,25 @@ export function getTargetHistoryStartSec(
       startMs = nowMs - 3650 * 86_400_000;
       break;
   }
-  return Math.floor(startMs / 60_000) * 60;
+  const alignMs = interval === '15minute' ? 900_000 : 60_000;
+  return Math.floor(startMs / alignMs) * (alignMs / 1000);
+}
+
+/**
+ * Mirrors `getIndexHistoricals`'s outside-RTH anchor: intraday index queries outside regular
+ * market hours anchor to the most recent regular session close (16:00 ET) instead of wall-clock
+ * `nowMs`, so short-window index intervals (`15second`/`30second`) stay anchored to real bars.
+ */
+export function getHistoryAnchorEndMs(
+  nowMs: number,
+  isIndex: boolean,
+  interval: ChartInterval,
+): number {
+  const isInterday = interval === 'day' || interval === 'week' || interval === 'month';
+  if (isIndex && !isInterday && getMarketSessionStatus(nowMs).state === 'CLOSED') {
+    return getMostRecentRegularSessionCloseMs(nowMs);
+  }
+  return nowMs;
 }
 
 /**
@@ -129,10 +149,11 @@ export function getEffectiveTargetHistoryStartSec(
   interval: ChartInterval,
   bounds: ChartBounds,
 ): number {
-  const baseTargetSec = getTargetHistoryStartSec(nowMs, interval, bounds);
+  const anchorMs = getHistoryAnchorEndMs(nowMs, isIndex, interval);
+  const baseTargetSec = getTargetHistoryStartSec(anchorMs, interval, bounds);
   if (!isIndex) return baseTargetSec;
   const plan = getHistoryChunkPlan(true, interval, bounds);
-  let cursorMs = nowMs;
+  let cursorMs = anchorMs;
   for (let i = 0; i < plan.maxTotalChunks; i++) {
     const nextMs = plan.stepBackFrom(cursorMs);
     if (nextMs >= cursorMs) break;
@@ -141,7 +162,8 @@ export function getEffectiveTargetHistoryStartSec(
       return baseTargetSec;
     }
   }
-  const planFloorSec = Math.floor(cursorMs / 60_000) * 60;
+  const alignMs = interval === '15minute' ? 900_000 : 60_000;
+  const planFloorSec = Math.floor(cursorMs / alignMs) * (alignMs / 1000);
   return Math.max(baseTargetSec, planFloorSec);
 }
 
@@ -239,14 +261,14 @@ export function getHistoryChunkPlan(
       }
       return { stepBackFrom: (e) => subtractWeekdaysMs(e, 11), maxSyncChunks: 2, maxTotalChunks: 2 };
     case '5minute':
+    case '15minute':
       if (bounds === '24_5') {
-        // 13 weekdays * 288 bars/day = 3,744 bars (< 5,000 cap); 2 sync chunks = 22+ weekdays immediately
+        // 13 weekdays * 288 5m bars/day = 3,744 bars (< 5,000 cap); 2 sync chunks = 22+ weekdays immediately
         return { stepBackFrom: (e) => subtractWeekdaysMs(e, 13), maxSyncChunks: 2, maxTotalChunks: 2 };
       }
-      // regular (78/day) & extended (192/day): 22 weekdays = 1,716 / 4,224 bars (< 5,000 cap) in 1 call!
+      // regular (78/day) & extended (192/day): 22 weekdays = 1,716 / 4,224 5m bars (< 5,000 cap) in 1 call!
       return { stepBackFrom: (e) => subtractWeekdaysMs(e, 22), maxSyncChunks: 1, maxTotalChunks: 1 };
     case '10minute':
-    case '15minute':
       return { stepBackFrom: (e) => subtractWeekdaysMs(e, 22), maxSyncChunks: 1, maxTotalChunks: 1 };
     case '30minute':
     case 'hour':

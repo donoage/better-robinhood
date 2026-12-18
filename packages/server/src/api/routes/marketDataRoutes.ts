@@ -29,6 +29,7 @@ import {
 import { RequestLane } from '../../mcp/rateGovernor.js';
 import {
   getEffectiveTargetHistoryStartSec,
+  getHistoryAnchorEndMs,
   getHistoryChunkPlan,
   getMaxReturnedBars,
   INTERVAL_STEP_SEC,
@@ -309,6 +310,7 @@ export function registerMarketDataRoutes(
     earliestCoveredSec: number;
     targetStartSec: number;
     reqEpoch: number;
+    completedChunks?: number;
   }): void {
     if (!pgCandleCache?.isReady()) return;
     const { sym, interval, bounds, targetStartSec, reqEpoch } = params;
@@ -317,8 +319,10 @@ export function registerMarketDataRoutes(
     const isIndex = mcpClient.isKnownIndexSymbol(sym);
     const plan = getHistoryChunkPlan(isIndex, interval, bounds);
     const stepSec = INTERVAL_STEP_SEC[interval];
-    const alignSec = isIndex && interval === '15minute' ? 900 : 60;
-    if (params.earliestCoveredSec <= targetStartSec + stepSec || plan.maxTotalChunks <= plan.maxSyncChunks) {
+    const alignSec = interval === '15minute' ? 900 : 60;
+    const completedChunks = params.completedChunks ?? plan.maxSyncChunks;
+    const maxBgChunks = Math.max(0, plan.maxTotalChunks - completedChunks);
+    if (params.earliestCoveredSec <= targetStartSec + stepSec || maxBgChunks <= 0) {
       return;
     }
 
@@ -326,7 +330,6 @@ export function registerMarketDataRoutes(
     void (async () => {
       try {
         let cursorEndSec = Math.ceil(params.earliestCoveredSec / alignSec) * alignSec;
-        const maxBgChunks = Math.max(0, plan.maxTotalChunks - plan.maxSyncChunks);
         const maxBars = getMaxReturnedBars(interval, bounds);
         for (let chunkIdx = 0; chunkIdx < maxBgChunks; chunkIdx++) {
           if (
@@ -509,19 +512,21 @@ export function registerMarketDataRoutes(
             const cov = pgSeries?.coverage;
             const isIndex = mcpClient.isKnownIndexSymbol(sym);
             const symTargetStartSec = getSymTargetStartSec(sym);
-            const alignSec = isIndex && interval === '15minute' ? 900 : 60;
+            const symAnchorMs = getHistoryAnchorEndMs(nowMs, isIndex, interval);
+            const alignSec = interval === '15minute' ? 900 : 60;
             const plan = getHistoryChunkPlan(isIndex, interval, bounds);
             const oneChunkBackSec =
-              Math.floor(plan.stepBackFrom(nowMs) / (alignSec * 1000)) * alignSec;
+              Math.floor(plan.stepBackFrom(symAnchorMs) / (alignSec * 1000)) * alignSec;
             if (
               cov &&
               cov.earliestFetchedSec <= symTargetStartSec + stepSec &&
               cov.latestFetchedSec >= oneChunkBackSec
             ) {
+              const effectiveLatestSec = Math.min(cov.latestFetchedSec, Math.floor(symAnchorMs / 1000));
               const rawTail = Math.max(
                 symTargetStartSec,
                 oneChunkBackSec,
-                cov.latestFetchedSec - overlapSec,
+                effectiveLatestSec - overlapSec,
               );
               const symTailStart = Math.floor(rawTail / alignSec) * alignSec;
               if (isIndex) {
@@ -542,15 +547,33 @@ export function registerMarketDataRoutes(
             groupSyms: string[],
             groupStartSec: number,
             alignSec: number,
+            endBoundarySec?: number,
           ): Promise<void> =>
             (async () => {
-              const alignedStartSec = Math.floor(groupStartSec / alignSec) * alignSec;
+              let alignedStartSec = Math.floor(groupStartSec / alignSec) * alignSec;
+              if (endBoundarySec !== undefined && alignedStartSec >= endBoundarySec) {
+                alignedStartSec = endBoundarySec - alignSec;
+              }
               const startTimeIso = new Date(alignedStartSec * 1000).toISOString();
+              const endTimeIso =
+                endBoundarySec !== undefined
+                  ? new Date(endBoundarySec * 1000).toISOString()
+                  : undefined;
               const fetchedMap = await mcpClient.getEquityHistoricals(
-                { symbols: groupSyms, interval, bounds, startTimeIso },
+                {
+                  symbols: groupSyms,
+                  interval,
+                  bounds,
+                  startTimeIso,
+                  ...(endTimeIso ? { endTimeIso } : {}),
+                },
                 RequestLane.INTERACTIVE,
               );
               const fetchedAt = clock.now();
+              const latestCovSec =
+                endBoundarySec !== undefined
+                  ? Math.min(Math.floor(fetchedAt / 1000), endBoundarySec)
+                  : Math.floor(fetchedAt / 1000);
               await Promise.all(
                 groupSyms.map(async (sym) => {
                   const pgSeries = pgBySym.get(sym);
@@ -563,7 +586,7 @@ export function registerMarketDataRoutes(
                       bounds,
                       fetchedBars,
                       alignedStartSec,
-                      Math.floor(fetchedAt / 1000),
+                      latestCovSec,
                     );
                   }
                   const mergedBars = mergeCandleBars(pgSeries?.bars ?? [], fetchedBars, maxBars);
@@ -581,21 +604,114 @@ export function registerMarketDataRoutes(
             })();
 
           if (incrementalEquitySyms.length > 0) {
-            branches.push(runIncrementalGroup(incrementalEquitySyms, minIncEqStartSec, 60));
+            const eqAlignSec = interval === '15minute' ? 900 : 60;
+            branches.push(runIncrementalGroup(incrementalEquitySyms, minIncEqStartSec, eqAlignSec));
           }
           if (incrementalIndexSyms.length > 0) {
             const idxAlignSec = interval === '15minute' ? 900 : 60;
-            branches.push(runIncrementalGroup(incrementalIndexSyms, minIncIdxStartSec, idxAlignSec));
+            const idxAnchorMs = getHistoryAnchorEndMs(nowMs, true, interval);
+            const idxEndBoundarySec =
+              idxAnchorMs < nowMs
+                ? Math.floor(idxAnchorMs / (idxAlignSec * 1000)) * idxAlignSec
+                : undefined;
+            branches.push(
+              runIncrementalGroup(
+                incrementalIndexSyms,
+                minIncIdxStartSec,
+                idxAlignSec,
+                idxEndBoundarySec,
+              ),
+            );
           }
 
           if (coldSyms.length > 0) {
             branches.push(
               (async () => {
-                // Chunk 1: fetch latest chunk in one batched MCP call across all cold symbols
-                const fetchedChunk1 = await mcpClient.getEquityHistoricals(
-                  { symbols: coldSyms, interval, bounds },
-                  RequestLane.INTERACTIVE,
-                );
+                // Chunk 1: compute explicit start_time (and anchored end_time for off-hours indexes) from `nowMs`
+                // so Chunk 1 fetch, PG coverage, and Chunk 2 `end_time` never diverge across a clock boundary.
+                const coldAlignSec = interval === '15minute' ? 900 : 60;
+                const coldEqSyms = coldSyms.filter((s) => !mcpClient.isKnownIndexSymbol(s));
+                const coldIdxSyms = coldSyms.filter((s) => mcpClient.isKnownIndexSymbol(s));
+                const coldIdxSet = new Set(coldIdxSyms);
+
+                const computeColdChunkWindow = (isIndex: boolean): {
+                  chunk1StartSec: number;
+                  endBoundarySec?: number;
+                } => {
+                  const symTargetStartSec = getEffectiveTargetHistoryStartSec(
+                    nowMs,
+                    isIndex,
+                    interval,
+                    bounds,
+                  );
+                  const symAnchorMs = getHistoryAnchorEndMs(nowMs, isIndex, interval);
+                  const plan = getHistoryChunkPlan(isIndex, interval, bounds);
+                  const chunk1StartSec = Math.max(
+                    Math.floor(symTargetStartSec / coldAlignSec) * coldAlignSec,
+                    Math.floor(plan.stepBackFrom(symAnchorMs) / (coldAlignSec * 1000)) * coldAlignSec,
+                  );
+                  const endBoundarySec =
+                    symAnchorMs < nowMs
+                      ? Math.floor(symAnchorMs / (coldAlignSec * 1000)) * coldAlignSec
+                      : undefined;
+                  return { chunk1StartSec, endBoundarySec };
+                };
+
+                const eqWindow = coldEqSyms.length > 0 ? computeColdChunkWindow(false) : null;
+                const idxWindow = coldIdxSyms.length > 0 ? computeColdChunkWindow(true) : null;
+
+                const chunk1Fetches: Array<Promise<Map<string, SymbolCandles>>> = [];
+                if (coldEqSyms.length > 0 && eqWindow) {
+                  chunk1Fetches.push(
+                    mcpClient.getEquityHistoricals(
+                      {
+                        symbols: coldEqSyms,
+                        interval,
+                        bounds,
+                        startTimeIso: new Date(eqWindow.chunk1StartSec * 1000).toISOString(),
+                      },
+                      RequestLane.INTERACTIVE,
+                    ),
+                  );
+                }
+                if (coldIdxSyms.length > 0 && idxWindow) {
+                  chunk1Fetches.push(
+                    mcpClient.getEquityHistoricals(
+                      {
+                        symbols: coldIdxSyms,
+                        interval,
+                        bounds,
+                        startTimeIso: new Date(idxWindow.chunk1StartSec * 1000).toISOString(),
+                        ...(idxWindow.endBoundarySec !== undefined
+                          ? { endTimeIso: new Date(idxWindow.endBoundarySec * 1000).toISOString() }
+                          : {}),
+                      },
+                      RequestLane.INTERACTIVE,
+                    ),
+                  );
+                }
+                const chunk1Settled = await Promise.allSettled(chunk1Fetches);
+                const fetchedChunk1 = new Map<string, SymbolCandles>();
+                let chunk1FirstErr: unknown = null;
+                let chunk1FatalErr: unknown = null;
+                for (const res of chunk1Settled) {
+                  if (res.status === 'fulfilled') {
+                    for (const [sym, series] of res.value.entries()) {
+                      fetchedChunk1.set(sym, series);
+                    }
+                  } else {
+                    if (chunk1FirstErr === null) chunk1FirstErr = res.reason;
+                    if (
+                      chunk1FatalErr === null &&
+                      (res.reason instanceof AuthRequiredError || res.reason instanceof AbortError)
+                    ) {
+                      chunk1FatalErr = res.reason;
+                    }
+                  }
+                }
+                if (chunk1FatalErr !== null) throw chunk1FatalErr;
+                if (fetchedChunk1.size === 0 && chunk1FirstErr !== null) throw chunk1FirstErr;
+
                 const chunk1DoneMs = clock.now();
                 const chunk1DoneSec = Math.floor(chunk1DoneMs / 1000);
                 const syncChunk2Syms: Array<{
@@ -611,14 +727,20 @@ export function registerMarketDataRoutes(
                 await Promise.all(
                   coldSyms.map(async (sym) => {
                     const pgSeries = pgBySym.get(sym);
-                    const isIndex = mcpClient.isKnownIndexSymbol(sym);
-                    const symTargetStartSec = getSymTargetStartSec(sym);
-                    const alignSec = isIndex && interval === '15minute' ? 900 : 60;
-                    const plan = getHistoryChunkPlan(isIndex, interval, bounds);
-                    const chunk1StartSec = Math.max(
-                      Math.floor(symTargetStartSec / alignSec) * alignSec,
-                      Math.floor(plan.stepBackFrom(nowMs) / (alignSec * 1000)) * alignSec,
+                    const isIndex = coldIdxSet.has(sym);
+                    const symTargetStartSec = getEffectiveTargetHistoryStartSec(
+                      nowMs,
+                      isIndex,
+                      interval,
+                      bounds,
                     );
+                    const plan = getHistoryChunkPlan(isIndex, interval, bounds);
+                    const win = isIndex ? idxWindow! : eqWindow!;
+                    const chunk1StartSec = win.chunk1StartSec;
+                    const latestCovSec =
+                      win.endBoundarySec !== undefined
+                        ? Math.min(chunk1DoneSec, win.endBoundarySec)
+                        : chunk1DoneSec;
                     const entry1 = fetchedChunk1.get(sym);
                     const bars1 = entry1?.bars ?? [];
                     if (entry1) {
@@ -628,7 +750,7 @@ export function registerMarketDataRoutes(
                         bounds,
                         bars1,
                         chunk1StartSec,
-                        chunk1DoneSec,
+                        latestCovSec,
                       );
                     }
                     const merged = mergeCandleBars(pgSeries?.bars ?? [], bars1, maxBars);
@@ -653,10 +775,11 @@ export function registerMarketDataRoutes(
                       earliestCov > symTargetStartSec + stepSec
                     ) {
                       const rawChunk2Start =
-                        Math.floor(plan.stepBackFrom(chunk1StartSec * 1000) / (alignSec * 1000)) * alignSec;
+                        Math.floor(plan.stepBackFrom(chunk1StartSec * 1000) / (coldAlignSec * 1000)) *
+                        coldAlignSec;
                       const chunk2StartSec = Math.max(
-                        Math.floor(symTargetStartSec / alignSec) * alignSec,
-                        Math.min(rawChunk2Start, chunk1StartSec - alignSec),
+                        Math.floor(symTargetStartSec / coldAlignSec) * coldAlignSec,
+                        Math.min(rawChunk2Start, chunk1StartSec - coldAlignSec),
                       );
                       if (chunk2StartSec < chunk1StartSec) {
                         syncChunk2Syms.push({ sym, chunk1StartSec, chunk2StartSec });
@@ -666,42 +789,55 @@ export function registerMarketDataRoutes(
                 );
 
                 // Chunk 2 (sync) for 2-chunk intervals like 5m 24_5 equities so full 20+ trading days arrive immediately
+                const syncChunk2FailedSyms = new Set<string>();
                 if (syncChunk2Syms.length > 0) {
-                  const minStartSec = Math.min(...syncChunk2Syms.map((s) => s.chunk2StartSec));
-                  const maxEndSec = Math.max(...syncChunk2Syms.map((s) => s.chunk1StartSec));
-                  const fetchedChunk2 = await mcpClient.getEquityHistoricals(
-                    {
-                      symbols: syncChunk2Syms.map((s) => s.sym),
-                      interval,
-                      bounds,
-                      startTimeIso: new Date(minStartSec * 1000).toISOString(),
-                      endTimeIso: new Date(maxEndSec * 1000).toISOString(),
-                    },
-                    RequestLane.INTERACTIVE,
-                  );
-                  await Promise.all(
-                    syncChunk2Syms.map(async ({ sym, chunk1StartSec, chunk2StartSec }) => {
-                      const entry2 = fetchedChunk2.get(sym);
-                      const bars2 = entry2?.bars ?? [];
-                      if (entry2) {
-                        await pgCandleCache.upsertBars(
-                          sym,
-                          interval,
-                          bounds,
-                          bars2,
-                          chunk2StartSec,
-                          chunk1StartSec,
-                        );
-                      }
-                      const cur = mergedBySym.get(sym);
-                      if (cur) {
-                        cur.bars = mergeCandleBars(bars2, cur.bars, maxBars);
+                  try {
+                    const minStartSec = Math.min(...syncChunk2Syms.map((s) => s.chunk2StartSec));
+                    const maxEndSec = Math.max(...syncChunk2Syms.map((s) => s.chunk1StartSec));
+                    const fetchedChunk2 = await mcpClient.getEquityHistoricals(
+                      {
+                        symbols: syncChunk2Syms.map((s) => s.sym),
+                        interval,
+                        bounds,
+                        startTimeIso: new Date(minStartSec * 1000).toISOString(),
+                        endTimeIso: new Date(maxEndSec * 1000).toISOString(),
+                      },
+                      RequestLane.INTERACTIVE,
+                    );
+                    await Promise.all(
+                      syncChunk2Syms.map(async ({ sym, chunk1StartSec, chunk2StartSec }) => {
+                        const entry2 = fetchedChunk2.get(sym);
+                        const bars2 = entry2?.bars ?? [];
                         if (entry2) {
-                          cur.earliestSec = Math.min(cur.earliestSec, chunk2StartSec);
+                          await pgCandleCache.upsertBars(
+                            sym,
+                            interval,
+                            bounds,
+                            bars2,
+                            chunk2StartSec,
+                            chunk1StartSec,
+                          );
+                        } else {
+                          syncChunk2FailedSyms.add(sym);
                         }
-                      }
-                    }),
-                  );
+                        const cur = mergedBySym.get(sym);
+                        if (cur) {
+                          cur.bars = mergeCandleBars(bars2, cur.bars, maxBars);
+                          if (entry2) {
+                            cur.earliestSec = Math.min(cur.earliestSec, chunk2StartSec);
+                          }
+                        }
+                      }),
+                    );
+                  } catch (chunk2Err) {
+                    if (chunk2Err instanceof AuthRequiredError || chunk2Err instanceof AbortError) {
+                      throw chunk2Err;
+                    }
+                    // Preserve already-fetched Chunk 1 bars and let background backfill retry Chunk 2
+                    for (const { sym } of syncChunk2Syms) {
+                      syncChunk2FailedSyms.add(sym);
+                    }
+                  }
                 }
 
                 for (const sym of coldSyms) {
@@ -714,7 +850,7 @@ export function registerMarketDataRoutes(
                       bars: state.bars,
                       asOfMs: state.asOfMs,
                     });
-                    if (state.earliestSec > state.targetStartSec + stepSec) {
+                    if (fetchedChunk1.has(sym) && state.earliestSec > state.targetStartSec + stepSec) {
                       scheduleCandleBackfill({
                         sym,
                         interval,
@@ -722,6 +858,7 @@ export function registerMarketDataRoutes(
                         earliestCoveredSec: state.earliestSec,
                         targetStartSec: state.targetStartSec,
                         reqEpoch,
+                        ...(syncChunk2FailedSyms.has(sym) ? { completedChunks: 1 } : {}),
                       });
                     }
                   }

@@ -254,7 +254,7 @@ export function evaluateOrderGuards(input: GuardrailInput): GuardEvaluation {
       allowed: false,
       code: GUARD_CHECK_CODES.READ_ONLY_MODE,
       severity: 'BLOCK',
-      message: 'Cockpit is in READ_ONLY mode. Switch Risk Policy to LIVE to submit orders.',
+      message: 'Better Robinhood is in READ_ONLY mode. Switch Risk Policy to LIVE to submit orders.',
     });
   }
 

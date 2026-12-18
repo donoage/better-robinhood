@@ -1153,7 +1153,7 @@ export class FakeRobinhoodMcpServer {
     const issuedAtSec = Math.floor(Date.now() / 1000);
     const client: RegisteredOAuthClient = {
       clientId,
-      clientName: asString(body['client_name']) ?? 'Robinhood Options Cockpit',
+      clientName: asString(body['client_name']) ?? 'Better Robinhood',
       redirectUris,
       grantTypes: asStringArray(body['grant_types']) ?? ['authorization_code', 'refresh_token'],
       responseTypes: asStringArray(body['response_types']) ?? ['code'],

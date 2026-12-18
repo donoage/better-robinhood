@@ -994,7 +994,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
         'get_index_historicals',
         { instrument_ids: { type: 'array' }, start_time: { type: 'string' }, interval: { type: 'string' } },
       ],
-      ['get_equity_historicals', { symbols: { type: 'array' }, start_time: { type: 'string' }, interval: { type: 'string' }, bounds: { type: 'string' } }],
+      ['get_equity_historicals', { symbols: { type: 'array' }, start_time: { type: 'string' }, end_time: { type: 'string' }, interval: { type: 'string' }, bounds: { type: 'string' } }],
     ] as const) {
       internal.availableToolNames.add(name);
       internal.toolSchemasByName.set(name, props as Record<string, unknown>);
@@ -1083,6 +1083,29 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
         expect(typeof args['symbols']).toBe('string');
         return { data: { indexes: [{ id: 'idx-uuid-SPX', symbol: 'SPX' }] } };
       }
+      if (toolName === 'get_equity_historicals') {
+        if (args['interval'] === '15minute') {
+          throw new Error('Upstream Robinhood MCP does not support native 15minute equity bars');
+        }
+        return {
+          data: {
+            results: [
+              {
+                symbol: 'SPY',
+                bars: [
+                  { begins_at: '2026-12-17T14:30:00Z', open_price: '600.00', high_price: '601.20', low_price: '599.80', close_price: '601.00', volume: 1000 },
+                  { begins_at: '2026-12-17T14:35:00Z', open_price: '601.00', high_price: '602.50', low_price: '600.50', close_price: '602.00', volume: 1500 },
+                  { begins_at: '2026-12-17T14:40:00Z', open_price: '602.00', high_price: '602.10', low_price: '599.50', close_price: '601.75', volume: 1200 },
+                  // Simulated inclusive boundary bar at 14:45:00Z when end_time === 14:45:00Z
+                  ...(args['end_time'] === '2026-12-17T14:45:00.000Z'
+                    ? [{ begins_at: '2026-12-17T14:45:00Z', open_price: '601.75', high_price: '602.00', low_price: '601.50', close_price: '601.90', volume: 500 }]
+                    : []),
+                ],
+              },
+            ],
+          },
+        };
+      }
       if (toolName === 'get_index_historicals') {
         if (args['interval'] === 'day') {
           return {
@@ -1167,6 +1190,46 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     expect(spxSeries).toBeDefined();
     expect(spxSeries!.bars).toHaveLength(1);
     expect(spxSeries!.bars[0]).toMatchObject({ open: 6970, high: 6976, low: 6969, close: 6975 });
+
+    // 5. Equity (SPY) 15-minute chart translates to upstream 5minute, aligns start_time to 15m boundary, and aggregates 3:1 OHLCV
+    const eqHistMap = await client.getEquityHistoricals(
+      { symbols: ['SPY'], interval: '15minute', bounds: '24_5' },
+      RequestLane.INTERACTIVE,
+    );
+    const eqCall = calls.find((c) => c.toolName === 'get_equity_historicals');
+    expect(eqCall).toBeDefined();
+    expect(eqCall!.args['interval']).toBe('5minute');
+    expect(Date.parse(String(eqCall!.args['start_time'])) % 900_000).toBe(0);
+    const spySeries = eqHistMap.get('SPY');
+    expect(spySeries).toBeDefined();
+    expect(spySeries!.interval).toBe('15minute');
+    expect(spySeries!.bars).toHaveLength(1);
+    expect(spySeries!.bars[0]).toMatchObject({
+      timeSec: Math.floor(Date.parse('2026-12-17T14:30:00Z') / 1000),
+      open: 600,
+      high: 602.5,
+      low: 599.5,
+      close: 601.75,
+      volume: 3700,
+    });
+
+    // 6. Chunk-2 / direct 15minute query with explicit endTimeIso excludes inclusive boundary bar at end_time (no 1-of-3 partial candle)
+    //    and ceils unaligned endTimeIso (14:44 -> 14:45) instead of shifting backward into the prior bucket
+    const eqBoundedMap = await client.getEquityHistoricals(
+      {
+        symbols: ['SPY'],
+        interval: '15minute',
+        bounds: '24_5',
+        startTimeIso: '2026-12-17T14:30:00Z',
+        endTimeIso: '2026-12-17T14:44:00Z',
+      },
+      RequestLane.INTERACTIVE,
+    );
+    const boundedCalls = calls.filter((c) => c.toolName === 'get_equity_historicals');
+    const boundedCall = boundedCalls[boundedCalls.length - 1]!;
+    expect(boundedCall.args['start_time']).toBe('2026-12-17T14:30:00.000Z');
+    expect(boundedCall.args['end_time']).toBe('2026-12-17T14:45:00.000Z');
+    expect(eqBoundedMap.get('SPY')?.bars).toHaveLength(1); // 14:45 inclusive bar excluded!
   });
 
   it('RateGovernor AIMD backoff/recovery + urgent saga ref-counted Lane-2 pause + default 3.6/6 tuning', async () => {
@@ -5415,11 +5478,16 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     expect((Math.floor(nowMs / 1000) - target5mSec) / 86_400).toBeGreaterThanOrEqual(28);
     expect(getMaxReturnedBars('5minute', '24_5')).toBeGreaterThanOrEqual(6_000);
 
-    // 5m 24_5 equity uses 2 sync chunks so full 20+ trading days hydrate immediately; 5m RTH uses 1 chunk
+    // 5m & 15m (fetched as 5m upstream) 24_5 equity use 2 sync chunks so full 20+ trading days stay under 5,000-bar cap; RTH uses 1 chunk
     const plan5m24 = getHistoryChunkPlan(false, '5minute', '24_5');
     expect(plan5m24.maxSyncChunks).toBe(2);
+    const plan15m24 = getHistoryChunkPlan(false, '15minute', '24_5');
+    expect(plan15m24.maxSyncChunks).toBe(2);
+    expect(getTargetHistoryStartSec(nowMs, '15minute', '24_5') % 900).toBe(0);
     const plan5mReg = getHistoryChunkPlan(false, '5minute', 'regular');
     expect(plan5mReg.maxSyncChunks).toBe(1);
+    const plan15mReg = getHistoryChunkPlan(false, '15minute', 'regular');
+    expect(plan15mReg.maxSyncChunks).toBe(1);
     const planIdx5m = getHistoryChunkPlan(true, '5minute', 'regular');
     expect(planIdx5m.maxSyncChunks).toBe(1);
     expect(planIdx5m.maxTotalChunks).toBeGreaterThanOrEqual(7);

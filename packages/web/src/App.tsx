@@ -25,7 +25,8 @@ import {
   type RiskPolicy,
   type SingleLegOrderIntent,
 } from '@better-robinhood/shared';
-import { AlertTriangle, KeyRound, RefreshCw } from 'lucide-react';
+import { AlertTriangle, RefreshCw } from 'lucide-react';
+import { BetterRobinhoodMark } from './components/BrandMark';
 import { ApiError, cockpitApi } from './api/client';
 import { ChainPanel, PINNED_WATCHLIST } from './components/ChainPanel';
 import {
@@ -3380,8 +3381,8 @@ export const App: React.FC = () => {
     return (
       <div className="h-full w-full flex items-center justify-center bg-[#111214] p-6">
         <div className="max-w-md w-full rounded-xl cockpit-elevated border border-white/[0.08] p-6 text-center space-y-4">
-          <div className="w-12 h-12 mx-auto rounded-lg bg-white/[0.06] border border-white/[0.1] flex items-center justify-center">
-            <KeyRound className="w-6 h-6 text-[#F4F5F7]" />
+          <div className="mx-auto flex items-center justify-center">
+            <BetterRobinhoodMark size={44} tone="live" />
           </div>
           <div>
             <h1 className="font-display font-bold text-lg text-[#F4F5F7]">
@@ -3414,8 +3415,8 @@ export const App: React.FC = () => {
     return (
       <div className="h-full w-full flex items-center justify-center bg-[#111214] p-6">
         <div className="max-w-md w-full rounded-xl cockpit-elevated border border-white/[0.08] p-6 text-center space-y-4">
-          <div className="w-12 h-12 mx-auto rounded-lg bg-[#5865F2]/15 border border-[#5865F2]/35 flex items-center justify-center">
-            <KeyRound className="w-6 h-6 text-[#A5B4FC]" />
+          <div className="mx-auto flex items-center justify-center">
+            <BetterRobinhoodMark size={44} tone="live" />
           </div>
           <div>
             <h1 className="font-display font-bold text-lg text-[#F4F5F7]">

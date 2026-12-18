@@ -19,6 +19,7 @@ extraResources:
     filter:
       - '**/*'
 mac:
+  icon: build/icon.icns
   category: public.app-category.finance
   hardenedRuntime: true
   gatekeeperAssess: false
@@ -27,6 +28,7 @@ mac:
     - dmg
     - zip
 win:
+  icon: build/icon.ico
   artifactName: Better-Robinhood-${version}-win-${arch}.${ext}
   target:
     - target: nsis

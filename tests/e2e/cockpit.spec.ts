@@ -161,7 +161,7 @@ function isOrderSubmitUrl(url: string): boolean {
   return pathname === '/api/v1/orders' || pathname === '/api/v1/orders/submit';
 }
 
-test.describe('Robinhood Options Cockpit E2E Suite', () => {
+test.describe('Better Robinhood E2E Suite', () => {
   test.beforeAll(async () => {
     tempDir = mkdtempSync(join(tmpdir(), 'rh-e2e-'));
     const dbPath = join(tempDir, 'cockpit-e2e.sqlite');
@@ -338,7 +338,7 @@ test.describe('Robinhood Options Cockpit E2E Suite', () => {
 
     // Reload page and confirm zero session lockout and persisted SIM · LIVE state
     await page.reload();
-    await expect(page.getByText('Local Cockpit Session Required')).toHaveCount(0);
+    await expect(page.getByText('Local Session Required')).toHaveCount(0);
     await expect(header.getByText('MCP LIVE')).toBeVisible();
     await expect(header.getByRole('button', { name: /SIM · LIVE/i })).toBeVisible();
     await expect(holdings.getByText('LONG 1x')).toBeVisible();
@@ -1232,8 +1232,40 @@ test.describe('Robinhood Options Cockpit E2E Suite', () => {
     await header.getByRole('button', { name: 'Configure execution safety mode' }).click();
     await header.getByRole('button', { name: /SAFE \(Default 2-Step\)/i }).click();
 
-    // 2. Open a 1x LONG position via QuickTicket (ASK limit so it fills immediately in sim), then scale in with Holdings Buy 1
+    // Verify SMART BUY 10x submit CTA + MKT override fit cleanly with breathing room and zero clipping/truncation
     await ticket.getByRole('button', { name: 'Buy', exact: true }).click();
+    await ticket.getByTestId('order-type-smart_chase').click();
+    await ticket.getByRole('button', { name: '10', exact: true }).click();
+    const submitBtn = ticket.getByTestId('ticket-submit-btn');
+    const mktBtn = ticket.getByTestId('ticket-mkt-btn');
+    await expect(submitBtn).toBeVisible();
+    await expect(submitBtn).toContainText(/SMART BUY 10×/i);
+    await expect(mktBtn).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    const ctaFit = await submitBtn.evaluate((btn) => {
+      const btnRect = btn.getBoundingClientRect();
+      const inner = btn.querySelector<HTMLElement>(':scope > span');
+      const textSpan = btn.querySelector<HTMLElement>('span.truncate');
+      const innerRect = inner?.getBoundingClientRect() ?? null;
+      return {
+        hasTextSpan: Boolean(textSpan),
+        btnOverflow: btn.scrollWidth - btn.clientWidth,
+        textTruncated: textSpan ? textSpan.scrollWidth - textSpan.clientWidth : -1,
+        leftInset: innerRect ? innerRect.left - btnRect.left : -1,
+        rightInset: innerRect ? btnRect.right - innerRect.right : -1,
+      };
+    });
+    expect(ctaFit.hasTextSpan).toBe(true);
+    expect(ctaFit.btnOverflow).toBeLessThanOrEqual(1);
+    expect(ctaFit.textTruncated).toBeGreaterThanOrEqual(0);
+    expect(ctaFit.textTruncated).toBeLessThanOrEqual(1);
+    expect(ctaFit.leftInset).toBeGreaterThanOrEqual(4);
+    expect(ctaFit.rightInset).toBeGreaterThanOrEqual(4);
+    const mktOverflow = await mktBtn.evaluate((btn) => btn.scrollWidth - btn.clientWidth);
+    expect(mktOverflow).toBeLessThanOrEqual(1);
+
+    // 2. Open a 1x LONG position via QuickTicket (ASK limit so it fills immediately in sim), then scale in with Holdings Buy 1
+    await ticket.getByRole('button', { name: '1', exact: true }).click();
     await ticket.getByRole('button', { name: 'Limit', exact: true }).click();
     const zeroDteCheckbox = ticket.getByRole('checkbox');
     if ((await zeroDteCheckbox.count()) > 0 && (await zeroDteCheckbox.first().isVisible())) {
@@ -1241,7 +1273,6 @@ test.describe('Robinhood Options Cockpit E2E Suite', () => {
     }
     await ticket.getByRole('button', { name: /ASK/i }).first().click();
 
-    const submitBtn = ticket.getByTestId('ticket-submit-btn');
     const openRespPromise = page.waitForResponse(
       (res) => isOrderSubmitUrl(res.url()) && res.request().method() === 'POST',
     );

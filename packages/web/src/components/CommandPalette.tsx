@@ -431,7 +431,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         id: 'act-help',
         section: 'Actions',
         label: 'Keyboard Shortcuts',
-        sublabel: 'View full cockpit hotkey reference',
+        sublabel: 'View full keyboard shortcut reference',
         shortcut: ['?'],
         icon: <Keyboard className="w-4 h-4 text-[#9BA1AE]" />,
         keywords: 'keyboard shortcuts hotkeys help cheatsheet keys',

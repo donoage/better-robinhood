@@ -336,15 +336,32 @@ export function createControlPlaneApp(opts: ControlPlaneAppOptions): ControlPlan
     });
   }
 
+  const brandMarkSvg =
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">' +
+    '<defs>' +
+    '<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#17221E"/><stop offset="100%" stop-color="#0A0E0D"/></linearGradient>' +
+    '<linearGradient id="up" x1="16%" y1="84%" x2="86%" y2="12%"><stop offset="0%" stop-color="#059669"/><stop offset="50%" stop-color="#10B981"/><stop offset="100%" stop-color="#6EE7B7"/></linearGradient>' +
+    '<linearGradient id="lo" x1="20%" y1="85%" x2="85%" y2="18%"><stop offset="0%" stop-color="#0C5950"/><stop offset="100%" stop-color="#2DD4BF"/></linearGradient>' +
+    '<linearGradient id="sp" x1="0%" y1="100%" x2="100%" y2="0%"><stop offset="0%" stop-color="#10B981"/><stop offset="100%" stop-color="#ECFDF5"/></linearGradient>' +
+    '</defs>' +
+    '<rect x="1" y="1" width="30" height="30" rx="7.5" fill="url(#bg)" stroke="#234237" stroke-width="1"/>' +
+    '<path d="M9.6 21.8 C8.5 18.0, 9.7 14.0, 12.6 11.1 L12.0 13.7 L14.5 9.8 C17.4 7.7, 21.0 6.6, 25.0 6.8 C21.8 10.6, 16.4 15.8, 10.2 22.0 Z" fill="url(#up)"/>' +
+    '<path d="M25.0 6.8 C24.8 11.7, 23.0 15.9, 19.8 18.8 L17.3 18.1 L18.4 20.0 C15.8 21.8, 13.0 22.6, 10.2 22.2 C16.4 16.0, 21.8 10.8, 25.0 6.8 Z" fill="url(#lo)"/>' +
+    '<path d="M6.4 24.7 C6.0 25.1, 6.9 26.0, 7.3 25.6 L24.2 7.8 C24.4 7.6, 24.2 7.4, 24.0 7.6 Z" fill="url(#sp)"/>' +
+    '</svg>';
+  const faviconDataUri = `data:image/svg+xml;base64,${Buffer.from(brandMarkSvg, 'utf8').toString('base64')}`;
+
   function renderHtmlPage(title: string, bodyHtml: string): string {
     return (
       `<!doctype html><html lang="en"><head><meta charset="utf-8" />` +
       `<meta name="viewport" content="width=device-width,initial-scale=1" />` +
+      `<link rel="icon" type="image/svg+xml" href="${faviconDataUri}" />` +
       `<title>${escapeHtml(title)}</title>` +
       `<style>body{font-family:system-ui,-apple-system,sans-serif;background:#111214;color:#e8eaee;margin:0;padding:48px 20px;line-height:1.5}` +
       `.card{max-width:560px;margin:0 auto;background:#181a1f;border:1px solid #2b2f38;border-radius:14px;padding:28px}` +
-      `h1{margin:0 0 8px;font-size:22px}p{color:#a8b0be;margin:0 0 18px}` +
-      `.btn{display:inline-block;padding:10px 18px;border-radius:8px;background:#5865f2;color:#fff;font-weight:600;text-decoration:none}` +
+      `.brand{display:flex;align-items:center;gap:12px;margin:0 0 12px}.brand svg{width:32px;height:32px;flex:none}` +
+      `h1{margin:0 0 8px;font-size:22px}.brand h1{margin:0}.brand-accent{color:#26a69a}p{color:#a8b0be;margin:0 0 18px}` +
+      `.btn{display:inline-block;padding:10px 18px;border-radius:8px;background:#5865f2;color:#fff;font-weight:600;text-decoration:none;border:0;cursor:pointer}` +
       `.btn-dl{background:#10b981;color:#052e16;margin-right:10px;margin-bottom:10px}` +
       `.meta{font-size:13px;color:#8c95a6;margin-top:16px}code{background:#232730;padding:2px 6px;border-radius:4px}</style>` +
       `</head><body><main class="card">${bodyHtml}</main></body></html>`
@@ -393,7 +410,7 @@ export function createControlPlaneApp(opts: ControlPlaneAppOptions): ControlPlan
       .send(
         renderHtmlPage(
           'Better Robinhood — Member Portal',
-          `<h1>Better Robinhood</h1>` +
+          `<div class="brand">${brandMarkSvg}<h1><span class="brand-accent">Better</span> Robinhood</h1></div>` +
             `<p>Open-source desktop options workstation for Robinhood MCP. Sign in with Discord to download signed macOS &amp; Windows installers.</p>` +
             errorHtml +
             `<a class="btn" href="/auth/discord">Continue with Discord</a>` +
@@ -782,7 +799,7 @@ export function createControlPlaneApp(opts: ControlPlaneAppOptions): ControlPlan
       .send(
         renderHtmlPage(
           'Downloads — Better Robinhood',
-          `<h1>Better Robinhood Downloads</h1>` +
+          `<div class="brand">${brandMarkSvg}<h1><span class="brand-accent">Better</span> Robinhood Downloads</h1></div>` +
             `<p>Welcome, <strong>${escapeHtml(checked.user.discordUsername)}</strong>. Download the desktop app for macOS or Windows:</p>` +
             `<div>${buttonsHtml}</div>` +
             `<p class="meta">After installing, sign in with Discord and connect your own Robinhood MCP account locally.</p>` +

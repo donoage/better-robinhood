@@ -282,8 +282,11 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     const requires0DteAckForOpen = is0Dte && (policy?.require0dteAck ?? true);
 
     const spreadBps = quote ? computeSpreadBps(quote.bidSubCents, quote.askSubCents) : 0;
-    const isOvernightMarkOnly = Boolean(quote?.overnightMarkOnly);
-    const isWideSpread = isOvernightMarkOnly || spreadBps >= (policy?.spreadWarningBps ?? 500);
+    const isOvernightStaleRth = Boolean(quote?.overnightStaleRth);
+    const isOvernightMarkOnly = Boolean(quote?.overnightMarkOnly && !isOvernightStaleRth);
+    const isWideSpread =
+      !isOvernightStaleRth &&
+      (isOvernightMarkOnly || spreadBps >= (policy?.spreadWarningBps ?? 500));
 
     const heldLongQty = position && position.positionType === 'long' ? position.availableQty : 0;
     const heldShortQty = position && position.positionType === 'short' ? position.availableQty : 0;
@@ -2150,7 +2153,14 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
             </div>
 
             <div className="flex items-center gap-1.5">
-              {isWideSpread && (
+              {isOvernightStaleRth ? (
+                <span
+                  title="Stale RTH close quote — awaiting live 24/5 overnight mark (execution blocked)"
+                  className="px-1 py-px rounded-[4px] font-mono-num text-2xs font-semibold bg-[#D1594D]/14 text-[#EDA199] border border-[#D1594D]/35"
+                >
+                  Stale RTH
+                </span>
+              ) : isWideSpread ? (
                 <span
                   title={
                     isOvernightMarkOnly
@@ -2165,7 +2175,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                 >
                   {isOvernightMarkOnly ? 'GTH 15s' : `${(spreadBps / 100).toFixed(0)}% spread`}
                 </span>
-              )}
+              ) : null}
               <span
                 title={executionBadge.title}
                 className={`font-mono-num text-compact font-semibold ${executionBadge.className}`}
@@ -2931,9 +2941,11 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
           <span className="inline-flex items-center gap-1 min-w-0 truncate">
             <Zap className="w-2.5 h-2.5 text-[#D4A14B] shrink-0" />
             <span className="truncate">
-              {isOvernightMarkOnly
-                ? `GTH 15s Mark $${formatSubCentsPlain(roundedMarkSubCents)} · NBBO paused`
-                : `Bid $${formatSubCentsPlain(safeBidSubCents)} · Ask $${formatSubCentsPlain(safeAskSubCents)}`}
+              {isOvernightStaleRth
+                ? `Stale RTH Close $${formatSubCentsPlain(roundedMarkSubCents)} · Exec blocked`
+                : isOvernightMarkOnly
+                  ? `GTH 15s Mark $${formatSubCentsPlain(roundedMarkSubCents)} · NBBO paused`
+                  : `Bid $${formatSubCentsPlain(safeBidSubCents)} · Ask $${formatSubCentsPlain(safeAskSubCents)}`}
             </span>
           </span>
           <div className="inline-flex items-center gap-1 shrink-0">

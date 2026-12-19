@@ -422,6 +422,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
     const isWideSpread =
       mode === 'option' &&
       Boolean(quote) &&
+      !quote?.overnightStaleRth &&
       (Boolean(quote?.overnightMarkOnly) || spreadBps >= (policy?.spreadWarningBps ?? 500));
     const allowShortOptions = policy?.allowShortOptions ?? true;
     const allowMarketOrders = policy?.allowMarketOrders ?? true;
@@ -962,6 +963,10 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         const isClose = action === 'STC' || action === 'BTC';
         if (!isClose && requires0DteAckForOpen && !ack0dte) {
           flashStatus('warn', '0DTE open requires 0DTE Ack', { offer0dteAck: true });
+          return;
+        }
+        if (quote.overnightStaleRth) {
+          flashStatus('warn', 'Stale RTH quote — execution blocked awaiting 24/5 mark');
           return;
         }
         if (!isClose && isWideSpread && !ackWideSpread) {

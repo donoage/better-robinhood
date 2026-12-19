@@ -671,11 +671,13 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                                   costBasisCents,
                                 )}`
                           }${
-                            pos.overnightMarkOnly
-                              ? ' · GTH 15s Mark (NBBO paused)'
-                              : ` · NBBO $${formatSubCentsPlain(pos.bidSubCents)} × $${formatSubCentsPlain(
-                                  pos.askSubCents,
-                                )}`
+                            pos.overnightStaleRth
+                              ? ' · Stale RTH Close (awaiting 24/5 mark)'
+                              : pos.overnightMarkOnly
+                                ? ' · GTH 15s Mark (NBBO paused)'
+                                : ` · NBBO $${formatSubCentsPlain(pos.bidSubCents)} × $${formatSubCentsPlain(
+                                    pos.askSubCents,
+                                  )}`
                           }${!pos.overnightMarkOnly && isWideSpread ? ` · Spread ${(spreadBps / 100).toFixed(1)}%` : ''}${
                             pos.delta != null ? ` · Δ ${pos.delta.toFixed(2)}` : ''
                           }${pos.theta != null ? ` · θ ${pos.theta.toFixed(2)}` : ''}`}

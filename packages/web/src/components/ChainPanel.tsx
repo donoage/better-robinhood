@@ -462,7 +462,9 @@ export const ChainPanel = React.memo<ChainPanelProps>(
                     const isCurb = Boolean(snapshot.marketSessionLabel?.includes('Curb'));
                     const hasOvernightMarkOnly = Boolean(
                       chain?.strikes.some(
-                        (row) => row.call?.overnightMarkOnly || row.put?.overnightMarkOnly,
+                        (row) =>
+                          (row.call?.overnightMarkOnly && !row.call?.overnightStaleRth) ||
+                          (row.put?.overnightMarkOnly && !row.put?.overnightStaleRth),
                       ),
                     );
                     const badgeText = hasOvernightMarkOnly

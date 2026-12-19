@@ -581,7 +581,11 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
             type="button"
             aria-label="Snap to Mid"
             aria-pressed={midActive}
-            disabled={!isInteractive || midSubCents <= 0}
+            disabled={
+              !isInteractive ||
+              midSubCents <= 0 ||
+              (Boolean(overnightStaleRth) && !hasBid && !hasAsk)
+            }
             onClick={handleSnapMid}
             title={
               isInteractive

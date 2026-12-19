@@ -1,0 +1,936 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  computeDte,
+  PENNY_MIN_TICKS,
+  roundToTick,
+  SPREAD_STRATEGY_TEMPLATES,
+  stepPriceByTicks,
+  SUBCENTS_PER_DOLLAR,
+  type BrokerOrder,
+  type LocalOrderRecord,
+  type OptionAction,
+  type OptionContractQuote,
+  type OptionType,
+  type SpreadStrategyTemplateId,
+} from '@better-robinhood/shared';
+import { AlertTriangle, CheckCircle2, Layers, Minus, Plus, Trash2, X } from 'lucide-react';
+import { cockpitApi } from '../api/client';
+import {
+  buildStrategyPresetLegs,
+  computeComboGreeks,
+  computeComboPayoff,
+  computeComboQuotes,
+  quoteToSpreadLeg,
+  type SpreadLegInput,
+} from '../lib/spreadAnalytics';
+import { useIsPaperTheme } from '../hooks/useIsPaperTheme';
+import { PRIVACY_MASK_AMOUNT, usePrivacyMode } from '../state/privacyMode';
+import {
+  formatDteBadge,
+  formatExpNumeric,
+  formatStrikeCompact,
+  formatSubCentsPlain,
+  generateUuidV4,
+} from '../utils/format';
+import { ComboPayoffChart } from './ComboPayoffChart';
+import { TickerLogo } from './TickerLogo';
+
+export interface MultiLegOrderSubmittedPayload {
+  order: LocalOrderRecord;
+  brokerOrder: BrokerOrder | null;
+  idempotentReplay: boolean;
+}
+
+export interface SpreadBuilderModalProps {
+  /** Underlying ticker symbol (e.g. 'SPY') */
+  symbol: string;
+  /** Current underlying spot price in sub-cents (e.g. 5850000 = $585.00) */
+  underlyingPriceSubCents: number;
+  /** Live option chain quotes for the active symbol (may span 1 or multiple expirations) */
+  quotes: OptionContractQuote[];
+  /** Currently selected expiration date (YYYY-MM-DD), used as default for strategy presets */
+  selectedExpiration?: string;
+  /** Active brokerage account number */
+  accountNumber: string;
+  /** Whether LIVE trading mode is armed */
+  isLiveMode: boolean;
+  /** Whether the selected account is agentic-tradable */
+  isAccountTradable: boolean;
+  /** Optional initial strategy template to load on open */
+  initialStrategy?: SpreadStrategyTemplateId;
+  /** Callback fired after a multi-leg spread order is accepted by the server */
+  onOrderSubmitted?: (result: MultiLegOrderSubmittedPayload) => void;
+  /** Close handler */
+  onClose: () => void;
+}
+
+const ACTION_OPTIONS: OptionAction[] = ['BTO', 'STO', 'BTC', 'STC'];
+const QUICK_QTY_PRESETS = [1, 2, 5, 10];
+
+export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
+  symbol,
+  underlyingPriceSubCents,
+  quotes,
+  selectedExpiration,
+  accountNumber,
+  isLiveMode,
+  isAccountTradable,
+  initialStrategy = 'bull_call_spread',
+  onOrderSubmitted,
+  onClose,
+}) => {
+  const isPaper = useIsPaperTheme();
+  const privacyMode = usePrivacyMode();
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  const underlyingDollars =
+    Number.isFinite(underlyingPriceSubCents) && underlyingPriceSubCents > 0
+      ? underlyingPriceSubCents / SUBCENTS_PER_DOLLAR
+      : 100;
+
+  const [strategy, setStrategy] = useState<SpreadStrategyTemplateId>(initialStrategy);
+  const [legs, setLegs] = useState<SpreadLegInput[]>(() =>
+    buildStrategyPresetLegs(initialStrategy, quotes, underlyingDollars, selectedExpiration),
+  );
+  const [quantity, setQuantity] = useState<number>(1);
+  const [timeInForce, setTimeInForce] = useState<'gfd' | 'gtc'>('gfd');
+  const [directionOverride, setDirectionOverride] = useState<'debit' | 'credit' | null>(null);
+  const [limitPriceSubCents, setLimitPriceSubCents] = useState<number>(
+    () => computeComboQuotes(legs).midSubCents,
+  );
+  const [priceInput, setPriceInput] = useState<string>(() =>
+    formatSubCentsPlain(limitPriceSubCents),
+  );
+  const [ack0dte, setAck0dte] = useState<boolean>(false);
+  const [submitting, setSubmitting] = useState<boolean>(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [submittedResult, setSubmittedResult] = useState<MultiLegOrderSubmittedPayload | null>(null);
+
+  // Focus & Escape handling
+  useEffect(() => {
+    const prevFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const frame = requestAnimationFrame(() => dialogRef.current?.focus());
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      cancelAnimationFrame(frame);
+      window.removeEventListener('keydown', onKeyDown);
+      if (prevFocus && document.contains(prevFocus)) prevFocus.focus();
+    };
+  }, [onClose]);
+
+  // Index quotes by optionId for live refresh & fast lookups
+  const quoteById = useMemo(() => {
+    const map = new Map<string, OptionContractQuote>();
+    for (const q of quotes) map.set(q.optionId, q);
+    return map;
+  }, [quotes]);
+
+  const availableExpirations = useMemo(() => {
+    const nowMs = Date.now();
+    return Array.from(new Set(quotes.map((q) => q.expirationDate)))
+      .sort()
+      .map((exp) => ({
+        exp,
+        label: `${formatExpNumeric(exp)} (${formatDteBadge(computeDte(exp, nowMs))})`,
+      }));
+  }, [quotes]);
+
+  // Refresh leg prices/Greeks live when quotes stream updates
+  const liveLegs = useMemo<SpreadLegInput[]>(() => {
+    const nowMs = Date.now();
+    return legs.map((leg) => {
+      const fresh = quoteById.get(leg.optionId);
+      if (!fresh) return leg;
+      return quoteToSpreadLeg(fresh, leg.action, leg.ratio, leg.id, nowMs);
+    });
+  }, [legs, quoteById]);
+
+  const comboQuotes = useMemo(() => computeComboQuotes(liveLegs), [liveLegs]);
+  const effectiveDirection: 'debit' | 'credit' = directionOverride ?? comboQuotes.direction;
+  const comboGreeks = useMemo(() => computeComboGreeks(liveLegs, quantity), [liveLegs, quantity]);
+
+  const payoff = useMemo(
+    () =>
+      computeComboPayoff(liveLegs, {
+        netPriceDollars: Math.max(0.01, limitPriceSubCents / SUBCENTS_PER_DOLLAR),
+        direction: effectiveDirection,
+        underlyingPrice: underlyingDollars,
+        quantity,
+      }),
+    [liveLegs, limitPriceSubCents, effectiveDirection, underlyingDollars, quantity],
+  );
+
+  const has0dteLeg = useMemo(() => {
+    const nowMs = Date.now();
+    return liveLegs.some((l) => computeDte(l.expirationDate, nowMs) === 0);
+  }, [liveLegs]);
+
+  const hasDuplicateContracts = useMemo(() => {
+    const seen = new Set<string>();
+    for (const l of liveLegs) {
+      if (seen.has(l.optionId)) return true;
+      seen.add(l.optionId);
+    }
+    return false;
+  }, [liveLegs]);
+
+  const syncPriceFromSubCents = useCallback((subCents: number) => {
+    const rounded = roundToTick(Math.max(100, subCents), PENNY_MIN_TICKS, 'nearest') as number;
+    setLimitPriceSubCents(rounded);
+    setPriceInput(formatSubCentsPlain(rounded));
+  }, []);
+
+  const handleSelectStrategy = (templateId: SpreadStrategyTemplateId) => {
+    if (templateId === 'calendar' && availableExpirations.length < 2) {
+      setErrorMsg('Calendar spread requires quotes from at least 2 expirations.');
+      return;
+    }
+    setStrategy(templateId);
+    setDirectionOverride(null);
+    setErrorMsg(null);
+    setSubmittedResult(null);
+    if (templateId === 'custom') return;
+    const presetLegs = buildStrategyPresetLegs(
+      templateId,
+      quotes,
+      underlyingDollars,
+      selectedExpiration,
+    );
+    if (presetLegs.length > 0) {
+      setLegs(presetLegs);
+      const q = computeComboQuotes(presetLegs);
+      syncPriceFromSubCents(q.midSubCents);
+    }
+  };
+
+  const getQuotesForExpAndSide = useCallback(
+    (exp: string, side: OptionType): OptionContractQuote[] =>
+      quotes
+        .filter((q) => q.expirationDate === exp && q.optionType === side)
+        .sort((a, b) => a.strikeSubCents - b.strikeSubCents),
+    [quotes],
+  );
+
+  const handleUpdateLeg = (
+    legId: string,
+    patch: Partial<{
+      action: OptionAction;
+      optionType: OptionType;
+      expirationDate: string;
+      optionId: string;
+      ratio: number;
+    }>,
+  ) => {
+    setStrategy('custom');
+    setSubmittedResult(null);
+    setErrorMsg(null);
+    setLegs((prev) =>
+      prev.map((leg) => {
+        if (leg.id !== legId) return leg;
+        const nextAction = patch.action ?? leg.action;
+        const nextRatio = patch.ratio !== undefined ? Math.max(1, Math.min(10, patch.ratio)) : leg.ratio;
+
+        if (patch.optionId) {
+          const matched = quoteById.get(patch.optionId);
+          if (matched) return quoteToSpreadLeg(matched, nextAction, nextRatio, leg.id);
+        }
+
+        if (patch.optionType !== undefined || patch.expirationDate !== undefined) {
+          const targetExp = patch.expirationDate ?? leg.expirationDate;
+          const targetType = patch.optionType ?? leg.optionType;
+          const candidates = getQuotesForExpAndSide(targetExp, targetType);
+          if (candidates.length > 0) {
+            let closest = candidates[0]!;
+            let bestDist = Math.abs(closest.strikeSubCents / SUBCENTS_PER_DOLLAR - leg.strike);
+            for (const c of candidates) {
+              const d = Math.abs(c.strikeSubCents / SUBCENTS_PER_DOLLAR - leg.strike);
+              if (d < bestDist) {
+                closest = c;
+                bestDist = d;
+              }
+            }
+            return quoteToSpreadLeg(closest, nextAction, nextRatio, leg.id);
+          }
+        }
+
+        return { ...leg, action: nextAction, ratio: nextRatio };
+      }),
+    );
+  };
+
+  const handleAddLeg = () => {
+    if (legs.length >= 4 || quotes.length === 0) return;
+    const usedIds = new Set(legs.map((l) => l.optionId));
+    const defaultExp =
+      selectedExpiration ?? availableExpirations[0]?.exp ?? quotes[0]!.expirationDate;
+    const candidate =
+      quotes.find((q) => q.expirationDate === defaultExp && !usedIds.has(q.optionId)) ??
+      quotes.find((q) => !usedIds.has(q.optionId));
+    if (!candidate) return;
+    setStrategy('custom');
+    setSubmittedResult(null);
+    setLegs((prev) => [
+      ...prev,
+      quoteToSpreadLeg(candidate, 'BTO', 1, `leg-${Date.now()}-${prev.length + 1}`),
+    ]);
+  };
+
+  const handleRemoveLeg = (legId: string) => {
+    if (legs.length <= 2) return;
+    setStrategy('custom');
+    setSubmittedResult(null);
+    setLegs((prev) => prev.filter((l) => l.id !== legId));
+  };
+
+  const handlePriceInputChange = (val: string) => {
+    setPriceInput(val);
+    const cleaned = val.replace(/[^0-9.]/g, '');
+    const parsed = Number.parseFloat(cleaned);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      const sub = Math.round(parsed * SUBCENTS_PER_DOLLAR);
+      setLimitPriceSubCents(roundToTick(sub, PENNY_MIN_TICKS, 'nearest') as number);
+    } else {
+      setLimitPriceSubCents(0);
+    }
+  };
+
+  const canSubmit =
+    !submitting &&
+    isLiveMode &&
+    isAccountTradable &&
+    Boolean(accountNumber) &&
+    liveLegs.length >= 2 &&
+    liveLegs.length <= 4 &&
+    !hasDuplicateContracts &&
+    quantity >= 1 &&
+    limitPriceSubCents > 0 &&
+    (!has0dteLeg || ack0dte);
+
+  const handleSubmit = async () => {
+    if (!canSubmit) return;
+    setSubmitting(true);
+    setErrorMsg(null);
+    setSubmittedResult(null);
+
+    try {
+      const csrf = cockpitApi.getCsrfToken();
+      const headers: Record<string, string> = {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      };
+      if (csrf) {
+        headers['X-CSRF-Token'] = csrf;
+      }
+
+      const payload = {
+        refId: generateUuidV4(),
+        intent: {
+          accountNumber,
+          symbol: symbol.trim().toUpperCase(),
+          strategy,
+          direction: effectiveDirection,
+          quantity,
+          limitPriceSubCents,
+          timeInForce,
+          marketHours: 'regular_hours' as const,
+          ack0dte,
+          ackWideSpread: false,
+          legs: liveLegs.map((l) => ({
+            optionId: l.optionId,
+            symbol: l.symbol.trim().toUpperCase(),
+            strikeSubCents: Math.round(l.strike * SUBCENTS_PER_DOLLAR),
+            expirationDate: l.expirationDate,
+            optionType: l.optionType,
+            action: l.action,
+            ratioQuantity: l.ratio,
+          })),
+        },
+      };
+
+      const res = await fetch('/api/v1/orders/multi-leg', {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify(payload),
+      });
+
+      const body = (await res.json().catch(() => null)) as
+        | ({
+            ok?: boolean;
+            error?: string;
+            message?: string;
+            order?: LocalOrderRecord;
+            brokerOrder?: BrokerOrder | null;
+            idempotentReplay?: boolean;
+            evaluation?: { checks?: Array<{ allowed: boolean; message: string }> };
+          })
+        | null;
+
+      if (!res.ok || !body?.ok || !body.order) {
+        const blockedChecks = body?.evaluation?.checks
+          ?.filter((c) => !c.allowed)
+          .map((c) => c.message)
+          .join(' · ');
+        throw new Error(
+          blockedChecks || body?.error || body?.message || `Spread order failed (${res.status})`,
+        );
+      }
+
+      const result: MultiLegOrderSubmittedPayload = {
+        order: body.order,
+        brokerOrder: body.brokerOrder ?? null,
+        idempotentReplay: Boolean(body.idempotentReplay),
+      };
+      setSubmittedResult(result);
+      onOrderSubmitted?.(result);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to submit multi-leg order');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const totalOrderDollars = (limitPriceSubCents / SUBCENTS_PER_DOLLAR) * quantity * 100;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+      onClick={onClose}
+    >
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Multi-Leg Spread Builder · ${symbol}`}
+        className={`animate-mode-pop w-full max-w-[820px] max-h-[92vh] flex flex-col rounded-[6px] border overflow-hidden focus:outline-none ${
+          isPaper
+            ? 'bg-[#F6F3EB] border-[#181A1E]/15 text-[#181A1E]'
+            : 'cockpit-elevated border-white/[0.11] text-[#E8EAEE]'
+        }`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        {/* Header */}
+        <div
+          className={`shrink-0 px-4 py-3 border-b flex items-center justify-between gap-2 ${
+            isPaper
+              ? 'bg-[#EFECE4] border-[#181A1E]/10'
+              : 'bg-[#181A1E] border-white/[0.075]'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Layers className="w-4 h-4 text-[#26A69A] shrink-0" />
+            <TickerLogo symbol={symbol} size={18} />
+            <h2 className="font-display font-bold text-sm truncate">
+              {symbol} Multi-Leg Spread Builder
+            </h2>
+            <span className="font-mono-num text-compact px-1.5 py-0.5 rounded-[4px] bg-white/[0.06] text-[#9BA1AE] shrink-0">
+              Spot ${underlyingDollars.toFixed(2)}
+            </span>
+            <span
+              className={`px-1.5 py-0.5 rounded-[4px] border font-mono-num text-2xs font-bold uppercase shrink-0 ${
+                effectiveDirection === 'credit'
+                  ? 'bg-[#163834] border-[#26A69A]/40 text-[#A7E6DF]'
+                  : 'bg-[#2C2416] border-[#E6C27D]/40 text-[#F3D89E]'
+              }`}
+            >
+              Net {effectiveDirection}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close spread builder"
+            className="p-1.5 rounded-[4px] hover:bg-white/[0.07] text-[#8F95A0] hover:text-[#E8EAEE] transition-colors shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Scrollable Content */}
+        <div className="flex-1 min-h-0 overflow-y-auto cockpit-scroll p-4 space-y-3.5 text-xs">
+          {/* Strategy Quick-Picker */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-compact uppercase tracking-wider font-semibold text-[#858C98]">
+                Strategy Template
+              </span>
+              <span className="text-2xs text-[#7A8190]">
+                {SPREAD_STRATEGY_TEMPLATES.find((t) => t.id === strategy)?.description}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {SPREAD_STRATEGY_TEMPLATES.map((tpl) => {
+                const active = tpl.id === strategy;
+                const disabled = tpl.id === 'calendar' && availableExpirations.length < 2;
+                return (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    disabled={disabled}
+                    title={
+                      disabled
+                        ? 'Calendar spread requires quotes from at least 2 expirations'
+                        : tpl.description
+                    }
+                    onClick={() => handleSelectStrategy(tpl.id)}
+                    className={`h-7 px-2.5 rounded-[4px] border font-mono-num text-compact transition-colors disabled:opacity-35 disabled:cursor-not-allowed ${
+                      active
+                        ? isPaper
+                          ? 'bg-[#181A1E] border-[#181A1E] text-[#F6F3EB] font-bold'
+                          : 'bg-[#E8EAEE] border-[#E8EAEE] text-[#141517] font-bold'
+                        : isPaper
+                          ? 'bg-[#EFECE4] border-[#181A1E]/10 text-[#5C626E] hover:text-[#181A1E]'
+                          : 'bg-[#181A1E] border-white/[0.08] text-[#9BA1AE] hover:text-[#E8EAEE] hover:border-white/[0.16]'
+                    }`}
+                  >
+                    {tpl.shortName}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Legs Table */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="text-compact uppercase tracking-wider font-semibold text-[#858C98]">
+                Legs ({liveLegs.length} / 4)
+              </span>
+              <button
+                type="button"
+                disabled={liveLegs.length >= 4 || quotes.length === 0}
+                onClick={handleAddLeg}
+                className="h-6 px-2 rounded-[4px] border border-white/[0.12] bg-[#181A1E] hover:bg-white/[0.06] text-[#E8EAEE] font-mono-num text-2xs font-semibold inline-flex items-center gap-1 disabled:opacity-35"
+              >
+                <Plus className="w-3 h-3" />
+                Add Leg
+              </button>
+            </div>
+
+            {liveLegs.length === 0 ? (
+              <div className="rounded-[6px] border border-white/[0.08] bg-[#181A1E]/60 py-6 text-center font-mono-num text-data text-[#7A8190]">
+                No option quotes loaded for {symbol}. Open an option chain first.
+              </div>
+            ) : (
+              <div className="rounded-[6px] border border-white/[0.08] divide-y divide-white/[0.05] bg-[#181A1E]/70 overflow-hidden">
+                {liveLegs.map((leg, idx) => {
+                  const strikeOptions = getQuotesForExpAndSide(leg.expirationDate, leg.optionType);
+                  const isBuy = leg.action === 'BTO' || leg.action === 'BTC';
+                  return (
+                    <div
+                      key={leg.id}
+                      className="px-2.5 py-2 flex flex-wrap items-center gap-2 font-mono-num text-compact"
+                    >
+                      <span className="w-4 text-2xs text-[#646A75] font-semibold">#{idx + 1}</span>
+
+                      {/* Action */}
+                      <select
+                        aria-label={`Leg ${idx + 1} action`}
+                        value={leg.action}
+                        onChange={(e) =>
+                          handleUpdateLeg(leg.id, { action: e.target.value as OptionAction })
+                        }
+                        className={`h-7 px-1.5 rounded-[4px] border font-bold focus:outline-none ${
+                          isBuy
+                            ? 'bg-[#163834] border-[#26A69A]/40 text-[#A7E6DF]'
+                            : 'bg-[#3B1E1C] border-[#D1594D]/40 text-[#F2BCB6]'
+                        }`}
+                      >
+                        {ACTION_OPTIONS.map((act) => (
+                          <option key={act} value={act} className="bg-[#181A1E] text-[#E8EAEE]">
+                            {act}
+                          </option>
+                        ))}
+                      </select>
+
+                      {/* Call / Put */}
+                      <div className="inline-flex rounded-[4px] border border-white/[0.10] overflow-hidden">
+                        {(['call', 'put'] as OptionType[]).map((side) => (
+                          <button
+                            key={side}
+                            type="button"
+                            onClick={() => handleUpdateLeg(leg.id, { optionType: side })}
+                            className={`h-7 px-2 text-2xs font-bold uppercase transition-colors ${
+                              leg.optionType === side
+                                ? 'bg-[#E8EAEE] text-[#141517]'
+                                : 'bg-[#141517] text-[#8F95A0] hover:text-[#E8EAEE]'
+                            }`}
+                          >
+                            {side === 'call' ? 'C' : 'P'}
+                          </button>
+                        ))}
+                      </div>
+
+                      {/* Expiration */}
+                      <select
+                        aria-label={`Leg ${idx + 1} expiration`}
+                        value={leg.expirationDate}
+                        onChange={(e) =>
+                          handleUpdateLeg(leg.id, { expirationDate: e.target.value })
+                        }
+                        className="h-7 px-2 rounded-[4px] border border-white/[0.10] bg-[#141517] text-[#E8EAEE] focus:outline-none"
+                      >
+                        {availableExpirations.map(({ exp, label }) => (
+                          <option key={exp} value={exp}>
+                            {label}
+                          </option>
+                        ))}
+                      </select>
+
+                      {/* Strike */}
+                      <select
+                        aria-label={`Leg ${idx + 1} strike`}
+                        value={leg.optionId}
+                        onChange={(e) => handleUpdateLeg(leg.id, { optionId: e.target.value })}
+                        className="h-7 px-2 rounded-[4px] border border-white/[0.10] bg-[#141517] text-[#E8EAEE] font-semibold focus:outline-none min-w-[92px]"
+                      >
+                        {strikeOptions.map((q) => (
+                          <option key={q.optionId} value={q.optionId}>
+                            ${formatStrikeCompact(q.strikeSubCents)}
+                            {q.optionType === 'call' ? 'C' : 'P'}
+                          </option>
+                        ))}
+                      </select>
+
+                      {/* Ratio */}
+                      <label className="inline-flex items-center gap-1 text-2xs text-[#858C98]">
+                        <span>×</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={10}
+                          aria-label={`Leg ${idx + 1} ratio`}
+                          value={leg.ratio}
+                          onChange={(e) =>
+                            handleUpdateLeg(leg.id, {
+                              ratio: Math.max(1, Math.min(10, Number.parseInt(e.target.value, 10) || 1)),
+                            })
+                          }
+                          className="w-11 h-7 px-1.5 text-center rounded-[4px] border border-white/[0.10] bg-[#141517] text-[#E8EAEE]"
+                        />
+                      </label>
+
+                      {/* Live Quote & Delta */}
+                      <div className="ml-auto flex items-center gap-2 tabular-nums text-2xs">
+                        <span className="text-[#33B8AB]">${leg.bid.toFixed(2)}</span>
+                        <span className="text-[#5E6472]">/</span>
+                        <span className="text-[#DE6E62]">${leg.ask.toFixed(2)}</span>
+                        {leg.delta != null && Number.isFinite(leg.delta) && (
+                          <span className="text-[#7A8190] min-w-[42px] text-right">
+                            Δ {leg.delta.toFixed(2)}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          disabled={liveLegs.length <= 2}
+                          onClick={() => handleRemoveLeg(leg.id)}
+                          aria-label={`Remove leg ${idx + 1}`}
+                          className="p-1 rounded-[4px] text-[#7A8190] hover:text-[#DE6E62] hover:bg-white/[0.06] disabled:opacity-25"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {hasDuplicateContracts && (
+              <div className="rounded-[4px] bg-[#3B1E1C] border border-[#D1594D]/40 px-2.5 py-1.5 text-2xs text-[#F2BCB6] flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span>Duplicate contract detected — each leg must reference a distinct strike/expiration.</span>
+              </div>
+            )}
+          </div>
+
+          {/* Embedded Combo Payoff Diagram */}
+          <ComboPayoffChart payoff={payoff} underlyingPrice={underlyingDollars} height={156} />
+
+          {/* Combo Greeks & Net Quote Summary */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono-num">
+            <div className="rounded-[6px] border border-white/[0.08] bg-[#181A1E] px-2.5 py-2">
+              <div className="text-2xs text-[#7A8190] uppercase">Net Delta</div>
+              <div className="text-data font-bold text-[#E8EAEE]">
+                {comboGreeks.delta >= 0 ? '+' : ''}
+                {comboGreeks.delta.toFixed(3)}
+              </div>
+            </div>
+            <div className="rounded-[6px] border border-white/[0.08] bg-[#181A1E] px-2.5 py-2">
+              <div className="text-2xs text-[#7A8190] uppercase">Net Gamma</div>
+              <div className="text-data font-bold text-[#E8EAEE]">
+                {comboGreeks.gamma >= 0 ? '+' : ''}
+                {comboGreeks.gamma.toFixed(4)}
+              </div>
+            </div>
+            <div className="rounded-[6px] border border-white/[0.08] bg-[#181A1E] px-2.5 py-2">
+              <div className="text-2xs text-[#7A8190] uppercase">Net Theta / day</div>
+              <div
+                className={`text-data font-bold ${
+                  comboGreeks.theta >= 0 ? 'text-[#33B8AB]' : 'text-[#DE6E62]'
+                }`}
+              >
+                {comboGreeks.theta >= 0 ? '+' : ''}
+                {comboGreeks.theta.toFixed(3)}
+              </div>
+            </div>
+            <div className="rounded-[6px] border border-white/[0.08] bg-[#181A1E] px-2.5 py-2">
+              <div className="text-2xs text-[#7A8190] uppercase">Net Vega</div>
+              <div className="text-data font-bold text-[#E8EAEE]">
+                {comboGreeks.vega >= 0 ? '+' : ''}
+                {comboGreeks.vega.toFixed(3)}
+              </div>
+            </div>
+          </div>
+
+          {/* Order Ticket Controls */}
+          <div className="rounded-[6px] border border-white/[0.08] bg-[#181A1E] p-3 space-y-3 font-mono-num">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              {/* Quantity */}
+              <div className="space-y-1">
+                <span className="text-2xs uppercase text-[#858C98] font-semibold">Quantity</span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setQuantity((q) => Math.max(1, q - 1))}
+                    aria-label="Decrease quantity"
+                    className="h-8 w-8 rounded-[4px] border border-white/[0.10] bg-[#141517] flex items-center justify-center hover:bg-white/[0.06]"
+                  >
+                    <Minus className="w-3.5 h-3.5" />
+                  </button>
+                  <input
+                    type="number"
+                    min={1}
+                    value={quantity}
+                    aria-label="Spread quantity"
+                    onChange={(e) => setQuantity(Math.max(1, Number.parseInt(e.target.value, 10) || 1))}
+                    className="h-8 w-full px-2 text-center rounded-[4px] border border-white/[0.10] bg-[#141517] text-[#E8EAEE] font-bold"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setQuantity((q) => q + 1)}
+                    aria-label="Increase quantity"
+                    className="h-8 w-8 rounded-[4px] border border-white/[0.10] bg-[#141517] flex items-center justify-center hover:bg-white/[0.06]"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <div className="flex items-center gap-1">
+                  {QUICK_QTY_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setQuantity(preset)}
+                      className={`flex-1 h-5 rounded-[3px] text-2xs border ${
+                        quantity === preset
+                          ? 'bg-[#E8EAEE] border-[#E8EAEE] text-[#141517] font-bold'
+                          : 'bg-[#141517] border-white/[0.08] text-[#8F95A0] hover:text-[#E8EAEE]'
+                      }`}
+                    >
+                      {preset}×
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Limit Price + Quick Bid / Mid / Ask */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-2xs uppercase text-[#858C98] font-semibold">
+                    Limit Price ({effectiveDirection})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDirectionOverride(effectiveDirection === 'debit' ? 'credit' : 'debit')
+                    }
+                    className="text-2xs text-[#26A69A] hover:underline"
+                  >
+                    Switch to {effectiveDirection === 'debit' ? 'Credit' : 'Debit'}
+                  </button>
+                </div>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    aria-label="Step limit price down"
+                    onClick={() =>
+                      syncPriceFromSubCents(stepPriceByTicks(limitPriceSubCents, -1, PENNY_MIN_TICKS))
+                    }
+                    className="h-8 w-8 rounded-[4px] border border-white/[0.10] bg-[#141517] flex items-center justify-center hover:bg-white/[0.06]"
+                  >
+                    <Minus className="w-3.5 h-3.5" />
+                  </button>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    aria-label="Spread limit price"
+                    value={priceInput}
+                    onChange={(e) => handlePriceInputChange(e.target.value)}
+                    className="h-8 w-full px-2 text-center rounded-[4px] border border-white/[0.10] bg-[#141517] text-[#E8EAEE] font-bold"
+                  />
+                  <button
+                    type="button"
+                    aria-label="Step limit price up"
+                    onClick={() =>
+                      syncPriceFromSubCents(stepPriceByTicks(limitPriceSubCents, 1, PENNY_MIN_TICKS))
+                    }
+                    className="h-8 w-8 rounded-[4px] border border-white/[0.10] bg-[#141517] flex items-center justify-center hover:bg-white/[0.06]"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <div className="grid grid-cols-3 gap-1">
+                  <button
+                    type="button"
+                    onClick={() => syncPriceFromSubCents(comboQuotes.bidSubCents)}
+                    className="h-5 rounded-[3px] border border-white/[0.08] bg-[#141517] hover:border-[#26A69A]/50 text-2xs text-[#33B8AB]"
+                  >
+                    Bid {comboQuotes.bidDollars.toFixed(2)}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => syncPriceFromSubCents(comboQuotes.midSubCents)}
+                    className="h-5 rounded-[3px] border border-white/[0.08] bg-[#141517] hover:border-white/30 text-2xs text-[#E8EAEE] font-semibold"
+                  >
+                    Mid {comboQuotes.midDollars.toFixed(2)}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => syncPriceFromSubCents(comboQuotes.askSubCents)}
+                    className="h-5 rounded-[3px] border border-white/[0.08] bg-[#141517] hover:border-[#DE6E62]/50 text-2xs text-[#DE6E62]"
+                  >
+                    Ask {comboQuotes.askDollars.toFixed(2)}
+                  </button>
+                </div>
+              </div>
+
+              {/* TIF + Total Est. */}
+              <div className="space-y-1">
+                <span className="text-2xs uppercase text-[#858C98] font-semibold">Time in Force</span>
+                <div className="grid grid-cols-2 gap-1">
+                  {(['gfd', 'gtc'] as const).map((tif) => (
+                    <button
+                      key={tif}
+                      type="button"
+                      onClick={() => setTimeInForce(tif)}
+                      className={`h-8 rounded-[4px] border text-compact font-bold uppercase ${
+                        timeInForce === tif
+                          ? 'bg-[#E8EAEE] border-[#E8EAEE] text-[#141517]'
+                          : 'bg-[#141517] border-white/[0.10] text-[#8F95A0] hover:text-[#E8EAEE]'
+                      }`}
+                    >
+                      {tif}
+                    </button>
+                  ))}
+                </div>
+                <div className="text-2xs text-[#858C98] flex items-center justify-between pt-0.5">
+                  <span>Est. {effectiveDirection === 'credit' ? 'Credit' : 'Cost'}</span>
+                  <strong className="text-[#E8EAEE]">
+                    {privacyMode
+                      ? PRIVACY_MASK_AMOUNT
+                      : `${effectiveDirection === 'credit' ? '+' : '-'}$${totalOrderDollars.toLocaleString('en-US', {
+                          minimumFractionDigits: 2,
+                          maximumFractionDigits: 2,
+                        })}`}
+                  </strong>
+                </div>
+              </div>
+            </div>
+
+            {has0dteLeg && (
+              <label className="flex items-center gap-2 rounded-[4px] border border-[#E6C27D]/35 bg-[#2C2416]/70 px-2.5 py-1.5 text-2xs text-[#F3D89E] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={ack0dte}
+                  onChange={(e) => setAck0dte(e.target.checked)}
+                  className="accent-[#E6C27D]"
+                />
+                <span>Acknowledge 0DTE expiration risk for same-day leg(s) in this spread.</span>
+              </label>
+            )}
+          </div>
+
+          {/* Feedback Banners */}
+          {errorMsg && (
+            <div
+              role="alert"
+              className="rounded-[6px] bg-[#3B1E1C] border border-[#D1594D]/45 px-3 py-2 text-data text-[#F2BCB6] flex items-center gap-2"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{errorMsg}</span>
+            </div>
+          )}
+
+          {submittedResult && (
+            <div
+              role="status"
+              className="rounded-[6px] bg-[#163834] border border-[#26A69A]/45 px-3 py-2 text-data text-[#A7E6DF] flex items-center justify-between gap-2"
+            >
+              <div className="flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>
+                  Spread order submitted ({submittedResult.order.state}) ·{' '}
+                  <strong className="font-mono-num">
+                    {submittedResult.order.brokerOrderId ?? submittedResult.order.id}
+                  </strong>
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                className="px-2 py-0.5 rounded-[4px] bg-[#26A69A] text-[#111214] font-bold text-2xs"
+              >
+                Done
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div
+          className={`shrink-0 px-4 py-3 border-t flex items-center justify-between gap-2 ${
+            isPaper
+              ? 'bg-[#EFECE4] border-[#181A1E]/10'
+              : 'bg-[#181A1E] border-white/[0.075]'
+          }`}
+        >
+          <span className="font-mono-num text-2xs text-[#858C98]">
+            {!isAccountTradable
+              ? 'Switch to an Agentic account to submit'
+              : !isLiveMode
+                ? 'Arm LIVE mode to submit multi-leg orders'
+                : `${accountNumber} · ${liveLegs.length} legs · ${timeInForce.toUpperCase()}`}
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-3 py-1.5 rounded-[4px] border border-white/[0.11] text-[#8F95A0] hover:bg-white/[0.06] hover:text-[#E8EAEE] transition-colors"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={!canSubmit}
+              onClick={() => void handleSubmit()}
+              className="px-4 py-1.5 rounded-[4px] bg-[#26A69A] hover:bg-[#33B8AB] text-[#111214] font-display font-bold transition-colors disabled:opacity-40"
+            >
+              {submitting
+                ? 'Submitting Spread…'
+                : `Submit ${quantity}× ${effectiveDirection === 'credit' ? 'Credit' : 'Debit'} @ $${formatSubCentsPlain(limitPriceSubCents)}`}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

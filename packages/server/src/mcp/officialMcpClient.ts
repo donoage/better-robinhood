@@ -108,6 +108,7 @@ export type RequiredMcpToolName = (typeof REQUIRED_MCP_TOOLS)[number];
 export interface McpCapabilities {
   hasReplaceOptionOrder: boolean;
   hasReviewOptionOrder: boolean;
+  hasPlaceMultiLegOptionOrder: boolean;
   hasMarketOptionOrders: boolean;
   hasMarketHours: boolean;
   hasEquityHistoricals: boolean;
@@ -223,6 +224,26 @@ export interface PlaceOptionOrderParams {
   timeInForce: 'gfd' | 'gtc';
   marketHours?: 'regular_hours' | 'regular_curb_hours';
   skipBrokerReview?: boolean;
+}
+
+export interface PlaceMultiLegOptionOrderLegParam {
+  optionId: string;
+  side: OptionSide;
+  positionEffect: PositionEffect;
+  ratioQuantity: number;
+}
+
+export interface PlaceMultiLegOptionOrderParams {
+  accountNumber: string;
+  refId: string;
+  symbol: string;
+  direction: 'debit' | 'credit';
+  quantity: number;
+  limitPriceDecimal: string;
+  timeInForce: 'gfd' | 'gtc';
+  marketHours?: 'regular_hours' | 'regular_curb_hours';
+  openingStrategy?: string;
+  legs: PlaceMultiLegOptionOrderLegParam[];
 }
 
 export interface ReplaceOptionOrderParams {
@@ -450,6 +471,7 @@ export function validateMcpToolsSchema(tools: Tool[], nowMs: number): SchemaVali
   const capabilities: McpCapabilities = {
     hasReplaceOptionOrder: byName.has('replace_option_order'),
     hasReviewOptionOrder: byName.has('review_option_order'),
+    hasPlaceMultiLegOptionOrder: byName.has('place_multi_leg_option_order'),
     hasMarketOptionOrders,
     hasMarketHours: marketHoursTool !== null,
     hasEquityHistoricals: byName.has('get_equity_historicals'),
@@ -811,6 +833,7 @@ export class OfficialRobinhoodMcpClient {
     'get_portfolio_historicals',
     'get_realized_pnl',
     'place_option_order',
+    'place_multi_leg_option_order',
     'cancel_option_order',
     'replace_option_order',
     'cancel_all_option_orders',
@@ -3913,6 +3936,60 @@ export class OfficialRobinhoodMcpClient {
       throw new McpToolError(
         'place_option_order',
         'Broker returned unrecognized order payload; reconciliation required',
+        { isDeterministicReject: false, rawPayload: raw },
+      );
+    }
+    return normalized;
+  }
+
+  /**
+   * Places a multi-leg (2-4 leg) option spread limit order on Lane 0.
+   * NEVER sets idempotent or retryOnRateLimit — duplicate fills must be impossible!
+   */
+  async placeMultiLegOptionOrder(params: PlaceMultiLegOptionOrderParams): Promise<BrokerOrder> {
+    if (this.capabilities && !this.capabilities.hasPlaceMultiLegOptionOrder) {
+      throw new McpToolError(
+        'place_multi_leg_option_order',
+        'Broker MCP schema does not advertise place_multi_leg_option_order support',
+        { isDeterministicReject: true },
+      );
+    }
+    const rawArgs = this.filterArgsBySchema('place_multi_leg_option_order', {
+      account_number: params.accountNumber,
+      ref_id: params.refId,
+      direction: params.direction,
+      price: params.limitPriceDecimal,
+      quantity: params.quantity,
+      order_type: 'limit',
+      time_in_force: params.timeInForce,
+      market_hours: params.marketHours ?? 'regular_hours',
+      ...(params.openingStrategy ? { opening_strategy: params.openingStrategy } : {}),
+      legs: params.legs.map((leg) => ({
+        option_id: leg.optionId,
+        side: leg.side,
+        position_effect: leg.positionEffect,
+        ratio_quantity: leg.ratioQuantity,
+      })),
+    });
+
+    const raw = await this.callToolRaw('place_multi_leg_option_order', rawArgs, {
+      lane: RequestLane.URGENT_TRADING,
+      idempotent: false,
+      retryOnRateLimit: false,
+      mutation: true,
+    });
+
+    const unwrapped = unwrapMcpData(raw);
+    const payload =
+      unwrapped && typeof unwrapped === 'object' && 'order' in (unwrapped as Record<string, unknown>)
+        ? (unwrapped as Record<string, unknown>)['order']
+        : unwrapped;
+
+    const normalized = normalizeBrokerOrder(payload, params.accountNumber, this.clock.now());
+    if (!normalized) {
+      throw new McpToolError(
+        'place_multi_leg_option_order',
+        'Broker returned unrecognized multi-leg order payload; reconciliation required',
         { isDeterministicReject: false, rawPayload: raw },
       );
     }

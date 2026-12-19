@@ -32,6 +32,11 @@ mac:
 win:
   icon: build/icon.ico
   artifactName: Better-Robinhood-${version}-win-${arch}.${ext}
+  verifyUpdateCodeSignature: true
+  signtoolOptions:
+    signingHashAlgorithms:
+      - sha256
+    rfc3161TimeStampServer: http://timestamp.digicert.com
   target:
     - target: nsis
       arch:
@@ -41,3 +46,24 @@ nsis:
   perMachine: false
   allowToChangeInstallationDirectory: false
   shortcutName: Better Robinhood
+linux:
+  icon: build/icon.png
+  executableName: better-robinhood
+  category: Finance
+  maintainer: Better Robinhood Contributors <noreply@github.com>
+  synopsis: Desktop trading workstation for Better Robinhood
+  description: Cross-platform desktop wrapper for Better Robinhood with local BFF runtime and automatic updates.
+  artifactName: Better-Robinhood-${version}-linux-${arch}.${ext}
+  desktop:
+    entry:
+      Name: Better Robinhood
+      Comment: Desktop trading workstation for Better Robinhood
+      StartupWMClass: Better Robinhood
+      Categories: Finance;Office;
+  target:
+    - target: AppImage
+      arch:
+        - x64
+    - target: deb
+      arch:
+        - x64

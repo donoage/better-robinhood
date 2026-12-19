@@ -1,0 +1,164 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { describe, expect, it } from 'vitest';
+
+const require = createRequire(import.meta.url);
+const yaml = require('js-yaml') as { load: (input: string) => unknown };
+const { validateConfiguration } = require('app-builder-lib/out/util/config/config') as {
+  validateConfiguration: (config: unknown) => Promise<void>;
+};
+
+const srcDir = dirname(fileURLToPath(import.meta.url));
+const desktopDir = resolve(srcDir, '..');
+const repoRoot = resolve(desktopDir, '..', '..');
+
+const electronBuilderPath = resolve(desktopDir, 'electron-builder.yml');
+const releaseWorkflowPath = resolve(repoRoot, '.github', 'workflows', 'release-desktop.yml');
+const smokeScriptPath = resolve(desktopDir, 'scripts', 'smoke-staged-runtime.mjs');
+
+interface WorkflowStep {
+  name?: string;
+  if?: string;
+  uses?: string;
+  shell?: string;
+  env?: Record<string, string>;
+  with?: Record<string, unknown>;
+  run?: string;
+}
+
+interface WorkflowJob {
+  name?: string;
+  'runs-on'?: string;
+  needs?: string[];
+  steps?: WorkflowStep[];
+}
+
+interface ReleaseWorkflow {
+  jobs: Record<string, WorkflowJob>;
+}
+
+interface ElectronBuilderConfig {
+  win: {
+    icon: string;
+    artifactName: string;
+    verifyUpdateCodeSignature?: boolean;
+    signtoolOptions?: {
+      signingHashAlgorithms?: string[];
+      rfc3161TimeStampServer?: string;
+    };
+    target: Array<{ target: string; arch: string[] }>;
+  };
+  linux: {
+    icon: string;
+    executableName: string;
+    category: string;
+    maintainer: string;
+    synopsis: string;
+    description: string;
+    artifactName: string;
+    desktop?: {
+      entry?: Record<string, string>;
+    };
+    target: Array<{ target: string; arch: string[] }>;
+  };
+}
+
+describe('Desktop release & packaging configuration', () => {
+  const ebConfig = yaml.load(readFileSync(electronBuilderPath, 'utf8')) as ElectronBuilderConfig;
+  const workflow = yaml.load(readFileSync(releaseWorkflowPath, 'utf8')) as ReleaseWorkflow;
+
+  it('electron-builder.yml passes app-builder-lib schema validation', async () => {
+    await expect(validateConfiguration(ebConfig)).resolves.toBeUndefined();
+  });
+
+  it('configures Windows Authenticode signtoolOptions and icon asset', () => {
+    expect(existsSync(resolve(desktopDir, ebConfig.win.icon))).toBe(true);
+    expect(ebConfig.win.verifyUpdateCodeSignature).toBe(true);
+    expect(ebConfig.win.signtoolOptions?.signingHashAlgorithms).toContain('sha256');
+    expect(ebConfig.win.signtoolOptions?.rfc3161TimeStampServer).toBe('http://timestamp.digicert.com');
+  });
+
+  it('configures Linux AppImage and deb targets with desktop metadata and icon', () => {
+    expect(existsSync(resolve(desktopDir, ebConfig.linux.icon))).toBe(true);
+    expect(ebConfig.linux.executableName).toBe('better-robinhood');
+    expect(ebConfig.linux.category).toBe('Finance');
+    expect(ebConfig.linux.maintainer.length).toBeGreaterThan(0);
+    expect(ebConfig.linux.synopsis.length).toBeGreaterThan(0);
+    expect(ebConfig.linux.description.length).toBeGreaterThan(0);
+    expect(ebConfig.linux.artifactName).toBe('Better-Robinhood-${version}-linux-${arch}.${ext}');
+    expect(ebConfig.linux.desktop?.entry?.['Name']).toBe('Better Robinhood');
+    expect(ebConfig.linux.desktop?.entry?.['StartupWMClass']).toBe('Better Robinhood');
+    expect(ebConfig.linux.desktop?.entry?.['Categories']).toContain('Finance');
+
+    const targets = new Map(ebConfig.linux.target.map((t) => [t.target, t.arch]));
+    expect(targets.get('AppImage')).toContain('x64');
+    expect(targets.get('deb')).toContain('x64');
+  });
+
+  it('wires Windows Authenticode signing and verification in package-win without breaking unsigned builds', () => {
+    const winJob = workflow.jobs['package-win'];
+    expect(winJob).toBeDefined();
+    const steps = winJob.steps ?? [];
+
+    const buildStep = steps.find((s) => s.name === 'Build Windows installer');
+    expect(buildStep).toBeDefined();
+    expect(buildStep?.env?.['WIN_CSC_LINK']).toBe('${{ secrets.WIN_CSC_LINK }}');
+    expect(buildStep?.env?.['WIN_CSC_KEY_PASSWORD']).toBe('${{ secrets.WIN_CSC_KEY_PASSWORD }}');
+    expect(buildStep?.env?.['WIN_RFC3161_TIME_STAMP_SERVER']).toBe('${{ secrets.WIN_RFC3161_TIME_STAMP_SERVER }}');
+    expect(buildStep?.env?.['CSC_IDENTITY_AUTO_DISCOVERY']).toContain('secrets.WIN_CSC_LINK');
+    expect(buildStep?.run).toContain('unset WIN_CSC_LINK WIN_CSC_KEY_PASSWORD');
+    expect(buildStep?.run).toContain('http://timestamp.digicert.com');
+    expect(buildStep?.run).toContain('-c.win.signtoolOptions.rfc3161TimeStampServer=');
+
+    const verifyStep = steps.find((s) => s.name === 'Verify Windows Authenticode signature');
+    expect(verifyStep).toBeDefined();
+    expect(verifyStep?.if).toBeUndefined();
+    expect(verifyStep?.shell).toBe('pwsh');
+    expect(verifyStep?.env?.['WIN_SIGNED']).toContain('secrets.WIN_CSC_LINK');
+    expect(verifyStep?.run).toContain('Get-AuthenticodeSignature');
+    expect(verifyStep?.run).toContain("Status -ne 'Valid'");
+  });
+
+  it('wires package-linux job for AppImage and deb with smoke test and artifact upload', () => {
+    const linuxJob = workflow.jobs['package-linux'];
+    expect(linuxJob).toBeDefined();
+    expect(linuxJob['runs-on']).toBe('ubuntu-latest');
+
+    const steps = linuxJob.steps ?? [];
+    const buildStep = steps.find((s) => s.name === 'Build Linux installers (x64)');
+    expect(buildStep).toBeDefined();
+    expect(buildStep?.run).toContain('electron-builder --linux AppImage deb --x64 --publish never');
+
+    const smokeStep = steps.find((s) => s.name === 'Smoke-test packaged Linux app bundle (x64)');
+    expect(smokeStep).toBeDefined();
+    expect(smokeStep?.env?.['BRH_SMOKE_REQUIRE_PACKAGED']).toBe('1');
+    expect(smokeStep?.run).toContain('smoke-staged-runtime.mjs');
+
+    const uploadStep = steps.find((s) => s.uses?.startsWith('actions/upload-artifact'));
+    expect(uploadStep).toBeDefined();
+    const uploadPath = String(uploadStep?.with?.['path'] ?? '');
+    expect(uploadPath).toContain('*.AppImage');
+    expect(uploadPath).toContain('*.deb');
+    expect(uploadPath).toContain('*.blockmap');
+    expect(uploadPath).toContain('latest-linux.yml');
+  });
+
+  it('wires publish-release to depend on package-linux and include Linux artifacts & notes', () => {
+    const publishJob = workflow.jobs['publish-release'];
+    expect(publishJob).toBeDefined();
+    expect(publishJob.needs).toEqual(['package-mac', 'package-win', 'package-linux']);
+
+    const publishStep = (publishJob.steps ?? []).find((s) => s.run?.includes('SHA256SUMS.txt'));
+    expect(publishStep?.run).toContain('Better-Robinhood-Linux-x64.AppImage');
+    expect(publishStep?.run).toContain('Better-Robinhood-Linux-x64.deb');
+    expect(publishStep?.run).toContain('*.AppImage *.deb');
+    expect(publishStep?.run).toContain('latest-linux.yml');
+  });
+
+  it('smoke-staged-runtime.mjs targets linux-unpacked binary matching electron-builder executableName', () => {
+    const smokeSrc = readFileSync(smokeScriptPath, 'utf8');
+    expect(smokeSrc).toContain(`'linux-unpacked', '${ebConfig.linux.executableName}'`);
+  });
+});

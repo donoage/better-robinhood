@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   actionToSideEffect,
@@ -5,6 +6,7 @@ import {
   EquityOrderIntentSchema,
   EquityOrderSubmitRequestSchema,
   EquityOrderWalkRequestSchema,
+  MultiLegOrderSubmitRequestSchema,
   OrderFlattenRequestSchema,
   OrderSubmitRequestSchema,
   OrderWalkRequestSchema,
@@ -93,6 +95,48 @@ export function registerOrderRoutes(
 
   app.post('/api/v1/orders/submit', handleOrderSubmit);
   app.post('/api/v1/orders', handleOrderSubmit);
+
+  const handleMultiLegOrderSubmit = async (req: FastifyRequest, reply: FastifyReply) => {
+    try {
+      const rawBody = req.body as Record<string, unknown> | null;
+      const normalizedBody =
+        rawBody && typeof rawBody === 'object' && 'intent' in rawBody
+          ? rawBody
+          : {
+              refId:
+                rawBody && typeof rawBody['refId'] === 'string' && rawBody['refId'].length > 0
+                  ? rawBody['refId']
+                  : randomUUID(),
+              intent: rawBody,
+            };
+      const parsed = MultiLegOrderSubmitRequestSchema.parse(normalizedBody);
+      const hasOpeningLeg = parsed.intent.legs.some(
+        (leg) => actionToSideEffect(leg.action).positionEffect === 'open',
+      );
+      entitlementManager?.assertOrderAllowed(hasOpeningLeg ? 'open' : 'close');
+      const activeAccountNumber = getActiveAccountNumber();
+      if (activeAccountNumber && parsed.intent.accountNumber !== activeAccountNumber) {
+        return reply.code(409).send({
+          error: `Order account (${parsed.intent.accountNumber}) does not match active cockpit account (${activeAccountNumber})`,
+          code: 'ACCOUNT_MISMATCH',
+        });
+      }
+      const res = await executionEngine.submitMultiLegOrder(parsed);
+      return reply.code(res.idempotentReplay ? 200 : 201).send({
+        ok: true,
+        order: res.order,
+        brokerOrder: res.brokerOrder,
+        evaluation: res.evaluation,
+        idempotentReplay: res.idempotentReplay,
+        latencyMs: res.latencyMs,
+      });
+    } catch (err) {
+      return sendDomainError(reply, err);
+    }
+  };
+
+  app.post('/api/orders/multi-leg', handleMultiLegOrderSubmit);
+  app.post('/api/v1/orders/multi-leg', handleMultiLegOrderSubmit);
 
   app.post('/api/v1/orders/cancel', async (req, reply) => {
     try {

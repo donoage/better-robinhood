@@ -63,6 +63,38 @@ function resolvePackagedTargets() {
         'index.js',
       ),
     },
+    // Linux x64 packaged unpacked directory
+    {
+      label: 'packaged-linux-x64',
+      bin: join(desktopDir, 'release', 'linux-unpacked', 'better-robinhood'),
+      entry: join(
+        desktopDir,
+        'release',
+        'linux-unpacked',
+        'resources',
+        'app-runtime',
+        'packages',
+        'server',
+        'dist',
+        'index.js',
+      ),
+    },
+    // Linux arm64 packaged unpacked directory
+    {
+      label: 'packaged-linux-arm64',
+      bin: join(desktopDir, 'release', 'linux-arm64-unpacked', 'better-robinhood'),
+      entry: join(
+        desktopDir,
+        'release',
+        'linux-arm64-unpacked',
+        'resources',
+        'app-runtime',
+        'packages',
+        'server',
+        'dist',
+        'index.js',
+      ),
+    },
   ];
 
   for (const c of candidates) {

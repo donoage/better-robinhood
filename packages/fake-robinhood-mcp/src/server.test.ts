@@ -312,6 +312,7 @@ describe('FakeRobinhoodMcpServer', () => {
       'get_equity_historicals',
       'review_option_order',
       'place_option_order',
+      'place_multi_leg_option_order',
       'cancel_option_order',
       'get_index_quotes',
       'get_watchlists',
@@ -942,5 +943,90 @@ describe('FakeRobinhoodMcpServer', () => {
     expect(upperStateOrders.isError).toBe(false);
     const upperList = upperStateOrders.data?.['results'] as Array<Record<string, unknown>>;
     expect(upperList.some((o) => o['id'] === filledOrder.data?.['id'])).toBe(true);
+  });
+
+  it('places multi-leg option spreads (working + filled), enforces idempotency, and surfaces them in get_option_orders', async () => {
+    const fixedNow = Date.UTC(2026, 11, 14, 17, 30);
+    const srv = await createServer({ nowMs: fixedNow });
+    const client = await performFullOAuthAndInit(srv);
+
+    const [, exp1] = buildExpirations(fixedNow);
+    const longCall = buildOptionId('SPY', exp1, 598, 'call');
+    const shortCall = buildOptionId('SPY', exp1, 602, 'call');
+
+    // 1. Passive debit spread -> rests as confirmed working order
+    const workingRefId = '11111111-2222-4333-8444-555555555501';
+    const workingRes = await client.callTool('place_multi_leg_option_order', {
+      account_number: 'RH-AG-4821',
+      ref_id: workingRefId,
+      direction: 'debit',
+      price: '0.25',
+      quantity: 2,
+      time_in_force: 'gfd',
+      opening_strategy: 'bull_call_spread',
+      legs: [
+        { option_id: longCall, side: 'buy', position_effect: 'open', ratio_quantity: 1 },
+        { option_id: shortCall, side: 'sell', position_effect: 'open', ratio_quantity: 1 },
+      ],
+    });
+    expect(workingRes.isError).toBe(false);
+    expect(workingRes.data?.['state']).toBe('confirmed');
+    expect(workingRes.data?.['direction']).toBe('debit');
+    expect((workingRes.data?.['legs'] as unknown[]).length).toBe(2);
+
+    // 2. Idempotent replay with same ref_id returns the exact same order
+    const replayRes = await client.callTool('place_multi_leg_option_order', {
+      account_number: 'RH-AG-4821',
+      ref_id: workingRefId,
+      direction: 'debit',
+      price: '0.25',
+      quantity: 2,
+      time_in_force: 'gfd',
+      opening_strategy: 'bull_call_spread',
+      legs: [
+        { option_id: longCall, side: 'buy', position_effect: 'open', ratio_quantity: 1 },
+        { option_id: shortCall, side: 'sell', position_effect: 'open', ratio_quantity: 1 },
+      ],
+    });
+    expect(replayRes.isError).toBe(false);
+    expect(replayRes.data?.['id']).toBe(workingRes.data?.['id']);
+
+    // 3. Conflicting payload with same ref_id fails with DUPLICATE_REF_ID_CONFLICT
+    const conflictRes = await client.callTool('place_multi_leg_option_order', {
+      account_number: 'RH-AG-4821',
+      ref_id: workingRefId,
+      direction: 'debit',
+      price: '0.50',
+      quantity: 2,
+      legs: [
+        { option_id: longCall, side: 'buy', position_effect: 'open', ratio_quantity: 1 },
+        { option_id: shortCall, side: 'sell', position_effect: 'open', ratio_quantity: 1 },
+      ],
+    });
+    expect(conflictRes.isError).toBe(true);
+    expect(conflictRes.data?.['error']).toBe('DUPLICATE_REF_ID_CONFLICT');
+
+    // 4. Aggressive debit spread crosses market -> fills immediately and updates positions
+    const filledRes = await client.callTool('place_multi_leg_option_order', {
+      account_number: 'RH-AG-4821',
+      ref_id: '11111111-2222-4333-8444-555555555502',
+      direction: 'debit',
+      price: '50.00',
+      quantity: 1,
+      opening_strategy: 'bull_call_spread',
+      legs: [
+        { option_id: longCall, side: 'buy', position_effect: 'open', ratio_quantity: 1 },
+        { option_id: shortCall, side: 'sell', position_effect: 'open', ratio_quantity: 1 },
+      ],
+    });
+    expect(filledRes.isError).toBe(false);
+    expect(filledRes.data?.['state']).toBe('filled');
+    expect(filledRes.data?.['processed_quantity']).toBe('1.0000');
+
+    // 5. Appears in get_option_orders
+    const allOrders = await client.callTool('get_option_orders', { account_number: 'RH-AG-4821' });
+    const list = allOrders.data?.['results'] as Array<Record<string, unknown>>;
+    expect(list.some((o) => o['id'] === workingRes.data?.['id'] && o['state'] === 'confirmed')).toBe(true);
+    expect(list.some((o) => o['id'] === filledRes.data?.['id'] && o['state'] === 'filled')).toBe(true);
   });
 });

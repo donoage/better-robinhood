@@ -20,6 +20,7 @@ import { deriveSafeStorageSubkey } from './tokenStore.js';
 
 export { ENTITLEMENT_AUDIENCE };
 const PENDING_LOGIN_TTL_MS = 10 * 60_000;
+const MAX_PENDING_LOGINS = 64;
 const REFRESH_AHEAD_MS = 60 * 60_000; // Proactively refresh JWT when within 1h of expiry
 
 export class EntitlementError extends Error {
@@ -379,6 +380,11 @@ export class EntitlementManager {
     const now = this.clock.now();
     for (const [k, v] of this.pendingLogins) {
       if (now > v.expiresAtMs) this.pendingLogins.delete(k);
+    }
+    while (this.pendingLogins.size >= MAX_PENDING_LOGINS) {
+      const oldestKey = this.pendingLogins.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.pendingLogins.delete(oldestKey);
     }
     const state = randomBytes(24).toString('base64url');
     const codeVerifier = randomBytes(32).toString('base64url');

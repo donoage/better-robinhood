@@ -13,6 +13,12 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { app, BrowserWindow, dialog, Menu, nativeImage, safeStorage, shell, Tray } from 'electron';
 import {
+  createBeforeQuitHandler,
+  createBffStopController,
+  focusWindowIfAlive,
+  handleStartupFailure,
+} from './lifecycle.js';
+import {
   isAllowedExternalUrl,
   isLocalAppUrl,
   loadDesktopBuildConfig,
@@ -168,6 +174,7 @@ function spawnLocalBff(config: DesktopBuildConfig): Promise<ReadyIpcMessage> {
     }
 
     let settled = false;
+    let readyResolved = false;
     let stdoutBuf = '';
     const stderrLines: string[] = [];
 
@@ -185,6 +192,7 @@ function spawnLocalBff(config: DesktopBuildConfig): Promise<ReadyIpcMessage> {
         const msg = parseReadyIpcLine(line);
         if (msg && !settled) {
           settled = true;
+          readyResolved = true;
           clearTimeout(timeout);
           resolveReady(msg);
         }
@@ -200,7 +208,9 @@ function spawnLocalBff(config: DesktopBuildConfig): Promise<ReadyIpcMessage> {
     });
 
     child.once('exit', (code, signal) => {
-      bffChild = null;
+      if (bffChild === child) {
+        bffChild = null;
+      }
       if (!settled) {
         settled = true;
         clearTimeout(timeout);
@@ -209,44 +219,27 @@ function spawnLocalBff(config: DesktopBuildConfig): Promise<ReadyIpcMessage> {
             `Local BFF exited early (code=${code ?? 'null'}, signal=${signal ?? 'null'}): ${stderrLines.slice(-4).join(' | ')}`,
           ),
         );
-      } else if (!isQuitting) {
+      } else if (readyResolved && !isQuitting) {
         app.quit();
       }
     });
   });
 }
 
-async function stopLocalBff(): Promise<void> {
-  if (updateRetryTimer) {
-    clearTimeout(updateRetryTimer);
-    updateRetryTimer = null;
-  }
-  const child = bffChild;
-  if (!child || child.exitCode !== null) return;
-  await new Promise<void>((resolveStop) => {
-    const killTimer = setTimeout(() => {
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // ignore already exited
-      }
-      resolveStop();
-    }, 5_000);
-
-    child.once('exit', () => {
-      clearTimeout(killTimer);
-      resolveStop();
-    });
-
-    try {
-      child.kill('SIGTERM');
-    } catch {
-      clearTimeout(killTimer);
-      resolveStop();
+const stopLocalBff = createBffStopController({
+  getChild: () => bffChild,
+  clearChild: (child) => {
+    if (bffChild === child) {
+      bffChild = null;
     }
-  });
-  bffChild = null;
-}
+  },
+  clearUpdateTimer: () => {
+    if (updateRetryTimer) {
+      clearTimeout(updateRetryTimer);
+      updateRetryTimer = null;
+    }
+  },
+});
 
 async function tryCheckForUpdates(
   ready: ReadyIpcMessage,
@@ -340,6 +333,12 @@ function createMainWindow(config: DesktopBuildConfig): BrowserWindow {
     }
   });
 
+  win.on('closed', () => {
+    if (mainWindow === win) {
+      mainWindow = null;
+    }
+  });
+
   void win.loadURL(buildDesktopSplashDataUrl());
   return win;
 }
@@ -352,8 +351,7 @@ function setupTray(): void {
     {
       label: 'Open Better Robinhood',
       click: () => {
-        mainWindow?.show();
-        mainWindow?.focus();
+        focusWindowIfAlive(mainWindow);
       },
     },
     { type: 'separator' },
@@ -367,8 +365,7 @@ function setupTray(): void {
   ]);
   tray.setContextMenu(menu);
   tray.on('double-click', () => {
-    mainWindow?.show();
-    mainWindow?.focus();
+    focusWindowIfAlive(mainWindow);
   });
 }
 
@@ -377,31 +374,24 @@ if (!gotSingleInstanceLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      mainWindow.focus();
-    }
+    focusWindowIfAlive(mainWindow);
   });
 
   app.on('activate', () => {
-    if (mainWindow) {
-      mainWindow.show();
-      mainWindow.focus();
-    }
+    focusWindowIfAlive(mainWindow);
   });
 
-  app.on('before-quit', (event) => {
-    if (!isQuitting) {
-      isQuitting = true;
-    }
-    if (bffChild && bffChild.exitCode === null) {
-      event.preventDefault();
-      void stopLocalBff().finally(() => {
-        app.exit(0);
-      });
-    }
-  });
+  app.on(
+    'before-quit',
+    createBeforeQuitHandler({
+      setQuitting: () => {
+        isQuitting = true;
+      },
+      hasLiveBff: () => Boolean(bffChild && bffChild.exitCode === null),
+      stopLocalBff,
+      quitApp: () => app.quit(),
+    }),
+  );
 
   app
     .whenReady()
@@ -418,11 +408,12 @@ if (!gotSingleInstanceLock) {
       scheduleAutoUpdater(bffReady, config);
     })
     .catch((err: unknown) => {
-      if (isQuitting) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      dialog.showErrorBox('Better Robinhood failed to start', msg);
-      void stopLocalBff().finally(() => {
-        app.exit(1);
+      void handleStartupFailure({
+        err,
+        isQuitting: () => isQuitting,
+        stopLocalBff,
+        showErrorBox: (title, content) => dialog.showErrorBox(title, content),
+        exitApp: (code) => app.exit(code),
       });
     });
 }

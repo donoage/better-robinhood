@@ -446,6 +446,7 @@ export const App: React.FC = () => {
   const pendingAccountOverrideRef = useRef<{ accountNumber: string; untilMs: number } | null>(null);
   const pendingModeOverrideRef = useRef<{ mode: 'READ_ONLY' | 'LIVE'; untilMs: number } | null>(null);
   const recentToastTsRef = useRef<Map<string, number>>(new Map());
+  const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const pendingChainRetargetRef = useRef<{
     symbol: string;
     expiration?: string;
@@ -580,14 +581,21 @@ export const App: React.FC = () => {
       const id = generateUuidV4();
       const item: ToastItem = { id, level, title, detail, tsMs: now };
       setToasts((prev) => [item, ...prev].slice(0, 5));
-      setTimeout(() => {
+      const timer = setTimeout(() => {
+        toastTimersRef.current.delete(id);
         setToasts((prev) => prev.filter((t) => t.id !== id));
       }, 5_000);
+      toastTimersRef.current.set(id, timer);
     },
     [],
   );
 
   const dismissToast = useCallback((id: string) => {
+    const existing = toastTimersRef.current.get(id);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      toastTimersRef.current.delete(id);
+    }
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
@@ -616,6 +624,8 @@ export const App: React.FC = () => {
       activeDragCleanupRef.current = null;
       for (const t of flashTimersRef.current.values()) clearTimeout(t);
       flashTimersRef.current.clear();
+      for (const t of toastTimersRef.current.values()) clearTimeout(t);
+      toastTimersRef.current.clear();
     };
   }, []);
 
@@ -1765,6 +1775,7 @@ export const App: React.FC = () => {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', cleanup);
         window.removeEventListener('pointercancel', cleanup);
+        window.removeEventListener('blur', cleanup);
         if (activeDragCleanupRef.current === cleanup) {
           activeDragCleanupRef.current = null;
         }
@@ -1773,6 +1784,7 @@ export const App: React.FC = () => {
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', cleanup);
       window.addEventListener('pointercancel', cleanup);
+      window.addEventListener('blur', cleanup);
     },
     [persistPreferences],
   );
@@ -1848,6 +1860,7 @@ export const App: React.FC = () => {
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', cleanup);
         window.removeEventListener('pointercancel', cleanup);
+        window.removeEventListener('blur', cleanup);
         if (activeDragCleanupRef.current === cleanup) {
           activeDragCleanupRef.current = null;
         }
@@ -1856,6 +1869,7 @@ export const App: React.FC = () => {
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', cleanup);
       window.addEventListener('pointercancel', cleanup);
+      window.addEventListener('blur', cleanup);
     },
     [persistPreferences],
   );

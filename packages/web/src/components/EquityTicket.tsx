@@ -158,25 +158,43 @@ export const EquityTicket: React.FC<EquityTicketProps> = ({
   useEffect(() => {
     if (!showL2 || !sym) return;
     let alive = true;
-    const load = () => {
+    let inFlight = false;
+    let activeController: AbortController | null = null;
+
+    const load = async () => {
+      if (!alive || inFlight) return;
       if (typeof document !== 'undefined' && document.hidden) return;
-      void cockpitApi
-        .getEquityPriceBook(sym)
-        .then((book) => {
-          if (alive) setL2Book(book);
-        })
-        .catch(() => {});
+      inFlight = true;
+      activeController?.abort();
+      const controller = new AbortController();
+      activeController = controller;
+      try {
+        const book = await cockpitApi.getEquityPriceBook(sym, controller.signal);
+        if (alive && !controller.signal.aborted) {
+          setL2Book(book);
+        }
+      } catch {
+        // Non-fatal: L2 book may be unavailable for some tickers or aborted on symbol switch/unmount
+      } finally {
+        if (activeController === controller) {
+          activeController = null;
+          inFlight = false;
+        }
+      }
     };
-    load();
-    const id = window.setInterval(load, 3_000);
+    void load();
+    const id = window.setInterval(() => {
+      void load();
+    }, 3_000);
     const onVis = () => {
-      if (!document.hidden) load();
+      if (!document.hidden) void load();
     };
     document.addEventListener('visibilitychange', onVis);
     return () => {
       alive = false;
       window.clearInterval(id);
       document.removeEventListener('visibilitychange', onVis);
+      activeController?.abort();
     };
   }, [showL2, sym]);
 

@@ -9,7 +9,7 @@
 2. Switch `policy.mode` from `READ_ONLY` to `LIVE` via `PATCH /api/v1/policy` (`{ "mode": "LIVE" }`) with valid session cookie + `X-CSRF-Token`.
 3. Flatten one seeded long position via `POST /api/v1/orders/flatten` (e.g., `SPY 600C`) and capture `$EVIDENCE_DIR/holdings-action.json`.
 4. Capture `$EVIDENCE_DIR/holdings-after.json` and query `$RH_DB_PATH` (`orders` + `audit_events`) into `$EVIDENCE_DIR/holdings-sqlite.json`.
-5. Optionally switch to Read-Only Primary (`RH-PR-9104`) via `POST /api/v1/account/select` and verify order mutations are rejected with `AGENTIC_ACCOUNT_REQUIRED`.
+5. Optionally switch to Read-Only Primary (`RH-PR-9104`) via `POST /api/v1/account/select` and verify `POST /api/v1/orders/flatten` is rejected with HTTP `422` (`ACCOUNT_READ_ONLY`) (and `POST /api/v1/orders` / `POST /api/v1/equity-orders` with HTTP `422` `GUARD_REJECTED`, check `AGENTIC_TRADING_DISABLED`).
 
 ## Result that proves it works
 - `POST /api/v1/orders/flatten` returns HTTP `200` with `ok: true` and `qtyClosed > 0`.
@@ -18,4 +18,4 @@
 
 ## Known gotchas
 - Default `policy.mode` is `READ_ONLY`; mutating orders fail with `422` (`READ_ONLY_MODE`) until `LIVE` is explicitly enabled.
-- High-risk UI exit controls (`Snap BID/ASK`, short `Flat`, `Flatten All`) require press-and-hold (`220ms` / `300ms`).
+- High-risk UI exit controls (`Snap BID/ASK`, short `Flat`) require press-and-hold (`220ms`); `Flatten All` requires a `300ms` hold that opens `FlattenAllModal` to review and confirm closing all tradable options and stocks.

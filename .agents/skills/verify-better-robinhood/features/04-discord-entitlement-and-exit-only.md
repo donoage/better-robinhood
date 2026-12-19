@@ -19,5 +19,5 @@ To drive against the live local `$BASE_URL` sim instance, verify `GET /api/v1/en
 - Desktop `EntitlementManager` verifies Ed25519 JWTs offline, rejects forged keys, and transitions to `mode: "exit_only"` when membership lapses — blocking opening orders (`BTO`/`STO`) and `ENTRY_*` triggers (`403 MEMBERSHIP_EXPIRED`) while keeping closing orders (`STC`/`BTC`), `EXIT` triggers, Flatten, and Cancel allowed.
 
 ## Known gotchas
-- Source builds default to `RH_ENTITLEMENT_REQUIRED` unset (`mode: "disabled"`). Official signed installers embed `packages/desktop/build-config.json` during release CI.
+- Both source builds and public desktop releases (`.github/workflows/release-desktop.yml` writes `entitlementRequired: false` to `packages/desktop/build-config.json`) default to `mode: "disabled"` (no Discord gate). Entitlement gating is opt-in via `entitlementRequired: true` in `build-config.json` or `RH_ENTITLEMENT_REQUIRED=1`.
 - Transient Discord 5xx errors preserve already-active member entitlements within the 15-minute grace window so open trades are never locked out.

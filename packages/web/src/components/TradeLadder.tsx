@@ -247,7 +247,13 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       quote && quote.askSubCents > 0 ? roundToTick(quote.askSubCents, quote.minTicks, 'up') : 0;
 
     const liveMidSubCents = quote
-      ? computeMidSubCents(quote.bidSubCents, quote.askSubCents, quote.minTicks)
+      ? computeMidSubCents(
+          quote.bidSubCents,
+          quote.askSubCents,
+          quote.minTicks,
+          undefined,
+          quote.markSubCents,
+        )
       : 0;
 
     const liveMarkSubCents = quote

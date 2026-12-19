@@ -363,7 +363,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
     const safeAskSubCents =
       quote && quote.askSubCents > 0 ? roundToTick(quote.askSubCents, minTicks, 'up') : 0;
     const liveMidSubCents = quote
-      ? computeMidSubCents(quote.bidSubCents, quote.askSubCents, minTicks)
+      ? computeMidSubCents(quote.bidSubCents, quote.askSubCents, minTicks, undefined, quote.markSubCents)
       : 0;
     const liveMarkSubCents = quote
       ? quote.markSubCents > 0
@@ -1571,7 +1571,14 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
               </div>
             )}
 
-            {mode === 'option' && quote?.overnightMarkOnly ? (
+            {mode === 'option' && quote?.overnightStaleRth ? (
+              <span
+                title="Stale RTH close quote — awaiting live 24/5 overnight mark (execution blocked)"
+                className="px-1 py-px rounded-[4px] bg-[#D1594D]/14 border border-[#D1594D]/35 text-2xs font-semibold text-[#EDA199] whitespace-nowrap"
+              >
+                Stale RTH
+              </span>
+            ) : mode === 'option' && quote?.overnightMarkOnly ? (
               <span
                 title="Overnight GTH live 15s mark only — NBBO bid/ask paused until RTH"
                 className="px-1 py-px rounded-[4px] bg-[#D4A14B]/14 border border-[#D4A14B]/35 text-2xs font-semibold text-[#E6C27D] whitespace-nowrap"
@@ -2605,7 +2612,24 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                         <div className="text-[#686F7B]">No contract selected</div>
                       ) : (
                         <div className="grid grid-cols-2 gap-1.5">
-                          {quote.overnightMarkOnly ? (
+                          {quote.overnightStaleRth ? (
+                            <div className="col-span-2 p-1.5 rounded-[4px] bg-[#181A1E] border border-[#D1594D]/35 flex items-center justify-between gap-2">
+                              <div>
+                                <div className="text-2xs text-[#EDA199]">
+                                  STALE RTH CLOSE (EXEC BLOCKED)
+                                </div>
+                                <div className="text-[#E8EAEE] font-semibold">
+                                  ${formatSubCentsPlain(quote.markSubCents)}
+                                </div>
+                              </div>
+                              <span
+                                title="Stale RTH close quote — awaiting live 24/5 overnight mark (execution blocked)"
+                                className="px-1.5 py-0.5 rounded-[4px] bg-[#D1594D]/14 border border-[#D1594D]/35 text-2xs font-semibold text-[#EDA199] whitespace-nowrap"
+                              >
+                                Stale RTH
+                              </span>
+                            </div>
+                          ) : quote.overnightMarkOnly ? (
                             <div className="col-span-2 p-1.5 rounded-[4px] bg-[#181A1E] border border-[#D4A14B]/30 flex items-center justify-between gap-2">
                               <div>
                                 <div className="text-2xs text-[#858C98]">

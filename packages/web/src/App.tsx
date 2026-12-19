@@ -975,7 +975,13 @@ export const App: React.FC = () => {
       setSelectedQuoteFallback(q);
       setTicketAction('BTO');
       setTicketLimitSubCents(
-        computeSideFavorableMidSubCents('buy', q.bidSubCents, q.askSubCents, q.minTicks),
+        computeSideFavorableMidSubCents(
+          'buy',
+          q.bidSubCents,
+          q.askSubCents,
+          q.minTicks,
+          q.markSubCents,
+        ),
       );
       setTicketQty(1);
     },
@@ -2093,6 +2099,7 @@ export const App: React.FC = () => {
           pos.bidSubCents,
           pos.askSubCents,
           pos.minTicks,
+          pos.markSubCents,
         ),
       );
       setCompactTab('order');
@@ -2230,6 +2237,7 @@ export const App: React.FC = () => {
         nextQuote.bidSubCents,
         nextQuote.askSubCents,
         nextQuote.minTicks,
+        nextQuote.markSubCents,
       ),
     );
   }, []);
@@ -2321,6 +2329,7 @@ export const App: React.FC = () => {
         target.bidSubCents,
         target.askSubCents,
         target.minTicks,
+        target.markSubCents,
       );
       setTicketLimitSubCents(mid > 0 ? mid : target.markSubCents);
       setCompactTab('order');
@@ -2460,6 +2469,7 @@ export const App: React.FC = () => {
             q.bidSubCents,
             q.askSubCents,
             q.minTicks,
+            q.markSubCents,
           ),
         );
       }
@@ -2542,6 +2552,7 @@ export const App: React.FC = () => {
           q.bidSubCents,
           q.askSubCents,
           q.minTicks,
+          q.markSubCents,
         );
     const premSubCents =
       orderType === 'market'

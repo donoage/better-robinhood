@@ -311,8 +311,17 @@ const TickCellButton = React.memo<TickCellButtonProps>(
     onSelectSide,
     onDirectFire,
   }) => {
-    const flashRef = usePriceFlashRef(priceSubCents, contractKey);
-    const canDirectFire = directFireActive && Boolean(quote) && priceSubCents > 0;
+    const overnightLiveMarkSubCents =
+      priceSubCents <= 0 &&
+      quote?.overnightMarkOnly &&
+      !quote?.overnightStaleRth &&
+      quote.markSubCents > 0
+        ? quote.markSubCents
+        : 0;
+    const displayPriceSubCents = priceSubCents > 0 ? priceSubCents : overnightLiveMarkSubCents;
+    const flashRef = usePriceFlashRef(displayPriceSubCents, contractKey);
+    const canDirectFire =
+      directFireActive && Boolean(quote) && priceSubCents > 0 && !quote?.overnightMarkOnly;
     const isShortEntry = action === 'STO';
     const isOpeningMarket = (action === 'BTO' || action === 'STO') && orderType === 'market';
 
@@ -453,6 +462,8 @@ const TickCellButton = React.memo<TickCellButtonProps>(
             <span className="text-compact font-bold text-white tracking-tight">{action}</span>
           ) : priceSubCents > 0 ? (
             formatSubCentsPlain(priceSubCents)
+          ) : overnightLiveMarkSubCents > 0 ? (
+            <span className="opacity-70">{formatSubCentsPlain(overnightLiveMarkSubCents)}</span>
           ) : (
             '—'
           )}
@@ -655,7 +666,13 @@ export const StrikeLadder = React.memo<StrikeLadderProps>(
         }
         // Respect held inventory on row-body click!
         const action: OptionAction = heldQty > 0 ? 'STC' : heldQty < 0 ? 'BTC' : 'BTO';
-        const mid = computeMidSubCents(quote.bidSubCents, quote.askSubCents, quote.minTicks);
+        const mid = computeMidSubCents(
+          quote.bidSubCents,
+          quote.askSubCents,
+          quote.minTicks,
+          undefined,
+          quote.markSubCents,
+        );
         onSelectContract({ quote, action, limitPriceSubCents: mid, pegSource: 'MID' });
       },
       [onSelectContract, onFocusStrikeIndex],

@@ -303,6 +303,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
               quote.bidSubCents,
               quote.askSubCents,
               quote.minTicks,
+              quote.markSubCents,
             )
           : isBuy
             ? quote.askSubCents > 0
@@ -431,6 +432,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
                 pos.bidSubCents,
                 pos.askSubCents,
                 pos.minTicks,
+                pos.markSubCents,
               );
       const limitPriceSubCents = roundToTick(
         rawPx > 0 ? rawPx : pos.markSubCents,
@@ -484,6 +486,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
                   pos.bidSubCents,
                   pos.askSubCents,
                   pos.minTicks,
+                  pos.markSubCents,
                 );
       const limitPriceSubCents = roundToTick(
         rawPx > 0 ? rawPx : pos.markSubCents,

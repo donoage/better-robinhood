@@ -133,6 +133,8 @@ const SHARED_SECONDARY_PREVIEW_BLOCK_CODES: ReadonlySet<string> = new Set([
   'CONTRACT_LOCKED',
   'QUOTE_UNAVAILABLE',
   'QUOTE_FROZEN',
+  'CROSSED_QUOTE',
+  'STALE_OVERNIGHT_RTH_QUOTE',
   'PORTFOLIO_UNAVAILABLE',
   'SHORT_OPTIONS_DISABLED',
   'NO_LONG_POSITION_TO_CLOSE',
@@ -569,6 +571,7 @@ export const QuickTicket = React.memo(
             quote.bidSubCents,
             quote.askSubCents,
             quote.minTicks,
+            quote.markSubCents,
           )
         : 0;
       const liveMidSubCents = sideFavorableMidSubCents;
@@ -1259,7 +1262,10 @@ export const QuickTicket = React.memo(
       }, [quote, onChangeOrderType, onChangeLimitPrice]);
 
       const pegMid = useCallback(() => {
-        if (!quote || (quote.bidSubCents <= 0 && quote.askSubCents <= 0)) return;
+        if (!quote) return;
+        const hasNbbo = quote.bidSubCents > 0 || quote.askSubCents > 0;
+        const hasLiveOvernightMark = !quote.overnightStaleRth && quote.markSubCents > 0;
+        if (!hasNbbo && !hasLiveOvernightMark) return;
         onChangeOrderType('limit');
         onChangeLimitPrice(
           computeSideFavorableMidSubCents(
@@ -1267,6 +1273,7 @@ export const QuickTicket = React.memo(
             quote.bidSubCents,
             quote.askSubCents,
             quote.minTicks,
+            quote.markSubCents,
           ),
         );
       }, [quote, isBuySide, onChangeOrderType, onChangeLimitPrice]);
@@ -1393,6 +1400,7 @@ export const QuickTicket = React.memo(
               quote.bidSubCents,
               quote.askSubCents,
               quote.minTicks,
+              quote.markSubCents,
             );
             if (passiveMid > 0) {
               onChangeLimitPrice(passiveMid);
@@ -1414,6 +1422,7 @@ export const QuickTicket = React.memo(
                 quote.bidSubCents,
                 quote.askSubCents,
                 quote.minTicks,
+                quote.markSubCents,
               );
               if (passiveMid > 0) {
                 onChangeLimitPrice(passiveMid);
@@ -1917,6 +1926,7 @@ export const QuickTicket = React.memo(
               bidSize={quote.bidSize}
               askSize={quote.askSize}
               overnightMarkOnly={quote.overnightMarkOnly}
+              overnightStaleRth={quote.overnightStaleRth}
               action={action}
               orderType={orderType}
               spreadWarningBps={policy?.spreadWarningBps ?? 500}
@@ -1933,7 +1943,11 @@ export const QuickTicket = React.memo(
                 {/* Full-width Best-Price headline (never truncated at 1280×800 or 1440×900!) */}
                 <div className="flex items-center justify-between gap-1.5 leading-snug">
                   <div className="min-w-0">
-                    {quote.overnightMarkOnly ? (
+                    {quote.overnightStaleRth ? (
+                      <span className="text-[#E6C27D]">
+                        Stale RTH Quote · Execution blocked (awaiting 24/5 mark)
+                      </span>
+                    ) : quote.overnightMarkOnly ? (
                       <span className="text-[#C6CCD5]">
                         GTH 15s Mark · Limit{' '}
                         <strong className="text-[#E8EAEE]">
@@ -2515,9 +2529,11 @@ export const QuickTicket = React.memo(
                 />
                 <span className="leading-snug">
                   <strong className="text-[#E6C27D]">
-                    {quote?.overnightMarkOnly
-                      ? 'GTH Overnight (NBBO paused):'
-                      : `Wide Spread (${(spreadBps / 100).toFixed(1)}%):`}
+                    {quote?.overnightStaleRth
+                      ? 'Stale RTH Quote (awaiting 24/5 mark):'
+                      : quote?.overnightMarkOnly
+                        ? 'GTH Overnight (NBBO paused):'
+                        : `Wide Spread (${(spreadBps / 100).toFixed(1)}%):`}
                   </strong>{' '}
                   Confirm ${formatSubCentsPlain(effectiveDisplayPriceSubCents)}.
                 </span>

@@ -696,7 +696,14 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                               className="text-[#D1D5DB] font-semibold"
                             />
                           </span>
-                          {pos.overnightMarkOnly ? (
+                          {pos.overnightStaleRth ? (
+                            <span
+                              title="Stale RTH close quote (awaiting live 24/5 overnight mark — execution blocked)"
+                              className="hidden @[440px]:inline-flex items-center px-1 py-px rounded-[3px] bg-[#D4A14B]/14 border border-[#D4A14B]/35 text-2xs font-semibold text-[#E6C27D] shrink-0"
+                            >
+                              Stale RTH
+                            </span>
+                          ) : pos.overnightMarkOnly ? (
                             <span
                               title="Live 15s overnight mark via Robinhood 24/5 feed (Robinhood MCP option bid/ask pauses outside RTH)"
                               className="hidden @[440px]:inline-flex items-center px-1 py-px rounded-[3px] bg-[#26A69A]/12 border border-[#26A69A]/28 text-2xs font-semibold text-[#64CFC4] shrink-0"

@@ -347,6 +347,22 @@ describe('money & 3-field min_ticks math', () => {
     expect(isTightOneTickSpread(0, 20_100, PENNY_MIN_TICKS)).toBe(false);
   });
 
+  it('uses fallbackMarkSubCents when NBBO bid and ask are both zero (e.g. GTH overnightMarkOnly)', () => {
+    // Without fallback, zero NBBO preserves min tick floor
+    expect(computeMidSubCents(0, 0, STANDARD_MIN_TICKS)).toBe(500);
+    expect(computeSideFavorableMidSubCents('sell', 0, 0, STANDARD_MIN_TICKS)).toBe(500);
+
+    // With live mark fallback, resolves tick-rounded mark instead of $0.05/$0.01 floor
+    expect(computeMidSubCents(0, 0, STANDARD_MIN_TICKS, undefined, 125_300)).toBe(125_000);
+    expect(computeMidSubCents(0, 0, PENNY_MIN_TICKS, 'buy', 18_500)).toBe(18_500);
+    expect(computeSideFavorableMidSubCents('sell', 0, 0, STANDARD_MIN_TICKS, 125_700)).toBe(126_000);
+    expect(computeSideFavorableMidSubCents('buy', 0, 0, PENNY_MIN_TICKS, 4_200)).toBe(4_200);
+
+    // Non-zero NBBO still takes precedence over fallbackMarkSubCents
+    expect(computeMidSubCents(20_000, 20_400, PENNY_MIN_TICKS, undefined, 99_000)).toBe(20_200);
+    expect(computeSideFavorableMidSubCents('sell', 20_000, 20_300, PENNY_MIN_TICKS, 99_000)).toBe(20_200);
+  });
+
   it('respects US market holidays in is24HourMarketOpen (Mon-Thu reopen 20:00 ET, Friday holidays stay closed)', () => {
     // Monday holiday: Memorial Day 2026-05-25 (EDT = UTC-4)
     expect(is24HourMarketOpen(Date.UTC(2026, 4, 25, 15, 0, 0))).toBe(false); // 11:00 ET -> closed

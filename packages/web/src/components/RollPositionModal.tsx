@@ -4,6 +4,7 @@ import {
   computeMidSubCents,
   formatCentsDisplay,
   resolveIndexQuoteSymbol,
+  roundToTick,
   SUBCENTS_PER_DOLLAR,
   type ChainSnapshot,
   type OptionContractQuote,
@@ -40,9 +41,10 @@ export interface RollPositionModalProps {
 }
 
 function getEffectiveMid(q: OptionContractQuote): number {
-  const mid = computeMidSubCents(q.bidSubCents, q.askSubCents, q.minTicks);
-  if (mid > 0) return mid;
-  return q.markSubCents > 0 ? q.markSubCents : 0;
+  if (q.bidSubCents <= 0 && q.askSubCents <= 0) {
+    return q.markSubCents > 0 ? roundToTick(q.markSubCents, q.minTicks, 'nearest') : 0;
+  }
+  return computeMidSubCents(q.bidSubCents, q.askSubCents, q.minTicks, undefined, q.markSubCents);
 }
 
 export const RollPositionModal: React.FC<RollPositionModalProps> = ({
@@ -69,8 +71,18 @@ export const RollPositionModal: React.FC<RollPositionModalProps> = ({
   const isShort = position.positionType === 'short';
   const currentLabel = formatContractLabel(position);
   const currentMidSubCents = useMemo(() => {
-    const mid = computeMidSubCents(position.bidSubCents, position.askSubCents, position.minTicks);
-    return mid > 0 ? mid : position.markSubCents;
+    if (position.bidSubCents <= 0 && position.askSubCents <= 0) {
+      return position.markSubCents > 0
+        ? roundToTick(position.markSubCents, position.minTicks, 'nearest')
+        : 0;
+    }
+    return computeMidSubCents(
+      position.bidSubCents,
+      position.askSubCents,
+      position.minTicks,
+      undefined,
+      position.markSubCents,
+    );
   }, [position.bidSubCents, position.askSubCents, position.minTicks, position.markSubCents]);
 
   useEffect(() => {

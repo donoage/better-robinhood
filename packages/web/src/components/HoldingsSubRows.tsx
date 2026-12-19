@@ -133,6 +133,7 @@ export function computeExitPrice(pos: OptionPosition, peg: ExitPeg): number {
     pos.bidSubCents,
     pos.askSubCents,
     pos.minTicks,
+    pos.markSubCents,
   );
 }
 
@@ -145,7 +146,13 @@ export function computeBuyPrice(pos: OptionPosition, peg: ExitPeg): number {
     const raw = pos.askSubCents > 0 ? pos.askSubCents : pos.markSubCents;
     return roundToTick(raw, pos.minTicks, 'nearest');
   }
-  const mid = computeSideFavorableMidSubCents('buy', pos.bidSubCents, pos.askSubCents, pos.minTicks);
+  const mid = computeSideFavorableMidSubCents(
+    'buy',
+    pos.bidSubCents,
+    pos.askSubCents,
+    pos.minTicks,
+    pos.markSubCents,
+  );
   return mid > 0 ? mid : roundToTick(pos.markSubCents, pos.minTicks, 'nearest');
 }
 

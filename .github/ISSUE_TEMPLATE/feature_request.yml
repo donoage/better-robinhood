@@ -1,0 +1,41 @@
+name: Feature Request
+description: Propose a new workstation feature, execution workflow, or hotkey
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Trading Workflow Gap
+      description: What slows you down today when trading options in Better Robinhood?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the UI, execution behavior, or keyboard shortcut you have in mind.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Primary Area
+      options:
+        - Desk Workspace (`Alt+1`)
+        - ToS Flexible Grid / Active Trader DOM (`Alt+2`)
+        - SMART Chase / Order Execution
+        - Price Triggers / Trailing Stop / OCO Brackets
+        - Desktop App / Installers / OS Integration
+        - Keyboard Shortcuts / Command Palette
+        - Open-Core Control Plane
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered (Optional)
+      description: Any existing workarounds or reference tools (e.g., ThinkorSwim, IBKR TWS, Tastytrade)?

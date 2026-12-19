@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Setup Q&A & Trading Desk Discussions
+    url: https://github.com/donoage/better-robinhood/discussions
+    about: Ask setup questions, share ToS Grid layouts, or discuss ideas with the community.
+  - name: Report a Security Vulnerability
+    url: https://github.com/donoage/better-robinhood/security/advisories/new
+    about: Privately report token custody, auth, or execution safety vulnerabilities.

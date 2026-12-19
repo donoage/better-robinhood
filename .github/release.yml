@@ -1,0 +1,33 @@
+changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+      - dependencies
+    authors:
+      - dependabot
+      - dependabot[bot]
+  categories:
+    - title: Execution, Pricing & Safety
+      labels:
+        - execution
+        - safety
+        - security
+    - title: Features & Workstation UI
+      labels:
+        - enhancement
+        - feature
+        - ui
+    - title: Bug Fixes
+      labels:
+        - bug
+    - title: Desktop & Packaging
+      labels:
+        - desktop
+        - release
+    - title: Documentation & Maintenance
+      labels:
+        - documentation
+        - chore
+    - title: Other Changes
+      labels:
+        - "*"

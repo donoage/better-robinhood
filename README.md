@@ -24,6 +24,9 @@
   <a href="https://github.com/donoage/better-robinhood/stargazers">
     <img src="https://img.shields.io/github/stars/donoage/better-robinhood?style=flat-square&color=F59E0B&logo=github" alt="GitHub Stars" />
   </a>
+  <a href="https://github.com/donoage/better-robinhood/discussions">
+    <img src="https://img.shields.io/github/discussions/donoage/better-robinhood?style=flat-square&color=8B5CF6&label=Discussions" alt="GitHub Discussions" />
+  </a>
   <a href="LICENSE">
     <img src="https://img.shields.io/github/license/donoage/better-robinhood?style=flat-square&color=3B82F6" alt="MIT License" />
   </a>
@@ -39,11 +42,13 @@
 
 <p>
   <a href="#download-installers"><strong>Download</strong></a> &nbsp;·&nbsp;
-  <a href="#interface-showcase"><strong>Screenshots</strong></a> &nbsp;·&nbsp;
+  <a href="#interface-showcase"><strong>Live Demo &amp; Screenshots</strong></a> &nbsp;·&nbsp;
   <a href="#key-features"><strong>Features</strong></a> &nbsp;·&nbsp;
   <a href="#getting-started"><strong>User Guide</strong></a> &nbsp;·&nbsp;
   <a href="#keyboard-shortcuts"><strong>Shortcuts</strong></a> &nbsp;·&nbsp;
   <a href="#architecture"><strong>Architecture</strong></a> &nbsp;·&nbsp;
+  <a href="#faq"><strong>FAQ</strong></a> &nbsp;·&nbsp;
+  <a href="#roadmap"><strong>Roadmap</strong></a> &nbsp;·&nbsp;
   <a href="#star-history"><strong>Star History</strong></a>
 </p>
 
@@ -81,6 +86,14 @@ Robinhood's official MCP OAuth 2.1 flow is built for local user-run clients (`12
 
 ## Interface Showcase
 
+### Interactive Walkthrough (Simulation Mode)
+
+Live capture of strike navigation, 1-Click Roll staging, `Alt+2` ToS Flexible Grid, `Cmd/Ctrl+K` Command Palette, `Shift+P` Privacy Mode, and Warm Paper Light Theme switching — running 100% locally in Simulation Mode:
+
+<p align="center">
+  <img src="docs/assets/demo.gif" alt="Better Robinhood Live Walkthrough Demo" width="100%" />
+</p>
+
 ### ToS Flexible Grid (`Alt+2`) — Multi-Pod `[Chart | Active Trader]` Layout
 
 Monitor and trade `2` (`2×1`), `4` (`2×2`), or `6` (`2×3`) paired chart + Active Trader DOM pods simultaneously with draggable splitters, RSI/MACD overlays, inline position P&L, and 1-click Flatten controls.
@@ -103,9 +116,23 @@ Monitor and trade `2` (`2×1`), `4` (`2×2`), or `6` (`2×3`) paired chart + Act
     </td>
   </tr>
   <tr>
-    <td colspan="2" align="center">
-      <img src="docs/assets/screenshot-command-palette.png" alt="Command Palette (Cmd/Ctrl+K)" width="85%" />
-      <p><strong>Keyboard-First Command Palette (<code>Cmd/Ctrl+K</code>)</strong><br /><sub>Jump across tickers, switch Desk / ToS Grid workspaces, open the Guided Setup Wizard, toggle Privacy Mode, or open the Execution Audit Ledger without touching the mouse.</sub></p>
+    <td width="50%" valign="top">
+      <img src="docs/assets/screenshot-roll-modal.png" alt="1-Click Roll Position Modal" width="100%" />
+      <p align="center"><strong>1-Click Roll Position</strong><br /><sub>Pick target expiration &amp; strike with live net roll credit/debit mid estimates, then close &amp; stage the next leg sequentially.</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/assets/screenshot-tp-sl.png" alt="OCO Bracket, Trailing Stop & Single Price Triggers" width="100%" />
+      <p align="center"><strong>OCO Brackets &amp; Trailing Stops</strong><br /><sub>Arm Take-Profit / Stop-Loss brackets, trailing stops, partial exit sizing (<code>50%</code> / <code>100%</code>), anti-wick confirmation, and SMART/MKT/Flatten exit styles.</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/assets/screenshot-command-palette.png" alt="Command Palette (Cmd/Ctrl+K)" width="100%" />
+      <p align="center"><strong>Command Palette (<code>Cmd/Ctrl+K</code>)</strong><br /><sub>Jump across tickers, switch Desk / ToS Grid workspaces, open the Setup Guide, toggle Privacy Mode, or open the Execution Audit Ledger without touching the mouse.</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/assets/screenshot-audit-drawer.png" alt="Execution Audit Ledger & CSV Export" width="100%" />
+      <p align="center"><strong>Execution Audit Ledger &amp; CSV Export</strong><br /><sub>Inspect every local order event, risk-policy change, fill, cancel, and reject stored in SQLite WAL — with one-click CSV export.</sub></p>
     </td>
   </tr>
 </table>
@@ -299,6 +326,8 @@ Deep-dive technical references:
 - **Strict loopback binding:** The BFF listens exclusively on `127.0.0.1` with a one-time `#code=...` bootstrap session handshake.
 - **Exit-Only Recovery Mode:** Even if an operator uses the optional Discord entitlement plane and a member's role lapses mid-trade, closing orders (`STC`/`BTC`), Flatten, Cancel, armed `EXIT` triggers, and Disconnect remain unlocked so no trader is ever trapped in live risk.
 
+Read the full policy and vulnerability reporting process in **[SECURITY.md](SECURITY.md)**.
+
 <details>
 <summary><strong>Optional Self-Hosted Open-Core Control Plane (Discord Role Gate & Signed Updates)</strong></summary>
 
@@ -316,6 +345,70 @@ See [packages/control-plane/.env.example](packages/control-plane/.env.example) a
 
 ---
 
+## FAQ
+
+<details>
+<summary><strong>Why does my Primary Robinhood account show as Read-Only?</strong></summary>
+
+<br />
+
+Robinhood's official MCP trading endpoint (`https://agent.robinhood.com/mcp/trading`) only authorizes placing and cancelling orders on your dedicated **Agentic Brokerage** account (`agenticAllowed: true`). Your Primary account connects safely for read-only viewing. Open **Tools → Setup Guide** inside Better Robinhood for a 1-click Agentic account switcher.
+
+</details>
+
+<details>
+<summary><strong>Does Better Robinhood ever see my Robinhood password, OAuth tokens, or positions?</strong></summary>
+
+<br />
+
+**No.** Authentication uses official Robinhood OAuth 2.1 + PKCE directly between your computer (`127.0.0.1`) and Robinhood's servers. Tokens are stored strictly on your machine via OS Keychain / Windows Credential Manager (`safeStorage`). Even if you use a build connected to the optional open-core Discord control plane, broker credentials, account numbers, positions, and orders never leave your device.
+
+</details>
+
+<details>
+<summary><strong>How does SMART Midpoint Chase avoid getting bad fills?</strong></summary>
+
+<br />
+
+Instead of immediately crossing the spread with a market order, SMART Chase posts a limit order inside the NBBO spread, uses wire-aware dwell (`computeAdaptiveSmartDwellMs`) so your order rests on the book during network flight, verifies tight 1-tick spreads in `110ms`, and only steps toward touch within your configured risk/collar guardrails. See [docs/execution-architecture.md](docs/execution-architecture.md) for the full state machine.
+
+</details>
+
+<details>
+<summary><strong>Will local Price Triggers / OCO Brackets fire if I close my laptop?</strong></summary>
+
+<br />
+
+**No.** Price triggers, trailing stops, and OCO brackets are evaluated locally inside your computer's Fastify BFF (never throttled by background browser tabs, and safely guarded by atomic SQLite single-fire locks), so the desktop app must remain running and awake while triggers are armed.
+
+</details>
+
+<details>
+<summary><strong>Can I test everything without connecting a real Robinhood account?</strong></summary>
+
+<br />
+
+Yes — run `npm run dev:sim` and open `http://127.0.0.1:41974`. Simulation Mode uses the in-process `FakeRobinhoodMcpServer` with seeded options positions, live ticking chains, and zero real broker requests.
+
+</details>
+
+---
+
+## Roadmap
+
+- [x] Local-first Electron desktop shell for macOS (Apple Silicon & Intel) and Windows (x64) with GitHub Releases auto-updater
+- [x] Desk (`Alt+1`) & ToS Flexible Grid (`Alt+2`) with 161-rung Active Trader DOM & 40-level L2 Book
+- [x] SMART Midpoint Chase, 3-lane `RateGovernor`, and `ORDER_STATE_DELTA` WebSocket frames
+- [x] Local Price Triggers, Trailing Stops, OCO Brackets, 1-Click Roll, Privacy Mode (`Shift+P`), OS `safeStorage`, Desktop Fill Alerts & Audit CSV export
+- [ ] Apple Developer notarization & Windows Authenticode code-signing in release CI
+- [ ] Native multi-leg spread order builder & combo payoff analytics
+- [ ] Linux desktop packaging (`.AppImage` / `.deb`)
+- [ ] Customizable hotkey remapping & exportable workspace layout presets
+
+Have an idea or want to vote on priorities? Join **[GitHub Discussions](https://github.com/donoage/better-robinhood/discussions)** or see **[CHANGELOG.md](CHANGELOG.md)** for full release history.
+
+---
+
 ## Development & Testing
 
 ```bash
@@ -326,7 +419,7 @@ npm run build && npm run typecheck && npm test
 npm run test:e2e
 ```
 
-Contributions, bug reports, and pull requests are welcome! Open an [issue](https://github.com/donoage/better-robinhood/issues) for feature ideas or attach **Copy Redacted Diagnostics** from the TopBar Tools menu when reporting a bug.
+Contributions, bug reports, and pull requests are welcome! Please read **[CONTRIBUTING.md](CONTRIBUTING.md)** and our **[Code of Conduct](CODE_OF_CONDUCT.md)**. Open a [bug report](https://github.com/donoage/better-robinhood/issues/new?template=bug_report.yml) with **Tools → Copy Redacted Diagnostics** attached, or join [GitHub Discussions](https://github.com/donoage/better-robinhood/discussions) for setup help and feature ideas.
 
 ---
 

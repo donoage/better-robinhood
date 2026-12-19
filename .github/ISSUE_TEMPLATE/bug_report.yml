@@ -1,0 +1,68 @@
+name: Bug Report
+description: Report a bug in the desktop app, execution engine, UI, or local BFF
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! **Never paste Robinhood OAuth tokens, real account numbers, or private keys.**
+        If reporting a security vulnerability, please use [GitHub Security Advisories](https://github.com/donoage/better-robinhood/security/advisories/new) instead.
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x64)
+        - Windows (x64)
+        - Linux (Source build)
+        - Browser / Simulation Mode (`npm run dev:sim`)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Better Robinhood Version or Commit SHA
+      placeholder: "e.g., v0.1.5 or main@bbffe4a"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Trading Mode
+      options:
+        - Simulation Mode (`RH_SIM_MODE=1`)
+        - Live Local Mode (`READ-ONLY`)
+        - Live Local Mode (`LIVE` — Agentic Account)
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the unexpected behavior and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Open Desk or ToS Flexible Grid...
+        2. Select ticker / contract...
+        3. Click...
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Redacted Diagnostics (Optional)
+      description: In Better Robinhood, click **Tools → Copy Redacted Diagnostics** (zero PII/balances/account IDs) and paste below.
+      render: json

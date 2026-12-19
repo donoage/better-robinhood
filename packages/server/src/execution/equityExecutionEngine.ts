@@ -29,21 +29,37 @@ import type { EntitlementManager } from '../auth/entitlementManager.js';
 import { defaultClock, type Clock } from '../clock.js';
 import type { SqliteLedger } from '../ledger/sqliteLedger.js';
 import { McpToolError, type OfficialRobinhoodMcpClient } from '../mcp/officialMcpClient.js';
-import { RequestLane } from '../mcp/rateGovernor.js';
+import { RequestLane, type RateGovernor } from '../mcp/rateGovernor.js';
 import {
   equityInstrumentKey,
   evaluateEquityOrderGuards,
   isEquityBrokerOrderOpen,
   type EquityQuoteSnapshot,
 } from './equityGuardrails.js';
-import { ExecutionError, GuardRejectedError, type ToastPayload } from './executionEngine.js';
+import {
+  ExecutionError,
+  GuardRejectedError,
+  isCancelAlreadyTerminalError,
+  type ToastPayload,
+} from './executionEngine.js';
+import {
+  buildSmartChaseLadder,
+  computeAdaptiveSmartDwellMs,
+  computeLiveSmartChaseTarget,
+  countSpreadTicks,
+  formatPriceImprovementNote,
+} from './smartChasePricing.js';
 
 export interface EquityExecutionEngineOptions {
   mcpClient: OfficialRobinhoodMcpClient;
   ledger: SqliteLedger;
   entitlementManager?: EntitlementManager;
+  rateGovernor?: Pick<RateGovernor, 'beginUrgentSaga' | 'endUrgentSaga'> & {
+    getAvailableTotalTokens?: () => number;
+  };
   clock?: Clock;
   ignoreMarketClosed?: boolean;
+  sagaPollDelayMs?: number;
   getAccount: (accountNumber: string) => Account | null;
   getPortfolio: () => PortfolioSummary | null;
   getEquityQuote: (symbol: string) => EquityQuoteSnapshot | null;
@@ -91,11 +107,20 @@ function hashEquityIntent(intent: EquityOrderIntent): string {
 }
 
 export class EquityExecutionEngine {
+  private static readonly CANCEL_CONFIRM_BACKOFF_MS = [60, 100, 150, 200] as const;
+  private static readonly URGENT_QUOTE_MAX_AGE_MS = 1_000;
+
   private readonly mcpClient: OfficialRobinhoodMcpClient;
   private readonly ledger: SqliteLedger;
   private readonly entitlementManager: EntitlementManager | undefined;
+  private readonly rateGovernor:
+    | (Pick<RateGovernor, 'beginUrgentSaga' | 'endUrgentSaga'> & {
+        getAvailableTotalTokens?: () => number;
+      })
+    | undefined;
   private readonly clock: Clock;
   private readonly ignoreMarketClosed: boolean;
+  private readonly customSagaPollDelayMs: number | undefined;
   private readonly getAccount: (accountNumber: string) => Account | null;
   private readonly getPortfolio: () => PortfolioSummary | null;
   private readonly getEquityQuote: (symbol: string) => EquityQuoteSnapshot | null;
@@ -113,14 +138,25 @@ export class EquityExecutionEngine {
   private readonly cancelEpochBySymbol = new Map<string, number>();
   private readonly activeChaseControllers = new Map<string, Set<AbortController>>();
   private globalCancelEpoch = 0;
+  private brokerRttEwmaMs = 0;
   private isClosed = false;
 
   constructor(opts: EquityExecutionEngineOptions) {
     this.mcpClient = opts.mcpClient;
     this.ledger = opts.ledger;
     this.entitlementManager = opts.entitlementManager;
+    this.rateGovernor =
+      opts.rateGovernor ??
+      (
+        opts.mcpClient as {
+          getRateGovernor?: () => Pick<RateGovernor, 'beginUrgentSaga' | 'endUrgentSaga'> & {
+            getAvailableTotalTokens?: () => number;
+          };
+        }
+      ).getRateGovernor?.();
     this.clock = opts.clock ?? defaultClock;
     this.ignoreMarketClosed = opts.ignoreMarketClosed ?? false;
+    this.customSagaPollDelayMs = opts.sagaPollDelayMs;
     this.getAccount = opts.getAccount;
     this.getPortfolio = opts.getPortfolio;
     this.getEquityQuote = opts.getEquityQuote;
@@ -135,6 +171,75 @@ export class EquityExecutionEngine {
     this.onStateMutated = opts.onStateMutated;
     this.onToast = opts.onToast;
     this.onRefreshAfterTrade = opts.onRefreshAfterTrade;
+  }
+
+  private recordBrokerRttMs(rttMs: number): void {
+    if (!Number.isFinite(rttMs) || rttMs <= 0) return;
+    const clamped = Math.min(5_000, rttMs);
+    this.brokerRttEwmaMs =
+      this.brokerRttEwmaMs <= 0 ? clamped : this.brokerRttEwmaMs * 0.75 + clamped * 0.25;
+  }
+
+  private getCancelConfirmPollDelayMs(attempt: number): number {
+    if (this.customSagaPollDelayMs !== undefined) {
+      return this.customSagaPollDelayMs;
+    }
+    const schedule = EquityExecutionEngine.CANCEL_CONFIRM_BACKOFF_MS;
+    return schedule[Math.min(Math.max(0, attempt), schedule.length - 1)]!;
+  }
+
+  private async withUrgentSaga<T>(fn: () => Promise<T>): Promise<T> {
+    this.rateGovernor?.beginUrgentSaga();
+    try {
+      return await fn();
+    } finally {
+      this.rateGovernor?.endUrgentSaga();
+    }
+  }
+
+  private async fetchSingleEquityBrokerOrder(
+    brokerOrderId: string,
+    accountNumber: string,
+    symbol: string,
+  ): Promise<EquityBrokerOrder | null> {
+    const singleLookup = (
+      this.mcpClient as {
+        getEquityOrderById?: (
+          brokerOrderId: string,
+          accountNumber: string,
+          lane?: RequestLane,
+        ) => Promise<EquityBrokerOrder | null | undefined>;
+      }
+    ).getEquityOrderById;
+
+    if (typeof singleLookup === 'function') {
+      const t0 = performance.now();
+      try {
+        const single = await singleLookup.call(
+          this.mcpClient,
+          brokerOrderId,
+          accountNumber,
+          RequestLane.URGENT_TRADING,
+        );
+        this.recordBrokerRttMs(Math.max(1, Math.round(performance.now() - t0)));
+        if (single) return single;
+      } catch {
+        // Fall through to bounded getEquityOrders lookup
+      }
+    }
+
+    try {
+      const t0 = performance.now();
+      const fetched = await this.mcpClient.getEquityOrders(
+        accountNumber,
+        RequestLane.URGENT_TRADING,
+        { maxPages: 1, symbol },
+      );
+      this.recordBrokerRttMs(Math.max(1, Math.round(performance.now() - t0)));
+      return fetched.find((o) => o.brokerOrderId === brokerOrderId) ?? null;
+    } catch {
+      return null;
+    }
   }
 
   private bumpSymbolCancelEpoch(symbol: string): void {
@@ -171,12 +276,13 @@ export class EquityExecutionEngine {
     });
   }
 
-  private async ensureFreshQuote(symbol: string): Promise<EquityQuoteSnapshot | null> {
+  private async ensureFreshQuote(symbol: string, maxAgeMs?: number): Promise<EquityQuoteSnapshot | null> {
     const sym = symbol.trim().toUpperCase();
     const cached = this.getEquityQuote(sym);
     const policy = this.ledger.getRiskPolicy();
     const now = this.clock.now();
-    if (cached && cached.lastPriceSubCents > 0 && now - cached.quoteAsOfMs < policy.staleQuoteWarningMs) {
+    const freshThresholdMs = maxAgeMs ?? policy.staleQuoteWarningMs;
+    if (cached && cached.lastPriceSubCents > 0 && now - cached.quoteAsOfMs <= freshThresholdMs) {
       return cached;
     }
     try {
@@ -567,7 +673,11 @@ export class EquityExecutionEngine {
 
   async submitEquityOrder(
     req: EquityOrderSubmitRequest,
-    internalOpts?: { flattenSagaId?: string; allowFlattenReplay?: boolean },
+    internalOpts?: {
+      flattenSagaId?: string;
+      allowFlattenReplay?: boolean;
+      preFetchedQuote?: EquityQuoteSnapshot | null;
+    },
   ): Promise<{
     order: LocalOrderRecord;
     brokerOrder: EquityBrokerOrder | null;
@@ -575,14 +685,25 @@ export class EquityExecutionEngine {
     idempotentReplay: boolean;
     latencyMs: number;
   }> {
-    const startedMs = this.clock.now();
+    const startedPerfMs = performance.now();
     const { refId, intent } = req;
     const sym = intent.symbol.trim().toUpperCase();
     const key = equityInstrumentKey(sym);
     const payloadHash = hashEquityIntent(intent);
+    const quoteMaxAgeMs =
+      intent.orderType === 'smart_chase' || intent.orderType === 'market'
+        ? EquityExecutionEngine.URGENT_QUOTE_MAX_AGE_MS
+        : undefined;
 
     // Fetch fresh quote BEFORE acquiring SQLite IMMEDIATE lock (no network I/O inside tx)
-    const quote = await this.ensureFreshQuote(sym);
+    const preQuote = internalOpts?.preFetchedQuote ?? null;
+    const effectiveThresholdMs = quoteMaxAgeMs ?? this.ledger.getRiskPolicy().staleQuoteWarningMs;
+    const quote =
+      preQuote &&
+      preQuote.lastPriceSubCents > 0 &&
+      this.clock.now() - preQuote.quoteAsOfMs <= effectiveThresholdMs
+        ? preQuote
+        : await this.ensureFreshQuote(sym, quoteMaxAgeMs);
 
     // Atomic idempotency + guardrail evaluation + SUBMITTING lock reservation (prevents TOCTOU races)
     type ReservationResult =
@@ -632,17 +753,34 @@ export class EquityExecutionEngine {
       }
 
       const now = this.clock.now();
+      const positionEffect: 'open' | 'close' = intent.side === 'buy' ? 'open' : 'close';
       let initialLimitSubCents = intent.limitPriceSubCents;
       if (intent.orderType === 'smart_chase') {
         const bid = quote?.bidSubCents || quote?.lastPriceSubCents || 0;
         const ask = quote?.askSubCents || quote?.lastPriceSubCents || 0;
-        initialLimitSubCents = computeSideFavorableMidSubCents(
-          intent.side,
-          bid,
-          ask,
-          EQUITY_MIN_TICKS,
-          quote?.lastPriceSubCents,
-        );
+        const ladder =
+          bid > 0 || ask > 0
+            ? buildSmartChaseLadder(
+                intent.side,
+                bid,
+                ask,
+                EQUITY_MIN_TICKS,
+                intent.smartMaxSteps ?? 3,
+                {
+                  positionEffect,
+                  smartFastPace: intent.smartFastPace,
+                },
+              )
+            : [];
+        initialLimitSubCents =
+          ladder[0] ??
+          computeSideFavorableMidSubCents(
+            intent.side,
+            bid,
+            ask,
+            EQUITY_MIN_TICKS,
+            quote?.lastPriceSubCents,
+          );
         if (initialLimitSubCents <= 0) {
           throw new ExecutionError(
             'SMART Chase requires a valid equity NBBO quote',
@@ -669,7 +807,6 @@ export class EquityExecutionEngine {
       }
 
       const action = intent.side === 'buy' ? 'BTO' : 'STC';
-      const positionEffect = intent.side === 'buy' ? 'open' : 'close';
       const labelSuffix =
         intent.notionalCents !== undefined
           ? `$${(intent.notionalCents / 100).toFixed(2)}`
@@ -739,13 +876,14 @@ export class EquityExecutionEngine {
           ) ?? null,
         evaluation: reservation.evaluation,
         idempotentReplay: true,
-        latencyMs: Math.max(0, this.clock.now() - startedMs),
+        latencyMs: Math.max(0, Math.round(performance.now() - startedPerfMs)),
       };
     }
 
     const { newOrder, evaluation, initialLimitSubCents, resolvedQty } = reservation;
     this.onOrderUpdate?.(newOrder);
 
+    const submitPerfStartMs = performance.now();
     try {
       const brokerOrder = await this.mcpClient.placeEquityOrder({
         accountNumber: intent.accountNumber,
@@ -774,7 +912,34 @@ export class EquityExecutionEngine {
         skipBrokerReview: intent.skipBrokerReview,
       });
 
+      const latencyMs = Math.max(1, Math.round(performance.now() - submitPerfStartMs));
+      this.recordBrokerRttMs(latencyMs);
+
       const mappedState = mapBrokerStateToLocal(brokerOrder.state);
+      const fillNowMs = this.clock.now();
+      const bidAtSubmit = quote?.bidSubCents || quote?.lastPriceSubCents || 0;
+      const askAtSubmit = quote?.askSubCents || quote?.lastPriceSubCents || 0;
+      const initialTouchSubCents =
+        intent.side === 'buy' ? (askAtSubmit || bidAtSubmit) : (bidAtSubmit || askAtSubmit);
+      const nbboMidAtSubmitSubCents =
+        bidAtSubmit > 0 && askAtSubmit > 0
+          ? Math.round((bidAtSubmit + askAtSubmit) / 2)
+          : quote && quote.lastPriceSubCents > 0
+            ? quote.lastPriceSubCents
+            : null;
+      const executedPriceSubCents =
+        brokerOrder.averageFillPriceSubCents && brokerOrder.averageFillPriceSubCents > 0
+          ? brokerOrder.averageFillPriceSubCents
+          : brokerOrder.limitPriceSubCents && brokerOrder.limitPriceSubCents > 0
+            ? brokerOrder.limitPriceSubCents
+            : initialLimitSubCents;
+      const slippageVsMidSubCents =
+        nbboMidAtSubmitSubCents !== null && executedPriceSubCents > 0
+          ? intent.side === 'buy'
+            ? executedPriceSubCents - nbboMidAtSubmitSubCents
+            : nbboMidAtSubmitSubCents - executedPriceSubCents
+          : null;
+
       const updated = this.ledger.updateOrderWithAudit(
         newOrder.id,
         {
@@ -783,10 +948,10 @@ export class EquityExecutionEngine {
           filledQuantity: brokerOrder.processedQuantity,
           limitPriceSubCents: brokerOrder.limitPriceSubCents ?? initialLimitSubCents,
           rejectReason: brokerOrder.rejectReason ?? null,
-          updatedAtMs: this.clock.now(),
+          updatedAtMs: fillNowMs,
         },
         {
-          tsMs: this.clock.now(),
+          tsMs: fillNowMs,
           eventType: mappedState === 'FILLED' ? 'ORDER_FILLED' : 'EQUITY_ORDER_ACCEPTED',
           correlationId: refId,
           refId,
@@ -798,18 +963,104 @@ export class EquityExecutionEngine {
             state: brokerOrder.state,
             filledQuantity: brokerOrder.processedQuantity,
             averageFillPriceSubCents: brokerOrder.averageFillPriceSubCents ?? null,
+            latencyMs,
+            ...(mappedState === 'FILLED'
+              ? {
+                  timeToFirstAckMs: latencyMs,
+                  timeToFillMs: Math.max(latencyMs, fillNowMs - newOrder.createdAtMs),
+                  chaseSteps: 0,
+                  executionStyle: intent.orderType,
+                  nbboMidAtSubmitSubCents,
+                  slippageVsMidSubCents,
+                }
+              : {}),
           },
         },
       ).order ?? newOrder;
 
       this.upsertBrokerOrderAndPositionCache(brokerOrder, 0);
       this.onOrderUpdate?.(updated);
-      this.onStateMutated?.();
 
-      // If SMART Chase didn't fill immediately at mid, launch background bounded midpoint walk
-      if (intent.orderType === 'smart_chase' && !['FILLED', 'CANCELLED', 'REJECTED'].includes(mappedState)) {
+      if (mappedState === 'FILLED' && intent.orderType === 'smart_chase' && initialTouchSubCents > 0) {
+        const note = formatPriceImprovementNote({
+          side: intent.side,
+          initialTouchSubCents,
+          executedPriceSubCents,
+          quantity: brokerOrder.processedQuantity || resolvedQty,
+          multiplier: 1,
+          filled: true,
+        });
+        if (note) {
+          this.emitToast(
+            'success',
+            `SMART Filled · ${sym}`,
+            `Filled ${brokerOrder.processedQuantity || resolvedQty}sh @ $${formatSubCentsToBrokerPrice(executedPriceSubCents, EQUITY_MIN_TICKS)}${note}`,
+          );
+        }
+      }
+
+      // If SMART Chase didn't fill immediately, launch spread-aware background midpoint walk
+      let willStartSmartChase = false;
+      let remainingSmartSteps = 0;
+      let isTouchRepriceCheck = false;
+      if (
+        intent.orderType === 'smart_chase' &&
+        !TERMINAL_ORDER_STATES.has(mappedState) &&
+        bidAtSubmit > 0 &&
+        askAtSubmit > 0
+      ) {
+        const ladder = buildSmartChaseLadder(
+          intent.side,
+          bidAtSubmit,
+          askAtSubmit,
+          EQUITY_MIN_TICKS,
+          intent.smartMaxSteps ?? 3,
+          {
+            positionEffect: intent.side === 'buy' ? 'open' : 'close',
+            smartFastPace: intent.smartFastPace,
+          },
+        );
+        const restingPx = updated.limitPriceSubCents;
+        const remaining = ladder.filter((px) =>
+          intent.side === 'buy' ? px > restingPx : px < restingPx,
+        );
+        if (remaining.length > 0) {
+          remainingSmartSteps = remaining.length;
+          willStartSmartChase = true;
+        } else if (initialTouchSubCents > 0 && (intent.smartMaxSteps ?? 3) > 1) {
+          // 1-tick spread / touch-submitted order whose NBBO ticked during submit RTT:
+          // run 1 fast collar-bounded touch-reprice check (~110ms dwell; no-op if NBBO stayed put).
+          remainingSmartSteps = 1;
+          isTouchRepriceCheck = true;
+          willStartSmartChase = true;
+        }
+      }
+
+      if (!willStartSmartChase) {
+        this.onStateMutated?.();
+      } else {
         const startEpoch = this.getSymbolCancelEpoch(sym);
-        void this.runEquitySmartChaseLoop(updated, brokerOrder, intent, startEpoch);
+        const initialSpreadTicks =
+          bidAtSubmit > 0 && askAtSubmit > bidAtSubmit
+            ? countSpreadTicks(
+                roundToTick(bidAtSubmit, EQUITY_MIN_TICKS, 'down'),
+                roundToTick(askAtSubmit, EQUITY_MIN_TICKS, 'up'),
+                EQUITY_MIN_TICKS,
+              )
+            : 1;
+        void this.runEquitySmartChaseLoop({
+          localOrder: updated,
+          initialBrokerOrder: brokerOrder,
+          intent,
+          startEpoch,
+          initialTouchSubCents,
+          initialSpreadTicks,
+          totalSteps: remainingSmartSteps,
+          isTouchRepriceCheck,
+          submitStartMs: newOrder.createdAtMs,
+          firstAckLatencyMs: latencyMs,
+          nbboMidAtSubmitSubCents,
+        });
       }
 
       return {
@@ -817,7 +1068,7 @@ export class EquityExecutionEngine {
         brokerOrder,
         evaluation,
         idempotentReplay: false,
-        latencyMs: Math.max(0, this.clock.now() - startedMs),
+        latencyMs,
       };
     } catch (err) {
       const isDet = err instanceof McpToolError && err.isDeterministicReject;
@@ -848,10 +1099,13 @@ export class EquityExecutionEngine {
   /**
    * Confirms the authoritative post-cancel broker state before any cancel-and-replace
    * re-submission, preventing double fills if the resting order filled before cancel arrived.
+   * Uses fast adaptive backoff ([60, 100, 150, 200]ms) with single-order lookup when cancel
+   * returns pending_cancel or an unexpanded ack.
    */
   private async confirmCancelledRemainingQty(
     previousOrder: EquityBrokerOrder,
     cancelResponse: EquityBrokerOrder | { cancelled: boolean; brokerOrderId: string },
+    signal?: AbortSignal,
   ): Promise<{
     confirmedCancelled: boolean;
     confirmedOrder: EquityBrokerOrder | null;
@@ -859,19 +1113,35 @@ export class EquityExecutionEngine {
   }> {
     let confirmedOrder: EquityBrokerOrder | null =
       'symbol' in cancelResponse ? cancelResponse : null;
-    if (!confirmedOrder) {
-      try {
-        const fetched = await this.mcpClient.getEquityOrders(
+    const isTerminal = (ord: EquityBrokerOrder | null): boolean =>
+      ord !== null && TERMINAL_ORDER_STATES.has(mapBrokerStateToLocal(ord.state));
+
+    if (!isTerminal(confirmedOrder)) {
+      for (let poll = 0; poll < 6; poll++) {
+        if (this.isClosed || signal?.aborted) {
+          break;
+        }
+        const latest = await this.fetchSingleEquityBrokerOrder(
+          previousOrder.brokerOrderId,
           previousOrder.accountNumber,
-          RequestLane.URGENT_TRADING,
-          { maxPages: 1, symbol: previousOrder.symbol },
+          previousOrder.symbol,
         );
-        confirmedOrder =
-          fetched.find((o) => o.brokerOrderId === previousOrder.brokerOrderId) ?? null;
-      } catch {
-        confirmedOrder = null;
+        if (latest) {
+          confirmedOrder = latest;
+          if (isTerminal(latest)) {
+            break;
+          }
+        }
+        if (poll < 5) {
+          try {
+            await this.clock.sleep(this.getCancelConfirmPollDelayMs(poll), signal);
+          } catch {
+            break;
+          }
+        }
       }
     }
+
     if (!confirmedOrder) {
       return { confirmedCancelled: false, confirmedOrder: null, remainingToReplace: 0 };
     }
@@ -887,18 +1157,38 @@ export class EquityExecutionEngine {
     };
   }
 
-  private async runEquitySmartChaseLoop(
-    localOrder: LocalOrderRecord,
-    initialBrokerOrder: EquityBrokerOrder,
-    intent: EquityOrderIntent,
-    startEpoch: number,
-  ): Promise<void> {
+  private async runEquitySmartChaseLoop(params: {
+    localOrder: LocalOrderRecord;
+    initialBrokerOrder: EquityBrokerOrder;
+    intent: EquityOrderIntent;
+    startEpoch: number;
+    initialTouchSubCents: number;
+    initialSpreadTicks: number;
+    totalSteps: number;
+    isTouchRepriceCheck: boolean;
+    submitStartMs: number;
+    firstAckLatencyMs: number;
+    nbboMidAtSubmitSubCents: number | null;
+  }): Promise<void> {
+    const {
+      intent,
+      startEpoch,
+      initialTouchSubCents,
+      initialSpreadTicks,
+      totalSteps,
+      isTouchRepriceCheck,
+      submitStartMs,
+      firstAckLatencyMs,
+      nbboMidAtSubmitSubCents,
+    } = params;
     const sym = intent.symbol.trim().toUpperCase();
-    const maxSteps = Math.max(1, Math.min(5, intent.smartMaxSteps ?? 3));
-    const baseDwellMs = intent.smartFastPace ? 180 : (intent.smartStepIntervalMs ?? 350);
-    let currentLocal = localOrder;
-    let currentBroker = initialBrokerOrder;
+    const positionEffect: 'open' | 'close' = intent.side === 'buy' ? 'open' : 'close';
+    let currentLocal = params.localOrder;
+    let currentBroker = params.initialBrokerOrder;
     let prevFilled = currentBroker.processedQuantity;
+    let completedFilledQty = 0;
+    let completedFilledNotionalSubCents = 0;
+    let chaseSteps = 0;
 
     const controller = new AbortController();
     let ctrlSet = this.activeChaseControllers.get(sym);
@@ -908,11 +1198,101 @@ export class EquityExecutionEngine {
     }
     ctrlSet.add(controller);
 
+    const computeCombinedFill = (
+      brokerOrd: EquityBrokerOrder,
+      fallbackPx: number,
+    ): { totalQty: number; vwapPx: number } => {
+      const curLegQty = Math.max(0, brokerOrd.processedQuantity || brokerOrd.quantity);
+      const curLegPx =
+        brokerOrd.averageFillPriceSubCents && brokerOrd.averageFillPriceSubCents > 0
+          ? brokerOrd.averageFillPriceSubCents
+          : brokerOrd.limitPriceSubCents && brokerOrd.limitPriceSubCents > 0
+            ? brokerOrd.limitPriceSubCents
+            : fallbackPx;
+      const totalQty = Number((completedFilledQty + curLegQty).toFixed(6));
+      const totalNotional = completedFilledNotionalSubCents + curLegQty * curLegPx;
+      const vwapPx = totalQty > 0 && totalNotional > 0 ? Math.round(totalNotional / totalQty) : curLegPx;
+      return { totalQty, vwapPx };
+    };
+
+    const emitFillSavingsToast = (brokerOrd: EquityBrokerOrder, fallbackPx: number): void => {
+      if (initialTouchSubCents <= 0) return;
+      const { totalQty, vwapPx } = computeCombinedFill(brokerOrd, fallbackPx);
+      const note = formatPriceImprovementNote({
+        side: intent.side,
+        initialTouchSubCents,
+        executedPriceSubCents: vwapPx,
+        quantity: totalQty,
+        multiplier: 1,
+        filled: true,
+      });
+      if (note) {
+        this.emitToast(
+          'success',
+          `SMART Filled · ${sym}`,
+          `Filled ${totalQty}sh @ $${formatSubCentsToBrokerPrice(vwapPx, EQUITY_MIN_TICKS)}${note}`,
+        );
+      }
+    };
+
+    const recordFilledTelemetry = (local: LocalOrderRecord, brokerOrd: EquityBrokerOrder, nowMs: number): void => {
+      const { totalQty, vwapPx } = computeCombinedFill(brokerOrd, local.limitPriceSubCents);
+      const slippageVsMidSubCents =
+        nbboMidAtSubmitSubCents !== null && vwapPx > 0
+          ? intent.side === 'buy'
+            ? vwapPx - nbboMidAtSubmitSubCents
+            : nbboMidAtSubmitSubCents - vwapPx
+          : null;
+      this.ledger.appendAuditEvent({
+        tsMs: nowMs,
+        eventType: 'ORDER_FILLED',
+        correlationId: local.refId,
+        refId: local.refId,
+        orderId: local.id,
+        payload: {
+          assetClass: 'equity',
+          symbol: sym,
+          brokerOrderId: brokerOrd.brokerOrderId,
+          filledQuantity: totalQty,
+          averageFillPriceSubCents: vwapPx,
+          timeToFirstAckMs: firstAckLatencyMs,
+          timeToFillMs: Math.max(firstAckLatencyMs, nowMs - submitStartMs),
+          chaseSteps,
+          executionStyle: 'smart_chase',
+          nbboMidAtSubmitSubCents,
+          slippageVsMidSubCents,
+        },
+      });
+    };
+
+    // Acquire urgent saga guard synchronously before first sleep so Lane 2 stays deferred
+    this.rateGovernor?.beginUrgentSaga();
+
     try {
-      for (let step = 1; step <= maxSteps; step++) {
+      for (let stepIndex = 0; stepIndex < totalSteps; stepIndex++) {
         if (this.isClosed || controller.signal.aborted) return;
+        const cachedQuote = this.getEquityQuote(sym);
+        const curSpreadTicks =
+          cachedQuote && cachedQuote.bidSubCents > 0 && cachedQuote.askSubCents > cachedQuote.bidSubCents
+            ? countSpreadTicks(
+                roundToTick(cachedQuote.bidSubCents, EQUITY_MIN_TICKS, 'down'),
+                roundToTick(cachedQuote.askSubCents, EQUITY_MIN_TICKS, 'up'),
+                EQUITY_MIN_TICKS,
+              )
+            : initialSpreadTicks;
+        const stepDwellMs = computeAdaptiveSmartDwellMs({
+          explicitIntervalMs: intent.smartStepIntervalMs,
+          positionEffect,
+          spreadTicks: curSpreadTicks,
+          stepIndex,
+          smartFastPace: intent.smartFastPace,
+          brokerRttEwmaMs: this.brokerRttEwmaMs,
+          availableTotalTokens: this.rateGovernor?.getAvailableTotalTokens?.(),
+          isTouchRepriceCheck: Boolean(isTouchRepriceCheck && stepIndex === 0),
+        });
+
         try {
-          await this.clock.sleep(baseDwellMs, controller.signal);
+          await this.clock.sleep(stepDwellMs, controller.signal);
         } catch {
           return;
         }
@@ -920,187 +1300,364 @@ export class EquityExecutionEngine {
           return;
         }
 
-      const freshQuote = await this.ensureFreshQuote(sym);
-      if (this.isClosed || controller.signal.aborted || this.getSymbolCancelEpoch(sym) !== startEpoch) {
-        return;
-      }
-      const bid = freshQuote?.bidSubCents || freshQuote?.lastPriceSubCents || 0;
-      const ask = freshQuote?.askSubCents || freshQuote?.lastPriceSubCents || 0;
-      if (bid <= 0 || ask <= 0) break;
+        // Parallelize single-order status check + live NBBO refresh (1 RTT instead of 2!).
+        const availTokens = this.rateGovernor?.getAvailableTotalTokens?.();
+        const hasBucketHeadroom = availTokens === undefined || availTokens >= 3;
+        const walkQuoteMaxAgeMs = hasBucketHeadroom
+          ? Math.min(150, Math.max(50, stepDwellMs - 25))
+          : EquityExecutionEngine.URGENT_QUOTE_MAX_AGE_MS;
+        let effectiveWalkQuoteMaxAgeMs = walkQuoteMaxAgeMs;
+        let fetchStartedMs = this.clock.now();
+        let [latestBroker, freshQuote] = await Promise.all([
+          this.fetchSingleEquityBrokerOrder(currentBroker.brokerOrderId, intent.accountNumber, sym),
+          this.ensureFreshQuote(sym, walkQuoteMaxAgeMs),
+        ]);
 
-      const targetTouch = intent.side === 'buy' ? ask : bid;
-      const curLimit = currentBroker.limitPriceSubCents ?? currentLocal.limitPriceSubCents;
-      const isTight = isTightOneTickSpread(bid, ask, EQUITY_MIN_TICKS);
-      const nextPrice =
-        step >= maxSteps || isTight
-          ? targetTouch
-          : computeSideFavorableMidSubCents(intent.side, bid, ask, EQUITY_MIN_TICKS, freshQuote?.lastPriceSubCents);
+        if (this.isClosed || controller.signal.aborted || this.getSymbolCancelEpoch(sym) !== startEpoch) {
+          return;
+        }
 
-      if (nextPrice <= 0 || nextPrice === curLimit) {
-        if (step >= maxSteps) break;
-        continue;
-      }
-
-      // Guardrail / 5% equity collar check on the stepped price before replacing
-      const stepEval = this.buildGuardEvaluation(
-        {
-          ...intent,
-          orderType: 'limit',
-          quantity: Math.max(0.000001, currentBroker.remainingQuantity),
-          notionalCents: undefined,
-          limitPriceSubCents: nextPrice,
-        },
-        freshQuote,
-        {
-          replacingSellQty: intent.side === 'sell' ? currentBroker.remainingQuantity : 0,
-          replacingBrokerOrderId: currentBroker.brokerOrderId,
-          excludeOrderIds: new Set([currentLocal.id]),
-        },
-      );
-      if (!stepEval.allowed) {
-        break;
-      }
-
-      try {
-        if (this.mcpClient.getCapabilities()?.hasReplaceEquityOrder && currentBroker.isReplaceable) {
-          currentBroker = await this.mcpClient.replaceEquityOrder({
-            brokerOrderId: currentBroker.brokerOrderId,
-            accountNumber: intent.accountNumber,
-            limitPriceDecimal: formatSubCentsToBrokerPrice(nextPrice, EQUITY_MIN_TICKS),
-            timeInForce: intent.timeInForce,
-          });
-          const nextState = mapBrokerStateToLocal(currentBroker.state);
-          this.upsertBrokerOrderAndPositionCache(currentBroker, prevFilled);
-          prevFilled = currentBroker.processedQuantity;
-          const updated = this.ledger.updateOrder(currentLocal.id, {
-            brokerOrderId: currentBroker.brokerOrderId,
-            state: nextState,
-            filledQuantity: currentBroker.processedQuantity,
-            limitPriceSubCents: currentBroker.limitPriceSubCents ?? nextPrice,
-            updatedAtMs: this.clock.now(),
-          });
-          if (updated) {
-            currentLocal = updated;
-            this.onOrderUpdate?.(updated);
-          }
-          if (TERMINAL_ORDER_STATES.has(nextState)) {
-            this.onStateMutated?.();
-            return;
-          }
-        } else {
-          const cancelRes = await this.mcpClient.cancelEquityOrder(
-            currentBroker.brokerOrderId,
-            intent.accountNumber,
-          );
-          const check = await this.confirmCancelledRemainingQty(currentBroker, cancelRes);
-          if (check.confirmedOrder) {
-            this.upsertBrokerOrderAndPositionCache(check.confirmedOrder, prevFilled);
-            const oldState = mapBrokerStateToLocal(check.confirmedOrder.state);
-            const updatedOld = this.ledger.updateOrder(currentLocal.id, {
-              state: oldState,
-              filledQuantity: check.confirmedOrder.processedQuantity,
+        if (latestBroker) {
+          const latestState = mapBrokerStateToLocal(latestBroker.state);
+          const didFillMore = latestBroker.processedQuantity > prevFilled;
+          this.upsertBrokerOrderAndPositionCache(latestBroker, prevFilled);
+          if (latestState !== currentLocal.state || latestBroker.processedQuantity !== currentLocal.filledQuantity) {
+            const updatedCheck = this.ledger.updateOrder(currentLocal.id, {
+              state: latestState,
+              filledQuantity: Math.max(currentLocal.filledQuantity, latestBroker.processedQuantity),
               updatedAtMs: this.clock.now(),
             });
-            if (updatedOld) this.onOrderUpdate?.(updatedOld);
+            if (updatedCheck) {
+              currentLocal = updatedCheck;
+              this.onOrderUpdate?.(updatedCheck);
+            }
           }
-          if (!check.confirmedCancelled || check.remainingToReplace <= 0) {
-            this.onStateMutated?.();
+          currentBroker = latestBroker;
+          prevFilled = latestBroker.processedQuantity;
+
+          if (!isEquityBrokerOrderOpen(latestBroker) || TERMINAL_ORDER_STATES.has(latestState)) {
+            if (latestState === 'FILLED') {
+              recordFilledTelemetry(currentLocal, latestBroker, this.clock.now());
+              emitFillSavingsToast(latestBroker, currentLocal.limitPriceSubCents);
+            }
             return;
           }
-          if (this.getSymbolCancelEpoch(sym) !== startEpoch) return;
 
-          const replaceRefId = randomUUID();
-          const replaceNow = this.clock.now();
-          const replaceLocal: LocalOrderRecord = {
-            ...currentLocal,
-            id: randomUUID(),
-            refId: replaceRefId,
-            brokerOrderId: null,
-            parentOrderId: currentLocal.id,
-            quantity: check.remainingToReplace,
-            filledQuantity: 0,
-            limitPriceSubCents: nextPrice,
-            state: 'SUBMITTING',
-            rejectReason: null,
-            createdAtMs: replaceNow,
-            updatedAtMs: replaceNow,
-          };
-          const replaceOpeningExposure =
-            intent.side === 'buy'
-              ? computeNotionalCents(nextPrice, check.remainingToReplace, 1)
-              : 0;
-          this.ledger.insertOrder(replaceLocal, {
-            orderType: 'limit',
-            openingExposureCents: replaceOpeningExposure,
-          });
-          this.onOrderUpdate?.(replaceLocal);
-
-          try {
-            currentBroker = await this.mcpClient.placeEquityOrder({
-              accountNumber: intent.accountNumber,
-              refId: replaceRefId,
-              symbol: sym,
-              side: intent.side,
-              orderType: 'limit',
-              quantity: check.remainingToReplace,
-              limitPriceDecimal: formatSubCentsToBrokerPrice(nextPrice, EQUITY_MIN_TICKS),
-              timeInForce: intent.timeInForce,
-              marketHours: intent.marketHours,
-            });
-          } catch (placeErr) {
-            const isDet = placeErr instanceof McpToolError && placeErr.isDeterministicReject;
-            const errMsg = placeErr instanceof Error ? placeErr.message : String(placeErr);
-            const failedRep = this.ledger.updateOrderWithAudit(
-              replaceLocal.id,
-              {
-                state: isDet ? 'REJECTED' : 'RECONCILING',
-                rejectReason: errMsg,
+          // Automatic Partial-Fill Momentum Grace: hold 1 bounded grace window if resting order just filled more
+          if (didFillMore) {
+            const graceMs = Math.min(positionEffect === 'close' ? 250 : 350, stepDwellMs);
+            try {
+              await this.clock.sleep(graceMs, controller.signal);
+            } catch {
+              return;
+            }
+            if (this.isClosed || controller.signal.aborted || this.getSymbolCancelEpoch(sym) !== startEpoch) {
+              return;
+            }
+            const graceAvailTokens = this.rateGovernor?.getAvailableTotalTokens?.();
+            const graceQuoteMaxAgeMs =
+              graceAvailTokens === undefined || graceAvailTokens >= 3
+                ? Math.min(150, Math.max(50, stepDwellMs - 25))
+                : EquityExecutionEngine.URGENT_QUOTE_MAX_AGE_MS;
+            effectiveWalkQuoteMaxAgeMs = graceQuoteMaxAgeMs;
+            fetchStartedMs = this.clock.now();
+            const [graceBroker, graceQuote] = await Promise.all([
+              this.fetchSingleEquityBrokerOrder(currentBroker.brokerOrderId, intent.accountNumber, sym),
+              this.ensureFreshQuote(sym, graceQuoteMaxAgeMs),
+            ]);
+            if (this.isClosed || controller.signal.aborted || this.getSymbolCancelEpoch(sym) !== startEpoch) {
+              return;
+            }
+            if (graceBroker) {
+              const graceState = mapBrokerStateToLocal(graceBroker.state);
+              this.upsertBrokerOrderAndPositionCache(graceBroker, prevFilled);
+              const updatedGrace = this.ledger.updateOrder(currentLocal.id, {
+                state: graceState,
+                filledQuantity: Math.max(currentLocal.filledQuantity, graceBroker.processedQuantity),
                 updatedAtMs: this.clock.now(),
-              },
-              {
-                tsMs: this.clock.now(),
-                eventType: isDet ? 'EQUITY_ORDER_REJECTED' : 'EQUITY_ORDER_RECONCILING',
-                correlationId: replaceRefId,
-                refId: replaceRefId,
-                orderId: replaceLocal.id,
-                payload: { symbol: sym, error: errMsg },
-              },
-            ).order;
-            if (failedRep) this.onOrderUpdate?.(failedRep);
-            this.onStateMutated?.();
-            return;
-          }
-          const nextState = mapBrokerStateToLocal(currentBroker.state);
-          // New broker order starts from 0 previous fills
-          this.upsertBrokerOrderAndPositionCache(currentBroker, 0);
-          prevFilled = currentBroker.processedQuantity;
-          const updatedNew = this.ledger.updateOrder(replaceLocal.id, {
-            brokerOrderId: currentBroker.brokerOrderId,
-            state: nextState,
-            filledQuantity: currentBroker.processedQuantity,
-            limitPriceSubCents: currentBroker.limitPriceSubCents ?? nextPrice,
-            updatedAtMs: this.clock.now(),
-          });
-          if (updatedNew) {
-            currentLocal = updatedNew;
-            this.onOrderUpdate?.(updatedNew);
-          }
-          if (TERMINAL_ORDER_STATES.has(nextState)) {
-            this.onStateMutated?.();
-            return;
+              });
+              if (updatedGrace) {
+                currentLocal = updatedGrace;
+                this.onOrderUpdate?.(updatedGrace);
+              }
+              currentBroker = graceBroker;
+              prevFilled = graceBroker.processedQuantity;
+              if (!isEquityBrokerOrderOpen(graceBroker) || TERMINAL_ORDER_STATES.has(graceState)) {
+                if (graceState === 'FILLED') {
+                  recordFilledTelemetry(currentLocal, graceBroker, this.clock.now());
+                  emitFillSavingsToast(graceBroker, currentLocal.limitPriceSubCents);
+                }
+                return;
+              }
+            }
+            freshQuote = graceQuote ?? freshQuote;
           }
         }
-      } catch {
-        break;
-      }
-      }
-      if (!this.isClosed) {
-        this.onStateMutated?.();
+
+        const liveQuote = freshQuote ?? this.getEquityQuote(sym);
+        const nowForWalk = this.clock.now();
+        if (
+          !liveQuote ||
+          fetchStartedMs - liveQuote.quoteAsOfMs > effectiveWalkQuoteMaxAgeMs ||
+          nowForWalk - liveQuote.quoteAsOfMs > EquityExecutionEngine.URGENT_QUOTE_MAX_AGE_MS ||
+          (liveQuote.bidSubCents > 0 &&
+            liveQuote.askSubCents > 0 &&
+            liveQuote.bidSubCents > liveQuote.askSubCents)
+        ) {
+          continue;
+        }
+        const bid = liveQuote.bidSubCents || liveQuote.lastPriceSubCents || 0;
+        const ask = liveQuote.askSubCents || liveQuote.lastPriceSubCents || 0;
+        if (bid <= 0 || ask <= 0) break;
+
+        const curLimit = currentBroker.limitPriceSubCents ?? currentLocal.limitPriceSubCents;
+        const nextPrice = computeLiveSmartChaseTarget({
+          side: intent.side,
+          positionEffect,
+          liveBidSubCents: bid,
+          liveAskSubCents: ask,
+          minTicks: EQUITY_MIN_TICKS,
+          initialTouchSubCents,
+          stepIndex,
+          totalSteps,
+          currentRestingPriceSubCents: curLimit,
+        });
+
+        // Never cancel-replace backwards when NBBO moves favorably (Reg NMS improves fills automatically)
+        if (
+          nextPrice === null ||
+          nextPrice <= 0 ||
+          (intent.side === 'buy' ? nextPrice <= curLimit : nextPrice >= curLimit)
+        ) {
+          continue;
+        }
+
+        // Guardrail / 5% equity collar check on the stepped price before replacing
+        const stepEval = this.buildGuardEvaluation(
+          {
+            ...intent,
+            orderType: 'limit',
+            quantity: Math.max(0.000001, currentBroker.remainingQuantity),
+            notionalCents: undefined,
+            limitPriceSubCents: nextPrice,
+          },
+          liveQuote,
+          {
+            replacingSellQty: intent.side === 'sell' ? currentBroker.remainingQuantity : 0,
+            replacingBrokerOrderId: currentBroker.brokerOrderId,
+            excludeOrderIds: new Set([currentLocal.id]),
+          },
+        );
+        if (!stepEval.allowed) {
+          break;
+        }
+
+        try {
+          if (this.mcpClient.getCapabilities()?.hasReplaceEquityOrder && currentBroker.isReplaceable) {
+            const t0 = performance.now();
+            currentBroker = await this.mcpClient.replaceEquityOrder({
+              brokerOrderId: currentBroker.brokerOrderId,
+              accountNumber: intent.accountNumber,
+              limitPriceDecimal: formatSubCentsToBrokerPrice(nextPrice, EQUITY_MIN_TICKS),
+              timeInForce: intent.timeInForce,
+            });
+            this.recordBrokerRttMs(Math.max(1, Math.round(performance.now() - t0)));
+            chaseSteps += 1;
+            const nextState = mapBrokerStateToLocal(currentBroker.state);
+            this.upsertBrokerOrderAndPositionCache(currentBroker, prevFilled);
+            prevFilled = currentBroker.processedQuantity;
+            const nowMs = this.clock.now();
+            const updated = this.ledger.updateOrder(currentLocal.id, {
+              brokerOrderId: currentBroker.brokerOrderId,
+              state: nextState,
+              filledQuantity: currentBroker.processedQuantity,
+              limitPriceSubCents: currentBroker.limitPriceSubCents ?? nextPrice,
+              updatedAtMs: nowMs,
+            });
+            if (updated) {
+              currentLocal = updated;
+              this.onOrderUpdate?.(updated);
+            }
+            if (TERMINAL_ORDER_STATES.has(nextState)) {
+              if (nextState === 'FILLED') {
+                recordFilledTelemetry(currentLocal, currentBroker, nowMs);
+                emitFillSavingsToast(currentBroker, nextPrice);
+              }
+              return;
+            }
+          } else {
+            let cancelRes: EquityBrokerOrder | { cancelled: boolean; brokerOrderId: string };
+            try {
+              cancelRes = await this.mcpClient.cancelEquityOrder(
+                currentBroker.brokerOrderId,
+                intent.accountNumber,
+                controller.signal,
+              );
+            } catch (cancelErr) {
+              if (!isCancelAlreadyTerminalError(cancelErr)) {
+                throw cancelErr;
+              }
+              const terminalOrd = await this.fetchSingleEquityBrokerOrder(
+                currentBroker.brokerOrderId,
+                intent.accountNumber,
+                sym,
+              );
+              if (terminalOrd) {
+                this.upsertBrokerOrderAndPositionCache(terminalOrd, prevFilled);
+                const tState = mapBrokerStateToLocal(terminalOrd.state);
+                const nowMs = this.clock.now();
+                const updatedTerm = this.ledger.updateOrder(currentLocal.id, {
+                  state: tState,
+                  filledQuantity: Math.max(currentLocal.filledQuantity, terminalOrd.processedQuantity),
+                  updatedAtMs: nowMs,
+                });
+                if (updatedTerm) {
+                  currentLocal = updatedTerm;
+                  this.onOrderUpdate?.(updatedTerm);
+                }
+                if (tState === 'FILLED') {
+                  recordFilledTelemetry(currentLocal, terminalOrd, nowMs);
+                  emitFillSavingsToast(terminalOrd, currentLocal.limitPriceSubCents);
+                }
+              }
+              return;
+            }
+
+            const check = await this.confirmCancelledRemainingQty(
+              currentBroker,
+              cancelRes,
+              controller.signal,
+            );
+            if (check.confirmedOrder) {
+              this.upsertBrokerOrderAndPositionCache(check.confirmedOrder, prevFilled);
+              const oldState = mapBrokerStateToLocal(check.confirmedOrder.state);
+              const nowMs = this.clock.now();
+              const updatedOld = this.ledger.updateOrder(currentLocal.id, {
+                state: oldState,
+                filledQuantity: check.confirmedOrder.processedQuantity,
+                updatedAtMs: nowMs,
+              });
+              if (updatedOld) this.onOrderUpdate?.(updatedOld);
+              if (oldState === 'FILLED') {
+                recordFilledTelemetry(currentLocal, check.confirmedOrder, nowMs);
+                emitFillSavingsToast(check.confirmedOrder, currentLocal.limitPriceSubCents);
+              }
+            }
+            if (!check.confirmedCancelled || check.remainingToReplace <= 0) {
+              return;
+            }
+            if (check.confirmedOrder && check.confirmedOrder.processedQuantity > 0) {
+              const oldAvgPx =
+                check.confirmedOrder.averageFillPriceSubCents &&
+                check.confirmedOrder.averageFillPriceSubCents > 0
+                  ? check.confirmedOrder.averageFillPriceSubCents
+                  : currentLocal.limitPriceSubCents;
+              completedFilledQty += check.confirmedOrder.processedQuantity;
+              completedFilledNotionalSubCents += check.confirmedOrder.processedQuantity * oldAvgPx;
+            }
+            if (this.isClosed || controller.signal.aborted || this.getSymbolCancelEpoch(sym) !== startEpoch) {
+              return;
+            }
+
+            const replaceRefId = randomUUID();
+            const replaceNow = this.clock.now();
+            const replaceLocal: LocalOrderRecord = {
+              ...currentLocal,
+              id: randomUUID(),
+              refId: replaceRefId,
+              brokerOrderId: null,
+              parentOrderId: currentLocal.id,
+              quantity: check.remainingToReplace,
+              filledQuantity: 0,
+              limitPriceSubCents: nextPrice,
+              state: 'SUBMITTING',
+              rejectReason: null,
+              createdAtMs: replaceNow,
+              updatedAtMs: replaceNow,
+            };
+            const replaceOpeningExposure =
+              intent.side === 'buy'
+                ? computeNotionalCents(nextPrice, check.remainingToReplace, 1)
+                : 0;
+            this.ledger.insertOrder(replaceLocal, {
+              orderType: 'limit',
+              openingExposureCents: replaceOpeningExposure,
+            });
+            this.onOrderUpdate?.(replaceLocal);
+
+            try {
+              const t0 = performance.now();
+              currentBroker = await this.mcpClient.placeEquityOrder({
+                accountNumber: intent.accountNumber,
+                refId: replaceRefId,
+                symbol: sym,
+                side: intent.side,
+                orderType: 'limit',
+                quantity: check.remainingToReplace,
+                limitPriceDecimal: formatSubCentsToBrokerPrice(nextPrice, EQUITY_MIN_TICKS),
+                timeInForce: intent.timeInForce,
+                marketHours: intent.marketHours,
+              });
+              this.recordBrokerRttMs(Math.max(1, Math.round(performance.now() - t0)));
+              chaseSteps += 1;
+            } catch (placeErr) {
+              const isDet = placeErr instanceof McpToolError && placeErr.isDeterministicReject;
+              const errMsg = placeErr instanceof Error ? placeErr.message : String(placeErr);
+              const failedRep = this.ledger.updateOrderWithAudit(
+                replaceLocal.id,
+                {
+                  state: isDet ? 'REJECTED' : 'RECONCILING',
+                  rejectReason: errMsg,
+                  updatedAtMs: this.clock.now(),
+                },
+                {
+                  tsMs: this.clock.now(),
+                  eventType: isDet ? 'EQUITY_ORDER_REJECTED' : 'EQUITY_ORDER_RECONCILING',
+                  correlationId: replaceRefId,
+                  refId: replaceRefId,
+                  orderId: replaceLocal.id,
+                  payload: { symbol: sym, error: errMsg },
+                },
+              ).order;
+              if (failedRep) this.onOrderUpdate?.(failedRep);
+              return;
+            }
+            const nextState = mapBrokerStateToLocal(currentBroker.state);
+            const nowMs = this.clock.now();
+            // New broker order starts from 0 previous fills
+            this.upsertBrokerOrderAndPositionCache(currentBroker, 0);
+            prevFilled = currentBroker.processedQuantity;
+            const updatedNew = this.ledger.updateOrder(replaceLocal.id, {
+              brokerOrderId: currentBroker.brokerOrderId,
+              state: nextState,
+              filledQuantity: currentBroker.processedQuantity,
+              limitPriceSubCents: currentBroker.limitPriceSubCents ?? nextPrice,
+              updatedAtMs: nowMs,
+            });
+            if (updatedNew) {
+              currentLocal = updatedNew;
+              this.onOrderUpdate?.(updatedNew);
+            }
+            if (TERMINAL_ORDER_STATES.has(nextState)) {
+              if (nextState === 'FILLED') {
+                recordFilledTelemetry(currentLocal, currentBroker, nowMs);
+                emitFillSavingsToast(currentBroker, nextPrice);
+              }
+              return;
+            }
+          }
+        } catch {
+          break;
+        }
       }
     } finally {
+      this.rateGovernor?.endUrgentSaga();
       ctrlSet.delete(controller);
       if (ctrlSet.size === 0) {
         this.activeChaseControllers.delete(sym);
+      }
+      if (!this.isClosed) {
+        this.onStateMutated?.();
       }
     }
   }
@@ -1222,6 +1779,13 @@ export class EquityExecutionEngine {
     req: EquityOrderWalkRequest,
     activeAccountNumber?: string,
   ): Promise<{ order: EquityBrokerOrder; aborted: boolean }> {
+    return this.withUrgentSaga(() => this.walkEquityOrderInternal(req, activeAccountNumber));
+  }
+
+  private async walkEquityOrderInternal(
+    req: EquityOrderWalkRequest,
+    activeAccountNumber?: string,
+  ): Promise<{ order: EquityBrokerOrder; aborted: boolean }> {
     const existing = this.getEquityOrders().find((o) => o.brokerOrderId === req.brokerOrderId);
     if (!existing) {
       throw new ExecutionError(`Equity order not found: ${req.brokerOrderId}`, 'ORDER_NOT_FOUND', 404);
@@ -1240,7 +1804,7 @@ export class EquityExecutionEngine {
     }
     this.bumpSymbolCancelEpoch(existing.symbol);
     const rounded = roundToTick(req.newLimitPriceSubCents, EQUITY_MIN_TICKS, 'nearest');
-    const quote = await this.ensureFreshQuote(existing.symbol);
+    const quote = await this.ensureFreshQuote(existing.symbol, EquityExecutionEngine.URGENT_QUOTE_MAX_AGE_MS);
     const existingLocal = this.ledger.findOrderByBrokerOrderId(existing.brokerOrderId);
     const walkMarketHours =
       existing.marketHours === 'extended_hours' || existing.marketHours === 'all_day_hours'
@@ -1452,6 +2016,14 @@ export class EquityExecutionEngine {
     brokerOrder: EquityBrokerOrder | null;
     cancelledWorkingCount: number;
   }> {
+    return this.withUrgentSaga(() => this.flattenEquityPositionInternal(req));
+  }
+
+  private async flattenEquityPositionInternal(req: EquityFlattenRequest): Promise<{
+    order: LocalOrderRecord;
+    brokerOrder: EquityBrokerOrder | null;
+    cancelledWorkingCount: number;
+  }> {
     const sym = req.symbol.trim().toUpperCase();
     const key = equityInstrumentKey(sym);
     this.bumpSymbolCancelEpoch(sym);
@@ -1504,8 +2076,7 @@ export class EquityExecutionEngine {
         (r) => r.status === 'fulfilled' && r.value.cancelled,
       ).length;
 
-      // 2. Check available shares — refresh live equity positions whenever open sells were cancelled,
-      //    collateralHeldQty > 0, workingCloseQty > 0, or position is missing from cache!
+      // 2. Check available shares & refresh live quote IN PARALLEL (eliminates 1 sequential RTT!)
       let pos = this.getEquityPositions().find(
         (p) => p.accountNumber === req.accountNumber && p.symbol.trim().toUpperCase() === sym,
       );
@@ -1514,31 +2085,32 @@ export class EquityExecutionEngine {
         openSells.length > 0 ||
         (pos.collateralHeldQty ?? 0) > 0 ||
         (pos.workingCloseQty ?? 0) > 0;
-      if (needsPosRefresh && this.refreshEquityPositions) {
-        try {
-          const refreshed = await this.refreshEquityPositions(req.accountNumber);
-          pos = refreshed.find(
-            (p) => p.accountNumber === req.accountNumber && p.symbol.trim().toUpperCase() === sym,
+      const [refreshedPositions, quote] = await Promise.all([
+        needsPosRefresh && this.refreshEquityPositions
+          ? this.refreshEquityPositions(req.accountNumber).catch(() => null)
+          : Promise.resolve(null),
+        this.ensureFreshQuote(sym, EquityExecutionEngine.URGENT_QUOTE_MAX_AGE_MS),
+      ]);
+      if (refreshedPositions) {
+        pos = refreshedPositions.find(
+          (p) => p.accountNumber === req.accountNumber && p.symbol.trim().toUpperCase() === sym,
+        );
+      } else if (needsPosRefresh && this.refreshEquityPositions && pos && openSells.length > 0) {
+        const cancelledQty = openSells.reduce((sum, o, idx) => {
+          const res = cancelResults[idx];
+          return res?.status === 'fulfilled' && res.value.cancelled ? sum + o.remainingQuantity : sum;
+        }, 0);
+        if (cancelledQty > 0) {
+          const nextWorking = Math.max(0, (pos.workingCloseQty ?? 0) - cancelledQty);
+          const updatedPos = { ...pos, workingCloseQty: nextWorking };
+          this.setEquityPositions(
+            this.getEquityPositions().map((p) =>
+              p.accountNumber === req.accountNumber && p.symbol.trim().toUpperCase() === sym
+                ? updatedPos
+                : p,
+            ),
           );
-        } catch {
-          if (pos && openSells.length > 0) {
-            const cancelledQty = openSells.reduce((sum, o, idx) => {
-              const res = cancelResults[idx];
-              return res?.status === 'fulfilled' && res.value.cancelled ? sum + o.remainingQuantity : sum;
-            }, 0);
-            if (cancelledQty > 0) {
-              const nextWorking = Math.max(0, (pos.workingCloseQty ?? 0) - cancelledQty);
-              const updatedPos = { ...pos, workingCloseQty: nextWorking };
-              this.setEquityPositions(
-                this.getEquityPositions().map((p) =>
-                  p.accountNumber === req.accountNumber && p.symbol.trim().toUpperCase() === sym
-                    ? updatedPos
-                    : p,
-                ),
-              );
-              pos = updatedPos;
-            }
-          }
+          pos = updatedPos;
         }
       }
       if (!pos || pos.quantity <= 0) {
@@ -1555,8 +2127,6 @@ export class EquityExecutionEngine {
       }
       const qtyToSell =
         req.maxQuantity !== undefined ? Number(Math.min(available, req.maxQuantity).toFixed(6)) : available;
-
-      const quote = await this.ensureFreshQuote(sym);
       const session = getEquityMarketSessionStatus(this.clock.now());
       const policy = this.ledger.getRiskPolicy();
       const isRegular = this.ignoreMarketClosed || session.isRegularHours;
@@ -1606,7 +2176,7 @@ export class EquityExecutionEngine {
             ackCollarOverride: true,
           },
         },
-        { flattenSagaId: sagaId, allowFlattenReplay: true },
+        { flattenSagaId: sagaId, allowFlattenReplay: true, preFetchedQuote: quote },
       );
       sagaSucceeded = true;
       this.emitToast(

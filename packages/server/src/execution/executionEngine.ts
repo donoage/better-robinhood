@@ -4901,7 +4901,9 @@ export class ExecutionEngine {
             smartFastPace: params.smartFastPace,
             brokerRttEwmaMs: this.brokerRttEwmaMs,
             availableTotalTokens: this.rateGovernor?.getAvailableTotalTokens?.(),
-            isTouchRepriceCheck: Boolean(params.isTouchRepriceCheck && stepIndex === 0),
+            isTouchRepriceCheck: Boolean(
+              (params.isTouchRepriceCheck && stepIndex === 0) || stepIndex >= totalSteps,
+            ),
           });
         };
 

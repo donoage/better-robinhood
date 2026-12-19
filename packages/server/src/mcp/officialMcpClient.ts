@@ -4062,6 +4062,56 @@ export class OfficialRobinhoodMcpClient {
     return out;
   }
 
+  async getEquityOrderById(
+    brokerOrderId: string,
+    accountNumber: string,
+    lane: RequestLane = RequestLane.URGENT_TRADING,
+  ): Promise<EquityBrokerOrder | null> {
+    const toolName = this.capabilities?.getEquityOrdersToolName;
+    const trimmedId = brokerOrderId.trim();
+    if (!toolName || !trimmedId) return null;
+    const schemaProps = this.toolSchemasByName.get(toolName);
+    const orderIdKey =
+      !schemaProps || 'order_id' in schemaProps
+        ? 'order_id'
+        : 'orderId' in schemaProps
+          ? 'orderId'
+          : 'id' in schemaProps
+            ? 'id'
+            : 'order_id';
+    const args = this.filterArgsBySchema(toolName, {
+      [orderIdKey]: trimmedId,
+      account_number: accountNumber,
+    });
+    const raw = await this.callToolRaw(toolName, args, {
+      lane,
+      coalesceKey:
+        lane === RequestLane.URGENT_TRADING
+          ? undefined
+          : `${toolName}:${accountNumber}:${trimmedId}`,
+      idempotent: true,
+    });
+    const nowMs = this.clock.now();
+    const items = extractArray(raw, ['orders', 'equity_orders', 'stock_orders', 'results', 'data']);
+    const candidates =
+      items.length > 0
+        ? items
+        : (() => {
+            const unwrapped = unwrapMcpData(raw);
+            return unwrapped && typeof unwrapped === 'object' && !Array.isArray(unwrapped)
+              ? [unwrapped]
+              : [];
+          })();
+    const normalized = candidates
+      .map((item) => normalizeEquityBrokerOrder(item, accountNumber, nowMs))
+      .filter((o): o is EquityBrokerOrder => o !== null);
+    const lowerTarget = trimmedId.toLowerCase();
+    return (
+      normalized.find((o) => o.brokerOrderId === trimmedId || o.brokerOrderId.toLowerCase() === lowerTarget) ??
+      null
+    );
+  }
+
   private buildEquityOrderToolArgs(
     toolName: string,
     params: PlaceEquityOrderParams,

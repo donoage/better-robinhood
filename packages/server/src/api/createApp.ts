@@ -981,7 +981,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     },
     fetchFreshEquityQuote: async (symbol: string) => {
       const sym = symbol.trim().toUpperCase();
-      const eqMap = await mcpClient.getEquityQuotes([sym], RequestLane.INTERACTIVE);
+      const eqMap = await mcpClient.getEquityQuotes([sym], RequestLane.URGENT_TRADING);
       recordEquityQuotes(eqMap);
       const q = equityQuoteCache.get(sym);
       return q
@@ -995,7 +995,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         : null;
     },
     refreshEquityPositions: async (accountNumber: string) => {
-      const fetched = await mcpClient.getEquityPositions(accountNumber, RequestLane.INTERACTIVE);
+      const fetched = await mcpClient.getEquityPositions(accountNumber, RequestLane.URGENT_TRADING);
       const merged = mergeQuotesIntoEquityPositions(fetched);
       if (accountNumber === activeAccountNumber) {
         equityPositions = merged;

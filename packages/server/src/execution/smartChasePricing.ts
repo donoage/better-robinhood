@@ -85,20 +85,30 @@ export function buildSmartChaseLadder(
   let alignedHfrCandidate: number | null = null;
 
   if (microstructure) {
+    const bidSize = microstructure.bidSize ?? 0;
+    const askSize = microstructure.askSize ?? 0;
+    const hasBookSizes = bidSize > 0 && askSize > 0;
+    const imbalance = hasBookSizes ? (bidSize - askSize) / (bidSize + askSize) : 0;
+    const hasStrongFavorableImbalance =
+      hasBookSizes && ((side === 'buy' && imbalance <= -0.5) || (side === 'sell' && imbalance >= 0.5));
+
     const isPatientWideOpen =
       microstructure.positionEffect === 'open' &&
       !microstructure.smartFastPace &&
       spreadTicks >= 6 &&
       stepsLimit >= 3;
+    // When liquidity is heavily stacked in our favor on a wide patient open, tighten Step 1's HFR cap
+    // from 65% to 55% of spread so we capture deeper midpoint price improvement before stepping closer.
+    const step1HfrCapFraction = hasStrongFavorableImbalance ? 0.55 : 0.65;
     const step1HfrBound = isPatientWideOpen
       ? side === 'buy'
         ? Math.min(
             oneTickInsideTouch,
-            Math.max(passiveMid, roundToTick(safeBid + Math.round(spread * 0.65), minTicks, 'down')),
+            Math.max(passiveMid, roundToTick(safeBid + Math.round(spread * step1HfrCapFraction), minTicks, 'down')),
           )
         : Math.max(
             oneTickInsideTouch,
-            Math.min(passiveMid, roundToTick(safeAsk - Math.round(spread * 0.65), minTicks, 'up')),
+            Math.min(passiveMid, roundToTick(safeAsk - Math.round(spread * step1HfrCapFraction), minTicks, 'up')),
           )
       : stepsLimit >= 2
         ? oneTickInsideTouch
@@ -106,7 +116,8 @@ export function buildSmartChaseLadder(
 
     // 1. High-fill-rate hint strictly clamped inside [safeBid, safeAsk] and tick-aligned.
     //    On wide 3-step patient opening entries (>=6 ticks, open, !fastPace), cap Step 1's HFR jump
-    //    at <=65% of the spread so we still test meaningful mid improvement on Step 1 and use HFR on Step 2.
+    //    at <=65% (<=55% under strong favorable book imbalance) of the spread so we still test meaningful
+    //    mid improvement on Step 1 and use HFR on Step 2.
     //    Closing exits (STC/BTC) and fastPace jump straight up to alignedHfr (capped at 1 tick inside touch).
     const rawHfr =
       side === 'buy'
@@ -129,12 +140,10 @@ export function buildSmartChaseLadder(
       }
     }
 
-    // 2. Order-book size imbalance nudges 1 tick toward touch when book pressure runs against us,
-    //    clamped to step1HfrBound so patient wide opens never breach their <=65% Step 1 cap.
-    const bidSize = microstructure.bidSize ?? 0;
-    const askSize = microstructure.askSize ?? 0;
-    if (bidSize > 0 && askSize > 0) {
-      const imbalance = (bidSize - askSize) / (bidSize + askSize);
+    // 2. Order-book size imbalance nudges 1 tick (or 2 ticks on extreme >0.70 adverse imbalance on
+    //    wide >=6-tick spreads) toward touch when book pressure runs against us, clamped to
+    //    step1HfrBound so patient wide opens never breach their Step 1 cap.
+    if (hasBookSizes) {
       const nudgeBound = isPatientWideOpen
         ? step1HfrBound
         : stepsLimit >= 2
@@ -143,10 +152,12 @@ export function buildSmartChaseLadder(
             ? safeAsk
             : safeBid;
       if (side === 'buy' && imbalance > 0.35) {
-        const nudged = stepPriceByTicks(startPrice, 1, minTicks);
+        const nudgeTicks = imbalance > 0.7 && spreadTicks >= 6 ? 2 : 1;
+        const nudged = stepPriceByTicks(startPrice, nudgeTicks, minTicks);
         startPrice = Math.min(nudged, nudgeBound);
       } else if (side === 'sell' && imbalance < -0.35) {
-        const nudged = stepPriceByTicks(startPrice, -1, minTicks);
+        const nudgeTicks = imbalance < -0.7 && spreadTicks >= 6 ? 2 : 1;
+        const nudged = stepPriceByTicks(startPrice, -nudgeTicks, minTicks);
         startPrice = Math.max(nudged, nudgeBound);
       }
     }
@@ -337,6 +348,15 @@ export function computeLiveSmartChaseTarget(params: {
         } else if (side === 'sell' && imbalance < -0.35 && liveProgressiveTarget > oneTickInsideTouch) {
           liveProgressiveTarget = Math.max(oneTickInsideTouch, stepPriceByTicks(liveProgressiveTarget, -1, minTicks));
         }
+      }
+
+      // Prevent tick-rounding stall: if progressive interpolation rounded right back to our current
+      // resting price while strictly inside liveTouch, advance 1 tick toward liveTouch so we never
+      // waste an entire dwell cycle sitting at the exact same price.
+      if (side === 'buy' && liveProgressiveTarget <= restingAnchor && restingAnchor < liveTouch) {
+        liveProgressiveTarget = Math.min(liveTouch, stepPriceByTicks(restingAnchor, 1, minTicks));
+      } else if (side === 'sell' && liveProgressiveTarget >= restingAnchor && restingAnchor > liveTouch) {
+        liveProgressiveTarget = Math.max(liveTouch, stepPriceByTicks(restingAnchor, -1, minTicks));
       }
     }
   }

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,7 +15,8 @@ const desktopDir = resolve(srcDir, '..');
 const repoRoot = resolve(desktopDir, '..', '..');
 
 const electronBuilderPath = resolve(desktopDir, 'electron-builder.yml');
-const releaseWorkflowPath = resolve(repoRoot, '.github', 'workflows', 'release-desktop.yml');
+const workflowsDir = resolve(repoRoot, '.github', 'workflows');
+const releaseWorkflowPath = resolve(workflowsDir, 'release-desktop.yml');
 const smokeScriptPath = resolve(desktopDir, 'scripts', 'smoke-staged-runtime.mjs');
 
 interface WorkflowStep {
@@ -30,8 +31,16 @@ interface WorkflowStep {
 
 interface WorkflowJob {
   name?: string;
-  'runs-on'?: string;
+  if?: string;
+  'runs-on'?: string | string[];
   needs?: string[];
+  strategy?: {
+    matrix?: {
+      os?: unknown[];
+      runner?: unknown[];
+      include?: Array<Record<string, unknown>>;
+    };
+  };
   steps?: WorkflowStep[];
 }
 
@@ -124,7 +133,7 @@ describe('Desktop release & packaging configuration', () => {
   it('wires package-linux job for AppImage and deb with smoke test and artifact upload', () => {
     const linuxJob = workflow.jobs['package-linux'];
     expect(linuxJob).toBeDefined();
-    expect(linuxJob['runs-on']).toBe('ubuntu-latest');
+    expect(linuxJob['runs-on']).toEqual(['self-hosted', 'better-robinhood']);
 
     const steps = linuxJob.steps ?? [];
     const buildStep = steps.find((s) => s.name === 'Build Linux installers (x64)');
@@ -148,6 +157,7 @@ describe('Desktop release & packaging configuration', () => {
   it('wires publish-release to depend on package-linux and include Linux artifacts & notes', () => {
     const publishJob = workflow.jobs['publish-release'];
     expect(publishJob).toBeDefined();
+    expect(publishJob['runs-on']).toEqual(['self-hosted', 'better-robinhood']);
     expect(publishJob.needs).toEqual(['package-mac', 'package-win', 'package-linux']);
 
     const publishStep = (publishJob.steps ?? []).find((s) => s.run?.includes('SHA256SUMS.txt'));
@@ -160,5 +170,45 @@ describe('Desktop release & packaging configuration', () => {
   it('smoke-staged-runtime.mjs targets linux-unpacked binary matching electron-builder executableName', () => {
     const smokeSrc = readFileSync(smokeScriptPath, 'utf8');
     expect(smokeSrc).toContain(`'linux-unpacked', '${ebConfig.linux.executableName}'`);
+  });
+
+  it('uses self-hosted runners exclusively across all GitHub Actions workflows', () => {
+    const hostedRunnerPattern = /\b(ubuntu|macos|windows)-[a-z0-9.-]+/i;
+    const workflowFiles = readdirSync(workflowsDir).filter((f) => f.endsWith('.yml') || f.endsWith('.yaml'));
+    expect(workflowFiles.length).toBeGreaterThan(0);
+
+    for (const file of workflowFiles) {
+      const raw = readFileSync(resolve(workflowsDir, file), 'utf8');
+      expect(raw, `${file} must not reference GitHub-hosted runner labels`).not.toMatch(hostedRunnerPattern);
+
+      const parsed = yaml.load(raw) as ReleaseWorkflow;
+      for (const [jobName, job] of Object.entries(parsed.jobs ?? {})) {
+        const runsOn = job['runs-on'];
+        if (Array.isArray(runsOn)) {
+          expect(runsOn, `${file}:${jobName} must target self-hosted`).toContain('self-hosted');
+        } else if (typeof runsOn === 'string' && runsOn.trim() === '${{ matrix.runner }}') {
+          const matrixRunners = job.strategy?.matrix?.runner ?? [];
+          for (const entry of matrixRunners) {
+            expect(Array.isArray(entry), `${file}:${jobName} matrix.runner entries must be label arrays`).toBe(true);
+            expect(entry).toContain('self-hosted');
+          }
+          const includes = job.strategy?.matrix?.include ?? [];
+          expect(matrixRunners.length + includes.length, `${file}:${jobName} matrix must define runner labels`).toBeGreaterThan(0);
+          for (const entry of includes) {
+            expect(Array.isArray(entry['runner']), `${file}:${jobName} matrix.include runner must be a label array`).toBe(true);
+            expect(entry['runner']).toContain('self-hosted');
+          }
+        } else {
+          expect.fail(`${file}:${jobName} must use a self-hosted runner array or matrix.runner of self-hosted arrays`);
+        }
+      }
+    }
+
+    const macJob = workflow.jobs['package-mac'];
+    expect(macJob.strategy?.matrix?.include).toEqual([
+      { runner: ['self-hosted', 'macOS', 'arm64'], arch: 'arm64' },
+      { runner: ['self-hosted', 'macOS', 'x64'], arch: 'x64' },
+    ]);
+    expect(workflow.jobs['package-win']['runs-on']).toEqual(['self-hosted', 'windows', 'x64']);
   });
 });

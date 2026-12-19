@@ -2,7 +2,7 @@
 
 ## How to reach it
 - BFF security hooks: `packages/server/src/api/createApp.ts` (`Host`, `Origin`, `Sec-Fetch-Site`, HttpOnly cookie, `X-CSRF-Token`, `/internal/entitlement-token` IPC secret).
-- Desktop shell guards: `packages/desktop/src/security.ts` (`isAllowedExternalUrl`, `isLocalAppUrl`, `parseReadyIpcLine`, `resolvePlatformUpdateSlug`).
+- Desktop shell guards & lifecycle: `packages/desktop/src/security.ts` (`isAllowedExternalUrl`, `isLocalAppUrl`, `parseReadyIpcLine`, `resolvePlatformUpdateSlug`) and `packages/desktop/src/lifecycle.ts` (child-process cleanup & timer lifecycle guards).
 
 ## How to drive it
 1. Run security & fault-injection suites:
@@ -10,6 +10,7 @@
    cd "$REPO_ROOT"
    npx vitest run \
      packages/desktop/src/security.test.ts \
+     packages/desktop/src/lifecycle.test.ts \
      packages/server/src/server.test.ts \
      tests/integration/fault-injection.test.ts
    ```
@@ -24,3 +25,4 @@
 
 ## Known gotchas
 - `packages/server/src/index.ts` uses `/[/\\]index\.(ts|js)$/` so direct startup works on both macOS/Linux (`/`) and Windows (`\`).
+- Electron passes OS `safeStorage` master keys to the BFF child via single-line JSON on stdin (`RH_SAFE_STORAGE_MASTER_KEY_STDIN=1`) rather than environment variables.

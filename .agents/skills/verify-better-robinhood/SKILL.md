@@ -40,7 +40,7 @@ echo "RUN_DIR=$RUN_DIR EVIDENCE_DIR=$EVIDENCE_DIR BASE_URL=$BASE_URL"
 ```
 
 ### Start from an empty data directory and wait for usable readiness
-Starting with an empty `$RH_DATA_DIR` creates `$RH_DB_PATH` with all SQLite tables (`orders`, `sagas`, `risk_policy`, `audit_events`, `price_triggers`, `watchlist_overrides`, `ui_preferences` in WAL mode) and seeds `FakeRobinhoodMcpServer` with 2 accounts (Agentic `RH-AG-4821` + Read-Only Primary `RH-PR-9104`), 4 option positions (`5x SPY 600C`, `-3x NVDA 140P`, `4x QQQ 520P`, `-2x TSLA 360C`), working orders, and 6 option chains (`SPY`, `QQQ`, `NVDA`, `TSLA`, `AAPL`, `IWM`).
+Starting with an empty `$RH_DATA_DIR` creates `$RH_DB_PATH` with all SQLite tables (`orders`, `sagas`, `risk_policy`, `audit_events`, `price_triggers`, `watchlist_overrides`, `ui_preferences` in WAL mode) and seeds `FakeRobinhoodMcpServer` with 2 accounts (Agentic `RH-AG-4821` + Read-Only Primary `RH-PR-9104`), 4 option positions (`5x SPY 600C`, `-3x NVDA 140P`, `4x QQQ 520P`, `-2x TSLA 360C`), 3 equity holdings (`40 SPY`, `120 NVDA`, `35 AAPL`), working orders, and 6 option chains (`SPY`, `QQQ`, `NVDA`, `TSLA`, `AAPL`, `IWM`).
 
 ```bash
 cd "$REPO_ROOT"
@@ -189,7 +189,7 @@ Pick the check matching the change:
   ```bash
   cd "$REPO_ROOT" && npm run test:e2e
   ```
-- **Live local HTTP + Browser driving against `$BASE_URL`:** Follow the specific feature file in `features/` below. Always send `Origin: $BASE_URL`, `Sec-Fetch-Site: same-origin`, `Cookie: <rh_cockpit_session>`, and `X-CSRF-Token: <csrfToken>` on mutating `/api/v1/*` requests.
+- **Live local HTTP + Browser driving against `$BASE_URL`:** Follow the specific feature file in `features/` below. Always send `Origin: $BASE_URL`, `Sec-Fetch-Site: same-origin`, `Cookie: <rh_cockpit_session>`, and `X-CSRF-Token: <csrfToken>` on mutating `/api/v1/*` requests (omit `Content-Type: application/json` on bodyless `DELETE` requests so Fastify does not return HTTP `400`).
 
 ## 4. Evidence
 
@@ -232,3 +232,4 @@ ls -la "$EVIDENCE_DIR"
 | Underlying & Option-Mark Price Triggers & OCO Brackets | [03-price-triggers-and-oco.md](features/03-price-triggers-and-oco.md) |
 | Discord Entitlement Control Plane, R2 Downloads & Exit-Only Mode | [04-discord-entitlement-and-exit-only.md](features/04-discord-entitlement-and-exit-only.md) |
 | Security Boundaries, Desktop URL Guards & Cross-Platform Boot | [05-security-and-desktop-guards.md](features/05-security-and-desktop-guards.md) |
+| Equities (Shares) Trading, Flatten All Modal & Audit Log | [06-equities-trading-and-flatten-all.md](features/06-equities-trading-and-flatten-all.md) |

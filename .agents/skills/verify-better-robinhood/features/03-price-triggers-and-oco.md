@@ -18,4 +18,6 @@
 
 ## Known gotchas
 - `MAX_ARMED_TRIGGERS_PER_ACCOUNT` is capped at `50`.
+- `POST /api/v1/triggers` also supports equity triggers (`assetClass: "equity"` or `optionId: "eq:<SYMBOL>"`).
+- Omit `Content-Type: application/json` on bodyless `DELETE /api/v1/triggers/:id?cancelGroup=1` requests (Fastify rejects an empty JSON body with HTTP `400`).
 - Trigger single-fire atomicity is also covered deterministically in `packages/server/src/execution/triggerEngine.test.ts`.

@@ -1803,6 +1803,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
           window.removeEventListener('pointermove', opts.onMove);
           window.removeEventListener('pointerup', onUp);
           window.removeEventListener('pointercancel', onUp);
+          window.removeEventListener('blur', onUp);
           if (typeof targetEl.releasePointerCapture === 'function') {
             try {
               targetEl.releasePointerCapture(pointerId);
@@ -1824,6 +1825,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
         window.addEventListener('pointermove', opts.onMove);
         window.addEventListener('pointerup', onUp);
         window.addEventListener('pointercancel', onUp);
+        window.addEventListener('blur', onUp);
       },
       [],
     );

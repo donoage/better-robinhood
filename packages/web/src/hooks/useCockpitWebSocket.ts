@@ -58,6 +58,28 @@ export interface UseCockpitWebSocketResult {
   dismissWatchdogAlert: () => void;
 }
 
+const MAX_FILL_SOUND_KEYS = 64;
+const FILL_SOUND_KEY_TTL_MS = 5_000;
+
+export function recordBoundedFillSoundKey(
+  map: Map<string, number>,
+  key: string,
+  nowMs: number,
+  maxEntries = MAX_FILL_SOUND_KEYS,
+  ttlMs = FILL_SOUND_KEY_TTL_MS,
+): void {
+  for (const [k, ts] of map.entries()) {
+    if (nowMs - ts >= ttlMs) map.delete(k);
+  }
+  map.delete(key);
+  map.set(key, nowMs);
+  while (map.size > maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
 /**
  * Owns the live WebSocket subscription (`SNAPSHOT`, `QUOTE_DELTA`, `ORDER_UPDATE`, `TOAST`, `HEARTBEAT`,
  * reconnect & auth-lost hooks) and the 35s sleep/disconnect armed-trigger watchdog (both client-side
@@ -286,7 +308,7 @@ export function useCockpitWebSocket(
               const contractKey = labelNorm || rec.optionId;
               const lastSoundMs = lastFillSoundMsByKeyRef.current.get(contractKey) ?? 0;
               if (wallNow - lastSoundMs >= 1_500) {
-                lastFillSoundMsByKeyRef.current.set(contractKey, wallNow);
+                recordBoundedFillSoundKey(lastFillSoundMsByKeyRef.current, contractKey, wallNow);
                 soundEngine.playFill();
               }
               // Defer generic ORDER_UPDATE fill toast briefly so a richer server TOAST

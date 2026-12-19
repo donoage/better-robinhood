@@ -870,10 +870,14 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         updateWidth(moveEvent.clientX);
       };
 
+      let cleaned = false;
       const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
         window.removeEventListener('pointermove', onPointerMove);
         window.removeEventListener('pointerup', onPointerUp);
         window.removeEventListener('pointercancel', onPointerUp);
+        window.removeEventListener('blur', onPointerUp);
         document.body.style.cursor = '';
         dragCleanupRef.current = null;
         setIsDraggingSplit(false);
@@ -887,6 +891,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       window.addEventListener('pointermove', onPointerMove);
       window.addEventListener('pointerup', onPointerUp);
       window.addEventListener('pointercancel', onPointerUp);
+      window.addEventListener('blur', onPointerUp);
       dragCleanupRef.current = cleanup;
     }, []);
 

@@ -1506,6 +1506,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
         document.body.style.userSelect = 'none';
 
         let latestWidth = startWidth;
+        let cleaned = false;
         const onMove = (ev: PointerEvent) => {
           const dx = ev.clientX - startX;
           // Watchlist sits on the right: dragging left (dx < 0) widens Watchlist
@@ -1513,6 +1514,8 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
           setWatchlistWidthPx(latestWidth);
         };
         const cleanup = (persist: boolean) => {
+          if (cleaned) return;
+          cleaned = true;
           watchlistDragCleanupRef.current = null;
           setIsDraggingWatchlistWidth(false);
           document.body.style.cursor = '';
@@ -1520,6 +1523,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
           window.removeEventListener('pointermove', onMove);
           window.removeEventListener('pointerup', onEnd);
           window.removeEventListener('pointercancel', onEnd);
+          window.removeEventListener('blur', onEnd);
           if (persist) {
             persistWatchlistWidthPx(latestWidth);
           }
@@ -1529,6 +1533,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
         window.addEventListener('pointermove', onMove);
         window.addEventListener('pointerup', onEnd);
         window.addEventListener('pointercancel', onEnd);
+        window.addEventListener('blur', onEnd);
       },
       [persistWatchlistWidthPx],
     );

@@ -356,4 +356,30 @@ describe('EntitlementManager (Desktop Open-Core License Gate)', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('caps pendingLogins at 64 entries and evicts the oldest state after TTL pruning', () => {
+    const { publicKey } = generateKeyPairSync('ed25519');
+    const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const now = 1_750_000_000_000;
+    const manager = new EntitlementManager({
+      required: true,
+      controlPlaneUrl: 'https://cp.example.com',
+      publicKeyPem,
+      store: new InMemoryEntitlementStore(),
+      clock: { now: () => now, sleep: async () => {} },
+    });
+
+    const states: string[] = [];
+    for (let i = 0; i < 80; i++) {
+      states.push(manager.startLogin(41973).state);
+    }
+
+    const pendingMap = (manager as unknown as { pendingLogins: Map<string, unknown> }).pendingLogins;
+    expect(pendingMap.size).toBe(64);
+    // Oldest 16 states were evicted; newest 64 remain
+    expect(pendingMap.has(states[0]!)).toBe(false);
+    expect(pendingMap.has(states[15]!)).toBe(false);
+    expect(pendingMap.has(states[16]!)).toBe(true);
+    expect(pendingMap.has(states[79]!)).toBe(true);
+  });
 });

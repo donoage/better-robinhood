@@ -339,8 +339,10 @@ export class InMemoryControlPlaneStore implements ControlPlaneStore {
 
 export class PostgresControlPlaneStore implements ControlPlaneStore {
   private readonly pool: Pool;
+  private readonly warn: (msg: string) => void;
 
-  constructor(connectionString: string) {
+  constructor(connectionString: string, opts?: { warn?: (msg: string) => void }) {
+    this.warn = opts?.warn ?? ((msg) => console.warn(msg));
     this.pool = new Pool({
       connectionString,
       max: 10,
@@ -348,6 +350,9 @@ export class PostgresControlPlaneStore implements ControlPlaneStore {
       idleTimeoutMillis: 30_000,
       query_timeout: 5_000,
       statement_timeout: 5_000,
+    });
+    this.pool.on('error', (err) => {
+      this.warn(`[PostgresControlPlaneStore] Idle pool error: ${err.message}`);
     });
   }
 

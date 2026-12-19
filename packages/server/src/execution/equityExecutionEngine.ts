@@ -109,6 +109,7 @@ function hashEquityIntent(intent: EquityOrderIntent): string {
 export class EquityExecutionEngine {
   private static readonly CANCEL_CONFIRM_BACKOFF_MS = [60, 100, 150, 200] as const;
   private static readonly URGENT_QUOTE_MAX_AGE_MS = 1_000;
+  private static readonly MAX_CANCEL_EPOCHS = 1_000;
 
   private readonly mcpClient: OfficialRobinhoodMcpClient;
   private readonly ledger: SqliteLedger;
@@ -244,11 +245,23 @@ export class EquityExecutionEngine {
 
   private bumpSymbolCancelEpoch(symbol: string): void {
     const sym = symbol.trim().toUpperCase();
-    this.cancelEpochBySymbol.set(sym, (this.cancelEpochBySymbol.get(sym) ?? 0) + 1);
+    const nextEpoch = (this.cancelEpochBySymbol.get(sym) ?? 0) + 1;
+    this.cancelEpochBySymbol.delete(sym);
+    this.cancelEpochBySymbol.set(sym, nextEpoch);
+    if (this.cancelEpochBySymbol.size > EquityExecutionEngine.MAX_CANCEL_EPOCHS) {
+      for (const existingKey of this.cancelEpochBySymbol.keys()) {
+        if (this.cancelEpochBySymbol.size <= EquityExecutionEngine.MAX_CANCEL_EPOCHS) break;
+        if (existingKey === sym || (this.activeChaseControllers.get(existingKey)?.size ?? 0) > 0) {
+          continue;
+        }
+        this.cancelEpochBySymbol.delete(existingKey);
+      }
+    }
     const ctrls = this.activeChaseControllers.get(sym);
     if (ctrls) {
       for (const c of ctrls) c.abort();
       ctrls.clear();
+      this.activeChaseControllers.delete(sym);
     }
   }
 
@@ -1653,7 +1666,7 @@ export class EquityExecutionEngine {
     } finally {
       this.rateGovernor?.endUrgentSaga();
       ctrlSet.delete(controller);
-      if (ctrlSet.size === 0) {
+      if (ctrlSet.size === 0 && this.activeChaseControllers.get(sym) === ctrlSet) {
         this.activeChaseControllers.delete(sym);
       }
       if (!this.isClosed) {

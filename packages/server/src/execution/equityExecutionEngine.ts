@@ -73,8 +73,21 @@ function mapBrokerStateToLocal(state: string): OrderState {
   return 'ACCEPTED_WORKING';
 }
 
+function canonicalStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => canonicalStringify(v)).join(',')}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalStringify(v)}`).join(',')}}`;
+}
+
 function hashEquityIntent(intent: EquityOrderIntent): string {
-  return createHash('sha256').update(JSON.stringify(intent)).digest('hex');
+  return createHash('sha256').update(canonicalStringify(intent)).digest('hex');
 }
 
 export class EquityExecutionEngine {
@@ -98,7 +111,9 @@ export class EquityExecutionEngine {
   private readonly onToast: ((toast: ToastPayload) => void) | undefined;
   private readonly onRefreshAfterTrade: (() => Promise<void>) | undefined;
   private readonly cancelEpochBySymbol = new Map<string, number>();
+  private readonly activeChaseControllers = new Map<string, Set<AbortController>>();
   private globalCancelEpoch = 0;
+  private isClosed = false;
 
   constructor(opts: EquityExecutionEngineOptions) {
     this.mcpClient = opts.mcpClient;
@@ -125,6 +140,21 @@ export class EquityExecutionEngine {
   private bumpSymbolCancelEpoch(symbol: string): void {
     const sym = symbol.trim().toUpperCase();
     this.cancelEpochBySymbol.set(sym, (this.cancelEpochBySymbol.get(sym) ?? 0) + 1);
+    const ctrls = this.activeChaseControllers.get(sym);
+    if (ctrls) {
+      for (const c of ctrls) c.abort();
+      ctrls.clear();
+    }
+  }
+
+  close(): void {
+    this.isClosed = true;
+    this.globalCancelEpoch += 1;
+    for (const ctrls of this.activeChaseControllers.values()) {
+      for (const c of ctrls) c.abort();
+      ctrls.clear();
+    }
+    this.activeChaseControllers.clear();
   }
 
   private getSymbolCancelEpoch(symbol: string): number {
@@ -535,7 +565,10 @@ export class EquityExecutionEngine {
     return { evaluation, brokerReview };
   }
 
-  async submitEquityOrder(req: EquityOrderSubmitRequest): Promise<{
+  async submitEquityOrder(
+    req: EquityOrderSubmitRequest,
+    internalOpts?: { flattenSagaId?: string; allowFlattenReplay?: boolean },
+  ): Promise<{
     order: LocalOrderRecord;
     brokerOrder: EquityBrokerOrder | null;
     evaluation: GuardEvaluation;
@@ -565,7 +598,13 @@ export class EquityExecutionEngine {
     const reservation: ReservationResult = this.ledger.runImmediateTransaction(() => {
       const existing = this.ledger.findOrderByRefId(refId);
       if (existing) {
-        if (existing.payloadHash !== payloadHash) {
+        const isSafeFlattenReplay =
+          internalOpts?.allowFlattenReplay === true &&
+          existing.accountNumber === intent.accountNumber &&
+          (existing.symbol ?? '').trim().toUpperCase() === sym &&
+          existing.side === intent.side &&
+          existing.state !== 'REJECTED';
+        if (existing.payloadHash !== payloadHash && !isSafeFlattenReplay) {
           throw new ExecutionError(
             `refId ${refId} already used with a different order payload`,
             'REF_ID_CONFLICT',
@@ -577,6 +616,14 @@ export class EquityExecutionEngine {
           order: existing,
           evaluation: this.buildGuardEvaluation(intent, quote),
         };
+      }
+
+      if (this.ledger.hasRunningFlattenSaga(key, internalOpts?.flattenSagaId, intent.accountNumber)) {
+        throw new ExecutionError(
+          `Flatten in progress for ${sym}; wait for flatten to finish before submitting new orders`,
+          'FLATTEN_IN_PROGRESS',
+          409,
+        );
       }
 
       const evaluation = this.buildGuardEvaluation(intent, quote);
@@ -634,7 +681,7 @@ export class EquityExecutionEngine {
         payloadHash,
         brokerOrderId: null,
         parentOrderId: null,
-        sagaId: null,
+        sagaId: internalOpts?.flattenSagaId ?? null,
         accountNumber: intent.accountNumber,
         assetClass: 'equity',
         symbol: sym,
@@ -853,11 +900,30 @@ export class EquityExecutionEngine {
     let currentBroker = initialBrokerOrder;
     let prevFilled = currentBroker.processedQuantity;
 
-    for (let step = 1; step <= maxSteps; step++) {
-      await new Promise((r) => setTimeout(r, baseDwellMs));
-      if (this.getSymbolCancelEpoch(sym) !== startEpoch) return;
+    const controller = new AbortController();
+    let ctrlSet = this.activeChaseControllers.get(sym);
+    if (!ctrlSet) {
+      ctrlSet = new Set();
+      this.activeChaseControllers.set(sym, ctrlSet);
+    }
+    ctrlSet.add(controller);
+
+    try {
+      for (let step = 1; step <= maxSteps; step++) {
+        if (this.isClosed || controller.signal.aborted) return;
+        try {
+          await this.clock.sleep(baseDwellMs, controller.signal);
+        } catch {
+          return;
+        }
+        if (this.isClosed || controller.signal.aborted || this.getSymbolCancelEpoch(sym) !== startEpoch) {
+          return;
+        }
 
       const freshQuote = await this.ensureFreshQuote(sym);
+      if (this.isClosed || controller.signal.aborted || this.getSymbolCancelEpoch(sym) !== startEpoch) {
+        return;
+      }
       const bid = freshQuote?.bidSubCents || freshQuote?.lastPriceSubCents || 0;
       const ask = freshQuote?.askSubCents || freshQuote?.lastPriceSubCents || 0;
       if (bid <= 0 || ask <= 0) break;
@@ -959,7 +1025,14 @@ export class EquityExecutionEngine {
             createdAtMs: replaceNow,
             updatedAtMs: replaceNow,
           };
-          this.ledger.insertOrder(replaceLocal, { orderType: 'limit', openingExposureCents: 0 });
+          const replaceOpeningExposure =
+            intent.side === 'buy'
+              ? computeNotionalCents(nextPrice, check.remainingToReplace, 1)
+              : 0;
+          this.ledger.insertOrder(replaceLocal, {
+            orderType: 'limit',
+            openingExposureCents: replaceOpeningExposure,
+          });
           this.onOrderUpdate?.(replaceLocal);
 
           try {
@@ -1020,8 +1093,16 @@ export class EquityExecutionEngine {
       } catch {
         break;
       }
+      }
+      if (!this.isClosed) {
+        this.onStateMutated?.();
+      }
+    } finally {
+      ctrlSet.delete(controller);
+      if (ctrlSet.size === 0) {
+        this.activeChaseControllers.delete(sym);
+      }
     }
-    this.onStateMutated?.();
   }
 
   async cancelEquityOrder(
@@ -1095,9 +1176,33 @@ export class EquityExecutionEngine {
     accountNumber?: string,
   ): Promise<{ cancelledIds: string[]; failedIds: string[] }> {
     this.globalCancelEpoch += 1;
-    const openOrders = this.getEquityOrders().filter(
-      (o) => (!accountNumber || o.accountNumber === accountNumber) && isEquityBrokerOrderOpen(o),
-    );
+    for (const ctrls of this.activeChaseControllers.values()) {
+      for (const c of ctrls) c.abort();
+      ctrls.clear();
+    }
+    const openById = new Map<string, EquityBrokerOrder>();
+    for (const o of this.getEquityOrders()) {
+      if ((!accountNumber || o.accountNumber === accountNumber) && isEquityBrokerOrderOpen(o)) {
+        openById.set(o.brokerOrderId, o);
+      }
+    }
+    if (accountNumber && this.mcpClient.getCapabilities()?.hasGetEquityOrders) {
+      try {
+        const fresh = await this.mcpClient.getEquityOrders(
+          accountNumber,
+          RequestLane.URGENT_TRADING,
+          { maxPages: 2, status: 'open' },
+        );
+        for (const o of fresh) {
+          if (isEquityBrokerOrderOpen(o)) {
+            openById.set(o.brokerOrderId, o);
+          }
+        }
+      } catch {
+        // Proceed with cached open orders
+      }
+    }
+    const openOrders = [...openById.values()];
     const cancelledIds: string[] = [];
     const failedIds: string[] = [];
     await Promise.allSettled(
@@ -1153,7 +1258,7 @@ export class EquityExecutionEngine {
         timeInForce: walkTif,
         marketHours: walkMarketHours,
         skipBrokerReview: true,
-        ackWideSpread: true,
+        ackWideSpread: req.ackWideSpread ?? false,
         ackCollarOverride: req.ackCollarOverride,
       },
       quote,
@@ -1238,7 +1343,7 @@ export class EquityExecutionEngine {
         timeInForce: walkTif,
         marketHours: walkMarketHours,
         skipBrokerReview: true,
-        ackWideSpread: true,
+        ackWideSpread: req.ackWideSpread ?? false,
         ackCollarOverride: req.ackCollarOverride,
       }),
       brokerOrderId: null,
@@ -1265,7 +1370,12 @@ export class EquityExecutionEngine {
       createdAtMs: now,
       updatedAtMs: now,
     };
-    this.ledger.insertOrder(replaceLocal, { orderType: 'limit', openingExposureCents: 0 });
+    const walkReplaceExposure =
+      existing.side === 'buy' ? computeNotionalCents(rounded, check.remainingToReplace, 1) : 0;
+    this.ledger.insertOrder(replaceLocal, {
+      orderType: 'limit',
+      openingExposureCents: walkReplaceExposure,
+    });
     this.onOrderUpdate?.(replaceLocal);
 
     let nextBroker: EquityBrokerOrder;
@@ -1343,129 +1453,178 @@ export class EquityExecutionEngine {
     cancelledWorkingCount: number;
   }> {
     const sym = req.symbol.trim().toUpperCase();
+    const key = equityInstrumentKey(sym);
     this.bumpSymbolCancelEpoch(sym);
 
-    // 1. Cancel any open working sells on this symbol first so shares are freed
-    const openSells = this.getEquityOrders().filter(
-      (o) =>
-        o.accountNumber === req.accountNumber &&
-        o.symbol.trim().toUpperCase() === sym &&
-        o.side === 'sell' &&
-        isEquityBrokerOrderOpen(o),
-    );
-    for (const ord of openSells) {
-      await this.cancelEquityOrder(ord.brokerOrderId, ord.accountNumber);
-    }
-
-    // 2. Check available shares — refresh live equity positions whenever open sells were cancelled,
-    //    collateralHeldQty > 0, workingCloseQty > 0, or position is missing from cache!
-    let pos = this.getEquityPositions().find(
-      (p) => p.accountNumber === req.accountNumber && p.symbol.trim().toUpperCase() === sym,
-    );
-    const needsPosRefresh =
-      !pos ||
-      openSells.length > 0 ||
-      (pos.collateralHeldQty ?? 0) > 0 ||
-      (pos.workingCloseQty ?? 0) > 0;
-    if (needsPosRefresh && this.refreshEquityPositions) {
-      try {
-        const refreshed = await this.refreshEquityPositions(req.accountNumber);
-        pos = refreshed.find(
-          (p) => p.accountNumber === req.accountNumber && p.symbol.trim().toUpperCase() === sym,
+    // Acquire atomic SQLite FLATTEN saga lock so two concurrent flatten calls cannot double-sell
+    const sagaId = randomUUID();
+    const sagaStartMs = this.clock.now();
+    this.ledger.runImmediateTransaction(() => {
+      const activeSaga = this.ledger
+        .listActiveSagas()
+        .find(
+          (s) =>
+            s.sagaType === 'FLATTEN' &&
+            s.accountNumber === req.accountNumber &&
+            s.optionId === key,
         );
-      } catch {
-        // Fall back to cached position; if we cancelled open sells, clear stale workingCloseQty locally
-        if (pos && openSells.length > 0) {
-          const cancelledQty = openSells.reduce((sum, o) => sum + o.remainingQuantity, 0);
-          const nextWorking = Math.max(0, (pos.workingCloseQty ?? 0) - cancelledQty);
-          const updatedPos = { ...pos, workingCloseQty: nextWorking };
-          this.setEquityPositions(
-            this.getEquityPositions().map((p) =>
-              p.accountNumber === req.accountNumber && p.symbol.trim().toUpperCase() === sym
-                ? updatedPos
-                : p,
-            ),
+      if (activeSaga) {
+        throw new ExecutionError(
+          `Flatten already in progress for ${sym}`,
+          'FLATTEN_IN_PROGRESS',
+          409,
+        );
+      }
+      this.ledger.insertSaga({
+        id: sagaId,
+        sagaType: 'FLATTEN',
+        accountNumber: req.accountNumber,
+        optionId: key,
+        state: 'RUNNING',
+        context: { symbol: sym, maxQuantity: req.maxQuantity ?? null },
+        createdAtMs: sagaStartMs,
+        updatedAtMs: sagaStartMs,
+      });
+    });
+
+    let sagaSucceeded = false;
+    try {
+      // 1. Cancel any open working sells on this symbol in parallel (do not abort if one already filled)
+      const openSells = this.getEquityOrders().filter(
+        (o) =>
+          o.accountNumber === req.accountNumber &&
+          o.symbol.trim().toUpperCase() === sym &&
+          o.side === 'sell' &&
+          isEquityBrokerOrderOpen(o),
+      );
+      const cancelResults = await Promise.allSettled(
+        openSells.map((ord) => this.cancelEquityOrder(ord.brokerOrderId, ord.accountNumber)),
+      );
+      const cancelledWorkingCount = cancelResults.filter(
+        (r) => r.status === 'fulfilled' && r.value.cancelled,
+      ).length;
+
+      // 2. Check available shares — refresh live equity positions whenever open sells were cancelled,
+      //    collateralHeldQty > 0, workingCloseQty > 0, or position is missing from cache!
+      let pos = this.getEquityPositions().find(
+        (p) => p.accountNumber === req.accountNumber && p.symbol.trim().toUpperCase() === sym,
+      );
+      const needsPosRefresh =
+        !pos ||
+        openSells.length > 0 ||
+        (pos.collateralHeldQty ?? 0) > 0 ||
+        (pos.workingCloseQty ?? 0) > 0;
+      if (needsPosRefresh && this.refreshEquityPositions) {
+        try {
+          const refreshed = await this.refreshEquityPositions(req.accountNumber);
+          pos = refreshed.find(
+            (p) => p.accountNumber === req.accountNumber && p.symbol.trim().toUpperCase() === sym,
           );
-          pos = updatedPos;
+        } catch {
+          if (pos && openSells.length > 0) {
+            const cancelledQty = openSells.reduce((sum, o, idx) => {
+              const res = cancelResults[idx];
+              return res?.status === 'fulfilled' && res.value.cancelled ? sum + o.remainingQuantity : sum;
+            }, 0);
+            if (cancelledQty > 0) {
+              const nextWorking = Math.max(0, (pos.workingCloseQty ?? 0) - cancelledQty);
+              const updatedPos = { ...pos, workingCloseQty: nextWorking };
+              this.setEquityPositions(
+                this.getEquityPositions().map((p) =>
+                  p.accountNumber === req.accountNumber && p.symbol.trim().toUpperCase() === sym
+                    ? updatedPos
+                    : p,
+                ),
+              );
+              pos = updatedPos;
+            }
+          }
         }
       }
-    }
-    if (!pos || pos.quantity <= 0) {
-      throw new ExecutionError(`No held ${sym} shares to flatten`, 'NO_EQUITY_POSITION_TO_SELL', 422);
-    }
-    const collateralHeld = Math.max(0, pos.collateralHeldQty ?? 0);
-    const available = Number(Math.max(0, pos.quantity - collateralHeld).toFixed(6));
-    if (available <= 0) {
-      throw new ExecutionError(
-        `All ${pos.quantity} ${sym} shares are locked as covered-call collateral. Close short calls first.`,
-        'SHARES_LOCKED_FOR_COLLATERAL',
-        422,
+      if (!pos || pos.quantity <= 0) {
+        throw new ExecutionError(`No held ${sym} shares to flatten`, 'NO_EQUITY_POSITION_TO_SELL', 422);
+      }
+      const collateralHeld = Math.max(0, pos.collateralHeldQty ?? 0);
+      const available = Number(Math.max(0, pos.quantity - collateralHeld).toFixed(6));
+      if (available <= 0) {
+        throw new ExecutionError(
+          `All ${pos.quantity} ${sym} shares are locked as covered-call collateral. Close short calls first.`,
+          'SHARES_LOCKED_FOR_COLLATERAL',
+          422,
+        );
+      }
+      const qtyToSell =
+        req.maxQuantity !== undefined ? Number(Math.min(available, req.maxQuantity).toFixed(6)) : available;
+
+      const quote = await this.ensureFreshQuote(sym);
+      const session = getEquityMarketSessionStatus(this.clock.now());
+      const policy = this.ledger.getRiskPolicy();
+      const isRegular = this.ignoreMarketClosed || session.isRegularHours;
+      const marketHours =
+        req.marketHours ??
+        (this.ignoreMarketClosed
+          ? 'regular_hours'
+          : session.is24HourSession
+            ? 'all_day_hours'
+            : session.isExtendedHours
+              ? 'extended_hours'
+              : 'regular_hours');
+
+      const isEffectiveRegular = isRegular && marketHours === 'regular_hours';
+      const useMarket = isEffectiveRegular && policy.allowMarketOrders;
+      const bid = quote?.bidSubCents || quote?.lastPriceSubCents || 0;
+      const limitSub = useMarket
+        ? 0
+        : stepPriceByTicks(bid, -(req.aggressionTicks ?? 1), EQUITY_MIN_TICKS);
+
+      const finalQty =
+        !isEffectiveRegular && Math.abs(qtyToSell - Math.round(qtyToSell)) > 1e-6
+          ? Math.floor(qtyToSell)
+          : qtyToSell;
+      if (finalQty <= 0) {
+        throw new ExecutionError(
+          `Cannot flatten fractional ${sym} position (${qtyToSell} sh) outside Regular Market Hours.`,
+          'FRACTIONAL_EXTENDED_HOURS_BLOCKED',
+          422,
+        );
+      }
+
+      const res = await this.submitEquityOrder(
+        {
+          refId: req.refId ?? randomUUID(),
+          intent: {
+            accountNumber: req.accountNumber,
+            symbol: sym,
+            side: 'sell',
+            orderType: useMarket ? 'market' : 'limit',
+            quantity: finalQty,
+            limitPriceSubCents: limitSub,
+            timeInForce: 'gfd',
+            marketHours,
+            skipBrokerReview: true,
+            ackWideSpread: true,
+            ackCollarOverride: true,
+          },
+        },
+        { flattenSagaId: sagaId, allowFlattenReplay: true },
       );
-    }
-    const qtyToSell =
-      req.maxQuantity !== undefined ? Number(Math.min(available, req.maxQuantity).toFixed(6)) : available;
-
-    const quote = await this.ensureFreshQuote(sym);
-    const session = getEquityMarketSessionStatus(this.clock.now());
-    const policy = this.ledger.getRiskPolicy();
-    const isRegular = this.ignoreMarketClosed || session.isRegularHours;
-    const marketHours =
-      req.marketHours ??
-      (this.ignoreMarketClosed
-        ? 'regular_hours'
-        : session.is24HourSession
-          ? 'all_day_hours'
-          : session.isExtendedHours
-            ? 'extended_hours'
-            : 'regular_hours');
-
-    // In Regular Hours, prefer Market (or aggressive touch Limit if market orders disabled);
-    // In Extended / 24H, MUST use aggressive touch Limit (whole shares only if fractional blocked).
-    const isEffectiveRegular = isRegular && marketHours === 'regular_hours';
-    const useMarket = isEffectiveRegular && policy.allowMarketOrders;
-    const bid = quote?.bidSubCents || quote?.lastPriceSubCents || 0;
-    const limitSub = useMarket
-      ? 0
-      : stepPriceByTicks(bid, -(req.aggressionTicks ?? 1), EQUITY_MIN_TICKS);
-
-    const finalQty =
-      !isEffectiveRegular && Math.abs(qtyToSell - Math.round(qtyToSell)) > 1e-6
-        ? Math.floor(qtyToSell)
-        : qtyToSell;
-    if (finalQty <= 0) {
-      throw new ExecutionError(
-        `Cannot flatten fractional ${sym} position (${qtyToSell} sh) outside Regular Market Hours.`,
-        'FRACTIONAL_EXTENDED_HOURS_BLOCKED',
-        422,
+      sagaSucceeded = true;
+      this.emitToast(
+        'info',
+        `Flattened ${finalQty} ${sym}`,
+        useMarket ? 'Market sell submitted' : `Limit sell @ ${formatSubCentsDisplay(limitSub)}`,
       );
+      return {
+        order: res.order,
+        brokerOrder: res.brokerOrder,
+        cancelledWorkingCount,
+      };
+    } finally {
+      this.ledger.updateSaga(sagaId, {
+        state: sagaSucceeded ? 'COMPLETED' : 'ABORTED',
+        updatedAtMs: this.clock.now(),
+      });
     }
-
-    const res = await this.submitEquityOrder({
-      refId: randomUUID(),
-      intent: {
-        accountNumber: req.accountNumber,
-        symbol: sym,
-        side: 'sell',
-        orderType: useMarket ? 'market' : 'limit',
-        quantity: finalQty,
-        limitPriceSubCents: limitSub,
-        timeInForce: 'gfd',
-        marketHours,
-        skipBrokerReview: true,
-        ackWideSpread: true,
-        ackCollarOverride: true,
-      },
-    });
-    this.emitToast(
-      'info',
-      `Flattened ${finalQty} ${sym}`,
-      useMarket ? 'Market sell submitted' : `Limit sell @ ${formatSubCentsDisplay(limitSub)}`,
-    );
-    return {
-      order: res.order,
-      brokerOrder: res.brokerOrder,
-      cancelledWorkingCount: openSells.length,
-    };
   }
 
   unlockSymbol(symbol: string, accountNumber: string): number {

@@ -13,6 +13,7 @@ import {
   getEasternParts,
   getEquityMarketSessionStatus,
   getMarketSessionStatus,
+  getStartOfEasternDayMs,
   isGthCurbEligibleSymbol,
   resolveEffectiveRiskCaps,
   resolveIndexQuoteSymbol,
@@ -973,7 +974,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
           lastPriceSubCents: fallbackPx,
           bidSubCents: fallbackPx,
           askSubCents: fallbackPx,
-          quoteAsOfMs: underlyingQuoteAsOfCache.get(sym) ?? clock.now(),
+          quoteAsOfMs: underlyingQuoteAsOfCache.get(sym) ?? 0,
         };
       }
       return null;
@@ -1079,7 +1080,10 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     const market = getMarketSessionStatus(nowMs, activeChain?.symbol ?? selectedChainSymbol);
     const eqMarket = getEquityMarketSessionStatus(nowMs);
     const mcpCaps = mcpClient.getCapabilities();
-    const dailyOpenNotionalUsedCents = 0;
+    const dailyOpenNotionalUsedCents = ledger.computeDailyOpenNotionalUsedCents(
+      getStartOfEasternDayMs(nowMs),
+      activeAccountNumber ?? undefined,
+    );
 
     const activeChainSym = (activeChain?.symbol ?? selectedChainSymbol).trim().toUpperCase();
     const activeAcctObj = accounts.find((a) => a.accountNumber === activeAccountNumber) ?? null;
@@ -4334,15 +4338,18 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       const state = mcpClient.getTransportState();
       if (state === 'READY') {
         void runFastBackgroundTick();
-        void (
-          executionEngine as { retryStuckReconcilingOrders?: () => Promise<void> }
-        )
-          .retryStuckReconcilingOrders?.()
-          ?.then(() => equityExecutionEngine.retryStuckReconcilingOrders())
-          ?.then(() => triggerEngine.reconcileOnStartup())
-          ?.catch(() => {
-            // Best-effort background reconciliation retry
-          });
+        void Promise.allSettled([
+          (
+            executionEngine as { retryStuckReconcilingOrders?: () => Promise<void> }
+          ).retryStuckReconcilingOrders?.() ?? Promise.resolve(),
+          equityExecutionEngine.retryStuckReconcilingOrders(),
+        ]).then(() => {
+          try {
+            triggerEngine.reconcileOnStartup();
+          } catch {
+            // Best-effort trigger startup reconciliation
+          }
+        });
       } else if (state === 'DEGRADED' && !reconnectInFlight && clock.now() >= nextDegradedReconnectMs) {
         void initializeConnection();
       }
@@ -4373,6 +4380,10 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       actualBoundPort = targetPort;
     }
     const url = `http://${host}:${actualBoundPort}`;
+    // Keep OAuth callback redirectUri in sync if desktop fell back from preferredPort to ephemeral port 0
+    if (!opts.publicUrl && !opts.redirectUri?.startsWith('https://') && actualBoundPort !== configuredPort) {
+      oauthManager.setRedirectUri(`${url}/oauth/callback`);
+    }
     return {
       host,
       port: actualBoundPort,
@@ -4415,6 +4426,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       entitlementRefreshTimer.cancel();
       entitlementRefreshTimer = null;
     }
+    equityExecutionEngine.close();
     for (const sock of [...wsClients]) {
       try {
         sock.close(1001, 'Server shutting down');

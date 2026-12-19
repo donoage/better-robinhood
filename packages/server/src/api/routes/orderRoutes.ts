@@ -98,7 +98,9 @@ export function registerOrderRoutes(
     try {
       entitlementManager?.assertAuthenticatedSessionAllowed();
       const body = z.object({ brokerOrderId: z.string().min(1) }).parse(req.body);
-      const res = await executionEngine.cancelOrder(body.brokerOrderId);
+      const res = await executionEngine.cancelOrder(body.brokerOrderId, {
+        enforceAccountNumber: getActiveAccountNumber() ?? undefined,
+      });
       return reply.code(200).send({ ok: true, ...res });
     } catch (err) {
       return sendDomainError(reply, err);
@@ -114,7 +116,9 @@ export function registerOrderRoutes(
         if (!brokerOrderId) {
           return reply.code(400).send({ error: 'Missing brokerOrderId', code: 'VALIDATION_ERROR' });
         }
-        const res = await executionEngine.cancelOrder(brokerOrderId);
+        const res = await executionEngine.cancelOrder(brokerOrderId, {
+          enforceAccountNumber: getActiveAccountNumber() ?? undefined,
+        });
         return reply.code(200).send({ ok: true, ...res });
       } catch (err) {
         return sendDomainError(reply, err);
@@ -160,7 +164,9 @@ export function registerOrderRoutes(
     try {
       entitlementManager?.assertAuthenticatedSessionAllowed();
       const parsed = OrderWalkRequestSchema.parse(req.body);
-      const res = await executionEngine.walkOrder(parsed);
+      const res = await executionEngine.walkOrder(parsed, {
+        enforceAccountNumber: getActiveAccountNumber() ?? undefined,
+      });
       return reply.code(200).send({ ok: !res.aborted, ...res });
     } catch (err) {
       return sendDomainError(reply, err);
@@ -357,11 +363,24 @@ export function registerOrderRoutes(
           });
         }
         const eqKey = `eq:${parsed.symbol}`;
-        if (!parsed.maxQuantity) {
-          triggerEngine.cancelTriggersForContract(parsed.accountNumber, eqKey, false);
-        }
         const res = await equityExecutionEngine.flattenEquityPosition(parsed);
-        return reply.code(200).send({ ok: true, ...res });
+        // Only disarm protective equity triggers AFTER flatten succeeds (matching option flatten failure checks)
+        let cancelledTriggersCount = 0;
+        const eqState = res.order.state;
+        const eqFailed =
+          eqState === 'REJECTED' ||
+          eqState === 'GUARD_REJECTED' ||
+          eqState === 'NOT_FOUND_EXPIRED' ||
+          eqState === 'NEEDS_MANUAL_INTERVENTION' ||
+          (eqState === 'CANCELLED' && (res.order.filledQuantity ?? 0) === 0);
+        if (!parsed.maxQuantity && !eqFailed) {
+          cancelledTriggersCount = triggerEngine.cancelTriggersForContract(
+            parsed.accountNumber,
+            eqKey,
+            false,
+          ).length;
+        }
+        return reply.code(200).send({ ok: !eqFailed, ...res, cancelledTriggersCount });
       } catch (err) {
         return sendDomainError(reply, err);
       }

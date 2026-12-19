@@ -475,11 +475,13 @@ export type EquityOrderSubmitRequest = z.infer<typeof EquityOrderSubmitRequestSc
 export const EquityOrderWalkRequestSchema = z.object({
   brokerOrderId: z.string().min(1),
   newLimitPriceSubCents: z.number().int().positive(),
+  ackWideSpread: z.boolean().default(false),
   ackCollarOverride: z.boolean().default(false),
 });
 export type EquityOrderWalkRequest = z.infer<typeof EquityOrderWalkRequestSchema>;
 
 export const EquityFlattenRequestSchema = z.object({
+  refId: z.string().uuid().optional(),
   accountNumber: z.string().min(1),
   symbol: z.string().min(1).transform((s) => s.trim().toUpperCase()),
   aggressionTicks: z.number().int().min(0).max(10).default(0),

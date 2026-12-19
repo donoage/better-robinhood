@@ -4,6 +4,12 @@ All notable changes to **Better Robinhood** are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.2] — 2026-12-18
+
+- **Execution & Financial Safety Hardening:** Threaded deterministic `refId` from equity triggers into `flattenEquityPosition` for crash-safe OCO recovery, added SQLite `FLATTEN` saga locks and parallel open-sell cancels for equities, deferred equity trigger disarming until flatten succeeds, enforced `ACCOUNT_MISMATCH` on option `cancel`/`walk` routes, wired real Eastern-day `dailyOpenNotionalUsedCents` into snapshots & execution, made equity SMART chase abortable via `Clock`, fetched fresh open broker orders in `cancelAllEquityOrders`, respected `ackWideSpread` on equity walks, and canonicalized `hashEquityIntent`.
+- **Desktop, BFF & Supply-Chain Security:** Upgraded `@fastify/static` (`^11.0.0`) and `electron-updater` (patching high-severity advisories), delivered `safeStorage` master key over a private stdin pipe instead of child env, blocked upstream SVG on `/api/v1/logos/:symbol` with sandbox CSP, added strict CSP to OAuth denial HTML, removed `discord.com` from Electron external allowlist and omitted `fake-robinhood-mcp` from packaged desktop bundles, SHA-pinned all GitHub Actions, added explicit `permissions: contents: read` to CI, included update manifests & `.blockmap` in `SHA256SUMS.txt`, and blocked non-tag release overwrites.
+- **Performance & Fail-Closed Defaults:** Minute-bucket cached `getEasternParts` to eliminate per-500ms `Intl.DateTimeFormat` churn, isolated background reconciliation errors via `Promise.allSettled`, fail-closed `EquityTicket.hasPlaceEquityCap` and `TradeLadder.isAccountTradable`, paused hidden L2 polling, fixed Keychain tie-break precedence & transient HTTP 400 refresh handling, and aligned root/desktop versions.
+
 ## [0.2.1] — 2026-12-18
 
 - **Public App (No Discord Gate):** Removed the "Continue with Discord" membership sign-in screen and disabled Discord entitlement gating in packaged desktop releases so anyone can open and connect directly to Robinhood MCP.

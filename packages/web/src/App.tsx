@@ -3261,23 +3261,25 @@ export const App: React.FC = () => {
           </LazyBladeErrorBoundary>
         </main>
         )}
-        <FlattenAllModal
-          open={flattenAllModalOpen}
-          optionPositions={
-            snapshot?.optionPositions.filter(
-              (p) => !snapshot.activeAccountNumber || p.accountNumber === snapshot.activeAccountNumber,
-            ) ?? []
-          }
-          equityPositions={
-            snapshot?.equityPositions.filter(
-              (p) => !snapshot.activeAccountNumber || p.accountNumber === snapshot.activeAccountNumber,
-            ) ?? []
-          }
-          isFlattening={isFlatteningAll}
-          serverNowMs={snapshot?.serverNowMs}
-          onCancel={() => setFlattenAllModalOpen(false)}
-          onConfirm={handleConfirmFlattenAll}
-        />
+        {flattenAllModalOpen && (
+          <FlattenAllModal
+            open={flattenAllModalOpen}
+            optionPositions={
+              snapshot?.optionPositions.filter(
+                (p) => !snapshot.activeAccountNumber || p.accountNumber === snapshot.activeAccountNumber,
+              ) ?? []
+            }
+            equityPositions={
+              snapshot?.equityPositions.filter(
+                (p) => !snapshot.activeAccountNumber || p.accountNumber === snapshot.activeAccountNumber,
+              ) ?? []
+            }
+            isFlattening={isFlatteningAll}
+            serverNowMs={snapshot?.serverNowMs}
+            onCancel={() => setFlattenAllModalOpen(false)}
+            onConfirm={handleConfirmFlattenAll}
+          />
+        )}
         <ToastStack toasts={toasts} onDismiss={dismissToast} />
       </div>
 

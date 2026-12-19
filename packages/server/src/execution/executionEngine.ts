@@ -10,6 +10,7 @@ import {
   computeDte,
   formatSubCentsToBrokerPrice,
   getMarketSessionStatus,
+  getStartOfEasternDayMs,
   getTickForPrice,
   isAllHoursIndexOrderEligible,
   isValidTickPrice,
@@ -1021,7 +1022,11 @@ export class ExecutionEngine {
       localClosingOrders,
       replacingCloseQty: extra?.replacingCloseQty,
       replacingBrokerOrderId: extra?.replacingBrokerOrderId,
-      dailyOpenNotionalUsedCents: 0,
+      dailyOpenNotionalUsedCents: this.ledger.computeDailyOpenNotionalUsedCents(
+        getStartOfEasternDayMs(nowMs),
+        intent.accountNumber,
+        excludeOrderIds,
+      ),
       nowMs,
       ignoreMarketClosed: this.ignoreMarketClosed,
     });
@@ -2484,13 +2489,29 @@ export class ExecutionEngine {
 
   async cancelOrder(
     brokerOrderId: string,
-    internalOpts?: { suppressStateMutated?: boolean; suppressOptimisticBroadcast?: boolean },
+    internalOpts?: {
+      suppressStateMutated?: boolean;
+      suppressOptimisticBroadcast?: boolean;
+      enforceAccountNumber?: string;
+    },
   ): Promise<{ brokerOrderId: string; brokerState: string | null; order: LocalOrderRecord | null }> {
     const correlationId = randomUUID();
     const localOrder = this.ledger.findOrderByBrokerOrderId(brokerOrderId);
     const brokerOrder = this.stateProvider
       .getBrokerOrders(localOrder?.accountNumber)
       .find((o) => o.brokerOrderId === brokerOrderId);
+    const ownerAcct = brokerOrder?.accountNumber ?? localOrder?.accountNumber;
+    if (
+      internalOpts?.enforceAccountNumber &&
+      ownerAcct &&
+      ownerAcct !== internalOpts.enforceAccountNumber
+    ) {
+      throw new ExecutionError(
+        `Order account (${ownerAcct}) does not match active cockpit account (${internalOpts.enforceAccountNumber})`,
+        'ACCOUNT_MISMATCH',
+        409,
+      );
+    }
     const optionId = brokerOrder?.legs[0]?.optionId ?? localOrder?.optionId;
     const accountNumber =
       brokerOrder?.accountNumber ??
@@ -2738,6 +2759,7 @@ export class ExecutionEngine {
       preFetchedQuote?: OptionContractQuote | null;
       telemetryCtx?: OrderTelemetryContext;
       marketHours?: 'regular_hours' | 'regular_curb_hours';
+      enforceAccountNumber?: string;
     },
   ): Promise<WalkOrderResult> {
     return this.withUrgentSaga(() => this.walkOrderInternal(rawReq, internalOpts));
@@ -2750,6 +2772,7 @@ export class ExecutionEngine {
       preFetchedQuote?: OptionContractQuote | null;
       telemetryCtx?: OrderTelemetryContext;
       marketHours?: 'regular_hours' | 'regular_curb_hours';
+      enforceAccountNumber?: string;
     },
   ): Promise<WalkOrderResult> {
     const req = OrderWalkRequestSchema.parse(rawReq);
@@ -2769,6 +2792,16 @@ export class ExecutionEngine {
       .find((o) => o.brokerOrderId === req.brokerOrderId);
     if (!foundBrokerOrder) {
       throw new ExecutionError(`Broker order ${req.brokerOrderId} not found`, 'ORDER_NOT_FOUND', 404);
+    }
+    if (
+      internalOpts?.enforceAccountNumber &&
+      foundBrokerOrder.accountNumber !== internalOpts.enforceAccountNumber
+    ) {
+      throw new ExecutionError(
+        `Order account (${foundBrokerOrder.accountNumber}) does not match active cockpit account (${internalOpts.enforceAccountNumber})`,
+        'ACCOUNT_MISMATCH',
+        409,
+      );
     }
     let brokerOrder: BrokerOrder = foundBrokerOrder;
     if (brokerOrder.isMultiLeg || brokerOrder.legs.length !== 1) {

@@ -1676,6 +1676,7 @@ export class TriggerEngine {
             : Number(((eqPos.quantity * trigger.exitPercent) / 100).toFixed(6));
         if (trigger.exitStyle === 'FLATTEN') {
           const flatRes = await this.equityExecutionEngine.flattenEquityPosition({
+            refId,
             accountNumber: trigger.accountNumber,
             symbol: sym,
             aggressionTicks: 1,

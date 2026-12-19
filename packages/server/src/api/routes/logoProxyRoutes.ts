@@ -88,10 +88,20 @@ export function registerLogoProxyRoutes(
       });
       return reply
         .header('Content-Type', 'image/svg+xml; charset=utf-8')
+        .header('Content-Security-Policy', "default-src 'none'; sandbox")
         .header('Cache-Control', 'public, max-age=3600')
         .header('X-Logo-Source', isSimServer ? 'sim-fallback' : 'fallback')
         .send(buf);
     }
+
+    const ALLOWED_UPSTREAM_RASTER_TYPES = new Set([
+      'image/png',
+      'image/jpeg',
+      'image/webp',
+      'image/gif',
+      'image/x-icon',
+      'image/vnd.microsoft.icon',
+    ]);
 
     let pending = logoInFlight.get(canonicalSym);
     if (!pending) {
@@ -99,16 +109,17 @@ export function registerLogoProxyRoutes(
         try {
           const url = `${logoApiBase}/api/logos/${encodeURIComponent(canonicalSym)}/image?type=icon&size=icon`;
           const res = await fetch(url, {
-            headers: { Accept: 'image/webp,image/png,image/*;q=0.8' },
+            headers: { Accept: 'image/webp,image/png,image/jpeg;q=0.8' },
             signal: AbortSignal.timeout(3000),
           });
-          const ct = res.headers.get('content-type') ?? '';
-          if (res.ok && ct.startsWith('image/')) {
+          const rawCt = (res.headers.get('content-type') ?? '').split(';')[0]?.trim().toLowerCase() ?? '';
+          // Reject upstream SVG/HTML to prevent stored XSS on session-exempt logo endpoint
+          if (res.ok && ALLOWED_UPSTREAM_RASTER_TYPES.has(rawCt)) {
             const arr = await res.arrayBuffer();
             if (arr.byteLength > 0 && arr.byteLength <= 256 * 1024) {
               const entry: LogoCacheEntry = {
                 buf: Buffer.from(arr),
-                contentType: ct,
+                contentType: rawCt,
                 isFallback: false,
                 fetchedAtMs: clock.now(),
               };
@@ -136,6 +147,7 @@ export function registerLogoProxyRoutes(
     const result = await pending;
     return reply
       .header('Content-Type', result.contentType)
+      .header('Content-Security-Policy', "default-src 'none'; sandbox")
       .header('Cache-Control', result.isFallback ? 'public, max-age=600' : 'public, max-age=86400')
       .header('X-Logo-Source', result.isFallback ? 'fallback' : 'upstream')
       .send(result.buf);

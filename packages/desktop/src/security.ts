@@ -73,14 +73,12 @@ export function loadDesktopBuildConfig(configPathOverride?: string): DesktopBuil
 const ALWAYS_ALLOWED_EXTERNAL_HOSTS = new Set([
   'robinhood.com',
   'www.robinhood.com',
-  'discord.com',
-  'www.discord.com',
   'github.com',
 ]);
 
 /**
  * Strictly validates external browser URLs launched from the Electron shell via shell.openExternal.
- * Allows only HTTPS URLs targeting Robinhood OAuth, Discord OAuth, GitHub, or the configured control plane origin.
+ * Allows only HTTPS URLs targeting Robinhood OAuth, GitHub, or an explicitly configured origin.
  */
 export function isAllowedExternalUrl(rawUrl: string, controlPlaneUrl: string | null): boolean {
   try {

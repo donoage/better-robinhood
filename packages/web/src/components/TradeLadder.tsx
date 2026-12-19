@@ -149,7 +149,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       () => snapshot?.accounts.find((a) => a.accountNumber === activeAccountNumber) ?? null,
       [snapshot?.accounts, activeAccountNumber],
     );
-    const isAccountTradable = activeAccount ? activeAccount.agenticAllowed : true;
+    const isAccountTradable = activeAccount ? activeAccount.agenticAllowed : false;
     const isSim = Boolean(snapshot?.isSimServer);
 
     const privacyMode = usePrivacyMode();

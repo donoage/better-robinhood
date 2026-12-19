@@ -154,11 +154,12 @@ export const EquityTicket: React.FC<EquityTicketProps> = ({
     }
   }, [sym, spotSubCents, side, updateLimitPrice, updateStopPrice]);
 
-  // Fetch L2 book when expanded
+  // Fetch L2 book when expanded (pauses automatically when window/tab is hidden)
   useEffect(() => {
     if (!showL2 || !sym) return;
     let alive = true;
     const load = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       void cockpitApi
         .getEquityPriceBook(sym)
         .then((book) => {
@@ -168,9 +169,14 @@ export const EquityTicket: React.FC<EquityTicketProps> = ({
     };
     load();
     const id = window.setInterval(load, 3_000);
+    const onVis = () => {
+      if (!document.hidden) load();
+    };
+    document.addEventListener('visibilitychange', onVis);
     return () => {
       alive = false;
       window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVis);
     };
   }, [showL2, sym]);
 
@@ -273,7 +279,15 @@ export const EquityTicket: React.FC<EquityTicketProps> = ({
       window.clearTimeout(timer);
       ctrl.abort();
     };
-  }, [buildIntent, snapshot?.transportState, snapshot?.policy.mode]);
+  }, [
+    buildIntent,
+    snapshot?.transportState,
+    snapshot?.policy.mode,
+    snapshot?.portfolio?.buyingPowerCents,
+    position?.quantity,
+    position?.collateralHeldQty,
+    position?.workingCloseQty,
+  ]);
 
   const blockingChecks = useMemo(
     () => (previewEval?.checks ?? []).filter((c) => !c.allowed && c.code !== 'READ_ONLY_MODE'),
@@ -281,7 +295,8 @@ export const EquityTicket: React.FC<EquityTicketProps> = ({
   );
   const needsWideSpreadAck = blockingChecks.some((c) => c.requiresAck === 'WIDE_SPREAD');
   const needsCollarAck = blockingChecks.some((c) => c.requiresAck === 'COLLAR');
-  const hasPlaceEquityCap = snapshot?.equityCapabilities?.hasPlaceEquityOrder ?? true;
+  // Fail-closed until broker equity capabilities confirm place_equity_order is available
+  const hasPlaceEquityCap = snapshot?.equityCapabilities?.hasPlaceEquityOrder ?? false;
 
   const handleSubmit = async () => {
     const intent = buildIntent();

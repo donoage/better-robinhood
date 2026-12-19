@@ -131,7 +131,7 @@ function isAllowedOAuthEndpointUrl(rawUrl: string, allowLoopbackHttp: boolean): 
 
 export class OAuthManager {
   private readonly mcpUrl: string;
-  private readonly redirectUri: string;
+  private redirectUri: string;
   private readonly tokenStore: TokenStore;
   private readonly clock: Clock;
   private readonly fetchFn: typeof fetch;
@@ -167,6 +167,12 @@ export class OAuthManager {
 
   getRedirectUri(): string {
     return this.redirectUri;
+  }
+
+  setRedirectUri(nextRedirectUri: string): void {
+    if (this.redirectUri === nextRedirectUri) return;
+    this.redirectUri = nextRedirectUri;
+    this.cachedClient = null;
   }
 
   getMcpUrl(): string {
@@ -820,7 +826,14 @@ export class OAuthManager {
           ? String((parsedJson as Record<string, unknown>)['error'])
           : `http_${res.status}`;
 
-      if (errCode === 'invalid_grant' || errCode === 'invalid_client' || res.status === 400 || res.status === 401) {
+      const isTerminalOAuthReject =
+        errCode === 'invalid_grant' ||
+        errCode === 'invalid_client' ||
+        errCode === 'invalid_token' ||
+        errCode === 'unauthorized_client' ||
+        res.status === 401;
+
+      if (isTerminalOAuthReject) {
         if (errCode === 'invalid_client' && this.authGeneration === startGen) {
           this.cachedClient = null;
         }

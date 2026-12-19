@@ -98,7 +98,10 @@ function loadOrCreateSafeStorageMasterKey(userDataDir: string): {
   }
 }
 
-function buildSanitizedChildEnv(config: DesktopBuildConfig): NodeJS.ProcessEnv {
+function buildSanitizedChildEnv(config: DesktopBuildConfig): {
+  env: NodeJS.ProcessEnv;
+  safeMasterKeyB64: string | null;
+} {
   const baseEnv: NodeJS.ProcessEnv = { ...process.env };
   if (app.isPackaged) {
     // Strip user-supplied RH_* overrides in packaged builds so build-config.json security invariants cannot be bypassed
@@ -123,14 +126,15 @@ function buildSanitizedChildEnv(config: DesktopBuildConfig): NodeJS.ProcessEnv {
     RH_PORT: app.isPackaged ? '41973' : (process.env['RH_PORT'] ?? '41973'),
     RH_DATA_DIR: userDataDir,
     RH_PG_DISABLED: '1',
-    ...(safeMasterKeyB64 ? { RH_SAFE_STORAGE_MASTER_KEY_B64: safeMasterKeyB64 } : {}),
+    // Deliver master key over private stdin pipe instead of child env (not exposed to `ps eww`)
+    ...(safeMasterKeyB64 ? { RH_SAFE_STORAGE_MASTER_KEY_STDIN: '1' } : {}),
     ...(sealedKeyLocked ? { RH_SAFE_STORAGE_SEALED_KEY_LOCKED: '1' } : {}),
   };
 
   if (config.logoApiUrl) {
     childEnv['RH_LOGO_API_URL'] = config.logoApiUrl;
   }
-  return childEnv;
+  return { env: childEnv, safeMasterKeyB64 };
 }
 
 function spawnLocalBff(config: DesktopBuildConfig): Promise<ReadyIpcMessage> {
@@ -141,12 +145,27 @@ function spawnLocalBff(config: DesktopBuildConfig): Promise<ReadyIpcMessage> {
       return;
     }
 
+    const { env: childEnv, safeMasterKeyB64 } = buildSanitizedChildEnv(config);
     const child = spawn(process.execPath, [serverEntry], {
-      env: buildSanitizedChildEnv(config),
-      stdio: ['ignore', 'pipe', 'pipe'],
+      env: childEnv,
+      stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
     });
     bffChild = child;
+
+    if (child.stdin) {
+      // Absorb async EPIPE if child exits before consuming stdin (child exit handler rejects cleanly)
+      child.stdin.on('error', () => {});
+      if (safeMasterKeyB64) {
+        try {
+          child.stdin.end(`${JSON.stringify({ safeStorageMasterKeyB64: safeMasterKeyB64 })}\n`);
+        } catch {
+          // ignore synchronous write error
+        }
+      } else {
+        child.stdin.end();
+      }
+    }
 
     let settled = false;
     let stdoutBuf = '';
@@ -249,18 +268,7 @@ async function tryCheckForUpdates(
         repo: config.githubUpdateRepo.repo,
       });
     } else if (config.updateFeedUrl) {
-      let authHeaders: Record<string, string> | undefined;
-      if (config.entitlementRequired) {
-        const res = await fetch(`${ready.url}/internal/entitlement-token`, {
-          headers: { 'x-desktop-ipc-secret': desktopIpcSecret },
-          signal: AbortSignal.timeout(5_000),
-        });
-        if (!res.ok) return false; // Retry after user completes Discord sign-in
-        const data = (await res.json()) as { accessJwt?: string };
-        if (!data.accessJwt) return false;
-        authHeaders = { Authorization: `Bearer ${data.accessJwt}` };
-      }
-      autoUpdater.requestHeaders = authHeaders ?? null;
+      autoUpdater.requestHeaders = null;
       autoUpdater.setFeedURL({
         provider: 'generic',
         url: `${config.updateFeedUrl}/api/v1/updates/${slug}`,

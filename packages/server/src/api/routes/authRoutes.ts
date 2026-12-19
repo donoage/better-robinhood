@@ -165,6 +165,7 @@ export function registerAuthRoutes(
       const desc = typeof query['error_description'] === 'string' ? query['error_description'] : error;
       return reply
         .code(400)
+        .header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
         .type('text/html; charset=utf-8')
         .send(`<!doctype html><html><body><h2>Robinhood OAuth Denied</h2><p>${escapeHtml(desc)}</p></body></html>`);
     }

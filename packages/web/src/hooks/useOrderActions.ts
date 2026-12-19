@@ -1157,7 +1157,12 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
     async (brokerOrderId: string, newLimitPriceSubCents: number, ackCollarOverride = false) => {
       try {
         soundEngine.playGlassyTick();
-        await cockpitApi.walkEquityOrder({ brokerOrderId, newLimitPriceSubCents, ackCollarOverride });
+        await cockpitApi.walkEquityOrder({
+          brokerOrderId,
+          newLimitPriceSubCents,
+          ackWideSpread: false,
+          ackCollarOverride,
+        });
         pushToast('info', `Replaced Equity Limit @ $${(newLimitPriceSubCents / 10_000).toFixed(2)}`);
       } catch (err) {
         soundEngine.playReject();

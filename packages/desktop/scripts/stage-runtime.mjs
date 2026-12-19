@@ -28,7 +28,6 @@ const npmArgs = [
   'ci',
   '--omit=dev',
   '--workspace=@better-robinhood/shared',
-  '--workspace=@better-robinhood/fake-mcp',
   '--workspace=@better-robinhood/server',
   '--include-workspace-root=false',
   '--no-audit',
@@ -52,6 +51,7 @@ if (process.platform === 'win32') {
 rmSync(join(stageDir, 'package-lock.json'), { force: true });
 rmSync(join(stageDir, 'packages', 'control-plane'), { recursive: true, force: true });
 rmSync(join(stageDir, 'packages', 'desktop'), { recursive: true, force: true });
+rmSync(join(stageDir, 'packages', 'fake-robinhood-mcp'), { recursive: true, force: true });
 rmSync(join(stageDir, 'packages', 'web', 'package.json'), { force: true });
 
 // Copy compiled server runtime + static web SPA (stripping .map and .d.ts debug artifacts)
@@ -65,16 +65,13 @@ cpSync(join(repoRoot, 'packages', 'web', 'dist'), join(stageDir, 'packages', 'we
 });
 
 // Materialize runtime internal workspace packages directly under node_modules/@better-robinhood/
-// (no symlinks/junctions that break electron-builder, and no duplicate copies under packages/).
+// (no symlinks/junctions that break electron-builder, and no dev/sim fake-mcp in packaged apps).
 const scopeDir = join(stageDir, 'node_modules', '@better-robinhood');
 if (existsSync(scopeDir)) {
   rmSync(scopeDir, { recursive: true, force: true });
 }
 mkdirSync(scopeDir, { recursive: true });
-for (const [pkgDir, pkgName] of [
-  ['shared', 'shared'],
-  ['fake-robinhood-mcp', 'fake-mcp'],
-]) {
+for (const [pkgDir, pkgName] of [['shared', 'shared']]) {
   const targetDir = join(scopeDir, pkgName);
   mkdirSync(targetDir, { recursive: true });
   cpSync(join(repoRoot, 'packages', pkgDir, 'package.json'), join(targetDir, 'package.json'));

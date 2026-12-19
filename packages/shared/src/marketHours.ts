@@ -138,7 +138,16 @@ const WEEKDAY_MAP: Record<string, number> = {
   Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6,
 };
 
+const MAX_ET_CACHE_ENTRIES = 16;
+const etPartsCache = new Map<number, EtDateParts>();
+const etDayStartCache = new Map<string, number>();
+
 export function getEasternParts(nowMs: number): EtDateParts {
+  const minuteBucket = Math.floor(nowMs / 60_000);
+  const cached = etPartsCache.get(minuteBucket);
+  if (cached !== undefined) {
+    return cached;
+  }
   const parts = etFormatter.formatToParts(new Date(nowMs));
   const map: Record<string, string> = {};
   for (const p of parts) map[p.type] = p.value;
@@ -148,34 +157,52 @@ export function getEasternParts(nowMs: number): EtDateParts {
   const hourRaw = Number.parseInt(map['hour'] ?? '0', 10);
   const hour = hourRaw === 24 ? 0 : hourRaw;
   const minute = Number.parseInt(map['minute'] ?? '0', 10);
-  return {
+  const result: EtDateParts = {
     dateStr: `${year}-${month}-${day}`,
     dayOfWeek: WEEKDAY_MAP[map['weekday'] ?? 'Mon'] ?? 1,
     minutesFromMidnight: hour * 60 + minute,
   };
+  if (etPartsCache.size >= MAX_ET_CACHE_ENTRIES) {
+    const oldest = etPartsCache.keys().next().value;
+    if (oldest !== undefined) etPartsCache.delete(oldest);
+  }
+  etPartsCache.set(minuteBucket, result);
+  return result;
 }
 
 /**
  * Returns the UTC epoch ms corresponding to 00:00:00 America/New_York of the ET calendar day
- * containing `nowMs` (handles EST/EDT DST transitions).
+ * containing `nowMs` (handles EST/EDT DST transitions; cached by ET calendar date).
  */
 export function getStartOfEasternDayMs(nowMs: number): number {
   const et = getEasternParts(nowMs);
+  const cached = etDayStartCache.get(et.dateStr);
+  if (cached !== undefined) {
+    return cached;
+  }
   const [y, m, d] = et.dateStr.split('-').map(Number);
   if (!y || !m || !d) return nowMs - et.minutesFromMidnight * 60_000;
+  let dayStartMs: number;
   // Probe EST (-05:00 -> 05:00 UTC) and EDT (-04:00 -> 04:00 UTC)
   const edtCandidate = Date.UTC(y, m - 1, d, 4, 0, 0);
   const edtParts = getEasternParts(edtCandidate);
   if (edtParts.dateStr === et.dateStr && edtParts.minutesFromMidnight === 0) {
-    return edtCandidate;
+    dayStartMs = edtCandidate;
+  } else {
+    const estCandidate = Date.UTC(y, m - 1, d, 5, 0, 0);
+    const estParts = getEasternParts(estCandidate);
+    if (estParts.dateStr === et.dateStr && estParts.minutesFromMidnight === 0) {
+      dayStartMs = estCandidate;
+    } else {
+      dayStartMs = Math.floor(nowMs / 60_000) * 60_000 - et.minutesFromMidnight * 60_000;
+    }
   }
-  const estCandidate = Date.UTC(y, m - 1, d, 5, 0, 0);
-  const estParts = getEasternParts(estCandidate);
-  if (estParts.dateStr === et.dateStr && estParts.minutesFromMidnight === 0) {
-    return estCandidate;
+  if (etDayStartCache.size >= MAX_ET_CACHE_ENTRIES) {
+    const oldest = etDayStartCache.keys().next().value;
+    if (oldest !== undefined) etDayStartCache.delete(oldest);
   }
-  // Fallback: subtract elapsed minutes from midnight rounded down to the minute
-  return Math.floor(nowMs / 60_000) * 60_000 - et.minutesFromMidnight * 60_000;
+  etDayStartCache.set(et.dateStr, dayStartMs);
+  return dayStartMs;
 }
 
 function getNextEtDateParts(dateStr: string): EtDateParts | null {

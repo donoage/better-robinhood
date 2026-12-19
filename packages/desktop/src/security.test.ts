@@ -13,13 +13,14 @@ import {
 import { TRAY_ICON_1X_PNG_B64, TRAY_ICON_2X_PNG_B64 } from './trayIcon.js';
 
 describe('Desktop shell security guards', () => {
-  it('strictly allowlists HTTPS external URLs for OAuth and configured control plane only', () => {
+  it('strictly allowlists HTTPS external URLs for Robinhood OAuth, GitHub, and configured origin only', () => {
     const cp = 'https://rh.example.com';
     expect(isAllowedExternalUrl('https://robinhood.com/oauth?client_id=abc', cp)).toBe(true);
-    expect(isAllowedExternalUrl('https://discord.com/oauth2/authorize?state=1', cp)).toBe(true);
-    expect(isAllowedExternalUrl('https://rh.example.com/auth/discord?mode=desktop', cp)).toBe(true);
+    expect(isAllowedExternalUrl('https://github.com/donoage/better-robinhood/releases', cp)).toBe(true);
+    expect(isAllowedExternalUrl('https://rh.example.com/auth?mode=desktop', cp)).toBe(true);
 
-    // Rejects HTTP downgrade, arbitrary hosts, file/javascript schemes
+    // Rejects Discord (removed in public app), HTTP downgrade, arbitrary hosts, file/javascript schemes
+    expect(isAllowedExternalUrl('https://discord.com/oauth2/authorize?state=1', cp)).toBe(false);
     expect(isAllowedExternalUrl('http://robinhood.com/oauth', cp)).toBe(false);
     expect(isAllowedExternalUrl('https://evil.example.com/phish', cp)).toBe(false);
     expect(isAllowedExternalUrl('file:///etc/passwd', cp)).toBe(false);

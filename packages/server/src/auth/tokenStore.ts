@@ -575,14 +575,15 @@ export class KeychainTokenStore implements TokenStore {
           // Fallback file is cleared on every successful keychain save, so if it still exists
           // a transient keychain failure wrote a newer rotated bundle to fallback.
           const fallbackBundle = await this.fallback.load();
-          if (
-            fallbackBundle &&
-            ((fallbackBundle.savedAtMs !== undefined &&
-              keychainBundle.savedAtMs !== undefined &&
-              fallbackBundle.savedAtMs >= keychainBundle.savedAtMs) ||
-              fallbackBundle.expiresAtMs >= keychainBundle.expiresAtMs)
-          ) {
-            return fallbackBundle;
+          if (fallbackBundle) {
+            const bothHaveSavedAt =
+              fallbackBundle.savedAtMs !== undefined && keychainBundle.savedAtMs !== undefined;
+            const fallbackIsNewer = bothHaveSavedAt
+              ? fallbackBundle.savedAtMs! > keychainBundle.savedAtMs!
+              : fallbackBundle.expiresAtMs > keychainBundle.expiresAtMs;
+            if (fallbackIsNewer) {
+              return fallbackBundle;
+            }
           }
           return keychainBundle;
         }
@@ -682,15 +683,15 @@ export function createDefaultTokenStore(opts?: {
   profile?: string;
   dataDir?: string;
   preferFile?: boolean;
+  masterKeyB64?: string;
 }): TokenStore {
   const envService = (process.env['RH_KEYCHAIN_SERVICE'] ?? '').trim();
   const resolvedOpts = envService && !opts?.service ? { ...opts, service: envService } : opts;
   if (process.env['RH_TOKEN_STORE'] === 'memory') {
     return new InMemoryTokenStore();
   }
-  const hasSafeStorageMaster = Boolean(
-    deriveSafeStorageSubkey(process.env['RH_SAFE_STORAGE_MASTER_KEY_B64'], 'probe'),
-  );
+  const effectiveMasterB64 = opts?.masterKeyB64 ?? process.env['RH_SAFE_STORAGE_MASTER_KEY_B64'];
+  const hasSafeStorageMaster = Boolean(deriveSafeStorageSubkey(effectiveMasterB64, 'probe'));
   const sealedKeyLocked = process.env['RH_SAFE_STORAGE_SEALED_KEY_LOCKED'] === '1';
   if (
     resolvedOpts?.preferFile ||

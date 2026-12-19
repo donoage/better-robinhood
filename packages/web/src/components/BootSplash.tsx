@@ -44,9 +44,16 @@ export const BootSplash: React.FC<BootSplashProps> = ({ ready, transportState })
 
   useEffect(() => {
     if (bypassed) return;
-    const t1 = window.setTimeout(() => setStageIdx(1), 360);
-    const t2 = window.setTimeout(() => setStageIdx(2), 780);
-    const tMin = window.setTimeout(() => setMinShowcaseDone(true), 1280);
+    let isRepeatReload = false;
+    try {
+      isRepeatReload = window.sessionStorage.getItem('brh_boot_splash_played') === '1';
+      window.sessionStorage.setItem('brh_boot_splash_played', '1');
+    } catch {
+      // ignore storage restrictions
+    }
+    const t1 = window.setTimeout(() => setStageIdx(1), isRepeatReload ? 180 : 360);
+    const t2 = window.setTimeout(() => setStageIdx(2), isRepeatReload ? 400 : 780);
+    const tMin = window.setTimeout(() => setMinShowcaseDone(true), isRepeatReload ? 650 : 1280);
     // Hard safety cap so even an offline/auth-required launch never traps the user on the splash
     const tMax = window.setTimeout(() => setExiting(true), 2400);
     return () => {

@@ -1,7 +1,6 @@
 import { readFileSync } from 'node:fs';
-import { createServer as createNetServer } from 'node:net';
 import { dirname, join } from 'node:path';
-import { FakeRobinhoodMcpServer } from '@better-robinhood/fake-mcp';
+import type { FakeRobinhoodMcpServer } from '@better-robinhood/fake-mcp';
 import { createApp, DEFAULT_BFF_HOST, DEFAULT_BFF_PORT } from './api/createApp.js';
 import { InMemoryTokenStore, createDefaultTokenStore, type TokenStore } from './auth/tokenStore.js';
 import { atomicWriteFile0600, DEFAULT_DATA_DIR } from './storage/atomicFile.js';
@@ -23,27 +22,54 @@ export * from './api/createApp.js';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
 
-async function resolveAvailableLoopbackPort(host: string, preferredPort: number): Promise<number> {
-  const tryBind = (candidate: number): Promise<number | null> =>
-    new Promise((resolvePort) => {
-      const srv = createNetServer();
-      srv.once('error', () => resolvePort(null));
-      srv.listen({ host, port: candidate, exclusive: true }, () => {
-        const addr = srv.address();
-        const bound = addr && typeof addr === 'object' ? addr.port : candidate;
-        srv.close(() => resolvePort(bound));
-      });
-    });
-
-  if (preferredPort > 0) {
-    const direct = await tryBind(preferredPort);
-    if (direct !== null) return direct;
+/**
+ * Reads a single-line JSON bootstrap secret payload from stdin when spawned by Electron,
+ * avoiding exposing the OS safeStorage master key in child process environment variables.
+ */
+async function readDesktopStdinSecrets(): Promise<{ safeStorageMasterKeyB64?: string }> {
+  if (process.env['RH_SAFE_STORAGE_MASTER_KEY_STDIN'] !== '1') {
+    return {};
   }
-  const fallback = await tryBind(0);
-  if (fallback === null) {
-    throw new Error(`Unable to allocate a free loopback port on ${host}`);
-  }
-  return fallback;
+  return new Promise((resolveSecrets) => {
+    let settled = false;
+    let buf = '';
+    const finish = (val: { safeStorageMasterKeyB64?: string }) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      process.stdin.removeListener('data', onData);
+      process.stdin.removeListener('end', onEnd);
+      process.stdin.removeListener('error', onEnd);
+      process.stdin.pause();
+      resolveSecrets(val);
+    };
+    const timer = setTimeout(() => finish({}), 2_000);
+    timer.unref();
+    const parseBuf = () => {
+      const line = buf.split(/\r?\n/, 1)[0]?.trim() ?? '';
+      if (!line) return finish({});
+      try {
+        const parsed = JSON.parse(line) as { safeStorageMasterKeyB64?: unknown };
+        if (typeof parsed.safeStorageMasterKeyB64 === 'string' && parsed.safeStorageMasterKeyB64.length > 0) {
+          return finish({ safeStorageMasterKeyB64: parsed.safeStorageMasterKeyB64 });
+        }
+      } catch {
+        // ignore malformed stdin payload
+      }
+      return finish({});
+    };
+    const onData = (chunk: Buffer | string) => {
+      buf += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      if (buf.includes('\n') || buf.length > 4096) {
+        parseBuf();
+      }
+    };
+    const onEnd = () => parseBuf();
+    process.stdin.on('data', onData);
+    process.stdin.once('end', onEnd);
+    process.stdin.once('error', onEnd);
+    process.stdin.resume();
+  });
 }
 
 async function main(): Promise<void> {
@@ -59,21 +85,24 @@ async function main(): Promise<void> {
     throw new Error(`Invalid RH_PORT="${process.env['RH_PORT']}": must be an integer between 0 and 65535.`);
   }
   const desktopIpc = process.env['RH_DESKTOP_IPC'] === '1';
-  const port = desktopIpc
-    ? await resolveAvailableLoopbackPort(host, requestedPort)
-    : requestedPort;
+  const stdinSecrets = desktopIpc ? await readDesktopStdinSecrets() : {};
   const simMode = process.env['RH_SIM_MODE'] === '1' || process.env['RH_SIM_MODE'] === 'true';
   const dataDir = (process.env['RH_DATA_DIR'] ?? '').trim() || DEFAULT_DATA_DIR;
 
   let simServer: FakeRobinhoodMcpServer | null = null;
   let simTickInterval: ReturnType<typeof setInterval> | null = null;
   let mcpUrl = process.env['RH_MCP_URL'] ?? 'https://agent.robinhood.com/mcp/trading';
-  let tokenStore: TokenStore = createDefaultTokenStore({ dataDir });
+  let tokenStore: TokenStore = createDefaultTokenStore({
+    dataDir,
+    masterKeyB64: stdinSecrets.safeStorageMasterKeyB64,
+  });
   let dbPath = process.env['RH_DB_PATH'] ?? join(dataDir, 'cockpit.sqlite');
 
   if (simMode) {
+    // Dynamic import so packaged production desktop apps do not need fake-robinhood-mcp staged
+    const { FakeRobinhoodMcpServer: SimMcpServer } = await import('@better-robinhood/fake-mcp');
     const devBypassToken = 'rh-dev-sim-bypass-token';
-    simServer = new FakeRobinhoodMcpServer({
+    simServer = new SimMcpServer({
       host: '127.0.0.1',
       port: Number(process.env['RH_SIM_MCP_PORT'] ?? 0),
       devBypassToken,
@@ -87,7 +116,7 @@ async function main(): Promise<void> {
       refreshToken: null,
       expiresAtMs: Date.now() + 24 * 60 * 60_000,
       clientId: 'sim-cockpit-client',
-      redirectUri: `http://${host}:${port}/oauth/callback`,
+      redirectUri: `http://${host}:${requestedPort}/oauth/callback`,
       issuer: addr.baseUrl,
       scope: 'trading',
       tokenType: 'Bearer',
@@ -117,9 +146,9 @@ async function main(): Promise<void> {
 
   const ctx = createApp({
     host,
-    port,
+    port: requestedPort,
     mcpUrl,
-    redirectUri: `http://${host}:${port}/oauth/callback`,
+    redirectUri: `http://${host}:${requestedPort}/oauth/callback`,
     isSimServer: simMode,
     dbPath,
     dataDir,
@@ -139,7 +168,18 @@ async function main(): Promise<void> {
   });
 
   await ctx.initPersistence();
-  const bound = await ctx.listen(port);
+  // Bind preferred port directly (eliminating probe-then-bind TOCTOU); fall back to ephemeral port 0 in desktop mode on EADDRINUSE
+  let bound: { host: string; port: number; url: string; bootstrapUrl: string };
+  try {
+    bound = await ctx.listen(requestedPort);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (desktopIpc && requestedPort > 0 && code === 'EADDRINUSE') {
+      bound = await ctx.listen(0);
+    } else {
+      throw err;
+    }
+  }
   await ctx.initializeConnection();
 
   const displayBaseUrl = publicUrl || bound.url;

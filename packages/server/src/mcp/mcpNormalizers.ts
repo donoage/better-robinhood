@@ -7,6 +7,7 @@ import {
   type Account,
   type BrokerOrder,
   type BrokerOrderLeg,
+  type EquityBrokerOrder,
   type EquityPosition,
   type MinTicks,
   type OptionContractQuote,
@@ -434,10 +435,37 @@ export function normalizeEquityPosition(
       ? Math.round(r['dayPnlCents'])
       : tryParseDecimalToCents((r['day_pnl'] ?? 0) as string | number);
 
+  const workingCloseQty = Math.max(
+    0,
+    toNumber(r['shares_held_for_sells'] ?? r['workingCloseQty'] ?? 0, 0),
+  );
+  const collateralHeldQty = Math.max(
+    0,
+    toNumber(r['shares_held_for_options_collateral'] ?? r['collateralHeldQty'] ?? 0, 0),
+  );
+  const pendingOptionsEventsQty = Math.max(
+    0,
+    toNumber(r['shares_pending_from_options_events'] ?? r['pendingOptionsEventsQty'] ?? 0, 0),
+  );
+  const explicitAvail = r['availableQty'] !== undefined ? toNumber(r['availableQty'], Number.NaN) : Number.NaN;
+  const availableQty = Number.isFinite(explicitAvail)
+    ? Math.max(0, explicitAvail)
+    : Number(Math.max(0, quantity - workingCloseQty - collateralHeldQty).toFixed(6));
+  const instrumentId = r['instrument_id']
+    ? String(r['instrument_id'])
+    : r['instrumentId']
+      ? String(r['instrumentId'])
+      : null;
+
   return {
     accountNumber,
     symbol,
+    instrumentId,
     quantity,
+    availableQty,
+    workingCloseQty,
+    collateralHeldQty,
+    pendingOptionsEventsQty,
     averageCostSubCents,
     lastPriceSubCents,
     bidSubCents,
@@ -1084,5 +1112,124 @@ export function normalizeOptionChain(
     isIndex,
     chainIdByExpiration,
     chainIdsByExpiration,
+  };
+}
+
+export function normalizeEquityBrokerOrder(
+  raw: unknown,
+  fallbackAccountNumber: string,
+  nowMs: number,
+): EquityBrokerOrder | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const brokerOrderId = String(r['id'] ?? r['order_id'] ?? r['brokerOrderId'] ?? '').trim();
+  if (!brokerOrderId) return null;
+
+  const symbol = String(r['symbol'] ?? r['ticker'] ?? '').trim().toUpperCase();
+  if (!symbol) return null;
+
+  const sideRaw = String(r['side'] ?? 'buy').toLowerCase();
+  const side: OptionSide = sideRaw === 'sell' ? 'sell' : 'buy';
+
+  const quantity = Math.max(0, toNumber(r['quantity'] ?? r['shares'] ?? 0, 0));
+  const processedQuantity = Math.max(
+    0,
+    toNumber(r['cumulative_quantity'] ?? r['processed_quantity'] ?? r['processedQuantity'] ?? r['filled_quantity'] ?? 0, 0),
+  );
+  const explicitRemaining = r['remaining_quantity'] ?? r['remainingQuantity'];
+  const remainingQuantity =
+    explicitRemaining !== undefined
+      ? Math.max(0, toNumber(explicitRemaining, 0))
+      : Math.max(0, Number((quantity - processedQuantity).toFixed(6)));
+
+  const rawLimit = r['price'] ?? r['limit_price'] ?? r['limitPriceSubCents'];
+  const limitPriceSubCents =
+    typeof r['limitPriceSubCents'] === 'number'
+      ? Math.max(0, Math.round(r['limitPriceSubCents']))
+      : rawLimit !== undefined && rawLimit !== null && String(rawLimit).trim() !== ''
+        ? Math.abs(tryParseDecimalToSubCents(rawLimit as string | number, 0))
+        : null;
+
+  const rawStop = r['stop_price'] ?? r['stopPriceSubCents'];
+  const stopPriceSubCents =
+    typeof r['stopPriceSubCents'] === 'number'
+      ? Math.max(0, Math.round(r['stopPriceSubCents']))
+      : rawStop !== undefined && rawStop !== null && String(rawStop).trim() !== ''
+        ? Math.abs(tryParseDecimalToSubCents(rawStop as string | number, 0))
+        : null;
+
+  const rawAvgFill = r['average_price'] ?? r['average_fill_price'] ?? r['averageFillPriceSubCents'];
+  let averageFillPriceSubCents: number | null =
+    typeof r['averageFillPriceSubCents'] === 'number'
+      ? Math.max(0, Math.round(r['averageFillPriceSubCents']))
+      : rawAvgFill !== undefined && rawAvgFill !== null && String(rawAvgFill).trim() !== ''
+        ? Math.abs(tryParseDecimalToSubCents(rawAvgFill as string | number, 0))
+        : null;
+  if (averageFillPriceSubCents === 0) averageFillPriceSubCents = null;
+
+  const rawDollar = r['dollar_amount'] ?? r['notional_amount'] ?? r['notionalCents'];
+  const notionalCents =
+    typeof r['notionalCents'] === 'number'
+      ? Math.max(0, Math.round(r['notionalCents']))
+      : rawDollar !== undefined && rawDollar !== null && String(rawDollar).trim() !== ''
+        ? Math.abs(tryParseDecimalToCents(rawDollar as string | number, 0))
+        : null;
+
+  const state = String(r['state'] ?? 'queued').toLowerCase();
+  const createdAtMs = toTimestampMs(r['created_at'] ?? r['createdAtMs'], nowMs);
+  const updatedAtMs = toTimestampMs(r['updated_at'] ?? r['updatedAtMs'], createdAtMs);
+  const accountNumber = String(r['account_number'] ?? r['accountNumber'] ?? fallbackAccountNumber);
+  const instrumentId = r['instrument_id']
+    ? String(r['instrument_id'])
+    : r['instrumentId']
+      ? String(r['instrumentId'])
+      : null;
+
+  return {
+    brokerOrderId,
+    refId:
+      r['ref_id'] !== undefined
+        ? r['ref_id']
+          ? String(r['ref_id'])
+          : null
+        : r['refId'] !== undefined
+          ? r['refId']
+            ? String(r['refId'])
+            : null
+          : null,
+    accountNumber,
+    symbol,
+    instrumentId,
+    side,
+    orderType: String(r['order_type'] ?? r['type'] ?? r['orderType'] ?? 'limit').toLowerCase(),
+    quantity,
+    processedQuantity,
+    remainingQuantity,
+    notionalCents,
+    limitPriceSubCents,
+    stopPriceSubCents,
+    averageFillPriceSubCents,
+    timeInForce: String(r['time_in_force'] ?? r['timeInForce'] ?? 'gfd').toLowerCase(),
+    marketHours: String(r['market_hours'] ?? r['marketHours'] ?? 'regular_hours').toLowerCase(),
+    state,
+    isReplaceable: Boolean(r['is_replaceable'] ?? r['isReplaceable'] ?? r['replaceable'] ?? false),
+    rejectReason: r['reject_reason']
+      ? String(r['reject_reason'])
+      : r['rejectReason']
+        ? String(r['rejectReason'])
+        : null,
+    placedAgent: r['placed_agent']
+      ? String(r['placed_agent'])
+      : r['placedAgent']
+        ? String(r['placedAgent'])
+        : null,
+    agentInitiated:
+      r['agent_initiated'] !== undefined
+        ? Boolean(r['agent_initiated'])
+        : r['agentInitiated'] !== undefined
+          ? Boolean(r['agentInitiated'])
+          : undefined,
+    createdAtMs,
+    updatedAtMs,
   };
 }

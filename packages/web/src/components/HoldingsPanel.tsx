@@ -11,6 +11,7 @@ import {
   type BrokerOrder,
   type CockpitSnapshot,
   type CreatePriceTriggerRequest,
+  type EquityBrokerOrder,
   type EquityPosition,
   type LocalOrderRecord,
   type OptionPosition,
@@ -108,6 +109,9 @@ export interface HoldingsPanelProps {
   onQuickBuy?: (pos: OptionPosition, qty: number, peg: ExitPeg) => Promise<void>;
   onQuickExit: (pos: OptionPosition, qty: number, peg: ExitPeg) => Promise<void>;
   onFlattenPosition: (pos: OptionPosition) => Promise<boolean | void>;
+  onFlattenEquityPosition?: (pos: EquityPosition, maxQuantity?: number) => Promise<boolean | void>;
+  onCancelEquityOrder?: (brokerOrderId: string) => Promise<void>;
+  onTradeShares?: (symbol: string) => void;
   onFlattenAllPositions: () => Promise<void>;
   onWalkOrder: (
     order: BrokerOrder,
@@ -131,6 +135,7 @@ export interface HoldingsPanelProps {
 const EMPTY_OPTIONS: OptionPosition[] = [];
 const EMPTY_EQUITIES: EquityPosition[] = [];
 const EMPTY_ORDERS: BrokerOrder[] = [];
+const EMPTY_EQ_ORDERS: EquityBrokerOrder[] = [];
 const EMPTY_CHAIN_QUOTES_MAP: ReadonlyMap<
   string,
   {
@@ -157,6 +162,7 @@ interface HoldingsContentPaneProps {
   standaloneLockedLocals: readonly LocalOrderRecord[];
   lockClockVersion: number;
   equityPositions: readonly EquityPosition[];
+  workingEquityOrders: readonly EquityBrokerOrder[];
   activityItems: readonly LocalOrderRecord[];
   posByOptionId: ReadonlyMap<string, OptionPosition>;
   chainQuoteByOptionId: ReadonlyMap<
@@ -195,6 +201,9 @@ interface HoldingsContentPaneProps {
   onQuickBuy?: (pos: OptionPosition, qty: number, peg: ExitPeg) => Promise<void>;
   onQuickExit: (pos: OptionPosition, qty: number, peg: ExitPeg) => Promise<void>;
   onFlattenPosition: (pos: OptionPosition) => Promise<boolean | void>;
+  onFlattenEquityPosition?: (pos: EquityPosition, maxQuantity?: number) => Promise<boolean | void>;
+  onCancelEquityOrder?: (brokerOrderId: string) => Promise<void>;
+  onTradeShares?: (symbol: string) => void;
   onWalkOrder: (
     order: BrokerOrder,
     newLimitSubCents: number,
@@ -222,6 +231,7 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
     standaloneLockedLocals,
     lockClockVersion: _lockClockVersion,
     equityPositions,
+    workingEquityOrders,
     activityItems,
     posByOptionId,
     chainQuoteByOptionId,
@@ -252,6 +262,9 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
     onQuickBuy,
     onQuickExit,
     onFlattenPosition,
+    onFlattenEquityPosition,
+    onCancelEquityOrder,
+    onTradeShares,
     onWalkOrder,
     onCancelOrder,
     onUnlockReconciling,
@@ -1083,45 +1096,91 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
           </>
         )}
 
-        {/* Working Orders Full Tab */}
+        {/* Working Orders Full Tab (Options + Equities) */}
         {activeTab === 'working' && (
           <div>
-            {workingOrders.length === 0 ? (
+            {workingOrders.length === 0 && workingEquityOrders.length === 0 ? (
               <div className="p-6 text-center text-xs text-[#7D8492]">
-                No active working option orders.
+                No active working option or share orders.
               </div>
             ) : (
-              workingOrders.map((wo) => {
-                const legOptId = wo.legs[0]?.optionId;
-                const parentPos = legOptId ? posByOptionId.get(legOptId) : undefined;
-                return (
-                  <WorkingOrderSubRow
-                    key={wo.brokerOrderId}
-                    order={wo}
-                    parentPos={parentPos}
-                    liveQuoteFallback={
-                      legOptId ? chainQuoteByOptionId.get(legOptId) : undefined
-                    }
-                    safetyMode={safetyMode}
-                    isLiveMode={isLiveMode}
-                    isFrozenQuotes={isFrozenQuotes}
-                    isAccountTradable={isAccountTradable && (parentPos ? parentPos.tradable : true)}
-                    isContractLocked={Boolean(legOptId && lockedLocalByOptionId.has(legOptId))}
-                    isCancelling={pendingCancels.has(wo.brokerOrderId)}
-                    pendingWalkPriceSubCents={pendingWalks.get(wo.brokerOrderId)}
-                    onWalk={onWalkOrder}
-                    onCancel={onCancelOrder}
-                    onSelectOrderContract={onSelectOrderContract}
-                    onInteractionActiveChange={onInteractionActiveChange}
-                    indented={false}
-                  />
-                );
-              })
+              <>
+                {workingOrders.map((wo) => {
+                  const legOptId = wo.legs[0]?.optionId;
+                  const parentPos = legOptId ? posByOptionId.get(legOptId) : undefined;
+                  return (
+                    <WorkingOrderSubRow
+                      key={wo.brokerOrderId}
+                      order={wo}
+                      parentPos={parentPos}
+                      liveQuoteFallback={
+                        legOptId ? chainQuoteByOptionId.get(legOptId) : undefined
+                      }
+                      safetyMode={safetyMode}
+                      isLiveMode={isLiveMode}
+                      isFrozenQuotes={isFrozenQuotes}
+                      isAccountTradable={isAccountTradable && (parentPos ? parentPos.tradable : true)}
+                      isContractLocked={Boolean(legOptId && lockedLocalByOptionId.has(legOptId))}
+                      isCancelling={pendingCancels.has(wo.brokerOrderId)}
+                      pendingWalkPriceSubCents={pendingWalks.get(wo.brokerOrderId)}
+                      onWalk={onWalkOrder}
+                      onCancel={onCancelOrder}
+                      onSelectOrderContract={onSelectOrderContract}
+                      onInteractionActiveChange={onInteractionActiveChange}
+                      indented={false}
+                    />
+                  );
+                })}
+                {workingEquityOrders.map((eo) => (
+                  <div
+                    key={eo.brokerOrderId}
+                    className="px-2.5 py-2 border-b border-white/[0.055] bg-[#141517] hover:bg-[#1B1D22] flex items-center justify-between gap-2 text-compact font-mono-num"
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="px-1 py-0.5 rounded bg-white/[0.08] text-2xs font-bold text-[#9BA1AE]">
+                        EQ
+                      </span>
+                      <span
+                        className={`font-bold ${
+                          eo.side === 'buy' ? 'text-[#33B8AB]' : 'text-[#E06D61]'
+                        }`}
+                      >
+                        {eo.side.toUpperCase()}
+                      </span>
+                      <span className="font-display font-bold text-[#E8EAEE]">{eo.symbol}</span>
+                      <span className="text-[#9BA1AE]">
+                        {privacyMode ? PRIVACY_MASK_QTY : eo.remainingQuantity} sh
+                      </span>
+                      <span className="text-[#7D8492] uppercase">{eo.orderType}</span>
+                      {eo.limitPriceSubCents ? (
+                        <span className="text-[#E8EAEE]">
+                          @${formatSubCentsPlain(eo.limitPriceSubCents)}
+                        </span>
+                      ) : null}
+                      {eo.stopPriceSubCents ? (
+                        <span className="text-[#E5B869]">
+                          STP ${formatSubCentsPlain(eo.stopPriceSubCents)}
+                        </span>
+                      ) : null}
+                    </div>
+                    {onCancelEquityOrder && (
+                      <button
+                        type="button"
+                        disabled={!isAccountTradable}
+                        onClick={() => void onCancelEquityOrder(eo.brokerOrderId)}
+                        className="px-2 py-0.5 rounded bg-[#D1594D]/15 hover:bg-[#D1594D]/30 border border-[#D1594D]/40 text-[#F2B8B3] text-2xs font-semibold shrink-0 disabled:opacity-40"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </>
             )}
           </div>
         )}
 
-        {/* Equities Overview Tab (Slim-rail friendly 2-line rows that scale cleanly to wide) */}
+        {/* Equities Tab — Actionable Share Holdings with Sell / Flatten / Trade & Collateral Badges */}
         {activeTab === 'equities' && (
           <div className="divide-y divide-white/[0.055]">
             {equityPositions.length === 0 ? (
@@ -1131,16 +1190,23 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
             ) : (
               equityPositions.map((eq) => {
                 const up = eq.totalPnlCents >= 0;
+                const collateralHeld = eq.collateralHeldQty ?? 0;
+                const availShares =
+                  eq.availableQty !== undefined
+                    ? eq.availableQty
+                    : Math.max(0, eq.quantity - (eq.workingCloseQty ?? 0) - collateralHeld);
+                const halfShares = Number((availShares / 2).toFixed(4));
+                const canSell = isLiveMode && isAccountTradable && eq.tradable && !isFrozenQuotes && availShares > 0;
                 return (
                   <div
                     key={`${eq.accountNumber}-${eq.symbol}`}
                     onClick={() => onSelectSymbol?.(eq.symbol)}
-                    className={`px-2 py-1.5 hover:bg-[#1B1D22] transition-colors space-y-0.5 ${
+                    className={`px-2 py-1.5 hover:bg-[#1B1D22] transition-colors space-y-1 ${
                       onSelectSymbol ? 'cursor-pointer' : ''
                     }`}
                   >
                     <div className="flex items-baseline justify-between gap-2">
-                      <div className="flex items-center gap-1.5 min-w-0">
+                      <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                         <TickerLogo symbol={eq.symbol} size={16} />
                         <span className="font-display font-bold text-xs text-[#E8EAEE]">
                           {eq.symbol}
@@ -1150,6 +1216,14 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                             ? `${PRIVACY_MASK_QTY} sh`
                             : `${eq.quantity.toLocaleString('en-US', { maximumFractionDigits: 4 })} sh`}
                         </span>
+                        {collateralHeld > 0 && (
+                          <span
+                            title="Shares locked as covered-call options collateral — close short calls first"
+                            className="px-1 py-0.5 rounded bg-[#D4A14B]/15 border border-[#D4A14B]/35 font-mono-num text-2xs text-[#E5B869]"
+                          >
+                            {collateralHeld} CC locked
+                          </span>
+                        )}
                         {!eq.tradable && (
                           <span
                             title="Held in read-only Primary account"
@@ -1182,6 +1256,41 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                           ? PRIVACY_MASK_AMOUNT
                           : formatCentsDisplay(eq.marketValueCents)}
                       </span>
+                    </div>
+                    <div
+                      className="flex items-center gap-1 pt-0.5 flex-wrap"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {onTradeShares && (
+                        <button
+                          type="button"
+                          onClick={() => onTradeShares(eq.symbol)}
+                          className="h-[20px] px-2 rounded bg-[#26A69A]/15 hover:bg-[#26A69A]/25 border border-[#26A69A]/35 text-[#33B8AB] font-mono-num text-2xs font-semibold"
+                        >
+                          Trade Shares
+                        </button>
+                      )}
+                      {onFlattenEquityPosition && halfShares >= 0.0001 && (
+                        <button
+                          type="button"
+                          disabled={!canSell}
+                          onClick={() => void onFlattenEquityPosition(eq, halfShares)}
+                          className="h-[20px] px-2 rounded bg-[#181A1E] hover:bg-[#262930] border border-white/[0.1] text-[#D1D5DB] font-mono-num text-2xs font-semibold disabled:opacity-40"
+                        >
+                          Sell 50%
+                        </button>
+                      )}
+                      {onFlattenEquityPosition && (
+                        <HoldConfirmButton
+                          label="Flatten"
+                          tone="amber"
+                          mode={safetyMode}
+                          size="xs"
+                          disabled={!canSell}
+                          onExecute={() => void onFlattenEquityPosition(eq)}
+                          className="h-[20px] px-2 rounded font-mono-num text-2xs font-semibold"
+                        />
+                      )}
                     </div>
                   </div>
                 );
@@ -1329,6 +1438,9 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
     onQuickBuy,
     onQuickExit,
     onFlattenPosition,
+    onFlattenEquityPosition,
+    onCancelEquityOrder,
+    onTradeShares,
     onFlattenAllPositions,
     onWalkOrder,
     onCancelOrder,
@@ -1521,6 +1633,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
     const optionPositions = snapshot?.optionPositions ?? EMPTY_OPTIONS;
     const equityPositions = snapshot?.equityPositions ?? EMPTY_EQUITIES;
     const brokerOrders = snapshot?.brokerOrders ?? EMPTY_ORDERS;
+    const equityOrders = snapshot?.equityOrders ?? EMPTY_EQ_ORDERS;
     const localOrders = snapshot?.localOrders ?? EMPTY_LOCAL;
     const priceTriggers = snapshot?.priceTriggers ?? EMPTY_TRIGGERS;
     const underlyingQuotes = snapshot?.underlyingQuotes;
@@ -1559,6 +1672,14 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
     const workingOrders = useMemo(
       () => brokerOrders.filter(isBrokerOrderWorking),
       [brokerOrders],
+    );
+
+    const workingEquityOrders = useMemo(
+      () =>
+        equityOrders.filter(
+          (o) => WORKING_BROKER_STATES.has(o.state.toLowerCase()) && o.remainingQuantity > 0,
+        ),
+      [equityOrders],
     );
 
     const rawOpenPositionCountBySymbol = useMemo(() => {
@@ -1835,14 +1956,25 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
         ).length,
       [optionPositions, activeAccountNumber],
     );
+    const tradableEquityCount = useMemo(
+      () =>
+        equityPositions.filter(
+          (p) =>
+            (!activeAccountNumber || p.accountNumber === activeAccountNumber) &&
+            p.tradable &&
+            p.quantity > 0,
+        ).length,
+      [equityPositions, activeAccountNumber],
+    );
+    const tradableTotalCount = tradableOptionCount + tradableEquityCount;
     const headerFlatAllDisabled =
       !isLiveMode ||
       safetyMode === 'SAFE' ||
       isFrozenQuotes ||
       isFlatteningAll ||
-      tradableOptionCount === 0;
+      tradableTotalCount === 0;
     const headerFlatAllDisabledTitle = isFlatteningAll
-      ? 'Closing open option positions…'
+      ? 'Closing open positions…'
       : !isLiveMode
         ? 'Switch from READ-ONLY to LIVE to Close All'
         : safetyMode === 'SAFE'
@@ -1872,7 +2004,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
             {(
               [
                 { id: 'options', shortLabel: 'Options', fullLabel: 'Options', count: optionPositions.length },
-                { id: 'working', shortLabel: 'Working', fullLabel: 'Working', count: workingOrders.length },
+                { id: 'working', shortLabel: 'Working', fullLabel: 'Working', count: workingOrders.length + workingEquityOrders.length },
                 { id: 'equities', shortLabel: 'Eq', fullLabel: 'Equities', count: equityPositions.length },
                 { id: 'activity', shortLabel: 'Log', fullLabel: 'Activity', count: activityItems.length },
               ] as const
@@ -1915,7 +2047,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
             })}
           </div>
 
-          {tradableOptionCount > 0 && (
+          {tradableTotalCount > 0 && (
             <div className="hidden @[360px]:block shrink-0">
               <HoldConfirmButton
                 mode={safetyMode}
@@ -1925,13 +2057,13 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
                 requireHoldEvenWhenOneClick={true}
                 disabled={headerFlatAllDisabled}
                 disabledTitle={headerFlatAllDisabledTitle}
-                holdHint={`Hold 300ms to cancel resting orders & close all ${tradableOptionCount} tradable option position${tradableOptionCount === 1 ? '' : 's'}`}
+                holdHint={`Hold 300ms to review & close all ${tradableOptionCount} option + ${tradableEquityCount} stock position${tradableTotalCount === 1 ? '' : 's'}`}
                 label={
                   <span className="font-mono-num font-bold text-compact tracking-tight">
-                    Close All ({tradableOptionCount})
+                    Close All ({tradableTotalCount})
                   </span>
                 }
-                confirmLabel={`Close All (${tradableOptionCount})`}
+                confirmLabel={`Close All (${tradableTotalCount})`}
                 executingLabel="Closing…"
                 onExecute={onFlattenAllPositions}
                 onInteractionActiveChange={handleInteractionActiveChange}
@@ -2064,6 +2196,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
             standaloneLockedLocals={standaloneLockedLocals}
             lockClockVersion={lockClockVersion}
             equityPositions={equityPositions}
+            workingEquityOrders={workingEquityOrders}
             activityItems={activityItems}
             posByOptionId={posByOptionId}
             chainQuoteByOptionId={chainQuoteByOptionId}
@@ -2094,6 +2227,9 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
             onQuickBuy={onQuickBuy}
             onQuickExit={onQuickExit}
             onFlattenPosition={onFlattenPosition}
+            onFlattenEquityPosition={onFlattenEquityPosition}
+            onCancelEquityOrder={onCancelEquityOrder}
+            onTradeShares={onTradeShares}
             onWalkOrder={onWalkOrder}
             onCancelOrder={onCancelOrder}
             onUnlockReconciling={onUnlockReconciling}
@@ -2165,6 +2301,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
         {/* Pinned Portfolio Net Greeks & Flatten-All Footer */}
         <PortfolioGreeksFooter
           optionPositions={optionPositions}
+          equityPositions={equityPositions}
           activeAccountNumber={activeAccountNumber}
           safetyMode={safetyMode}
           isLiveMode={isLiveMode}

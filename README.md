@@ -177,7 +177,7 @@ Monitor and trade `2` (`2×1`), `4` (`2×2`), or `6` (`2×3`) paired chart + Act
 
 ## Download & Install (No Terminal Required)
 
-You do **not** need Node.js, Git, or any command-line tools. Pick the one-click download for your computer below — Windows installs auto-update automatically, and macOS preview builds update anytime by re-downloading the Mac link below (automatic macOS updates activate once Apple notarization is enabled).
+You do **not** need Node.js, Git, or any command-line tools. Pick the one-click download for your computer below — macOS builds are **Apple Developer signed & notarized** with automatic in-app updates, and Windows builds auto-update via GitHub Releases.
 
 ### Step 1 — Download the Right Installer
 
@@ -196,13 +196,10 @@ You do **not** need Node.js, Git, or any command-line tools. Pick the one-click 
 
 ### Step 2 — Install & Open (Zero Terminal Commands)
 
-#### On Mac (macOS)
+#### On Mac (macOS — Apple Signed & Notarized)
 1. Double-click the downloaded `.dmg` file (`Better-Robinhood-mac-Apple-Silicon.dmg` or `Better-Robinhood-mac-Intel.dmg`).
-2. Drag **Better Robinhood** into your **Applications** folder, then open **Applications** and double-click **Better Robinhood**.
-3. **First launch only (Apple security prompt):** Because this is a free open-source preview build (not yet notarized with a paid Apple Developer certificate), macOS will show a security warning the very first time you open it. **No Terminal commands are needed:**
-   - **macOS Sequoia (15+) & Sonoma:** Click **Done** (or **OK**) on the popup → open **System Settings** → **Privacy & Security** → scroll down to the **Security** section → click **Open Anyway** next to *"Better Robinhood was blocked"* → click **Open Anyway** (or **Open**) and confirm with your Mac password or Touch ID.
-   - **Older macOS:** In **Applications**, **Right-click** (or Control-click) **Better Robinhood** → click **Open** → click **Open** on the confirmation dialog.
-4. That's it! From now on, Better Robinhood opens with a normal double-click. *(To update while macOS builds are unsigned preview releases, simply re-download the Mac link above and replace the app in **Applications**.)*
+2. Drag **Better Robinhood** into your **Applications** folder.
+3. Open **Applications** and double-click **Better Robinhood** — it's signed with an Apple Developer ID certificate and notarized by Apple, so it opens cleanly with zero Gatekeeper workarounds and updates automatically!
 
 #### On Windows (Windows 10 / 11)
 1. Double-click the downloaded **`Better-Robinhood-Windows.exe`** file.
@@ -388,8 +385,9 @@ Yes — run `npm run dev:sim` and open `http://127.0.0.1:41974`. Simulation Mode
 - [x] Desk (`Alt+1`) & ToS Flexible Grid (`Alt+2`) with 161-rung Active Trader DOM & 40-level L2 Book
 - [x] SMART Midpoint Chase, 3-lane `RateGovernor`, and `ORDER_STATE_DELTA` WebSocket frames
 - [x] Local Price Triggers, Trailing Stops, OCO Brackets, 1-Click Roll, Privacy Mode (`Shift+P`), OS `safeStorage`, Desktop Fill Alerts & Audit CSV export
-- [ ] Full **Shares (Equities)** trading support (Desk ticket, ToS Grid Stock DOM, covered-call collateral protection & equity OCO brackets)
-- [ ] Apple Developer notarization & Windows Authenticode code-signing in release CI
+- [x] Apple Developer ID code signing & notarization for macOS (Apple Silicon & Intel) with automatic in-app updates
+- [x] Full **Shares (Equities)** trading support (Desk ticket, ToS Grid Stock DOM, fractional shares & `$` notional, Extended/24H sessions, covered-call collateral protection & Flatten All confirmation modal)
+- [ ] Windows Authenticode code-signing in release CI
 - [ ] Native multi-leg spread order builder & combo payoff analytics
 - [ ] Linux desktop packaging (`.AppImage` / `.deb`)
 - [ ] Customizable hotkey remapping & exportable workspace layout presets

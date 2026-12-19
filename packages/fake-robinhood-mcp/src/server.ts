@@ -31,6 +31,7 @@ import {
   priceOptionContract,
   type SimAccount,
   type SimBrokerState,
+  type SimEquityOrder,
   type SimOptionInstrument,
   type SimOptionOrder,
   type SimOptionPosition,
@@ -540,6 +541,94 @@ function buildDefaultToolDefinitions(): McpToolDefinition[] {
           approval_ids: { type: ['null', 'array'], items: { type: 'string' } },
         },
         required: ['account_number'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'get_equity_orders',
+      description: 'List equity (stock/ETF) orders for an account with optional status/symbol filtering.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          account_number: { type: 'string' },
+          symbol: { type: 'string' },
+          status: { type: 'string', enum: ['all', 'open', 'filled', 'cancelled'] },
+          cursor: { type: 'string' },
+        },
+        required: ['account_number'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'review_equity_order',
+      description: 'Dry-run review of an equity (stock/ETF) order before placement.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          account_number: { type: 'string' },
+          symbol: { type: 'string' },
+          side: { type: 'string', enum: ['buy', 'sell'] },
+          order_type: { type: 'string', enum: ['market', 'limit', 'stop', 'stop_limit'] },
+          quantity: { type: ['number', 'string'] },
+          dollar_amount: { type: ['number', 'string'] },
+          price: { type: 'string' },
+          stop_price: { type: 'string' },
+          time_in_force: { type: 'string', enum: ['gfd', 'gtc'] },
+          market_hours: { type: 'string', enum: ['regular_hours', 'extended_hours', 'all_day_hours'] },
+        },
+        required: ['account_number', 'symbol', 'side'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'place_equity_order',
+      description: 'Place an equity (stock/ETF) order on an agentic-enabled account.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          account_number: { type: 'string' },
+          ref_id: { type: 'string' },
+          symbol: { type: 'string' },
+          side: { type: 'string', enum: ['buy', 'sell'] },
+          order_type: { type: 'string', enum: ['market', 'limit', 'stop', 'stop_limit'] },
+          quantity: { type: ['number', 'string'] },
+          dollar_amount: { type: ['number', 'string'] },
+          price: { type: 'string' },
+          stop_price: { type: 'string' },
+          time_in_force: { type: 'string', enum: ['gfd', 'gtc'] },
+          market_hours: { type: 'string', enum: ['regular_hours', 'extended_hours', 'all_day_hours'] },
+        },
+        required: ['account_number', 'symbol', 'side'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'cancel_equity_order',
+      description: 'Cancel an open equity (stock/ETF) order by order_id.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          account_number: { type: 'string' },
+          order_id: { type: 'string' },
+        },
+        required: ['order_id'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'replace_equity_order',
+      description: 'Replace price or quantity on an open equity (stock/ETF) order.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          account_number: { type: 'string' },
+          order_id: { type: 'string' },
+          price: { type: 'string' },
+          stop_price: { type: 'string' },
+          quantity: { type: ['number', 'string'] },
+          time_in_force: { type: 'string', enum: ['gfd', 'gtc'] },
+        },
+        required: ['order_id', 'price'],
         additionalProperties: false,
       },
     },
@@ -1742,6 +1831,16 @@ export class FakeRobinhoodMcpServer {
         return this.toolGetOptionHistoricals(args);
       case 'get_trade_approvals':
         return this.toolGetTradeApprovals(args);
+      case 'get_equity_orders':
+        return { isError: false, payload: this.toolGetEquityOrders(args) };
+      case 'review_equity_order':
+        return this.toolReviewEquityOrder(args);
+      case 'place_equity_order':
+        return this.toolPlaceEquityOrder(args, opts.forceAwaitingApproval);
+      case 'cancel_equity_order':
+        return this.toolCancelEquityOrder(args);
+      case 'replace_equity_order':
+        return this.toolReplaceEquityOrder(args);
       default:
         return {
           isError: true,
@@ -1848,10 +1947,17 @@ export class FakeRobinhoodMcpServer {
       const bidSub = q ? q.bidSubCents : lastSub;
       const askSub = q ? q.askSubCents : lastSub;
       const prevSub = q ? q.previousCloseSubCents : lastSub;
+      const heldForSells = this.computeWorkingEquitySellQty(p.accountNumber, p.symbol);
+      const heldForCollateral = p.sharesHeldForOptionsCollateral ?? 0;
+      const pendingOptionsEvents = p.sharesPendingFromOptionsEvents ?? 0;
       return {
         account_number: p.accountNumber,
+        instrument_id: `eq-inst-${p.symbol.toLowerCase()}`,
         symbol: p.symbol,
         quantity: p.quantity.toFixed(4),
+        shares_held_for_sells: heldForSells.toFixed(4),
+        shares_held_for_options_collateral: heldForCollateral.toFixed(4),
+        shares_pending_from_options_events: pendingOptionsEvents.toFixed(4),
         average_buy_price: (p.averageBuyPriceSubCents / SUBCENTS_PER_DOLLAR).toFixed(4),
         last_trade_price: (lastSub / SUBCENTS_PER_DOLLAR).toFixed(4),
         bid_price: (bidSub / SUBCENTS_PER_DOLLAR).toFixed(4),
@@ -1861,6 +1967,397 @@ export class FakeRobinhoodMcpServer {
       };
     });
     return { results };
+  }
+
+  private computeWorkingEquitySellQty(accountNumber: string, symbol: string): number {
+    let total = 0;
+    for (const ord of this.state.equityOrders.values()) {
+      if (ord.accountNumber !== accountNumber || ord.symbol !== symbol) continue;
+      if (ord.side !== 'sell' || !isWorkingOrderState(ord.state)) continue;
+      total += ord.remainingQuantity;
+    }
+    return Number(total.toFixed(6));
+  }
+
+  private serializeEquityOrder(ord: SimEquityOrder): Record<string, unknown> {
+    return {
+      id: ord.id,
+      order_id: ord.id,
+      ref_id: ord.refId,
+      account_number: ord.accountNumber,
+      instrument_id: `eq-inst-${ord.symbol.toLowerCase()}`,
+      symbol: ord.symbol,
+      side: ord.side,
+      type: ord.orderType,
+      order_type: ord.orderType,
+      time_in_force: ord.timeInForce,
+      market_hours: ord.marketHours,
+      quantity: ord.quantity.toFixed(6).replace(/\.?0+$/, ''),
+      cumulative_quantity: ord.processedQuantity.toFixed(6).replace(/\.?0+$/, ''),
+      processed_quantity: ord.processedQuantity.toFixed(6).replace(/\.?0+$/, ''),
+      remaining_quantity: ord.remainingQuantity.toFixed(6).replace(/\.?0+$/, ''),
+      canceled_quantity: ord.canceledQuantity.toFixed(6).replace(/\.?0+$/, ''),
+      price:
+        ord.limitPriceSubCents !== null && ord.limitPriceSubCents > 0
+          ? (ord.limitPriceSubCents / SUBCENTS_PER_DOLLAR).toFixed(
+              ord.limitPriceSubCents < SUBCENTS_PER_DOLLAR && ord.limitPriceSubCents % 100 !== 0 ? 4 : 2,
+            )
+          : null,
+      stop_price:
+        ord.stopPriceSubCents !== null && ord.stopPriceSubCents > 0
+          ? (ord.stopPriceSubCents / SUBCENTS_PER_DOLLAR).toFixed(
+              ord.stopPriceSubCents < SUBCENTS_PER_DOLLAR && ord.stopPriceSubCents % 100 !== 0 ? 4 : 2,
+            )
+          : null,
+      average_price:
+        ord.averageFillPriceSubCents !== null && ord.averageFillPriceSubCents > 0
+          ? (ord.averageFillPriceSubCents / SUBCENTS_PER_DOLLAR).toFixed(4)
+          : null,
+      dollar_amount: ord.notionalCents !== null ? (ord.notionalCents / 100).toFixed(2) : null,
+      state: ord.state,
+      is_replaceable: ord.isReplaceable,
+      reject_reason: ord.rejectReason,
+      placed_agent: ord.placedAgent,
+      agent_initiated: ord.agentInitiated,
+      created_at: new Date(ord.createdAtMs).toISOString(),
+      updated_at: new Date(ord.updatedAtMs).toISOString(),
+    };
+  }
+
+  private toolGetEquityOrders(args: Record<string, unknown>): unknown {
+    const accountNumber = asString(args['account_number']);
+    const symbolFilter = asString(args['symbol'])?.toUpperCase();
+    const statusFilter = (asString(args['status']) ?? 'all').toLowerCase();
+    const orders = Array.from(this.state.equityOrders.values())
+      .filter((ord) => {
+        if (accountNumber && ord.accountNumber !== accountNumber) return false;
+        if (symbolFilter && ord.symbol !== symbolFilter) return false;
+        if (statusFilter === 'open') return isWorkingOrderState(ord.state);
+        if (statusFilter === 'filled') return ord.state === 'filled';
+        if (statusFilter === 'cancelled') return ord.state === 'cancelled';
+        return true;
+      })
+      .sort((a, b) => b.createdAtMs - a.createdAtMs);
+    return { results: orders.map((o) => this.serializeEquityOrder(o)), next_cursor: null };
+  }
+
+  private applyEquityFill(ord: SimEquityOrder, fillQty: number, fillPriceSubCents: number): void {
+    const acct = this.state.accounts.get(ord.accountNumber);
+    const totalCents = Math.round((fillPriceSubCents * fillQty) / 100);
+    const existingIdx = this.state.equityPositions.findIndex(
+      (p) => p.accountNumber === ord.accountNumber && p.symbol === ord.symbol,
+    );
+
+    if (ord.side === 'buy') {
+      if (acct) {
+        acct.cashCents = Math.max(0, acct.cashCents - totalCents);
+        acct.buyingPowerCents = Math.max(0, acct.buyingPowerCents - totalCents);
+        acct.optionsBuyingPowerCents = Math.max(0, acct.optionsBuyingPowerCents - totalCents);
+      }
+      if (existingIdx >= 0) {
+        const pos = this.state.equityPositions[existingIdx]!;
+        const newQty = Number((pos.quantity + fillQty).toFixed(6));
+        const weightedAvg = Math.round(
+          (pos.averageBuyPriceSubCents * pos.quantity + fillPriceSubCents * fillQty) / newQty,
+        );
+        pos.quantity = newQty;
+        pos.averageBuyPriceSubCents = weightedAvg;
+      } else {
+        this.state.equityPositions.push({
+          accountNumber: ord.accountNumber,
+          symbol: ord.symbol,
+          quantity: Number(fillQty.toFixed(6)),
+          averageBuyPriceSubCents: fillPriceSubCents,
+        });
+      }
+    } else {
+      if (acct) {
+        acct.cashCents += totalCents;
+        acct.buyingPowerCents += totalCents;
+        acct.optionsBuyingPowerCents += totalCents;
+      }
+      if (existingIdx >= 0) {
+        const pos = this.state.equityPositions[existingIdx]!;
+        const remaining = Number(Math.max(0, pos.quantity - fillQty).toFixed(6));
+        if (remaining <= 0.000001) {
+          this.state.equityPositions.splice(existingIdx, 1);
+        } else {
+          pos.quantity = remaining;
+        }
+      }
+    }
+  }
+
+  private toolReviewEquityOrder(args: Record<string, unknown>): { isError: boolean; payload: unknown } {
+    const accountNumber = asString(args['account_number']) ?? 'RH-AG-4821';
+    const symbol = (asString(args['symbol']) ?? '').toUpperCase();
+    const side = (asString(args['side']) ?? 'buy').toLowerCase() as OptionSide;
+    const acct = this.state.accounts.get(accountNumber);
+    if (!acct) {
+      return { isError: true, payload: { error: 'ACCOUNT_NOT_FOUND', message: `Unknown account: ${accountNumber}` } };
+    }
+    if (!acct.agenticAllowed) {
+      return {
+        isError: true,
+        payload: { error: 'AGENTIC_TRADING_DISABLED', message: 'Account does not permit agentic equity orders.' },
+      };
+    }
+    const q = this.state.equityQuotes.get(symbol);
+    const refPriceSub = q ? (side === 'buy' ? q.askSubCents : q.bidSubCents) : 100 * SUBCENTS_PER_DOLLAR;
+    const rawQty = Number(args['quantity'] ?? 0);
+    const rawDollar = Number(args['dollar_amount'] ?? 0);
+    const qty = rawQty > 0 ? rawQty : rawDollar > 0 && refPriceSub > 0 ? Number(((rawDollar * SUBCENTS_PER_DOLLAR) / refPriceSub).toFixed(6)) : 0;
+    if (qty <= 0) {
+      return { isError: true, payload: { error: 'INVALID_QUANTITY', message: 'Quantity or dollar_amount must be > 0.' } };
+    }
+    const estCostCents = Math.round((refPriceSub * qty) / 100);
+    return {
+      isError: false,
+      payload: {
+        account_number: accountNumber,
+        symbol,
+        side,
+        quantity: qty,
+        estimated_cost: (estCostCents / 100).toFixed(2),
+        buying_power_impact: side === 'buy' ? (estCostCents / 100).toFixed(2) : '0.00',
+        warnings: [],
+      },
+    };
+  }
+
+  private toolPlaceEquityOrder(
+    args: Record<string, unknown>,
+    forceAwaitingApproval = false,
+  ): { isError: boolean; payload: unknown } {
+    const accountNumber = asString(args['account_number']) ?? 'RH-AG-4821';
+    const symbol = (asString(args['symbol']) ?? '').toUpperCase();
+    const side = (asString(args['side']) ?? 'buy').toLowerCase() as OptionSide;
+    const orderTypeRaw = (asString(args['order_type']) ?? asString(args['type']) ?? 'limit').toLowerCase();
+    const orderType: SimEquityOrder['orderType'] =
+      orderTypeRaw === 'market' || orderTypeRaw === 'stop' || orderTypeRaw === 'stop_limit'
+        ? orderTypeRaw
+        : 'limit';
+    const tifRaw = (asString(args['time_in_force']) ?? 'gfd').toLowerCase();
+    const timeInForce: 'gfd' | 'gtc' = tifRaw === 'gtc' ? 'gtc' : 'gfd';
+    const mhRaw = (asString(args['market_hours']) ?? 'regular_hours').toLowerCase();
+    const marketHours: SimEquityOrder['marketHours'] =
+      mhRaw === 'extended_hours' || mhRaw === 'all_day_hours' ? mhRaw : 'regular_hours';
+    const refId = asString(args['ref_id']) ?? `sim-eq-ref-${++this.state.orderSeq}`;
+
+    const existingId = this.state.equityOrdersByRefId.get(refId);
+    if (existingId) {
+      const existing = this.state.equityOrders.get(existingId);
+      if (existing) {
+        return { isError: false, payload: { order: this.serializeEquityOrder(existing) } };
+      }
+    }
+
+    const acct = this.state.accounts.get(accountNumber);
+    if (!acct) {
+      return { isError: true, payload: { error: 'ACCOUNT_NOT_FOUND', message: `Unknown account: ${accountNumber}` } };
+    }
+    if (!acct.agenticAllowed) {
+      return {
+        isError: true,
+        payload: { error: 'AGENTIC_TRADING_DISABLED', message: 'Primary account is read-only. Switch to Agentic account.' },
+      };
+    }
+
+    let q = this.state.equityQuotes.get(symbol);
+    if (!q) {
+      const syntheticLast = 100 * SUBCENTS_PER_DOLLAR;
+      q = {
+        symbol,
+        lastPriceSubCents: syntheticLast,
+        bidSubCents: syntheticLast - 100,
+        askSubCents: syntheticLast + 100,
+        previousCloseSubCents: syntheticLast,
+        sparkline: [100, 100],
+        updatedAtMs: this.state.nowMs,
+      };
+      this.state.equityQuotes.set(symbol, q);
+    }
+
+    const limitPriceSubCents =
+      args['price'] !== undefined && args['price'] !== null && String(args['price']).trim() !== ''
+        ? parseDecimalToSubCents(String(args['price']))
+        : null;
+    const stopPriceSubCents =
+      args['stop_price'] !== undefined && args['stop_price'] !== null && String(args['stop_price']).trim() !== ''
+        ? parseDecimalToSubCents(String(args['stop_price']))
+        : null;
+
+    const rawQty = Number(args['quantity'] ?? 0);
+    const rawDollar = Number(args['dollar_amount'] ?? 0);
+    const notionalCents = rawDollar > 0 ? Math.round(rawDollar * 100) : null;
+    const refPriceSub =
+      limitPriceSubCents && limitPriceSubCents > 0
+        ? limitPriceSubCents
+        : side === 'buy'
+          ? q.askSubCents || q.lastPriceSubCents
+          : q.bidSubCents || q.lastPriceSubCents;
+    const quantity =
+      rawQty > 0
+        ? Number(rawQty.toFixed(6))
+        : notionalCents !== null && refPriceSub > 0
+          ? Number(((notionalCents * 100) / refPriceSub).toFixed(6))
+          : 0;
+    if (quantity <= 0) {
+      return { isError: true, payload: { error: 'INVALID_QUANTITY', message: 'Share quantity must be positive.' } };
+    }
+
+    if (side === 'sell') {
+      const pos = this.state.equityPositions.find((p) => p.accountNumber === accountNumber && p.symbol === symbol);
+      const heldForSells = this.computeWorkingEquitySellQty(accountNumber, symbol);
+      const heldForCollateral = pos?.sharesHeldForOptionsCollateral ?? 0;
+      const available = pos ? Math.max(0, Number((pos.quantity - heldForSells - heldForCollateral).toFixed(6))) : 0;
+      if (quantity > available + 1e-6) {
+        return {
+          isError: true,
+          payload: {
+            error: 'INSUFFICIENT_SHARES',
+            message: `Insufficient available ${symbol} shares to sell (${available} available; ${heldForCollateral} held as options collateral, ${heldForSells} in open sells).`,
+          },
+        };
+      }
+    } else {
+      const estCostCents = notionalCents ?? Math.round((refPriceSub * quantity) / 100);
+      if (estCostCents > acct.buyingPowerCents) {
+        return {
+          isError: true,
+          payload: {
+            error: 'INSUFFICIENT_BUYING_POWER',
+            message: `Order notional ($${(estCostCents / 100).toFixed(2)}) exceeds buying power ($${(acct.buyingPowerCents / 100).toFixed(2)}).`,
+          },
+        };
+      }
+    }
+
+    const orderId = `eq-ord-sim-${String(++this.state.orderSeq).padStart(5, '0')}`;
+    const now = this.state.nowMs;
+
+    let fillsNow = false;
+    let fillPrice = side === 'buy' ? q.askSubCents || q.lastPriceSubCents : q.bidSubCents || q.lastPriceSubCents;
+
+    if (!forceAwaitingApproval) {
+      if (orderType === 'market') {
+        fillsNow = true;
+      } else if (orderType === 'limit' && limitPriceSubCents !== null) {
+        if (side === 'buy' && limitPriceSubCents >= q.askSubCents) {
+          fillsNow = true;
+          fillPrice = Math.min(limitPriceSubCents, q.askSubCents);
+        } else if (side === 'sell' && limitPriceSubCents <= q.bidSubCents) {
+          fillsNow = true;
+          fillPrice = Math.max(limitPriceSubCents, q.bidSubCents);
+        }
+      } else if (orderType === 'stop' && stopPriceSubCents !== null) {
+        const triggered =
+          (side === 'buy' && q.lastPriceSubCents >= stopPriceSubCents) ||
+          (side === 'sell' && q.lastPriceSubCents <= stopPriceSubCents);
+        if (triggered) fillsNow = true;
+      } else if (orderType === 'stop_limit' && stopPriceSubCents !== null && limitPriceSubCents !== null) {
+        const triggered =
+          (side === 'buy' && q.lastPriceSubCents >= stopPriceSubCents) ||
+          (side === 'sell' && q.lastPriceSubCents <= stopPriceSubCents);
+        if (triggered) {
+          if (side === 'buy' && limitPriceSubCents >= q.askSubCents) {
+            fillsNow = true;
+            fillPrice = Math.min(limitPriceSubCents, q.askSubCents);
+          } else if (side === 'sell' && limitPriceSubCents <= q.bidSubCents) {
+            fillsNow = true;
+            fillPrice = Math.max(limitPriceSubCents, q.bidSubCents);
+          }
+        }
+      }
+    }
+
+    const ord: SimEquityOrder = {
+      id: orderId,
+      refId,
+      accountNumber,
+      symbol,
+      side,
+      orderType,
+      timeInForce,
+      marketHours,
+      limitPriceSubCents,
+      stopPriceSubCents,
+      averageFillPriceSubCents: fillsNow ? fillPrice : null,
+      notionalCents,
+      quantity,
+      processedQuantity: fillsNow ? quantity : 0,
+      remainingQuantity: fillsNow ? 0 : quantity,
+      canceledQuantity: 0,
+      state: forceAwaitingApproval ? 'queued' : fillsNow ? 'filled' : 'confirmed',
+      isReplaceable: !fillsNow && !forceAwaitingApproval && (orderType === 'limit' || orderType === 'stop_limit'),
+      rejectReason: null,
+      placedAgent: 'better-robinhood-cockpit',
+      agentInitiated: true,
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+
+    this.state.equityOrders.set(orderId, ord);
+    this.state.equityOrdersByRefId.set(refId, orderId);
+    if (fillsNow) {
+      this.applyEquityFill(ord, quantity, fillPrice);
+    }
+
+    return { isError: false, payload: { order: this.serializeEquityOrder(ord) } };
+  }
+
+  private toolCancelEquityOrder(args: Record<string, unknown>): { isError: boolean; payload: unknown } {
+    const orderId = asString(args['order_id']) ?? asString(args['id']) ?? '';
+    const ord = this.state.equityOrders.get(orderId);
+    if (!ord) {
+      return { isError: true, payload: { error: 'ORDER_NOT_FOUND', message: `Equity order not found: ${orderId}` } };
+    }
+    if (isWorkingOrderState(ord.state)) {
+      ord.canceledQuantity = ord.remainingQuantity;
+      ord.remainingQuantity = 0;
+      ord.state = 'cancelled';
+      ord.isReplaceable = false;
+      ord.updatedAtMs = this.state.nowMs;
+    }
+    return { isError: false, payload: { order: this.serializeEquityOrder(ord) } };
+  }
+
+  private toolReplaceEquityOrder(args: Record<string, unknown>): { isError: boolean; payload: unknown } {
+    const orderId = asString(args['order_id']) ?? asString(args['id']) ?? '';
+    const ord = this.state.equityOrders.get(orderId);
+    if (!ord) {
+      return { isError: true, payload: { error: 'ORDER_NOT_FOUND', message: `Equity order not found: ${orderId}` } };
+    }
+    if (!isWorkingOrderState(ord.state)) {
+      return { isError: true, payload: { error: 'ORDER_NOT_OPEN', message: `Cannot replace order in state ${ord.state}` } };
+    }
+    const newLimit = parseDecimalToSubCents(String(args['price'] ?? '0'));
+    if (newLimit <= 0) {
+      return { isError: true, payload: { error: 'INVALID_PRICE', message: 'Replacement price must be > 0.' } };
+    }
+    ord.limitPriceSubCents = newLimit;
+    if (args['stop_price'] !== undefined && String(args['stop_price']).trim() !== '') {
+      ord.stopPriceSubCents = parseDecimalToSubCents(String(args['stop_price']));
+    }
+    ord.updatedAtMs = this.state.nowMs;
+
+    const q = this.state.equityQuotes.get(ord.symbol);
+    if (q && ord.orderType === 'limit') {
+      const fillsNow =
+        (ord.side === 'buy' && newLimit >= q.askSubCents) ||
+        (ord.side === 'sell' && newLimit <= q.bidSubCents);
+      if (fillsNow) {
+        const fillPrice = ord.side === 'buy' ? Math.min(newLimit, q.askSubCents) : Math.max(newLimit, q.bidSubCents);
+        const fillQty = ord.remainingQuantity;
+        ord.processedQuantity = ord.quantity;
+        ord.remainingQuantity = 0;
+        ord.averageFillPriceSubCents = fillPrice;
+        ord.state = 'filled';
+        ord.isReplaceable = false;
+        this.applyEquityFill(ord, fillQty, fillPrice);
+      }
+    }
+    return { isError: false, payload: { order: this.serializeEquityOrder(ord) } };
   }
 
   private computeWorkingCloseQty(accountNumber: string, optionId: string, side: OptionSide): number {
@@ -3245,6 +3742,19 @@ export class FakeRobinhoodMcpServer {
         }) as number;
         account.buyingPowerCents += releasedCollateral;
         account.optionsBuyingPowerCents += releasedCollateral;
+        if (instrument.optionType === 'call') {
+          const eqPos = this.state.equityPositions.find(
+            (p) =>
+              p.accountNumber === account.accountNumber &&
+              p.symbol.toUpperCase() === instrument.symbol.toUpperCase(),
+          );
+          if (eqPos && (eqPos.sharesHeldForOptionsCollateral ?? 0) > 0) {
+            eqPos.sharesHeldForOptionsCollateral = Math.max(
+              0,
+              (eqPos.sharesHeldForOptionsCollateral ?? 0) - closedQty * mult,
+            );
+          }
+        }
         const remaining = existing.quantity - closedQty;
         if (remaining <= 0) {
           this.state.optionPositions.delete(key);

@@ -9,6 +9,8 @@ import {
   type BrokerOrder,
   type CockpitSnapshot,
   type CreatePriceTriggerRequest,
+  type EquityOrderIntentInput,
+  type EquityPosition,
   type LocalOrderRecord,
   type OptionAction,
   type OptionContractQuote,
@@ -158,6 +160,8 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         parentOrderId: null,
         sagaId: null,
         accountNumber: intent.accountNumber,
+        assetClass: 'option',
+        symbol: intent.symbol,
         optionId: intent.optionId,
         contractLabel: `${intent.symbol} ${formatStrikeCompact(intent.strikeSubCents)}${
           intent.optionType === 'call' ? 'C' : 'P'
@@ -676,26 +680,30 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
       return;
     }
     if (flatteningAllRef.current) return;
-    const tradable = snap.optionPositions.filter(
+    const tradableOptions = snap.optionPositions.filter(
       (p) => p.accountNumber === activeAccountNumber && p.tradable && p.quantity > 0,
     );
-    if (tradable.length === 0) {
+    const tradableEquities = snap.equityPositions.filter(
+      (p) => p.accountNumber === activeAccountNumber && p.tradable && p.quantity > 0,
+    );
+    if (tradableOptions.length === 0 && tradableEquities.length === 0) {
       pushToast('info', 'No Tradable Positions', 'Nothing open to flatten in active account.');
       return;
     }
     flatteningAllRef.current = true;
     setIsFlatteningAll(true);
-    for (const pos of tradable) {
+    for (const pos of tradableOptions) {
       flatteningOptionIdsRef.current.add(pos.optionId);
     }
     setFlatteningOptionIds(new Set(flatteningOptionIdsRef.current));
     try {
       soundEngine.playSubmit();
-      for (const pos of tradable) {
+      for (const pos of tradableOptions) {
         triggerRowFlash(pos.optionId, 'submit');
       }
-      const results = await Promise.allSettled(
-        tradable.map((pos) =>
+      // Step 1: Close all option positions first (releases any covered-call equity collateral)
+      const optResults = await Promise.allSettled(
+        tradableOptions.map((pos) =>
           cockpitApi.flattenPosition({
             accountNumber: pos.accountNumber,
             optionId: pos.optionId,
@@ -703,10 +711,41 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
           }),
         ),
       );
+      // Track any short-call symbols that did not confirm FILLED so covered-call collateral isn't blindly raced
+      const unfilledShortCallSymbols = new Set<string>();
+      optResults.forEach((res, idx) => {
+        const pos = tradableOptions[idx]!;
+        if (pos.positionType === 'short' && pos.optionType === 'call') {
+          const filled =
+            res.status === 'fulfilled' && res.value?.order?.state === 'FILLED';
+          if (!filled) {
+            unfilledShortCallSymbols.add(pos.symbol.trim().toUpperCase());
+          }
+        }
+      });
+
+      // Step 2: Liquidate all tradable stock / ETF positions (server refreshes collateral positions when needed)
+      const eqResults = await Promise.allSettled(
+        tradableEquities.map((eq) => {
+          const sym = eq.symbol.trim().toUpperCase();
+          if ((eq.collateralHeldQty ?? 0) > 0 && unfilledShortCallSymbols.has(sym)) {
+            return Promise.reject(
+              new Error(
+                `${sym} short call has not filled yet — shares remain locked as covered-call collateral`,
+              ),
+            );
+          }
+          return cockpitApi.flattenEquityPosition({
+            accountNumber: eq.accountNumber,
+            symbol: eq.symbol,
+            aggressionTicks: 1,
+          });
+        }),
+      );
       const failedLabels: string[] = [];
       let firstErrorMsg: string | null = null;
-      results.forEach((res, idx) => {
-        const pos = tradable[idx]!;
+      optResults.forEach((res, idx) => {
+        const pos = tradableOptions[idx]!;
         const cp = pos.optionType === 'call' ? 'C' : 'P';
         const contractLabel = `${pos.symbol} ${formatStrikeCompact(pos.strikeSubCents)}${cp}`;
         if (res.status === 'rejected') {
@@ -726,13 +765,23 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
           }
         }
       });
+      eqResults.forEach((res, idx) => {
+        const eq = tradableEquities[idx]!;
+        if (res.status === 'rejected') {
+          failedLabels.push(`${eq.symbol} shares`);
+          if (!firstErrorMsg && res.reason instanceof Error && res.reason.message) {
+            firstErrorMsg = res.reason.message;
+          }
+        }
+      });
+      const totalAttempted = tradableOptions.length + tradableEquities.length;
       const failed = failedLabels.length;
-      const succeeded = results.length - failed;
+      const succeeded = totalAttempted - failed;
       if (failed === 0) {
         pushToast(
           'warning',
           `Flatten All Dispatched (${succeeded})`,
-          'Cancelling working orders & closing all tradable positions.',
+          `Closing ${tradableOptions.length} option${tradableOptions.length === 1 ? '' : 's'} and ${tradableEquities.length} stock${tradableEquities.length === 1 ? '' : 's'}.`,
         );
       } else {
         soundEngine.playReject();
@@ -747,14 +796,14 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
           'error',
           succeeded === 0
             ? `Flatten All Failed (${failed})`
-            : `Flatten All Partial (${succeeded}/${results.length})`,
+            : `Flatten All Partial (${succeeded}/${totalAttempted})`,
           detail,
         );
       }
     } finally {
       flatteningAllRef.current = false;
       setIsFlatteningAll(false);
-      for (const pos of tradable) {
+      for (const pos of tradableOptions) {
         flatteningOptionIdsRef.current.delete(pos.optionId);
       }
       setFlatteningOptionIds(new Set(flatteningOptionIdsRef.current));
@@ -1042,6 +1091,125 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
     [pushToast],
   );
 
+  const handleSubmitEquityOrder = useCallback(
+    async (refId: string, intent: EquityOrderIntentInput): Promise<boolean> => {
+      try {
+        soundEngine.playSubmit();
+        const res = await cockpitApi.submitEquityOrder({
+          refId,
+          intent: {
+            ...intent,
+            symbol: intent.symbol.trim().toUpperCase(),
+            orderType: intent.orderType ?? 'limit',
+            limitPriceSubCents: intent.limitPriceSubCents ?? 0,
+            timeInForce: intent.timeInForce ?? 'gfd',
+            marketHours: intent.marketHours ?? 'regular_hours',
+            skipBrokerReview: intent.skipBrokerReview ?? true,
+            ackWideSpread: intent.ackWideSpread ?? false,
+            ackCollarOverride: intent.ackCollarOverride ?? false,
+          },
+        });
+        if (res.order.state === 'FILLED') {
+          soundEngine.playFill();
+          pushToast(
+            'success',
+            `${intent.side.toUpperCase()} ${intent.symbol.toUpperCase()} Filled`,
+            res.order.contractLabel,
+          );
+        } else {
+          pushToast(
+            'info',
+            `${intent.side.toUpperCase()} ${intent.symbol.toUpperCase()} Submitted`,
+            `${res.order.contractLabel} (${res.order.state})`,
+          );
+        }
+        return true;
+      } catch (err) {
+        soundEngine.playReject();
+        const rawMsg = err instanceof Error ? err.message : 'Equity order failed';
+        const formatted = formatActionableError(rawMsg);
+        pushToast(
+          'error',
+          `${intent.symbol.toUpperCase()} Order Rejected`,
+          privacyModeRef.current ? redactSensitiveMessage(formatted || rawMsg) : (formatted || rawMsg),
+        );
+        return false;
+      }
+    },
+    [pushToast],
+  );
+
+  const handleCancelEquityOrder = useCallback(
+    async (brokerOrderId: string) => {
+      try {
+        await cockpitApi.cancelEquityOrder(brokerOrderId);
+        soundEngine.playCancel();
+        pushToast('info', 'Equity Order Cancelled');
+      } catch (err) {
+        soundEngine.playReject();
+        pushToast('error', 'Cancel Equity Order Failed', err instanceof Error ? err.message : undefined);
+      }
+    },
+    [pushToast],
+  );
+
+  const handleWalkEquityOrder = useCallback(
+    async (brokerOrderId: string, newLimitPriceSubCents: number, ackCollarOverride = false) => {
+      try {
+        soundEngine.playGlassyTick();
+        await cockpitApi.walkEquityOrder({ brokerOrderId, newLimitPriceSubCents, ackCollarOverride });
+        pushToast('info', `Replaced Equity Limit @ $${(newLimitPriceSubCents / 10_000).toFixed(2)}`);
+      } catch (err) {
+        soundEngine.playReject();
+        pushToast('error', 'Walk Equity Order Failed', err instanceof Error ? err.message : undefined);
+      }
+    },
+    [pushToast],
+  );
+
+  const handleFlattenEquityPosition = useCallback(
+    async (pos: EquityPosition, maxQuantity?: number): Promise<boolean> => {
+      const snap = snapshotRef.current;
+      if (!snap || snap.policy.mode !== 'LIVE') {
+        pushToast('warning', 'Flatten Blocked', 'Enable LIVE mode before selling shares.');
+        return false;
+      }
+      if (isFrozenQuotes) {
+        pushToast('warning', 'Quotes Frozen', 'Refresh telemetry before selling shares.');
+        return false;
+      }
+      if (!pos.tradable) {
+        pushToast('warning', 'Read-Only Position', 'Switch to Agentic account to trade shares.');
+        return false;
+      }
+      try {
+        soundEngine.playSubmit();
+        await cockpitApi.flattenEquityPosition({
+          accountNumber: pos.accountNumber,
+          symbol: pos.symbol,
+          aggressionTicks: 1,
+          ...(maxQuantity !== undefined ? { maxQuantity } : {}),
+        });
+        pushToast(
+          'warning',
+          maxQuantity !== undefined ? `Selling ${maxQuantity} ${pos.symbol}` : `Flattening ${pos.symbol} Shares`,
+          'Order routed to Robinhood MCP.',
+        );
+        return true;
+      } catch (err) {
+        soundEngine.playReject();
+        const errMsg = err instanceof Error ? err.message : 'Flatten equity failed';
+        pushToast(
+          'error',
+          `Flatten ${pos.symbol} Failed`,
+          privacyModeRef.current ? redactSensitiveMessage(errMsg) : errMsg,
+        );
+        return false;
+      }
+    },
+    [isFrozenQuotes, pushToast],
+  );
+
   return {
     handleSubmitOrder,
     handleDirectLadderOrder,
@@ -1057,5 +1225,9 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
     handleCreatePriceTrigger,
     handleMovePriceTrigger,
     handleCancelPriceTrigger,
+    handleSubmitEquityOrder,
+    handleCancelEquityOrder,
+    handleWalkEquityOrder,
+    handleFlattenEquityPosition,
   };
 }

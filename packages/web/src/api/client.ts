@@ -13,6 +13,11 @@ import {
   type CockpitSnapshot,
   type CreatePriceTriggerRequest,
   type EntitlementStatus,
+  type EquityBrokerOrder,
+  type EquityFlattenRequest,
+  type EquityOrderIntentInput,
+  type EquityOrderSubmitRequest,
+  type EquityOrderWalkRequest,
   type EquityPriceBookSnapshot,
   type GuardEvaluation,
   type LocalOrderRecord,
@@ -850,6 +855,71 @@ class CockpitApiClient {
     return this.request('/api/v1/orders/unlock', {
       method: 'POST',
       body: { optionId, orderId },
+    });
+  }
+
+  public async previewEquityOrder(
+    intent: EquityOrderIntentInput,
+    signal?: AbortSignal,
+  ): Promise<{ evaluation: GuardEvaluation; brokerReview: Record<string, unknown> | null }> {
+    const res = await this.request<{ evaluation: unknown; brokerReview?: Record<string, unknown> | null }>(
+      '/api/v1/equity-orders/preview',
+      { method: 'POST', body: { intent }, signal },
+    );
+    return {
+      evaluation: GuardEvaluationSchema.parse(res.evaluation),
+      brokerReview: res.brokerReview ?? null,
+    };
+  }
+
+  public async submitEquityOrder(req: EquityOrderSubmitRequest): Promise<{
+    ok: boolean;
+    order: LocalOrderRecord;
+    brokerOrder: EquityBrokerOrder | null;
+    evaluation: GuardEvaluation;
+    idempotentReplay: boolean;
+    latencyMs?: number;
+  }> {
+    return this.request('/api/v1/equity-orders/submit', {
+      method: 'POST',
+      body: req,
+    });
+  }
+
+  public async cancelEquityOrder(
+    brokerOrderId: string,
+  ): Promise<{ ok?: boolean; cancelled?: boolean; brokerOrderId: string }> {
+    return this.request('/api/v1/equity-orders/cancel', {
+      method: 'POST',
+      body: { brokerOrderId },
+    });
+  }
+
+  public async walkEquityOrder(
+    req: EquityOrderWalkRequest,
+  ): Promise<{ ok?: boolean; order?: EquityBrokerOrder; aborted?: boolean }> {
+    return this.request('/api/v1/equity-orders/walk', {
+      method: 'POST',
+      body: req,
+    });
+  }
+
+  public async flattenEquityPosition(req: EquityFlattenRequest): Promise<{
+    ok?: boolean;
+    order?: LocalOrderRecord;
+    brokerOrder?: EquityBrokerOrder | null;
+    cancelledWorkingCount?: number;
+  }> {
+    return this.request('/api/v1/equity-orders/flatten', {
+      method: 'POST',
+      body: req,
+    });
+  }
+
+  public async unlockEquitySymbol(symbol: string): Promise<{ ok?: boolean; unlockedCount?: number }> {
+    return this.request('/api/v1/equity-orders/unlock', {
+      method: 'POST',
+      body: { symbol },
     });
   }
 

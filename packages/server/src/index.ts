@@ -15,7 +15,9 @@ export * from './mcp/officialMcpClient.js';
 export * from './ledger/sqliteLedger.js';
 export * from './storage/pgSettingsStore.js';
 export * from './execution/guardrails.js';
+export * from './execution/equityGuardrails.js';
 export * from './execution/executionEngine.js';
+export * from './execution/equityExecutionEngine.js';
 export * from './execution/triggerEngine.js';
 export * from './api/createApp.js';
 

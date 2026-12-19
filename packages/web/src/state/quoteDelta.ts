@@ -238,6 +238,8 @@ export function applyOrderStateDeltaToSnapshot(
     serverNowMs: Math.max(cur.serverNowMs, delta.serverNowMs),
     brokerOrders: delta.brokerOrders,
     optionPositions: delta.optionPositions,
+    equityOrders: delta.equityOrders ?? cur.equityOrders,
+    equityPositions: delta.equityPositions ?? cur.equityPositions,
     activeChain: nextActiveChain,
   };
 }

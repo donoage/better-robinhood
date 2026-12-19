@@ -297,7 +297,7 @@ describe('FakeRobinhoodMcpServer', () => {
     const srv = await createServer({ nowMs: fixedNow });
     const client = await performFullOAuthAndInit(srv);
 
-    // Verify all 24 tools registered
+    // Verify all 29 tools registered
     const { tools } = await client.listTools();
     expect(tools.map((t) => t.name)).toEqual([
       'get_accounts',
@@ -324,6 +324,11 @@ describe('FakeRobinhoodMcpServer', () => {
       'get_equity_price_book',
       'get_option_historicals',
       'get_trade_approvals',
+      'get_equity_orders',
+      'review_equity_order',
+      'place_equity_order',
+      'cancel_equity_order',
+      'replace_equity_order',
     ]);
 
     // Accounts & portfolio baseline

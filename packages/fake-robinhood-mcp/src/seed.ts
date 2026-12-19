@@ -51,6 +51,34 @@ export interface SimEquityPosition {
   symbol: string;
   quantity: number;
   averageBuyPriceSubCents: number;
+  sharesHeldForOptionsCollateral?: number;
+  sharesPendingFromOptionsEvents?: number;
+}
+
+export interface SimEquityOrder {
+  id: string;
+  refId: string;
+  accountNumber: string;
+  symbol: string;
+  side: OptionSide;
+  orderType: 'market' | 'limit' | 'stop' | 'stop_limit';
+  timeInForce: 'gfd' | 'gtc';
+  marketHours: 'regular_hours' | 'extended_hours' | 'all_day_hours';
+  limitPriceSubCents: number | null;
+  stopPriceSubCents: number | null;
+  averageFillPriceSubCents: number | null;
+  notionalCents: number | null;
+  quantity: number;
+  processedQuantity: number;
+  remainingQuantity: number;
+  canceledQuantity: number;
+  state: 'queued' | 'confirmed' | 'partially_filled' | 'filled' | 'cancelled' | 'rejected';
+  isReplaceable: boolean;
+  rejectReason: string | null;
+  placedAgent: string | null;
+  agentInitiated: boolean;
+  createdAtMs: number;
+  updatedAtMs: number;
 }
 
 export interface SimOptionChain {
@@ -160,6 +188,8 @@ export interface SimBrokerState {
   optionPositions: Map<string, SimOptionPosition>; // key: `${accountNumber}:${optionId}`
   orders: Map<string, SimOptionOrder>; // key: brokerOrderId
   ordersByRefId: Map<string, string>; // refId -> brokerOrderId
+  equityOrders: Map<string, SimEquityOrder>; // key: brokerOrderId
+  equityOrdersByRefId: Map<string, string>; // refId -> brokerOrderId
   orderSeq: number;
   positionSeq: number;
   rngState: number;
@@ -557,6 +587,8 @@ export function createSeedState(nowMs = Date.now()): SimBrokerState {
   const optionPositions = new Map<string, SimOptionPosition>();
   const orders = new Map<string, SimOptionOrder>();
   const ordersByRefId = new Map<string, string>();
+  const equityOrders = new Map<string, SimEquityOrder>();
+  const equityOrdersByRefId = new Map<string, string>();
 
   // 1. Seed equity quotes, chains, 4 expirations x 15 strikes x (call + put)
   for (const cfg of SYMBOL_CONFIGS) {
@@ -961,6 +993,8 @@ export function createSeedState(nowMs = Date.now()): SimBrokerState {
     optionPositions,
     orders,
     ordersByRefId,
+    equityOrders,
+    equityOrdersByRefId,
     orderSeq,
     positionSeq,
     rngState: 0x5f3759df,

@@ -29,6 +29,8 @@ import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { BetterRobinhoodMark } from './components/BrandMark';
 import { ApiError, cockpitApi } from './api/client';
 import { ChainPanel, PINNED_WATCHLIST } from './components/ChainPanel';
+import { EquityTicket } from './components/EquityTicket';
+import { FlattenAllModal } from './components/FlattenAllModal';
 import {
   HoldingsPanel,
   type ExitPeg,
@@ -2257,6 +2259,9 @@ export const App: React.FC = () => {
     handleCreatePriceTrigger,
     handleMovePriceTrigger,
     handleCancelPriceTrigger,
+    handleSubmitEquityOrder,
+    handleCancelEquityOrder,
+    handleFlattenEquityPosition,
   } = useOrderActions({
     isFrozenQuotes,
     isChainLoadingRef,
@@ -2311,6 +2316,46 @@ export const App: React.FC = () => {
       setRollTargetKey(null);
     }
   }, [rollTargetKey, rollTargetPosition]);
+
+  const [deskTicketMode, setDeskTicketMode] = useState<'option' | 'equity'>('option');
+  const [flattenAllModalOpen, setFlattenAllModalOpen] = useState(false);
+
+  const handleRequestFlattenAll = useCallback(async () => {
+    const snap = snapshotRef.current;
+    const activeAcct = snap?.activeAccountNumber;
+    if (!snap || !activeAcct || snap.policy.mode !== 'LIVE') {
+      pushToast('warning', 'Flatten All Blocked', 'Enable LIVE mode with an active account first.');
+      return;
+    }
+    const hasOpt = snap.optionPositions.some(
+      (p) => p.accountNumber === activeAcct && p.tradable && p.quantity > 0,
+    );
+    const hasEq = snap.equityPositions.some(
+      (p) => p.accountNumber === activeAcct && p.tradable && p.quantity > 0,
+    );
+    if (!hasOpt && !hasEq) {
+      pushToast('info', 'No Tradable Positions', 'Nothing open to flatten in active account.');
+      return;
+    }
+    setFlattenAllModalOpen(true);
+  }, [pushToast]);
+
+  const handleConfirmFlattenAll = useCallback(async () => {
+    try {
+      await handleFlattenAllPositions();
+    } finally {
+      setFlattenAllModalOpen(false);
+    }
+  }, [handleFlattenAllPositions]);
+
+  const handleTradeSharesForSymbol = useCallback(
+    (sym: string) => {
+      handleSelectSymbol(sym);
+      setDeskTicketMode('equity');
+      setCompactTab('order');
+    },
+    [handleSelectSymbol],
+  );
 
   const handleOpenRollPosition = useCallback((pos: OptionPosition) => {
     setRollTargetKey({ optionId: pos.optionId, accountNumber: pos.accountNumber });
@@ -2595,6 +2640,35 @@ export const App: React.FC = () => {
     )?.priceSubCents;
     return fromPulse ?? 0;
   }, [liveSelectedQuote, snapshot?.activeChain, snapshot?.underlyingQuotes, snapshot?.marketPulse]);
+
+  const equityTicketSymbol = (snapshot?.activeChain?.symbol ?? 'SPY').trim().toUpperCase();
+  const equityTicketPosition = useMemo(
+    () =>
+      snapshot?.equityPositions.find(
+        (p) =>
+          p.symbol.toUpperCase() === equityTicketSymbol &&
+          (!snapshot.activeAccountNumber || p.accountNumber === snapshot.activeAccountNumber),
+      ) ?? null,
+    [snapshot?.equityPositions, snapshot?.activeAccountNumber, equityTicketSymbol],
+  );
+  const equityTicketSpotSubCents = useMemo(() => {
+    if (
+      snapshot?.activeChain &&
+      snapshot.activeChain.symbol.trim().toUpperCase() === equityTicketSymbol &&
+      snapshot.activeChain.underlyingPriceSubCents > 0
+    ) {
+      return snapshot.activeChain.underlyingPriceSubCents;
+    }
+    const fromQuotes = snapshot?.underlyingQuotes?.[equityTicketSymbol];
+    if (fromQuotes && fromQuotes > 0) return fromQuotes;
+    if (equityTicketPosition && equityTicketPosition.lastPriceSubCents > 0) {
+      return equityTicketPosition.lastPriceSubCents;
+    }
+    const fromPulse = snapshot?.marketPulse?.find(
+      (m) => m.symbol.trim().toUpperCase() === equityTicketSymbol && m.priceSubCents > 0,
+    )?.priceSubCents;
+    return fromPulse ?? 0;
+  }, [snapshot?.activeChain, snapshot?.underlyingQuotes, snapshot?.marketPulse, equityTicketSymbol, equityTicketPosition]);
 
   useEffect(() => {
     if (authState !== 'authenticated' || !entitlement?.required) return;
@@ -2966,7 +3040,7 @@ export const App: React.FC = () => {
                   onFocusStrikeIndex={setFocusedStrikeIndex}
                   onSelectContract={handleSelectContractFromLadder}
                   onDirectLadderOrder={handleDirectLadderOrder}
-                  onFlattenAllPositions={handleFlattenAllPositions}
+                  onFlattenAllPositions={handleRequestFlattenAll}
                   onFlattenContract={handleFlattenContract}
                   onSwitchToLadder={handleSwitchLeftPaneToLadder}
                   onPreloadLadder={preloadTradeLadder}
@@ -3087,7 +3161,10 @@ export const App: React.FC = () => {
                     onQuickBuy={handleQuickBuy}
                     onQuickExit={handleQuickExit}
                     onFlattenPosition={handleFlattenPosition}
-                    onFlattenAllPositions={handleFlattenAllPositions}
+                    onFlattenEquityPosition={handleFlattenEquityPosition}
+                    onCancelEquityOrder={handleCancelEquityOrder}
+                    onTradeShares={handleTradeSharesForSymbol}
+                    onFlattenAllPositions={handleRequestFlattenAll}
                     onWalkOrder={handleWalkOrder}
                     onCancelOrder={handleCancelOrder}
                     onUnlockReconciling={handleUnlockReconciling}
@@ -3127,39 +3204,90 @@ export const App: React.FC = () => {
                     ? ({ '--desk-ticket-w': `${deskTicketWidthPx}px` } as React.CSSProperties)
                     : undefined
                 }
-                className={`min-h-0 w-full shrink-0 min-[1100px]:h-[540px] min-[1380px]:h-full ${
+                className={`min-h-0 w-full shrink-0 min-[1100px]:h-[540px] min-[1380px]:h-full flex flex-col ${
                   deskTicketWidthPx !== null
                     ? 'min-[1380px]:w-[clamp(280px,var(--desk-ticket-w),calc(100%-420px))]'
                     : 'min-[1380px]:w-[312px] min-[1440px]:w-[328px]'
-                } ${compactTab === 'order' ? 'block h-full' : 'hidden min-[1100px]:block'}`}
+                } ${compactTab === 'order' ? 'flex h-full' : 'hidden min-[1100px]:flex'}`}
               >
-                <QuickTicket
-                  ref={ticketRef}
-                  snapshot={snapshot}
-                  quote={liveSelectedQuote}
-                  siblingQuote={siblingQuote}
-                  underlyingPriceSubCents={ticketUnderlyingPriceSubCents}
-                  position={selectedPosition}
-                  action={ticketAction}
-                  orderType={orderType}
-                  limitPriceSubCents={ticketLimitSubCents}
-                  quantity={ticketQty}
-                  safetyMode={safetyMode}
-                  isFrozenQuotes={isFrozenQuotes}
-                  isLiveMode={isLiveMode}
-                  smartFastPace={smartFastPace}
-                  smartFallbackToMarket={smartFallbackToMarket}
-                  previewRefreshNonce={previewRefreshNonce}
-                  onChangeAction={setTicketAction}
-                  onChangeOrderType={handleChangeOrderType}
-                  onChangeLimitPrice={setTicketLimitSubCents}
-                  onChangeQuantity={setTicketQty}
-                  onChangeSmartFastPace={handleChangeSmartFastPace}
-                  onChangeSmartFallbackToMarket={handleChangeSmartFallbackToMarket}
-                  onFlipCallPut={handleFlipCallPut}
-                  onSubmitOrder={handleSubmitOrder}
-                  onToggleTradingMode={handleToggleTradingMode}
-                />
+                {/* Options | Shares Mode Switcher */}
+                <div className="shrink-0 px-2 py-1.5 border-b border-white/[0.075] bg-[#141517] flex items-center justify-between gap-2">
+                  <div
+                    role="group"
+                    aria-label="Order ticket asset class"
+                    className="grid grid-cols-2 w-full rounded bg-[#111214] p-0.5 border border-white/[0.08]"
+                  >
+                    <button
+                      type="button"
+                      data-testid="ticket-mode-options"
+                      aria-pressed={deskTicketMode === 'option'}
+                      onClick={() => setDeskTicketMode('option')}
+                      className={`py-1 rounded text-2xs font-display font-bold tracking-wide transition-colors ${
+                        deskTicketMode === 'option'
+                          ? 'bg-[#202328] text-[#E8EAEE] shadow-xs'
+                          : 'text-[#8F95A0] hover:text-[#E8EAEE]'
+                      }`}
+                    >
+                      Options
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="ticket-mode-shares"
+                      aria-pressed={deskTicketMode === 'equity'}
+                      onClick={() => setDeskTicketMode('equity')}
+                      className={`py-1 rounded text-2xs font-display font-bold tracking-wide transition-colors ${
+                        deskTicketMode === 'equity'
+                          ? 'bg-[#26A69A]/20 text-[#33B8AB] border border-[#26A69A]/35 shadow-xs'
+                          : 'text-[#8F95A0] hover:text-[#E8EAEE]'
+                      }`}
+                    >
+                      Shares
+                    </button>
+                  </div>
+                </div>
+                <div className="flex-1 min-h-0 overflow-y-auto">
+                  {deskTicketMode === 'option' ? (
+                    <QuickTicket
+                      ref={ticketRef}
+                      snapshot={snapshot}
+                      quote={liveSelectedQuote}
+                      siblingQuote={siblingQuote}
+                      underlyingPriceSubCents={ticketUnderlyingPriceSubCents}
+                      position={selectedPosition}
+                      action={ticketAction}
+                      orderType={orderType}
+                      limitPriceSubCents={ticketLimitSubCents}
+                      quantity={ticketQty}
+                      safetyMode={safetyMode}
+                      isFrozenQuotes={isFrozenQuotes}
+                      isLiveMode={isLiveMode}
+                      smartFastPace={smartFastPace}
+                      smartFallbackToMarket={smartFallbackToMarket}
+                      previewRefreshNonce={previewRefreshNonce}
+                      onChangeAction={setTicketAction}
+                      onChangeOrderType={handleChangeOrderType}
+                      onChangeLimitPrice={setTicketLimitSubCents}
+                      onChangeQuantity={setTicketQty}
+                      onChangeSmartFastPace={handleChangeSmartFastPace}
+                      onChangeSmartFallbackToMarket={handleChangeSmartFallbackToMarket}
+                      onFlipCallPut={handleFlipCallPut}
+                      onSubmitOrder={handleSubmitOrder}
+                      onToggleTradingMode={handleToggleTradingMode}
+                    />
+                  ) : (
+                    <EquityTicket
+                      snapshot={snapshot}
+                      symbol={equityTicketSymbol}
+                      spotSubCents={equityTicketSpotSubCents}
+                      position={equityTicketPosition}
+                      safetyMode={safetyMode}
+                      isFrozenQuotes={isFrozenQuotes}
+                      isLiveMode={isLiveMode}
+                      onSubmitEquityOrder={handleSubmitEquityOrder}
+                      onToggleTradingMode={handleToggleTradingMode}
+                    />
+                  )}
+                </div>
               </div>
             </div>
           </main>
@@ -3193,6 +3321,9 @@ export const App: React.FC = () => {
                 onSubmitOrder={handleSubmitOrder}
                 onCancelOrder={handleCancelOrder}
                 onFlattenPosition={handleFlattenPosition}
+                onSubmitEquityOrder={handleSubmitEquityOrder}
+                onCancelEquityOrder={handleCancelEquityOrder}
+                onFlattenEquityPosition={handleFlattenEquityPosition}
                 onCreatePriceTrigger={handleCreatePriceTrigger}
                 onVisibleOptionIdsChange={handleTosVisibleOptionIdsChange}
               />
@@ -3200,6 +3331,23 @@ export const App: React.FC = () => {
           </LazyBladeErrorBoundary>
         </main>
         )}
+        <FlattenAllModal
+          open={flattenAllModalOpen}
+          optionPositions={
+            snapshot?.optionPositions.filter(
+              (p) => !snapshot.activeAccountNumber || p.accountNumber === snapshot.activeAccountNumber,
+            ) ?? []
+          }
+          equityPositions={
+            snapshot?.equityPositions.filter(
+              (p) => !snapshot.activeAccountNumber || p.accountNumber === snapshot.activeAccountNumber,
+            ) ?? []
+          }
+          isFlattening={isFlatteningAll}
+          serverNowMs={snapshot?.serverNowMs}
+          onCancel={() => setFlattenAllModalOpen(false)}
+          onConfirm={handleConfirmFlattenAll}
+        />
         <ToastStack toasts={toasts} onDismiss={dismissToast} />
       </div>
 

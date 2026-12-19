@@ -1,4 +1,4 @@
-import type { MarketSessionState } from './contracts.js';
+import type { EquityMarketSessionState, MarketSessionState } from './contracts.js';
 
 // US Equity Options Market Holidays (2026-2028) in YYYY-MM-DD Eastern Time
 const US_MARKET_HOLIDAYS = new Set<string>([
@@ -153,6 +153,29 @@ export function getEasternParts(nowMs: number): EtDateParts {
     dayOfWeek: WEEKDAY_MAP[map['weekday'] ?? 'Mon'] ?? 1,
     minutesFromMidnight: hour * 60 + minute,
   };
+}
+
+/**
+ * Returns the UTC epoch ms corresponding to 00:00:00 America/New_York of the ET calendar day
+ * containing `nowMs` (handles EST/EDT DST transitions).
+ */
+export function getStartOfEasternDayMs(nowMs: number): number {
+  const et = getEasternParts(nowMs);
+  const [y, m, d] = et.dateStr.split('-').map(Number);
+  if (!y || !m || !d) return nowMs - et.minutesFromMidnight * 60_000;
+  // Probe EST (-05:00 -> 05:00 UTC) and EDT (-04:00 -> 04:00 UTC)
+  const edtCandidate = Date.UTC(y, m - 1, d, 4, 0, 0);
+  const edtParts = getEasternParts(edtCandidate);
+  if (edtParts.dateStr === et.dateStr && edtParts.minutesFromMidnight === 0) {
+    return edtCandidate;
+  }
+  const estCandidate = Date.UTC(y, m - 1, d, 5, 0, 0);
+  const estParts = getEasternParts(estCandidate);
+  if (estParts.dateStr === et.dateStr && estParts.minutesFromMidnight === 0) {
+    return estCandidate;
+  }
+  // Fallback: subtract elapsed minutes from midnight rounded down to the minute
+  return Math.floor(nowMs / 60_000) * 60_000 - et.minutesFromMidnight * 60_000;
 }
 
 function getNextEtDateParts(dateStr: string): EtDateParts | null {
@@ -434,4 +457,147 @@ export function is24HourMarketOpen(nowMs: number): boolean {
     return et.minutesFromMidnight >= twentyHundred; // Mon-Thu holiday reopens at 20:00 ET
   }
   return true; // Mon-Thu
+}
+
+export interface EquityMarketSessionStatus {
+  state: EquityMarketSessionState;
+  label: string;
+  minutesToClose: number | null;
+  todayEt: string;
+  isRegularHours: boolean;
+  isExtendedHours: boolean;
+  is24HourSession: boolean;
+  allowsMarketOrders: boolean;
+  allowsFractionalOrders: boolean;
+}
+
+/**
+ * Classifies US Equity trading windows for Robinhood:
+ * - Pre-Market Extended: 07:00–09:30 ET (Limit-only)
+ * - Regular Market Hours: 09:30–16:00 ET (or 13:00 ET early close)
+ * - After-Hours Extended: 16:00–20:00 ET (or 13:00–20:00 ET early close; Limit-only)
+ * - 24-Hour Market: 20:00–07:00 ET Sun–Fri when `is24HourMarketOpen` is true (Limit-only)
+ * - Closed: Weekends (Fri 20:00 ET – Sun 20:00 ET) and US market holidays
+ */
+export function getEquityMarketSessionStatus(nowMs: number): EquityMarketSessionStatus {
+  const et = getEasternParts(nowMs);
+  const isWeekend = et.dayOfWeek === 0 || et.dayOfWeek === 6;
+  const isHoliday = US_MARKET_HOLIDAYS.has(et.dateStr);
+  const isEarly = US_EARLY_CLOSE_DATES.has(et.dateStr);
+
+  const preOpenMin = 7 * 60; // 07:00 ET (Robinhood Extended Pre-Market)
+  const regOpenMin = 9 * 60 + 30; // 09:30 ET
+  const regCloseMin = isEarly ? 13 * 60 : 16 * 60; // 13:00 or 16:00 ET
+  const afterCloseMin = 20 * 60; // 20:00 ET
+
+  if (isWeekend || isHoliday) {
+    if (is24HourMarketOpen(nowMs)) {
+      return {
+        state: 'OVERNIGHT_24H',
+        label: '24-Hour Market (Limit Only)',
+        minutesToClose: null,
+        todayEt: et.dateStr,
+        isRegularHours: false,
+        isExtendedHours: false,
+        is24HourSession: true,
+        allowsMarketOrders: false,
+        allowsFractionalOrders: false,
+      };
+    }
+    return {
+      state: 'CLOSED',
+      label: isHoliday ? 'Equities Closed · US Holiday' : 'Equities Closed · Weekend',
+      minutesToClose: null,
+      todayEt: et.dateStr,
+      isRegularHours: false,
+      isExtendedHours: false,
+      is24HourSession: false,
+      allowsMarketOrders: false,
+      allowsFractionalOrders: false,
+    };
+  }
+
+  if (et.minutesFromMidnight >= regOpenMin && et.minutesFromMidnight < regCloseMin) {
+    const remaining = regCloseMin - et.minutesFromMidnight;
+    if (isEarly && remaining <= 60) {
+      return {
+        state: 'EARLY_CLOSE_SOON',
+        label: `Equities Early Close in ${remaining}m`,
+        minutesToClose: remaining,
+        todayEt: et.dateStr,
+        isRegularHours: true,
+        isExtendedHours: false,
+        is24HourSession: false,
+        allowsMarketOrders: true,
+        allowsFractionalOrders: true,
+      };
+    }
+    return {
+      state: 'REGULAR_OPEN',
+      label: isEarly
+        ? `Equities Open · Early Close ${Math.floor(regCloseMin / 60)}:00 ET`
+        : 'Equities Open (RTH)',
+      minutesToClose: remaining,
+      todayEt: et.dateStr,
+      isRegularHours: true,
+      isExtendedHours: false,
+      is24HourSession: false,
+      allowsMarketOrders: true,
+      allowsFractionalOrders: true,
+    };
+  }
+
+  if (et.minutesFromMidnight >= preOpenMin && et.minutesFromMidnight < regOpenMin) {
+    return {
+      state: 'PRE_MARKET',
+      label: 'Pre-Market · Extended (Limit Only)',
+      minutesToClose: regOpenMin - et.minutesFromMidnight,
+      todayEt: et.dateStr,
+      isRegularHours: false,
+      isExtendedHours: true,
+      is24HourSession: false,
+      allowsMarketOrders: false,
+      allowsFractionalOrders: false,
+    };
+  }
+
+  if (et.minutesFromMidnight >= regCloseMin && et.minutesFromMidnight < afterCloseMin) {
+    return {
+      state: 'AFTER_HOURS',
+      label: 'After-Hours · Extended (Limit Only)',
+      minutesToClose: afterCloseMin - et.minutesFromMidnight,
+      todayEt: et.dateStr,
+      isRegularHours: false,
+      isExtendedHours: true,
+      is24HourSession: false,
+      allowsMarketOrders: false,
+      allowsFractionalOrders: false,
+    };
+  }
+
+  if (is24HourMarketOpen(nowMs)) {
+    return {
+      state: 'OVERNIGHT_24H',
+      label: '24-Hour Market (Limit Only)',
+      minutesToClose: null,
+      todayEt: et.dateStr,
+      isRegularHours: false,
+      isExtendedHours: false,
+      is24HourSession: true,
+      allowsMarketOrders: false,
+      allowsFractionalOrders: false,
+    };
+  }
+
+  return {
+    state: 'CLOSED',
+    label: 'Equities Closed · Opens 7:00 ET',
+    minutesToClose: null,
+    todayEt: et.dateStr,
+    isRegularHours: false,
+    isExtendedHours: false,
+    is24HourSession: false,
+    allowsMarketOrders: false,
+    allowsFractionalOrders: false,
+  };
 }

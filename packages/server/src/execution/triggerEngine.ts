@@ -3,11 +3,13 @@ import {
   CONTRACT_LOCKING_STATES,
   CreatePriceTriggerRequestSchema,
   computeDte,
+  getEquityMarketSessionStatus,
   getMarketSessionStatus,
   isGthCurbEligibleSymbol,
   resolveIndexQuoteSymbol,
   type Account,
   type CreatePriceTriggerRequest,
+  type EquityPosition,
   type OptionAction,
   type OptionContractQuote,
   type OptionPosition,
@@ -20,6 +22,7 @@ import {
 import { defaultClock, type Clock } from '../clock.js';
 import type { EntitlementManager } from '../auth/entitlementManager.js';
 import type { SqliteLedger } from '../ledger/sqliteLedger.js';
+import type { EquityExecutionEngine } from './equityExecutionEngine.js';
 import {
   deriveDeterministicUuidV4,
   ExecutionError,
@@ -33,11 +36,13 @@ export type TriggerQuoteInput = number | { priceSubCents: number; asOfMs?: numbe
 export interface TriggerEngineOptions {
   ledger: SqliteLedger;
   executionEngine: ExecutionEngine;
+  equityExecutionEngine?: EquityExecutionEngine;
   entitlementManager?: EntitlementManager;
   clock?: Clock;
   ignoreMarketClosed?: boolean;
   /** Returns freshly loaded option positions for `accountNumber`, or `null` if not loaded for that account. */
   getPositions?: (accountNumber?: string) => OptionPosition[] | null;
+  getEquityPositions?: (accountNumber?: string) => EquityPosition[] | null;
   getQuote?: (optionId: string) => OptionContractQuote | null;
   getActiveAccountNumber?: () => string | null;
   getAccount?: (accountNumber: string) => Account | null;
@@ -104,10 +109,12 @@ function fmtDollars(subCents: number): string {
 export class TriggerEngine {
   private readonly ledger: SqliteLedger;
   private readonly executionEngine: ExecutionEngine;
+  private readonly equityExecutionEngine: EquityExecutionEngine | undefined;
   private readonly entitlementManager: EntitlementManager | undefined;
   private readonly clock: Clock;
   private readonly ignoreMarketClosed: boolean;
   private readonly getPositions: ((accountNumber?: string) => OptionPosition[] | null) | undefined;
+  private readonly getEquityPositions: ((accountNumber?: string) => EquityPosition[] | null) | undefined;
   private readonly getQuote: ((optionId: string) => OptionContractQuote | null) | undefined;
   private readonly getActiveAccountNumber: (() => string | null) | undefined;
   private readonly getAccount: ((accountNumber: string) => Account | null) | undefined;
@@ -124,10 +131,12 @@ export class TriggerEngine {
   constructor(opts: TriggerEngineOptions) {
     this.ledger = opts.ledger;
     this.executionEngine = opts.executionEngine;
+    this.equityExecutionEngine = opts.equityExecutionEngine;
     this.entitlementManager = opts.entitlementManager;
     this.clock = opts.clock ?? defaultClock;
     this.ignoreMarketClosed = opts.ignoreMarketClosed ?? false;
     this.getPositions = opts.getPositions;
+    this.getEquityPositions = opts.getEquityPositions;
     this.getQuote = opts.getQuote;
     this.getActiveAccountNumber = opts.getActiveAccountNumber;
     this.getAccount = opts.getAccount;
@@ -204,9 +213,11 @@ export class TriggerEngine {
         scoped
           .filter(
             (t) =>
-              t.priceBasis === 'OPTION_MARK' ||
-              t.triggerRole === 'ENTRY_BUY' ||
-              t.triggerRole === 'ENTRY_SELL',
+              t.assetClass !== 'equity' &&
+              !t.optionId.toLowerCase().startsWith('eq:') &&
+              (t.priceBasis === 'OPTION_MARK' ||
+                t.triggerRole === 'ENTRY_BUY' ||
+                t.triggerRole === 'ENTRY_SELL'),
           )
           .map((t) => t.optionId)
           .filter(Boolean),
@@ -226,7 +237,14 @@ export class TriggerEngine {
       activeAccountNumber !== undefined
         ? armed.filter((t) => t.accountNumber === activeAccountNumber)
         : armed;
-    return [...new Set(scoped.map((t) => t.optionId).filter(Boolean))];
+    return [
+      ...new Set(
+        scoped
+          .filter((t) => t.assetClass !== 'equity' && !t.optionId.toLowerCase().startsWith('eq:'))
+          .map((t) => t.optionId)
+          .filter(Boolean),
+      ),
+    ];
   }
 
   createTriggers(
@@ -235,21 +253,38 @@ export class TriggerEngine {
     currentUnderlyingSubCents: number | null,
   ): PriceTrigger[] {
     const req = CreatePriceTriggerRequestSchema.parse(rawReq);
-    const priceBasis: TriggerPriceBasis = req.priceBasis ?? 'UNDERLYING';
+    const isEquity =
+      req.assetClass === 'equity' || Boolean(req.optionId?.trim().toLowerCase().startsWith('eq:'));
+    const equitySymbol = isEquity
+      ? (req.symbol ?? req.optionId?.replace(/^eq:/i, '') ?? '').trim().toUpperCase()
+      : '';
+    const resolvedOptionId = isEquity ? `eq:${equitySymbol}` : (req.optionId ?? '').trim();
+    if (!resolvedOptionId || resolvedOptionId === 'eq:') {
+      throw new ExecutionError('optionId or symbol is required for price trigger', 'VALIDATION_ERROR', 400);
+    }
+
+    const priceBasis: TriggerPriceBasis = isEquity ? 'UNDERLYING' : (req.priceBasis ?? 'UNDERLYING');
     const triggerRole: TriggerRole = req.triggerRole ?? 'EXIT';
     const isEntry = triggerRole === 'ENTRY_BUY' || triggerRole === 'ENTRY_SELL';
 
-    const reqOptLower = req.optionId.trim().toLowerCase();
-    const pos =
-      positions.find(
-        (p) =>
-          p.optionId.trim().toLowerCase() === reqOptLower &&
-          p.accountNumber === req.accountNumber,
-      ) ?? null;
-    const quote =
-      this.getQuote?.(pos?.optionId ?? req.optionId) ??
-      (pos ? this.getQuote?.(req.optionId) : null) ??
-      null;
+    const reqOptLower = resolvedOptionId.toLowerCase();
+    const pos = isEquity
+      ? null
+      : (positions.find(
+          (p) =>
+            p.optionId.trim().toLowerCase() === reqOptLower &&
+            p.accountNumber === req.accountNumber,
+        ) ?? null);
+    const eqPos = isEquity
+      ? (this.getEquityPositions?.(req.accountNumber)?.find(
+          (p) => p.symbol.trim().toUpperCase() === equitySymbol && p.accountNumber === req.accountNumber,
+        ) ?? null)
+      : null;
+    const quote = isEquity
+      ? null
+      : (this.getQuote?.(pos?.optionId ?? resolvedOptionId) ??
+        (pos ? this.getQuote?.(resolvedOptionId) : null) ??
+        null);
 
     if (req.exitStyle === 'MKT' && !this.ledger.getRiskPolicy().allowMarketOrders) {
       throw new ExecutionError(
@@ -265,10 +300,48 @@ export class TriggerEngine {
     let optionType: 'call' | 'put';
     let quantity: number | null;
 
-    if (!isEntry) {
+    if (isEquity) {
+      if (!isEntry) {
+        if (!eqPos || eqPos.quantity <= 0) {
+          throw new ExecutionError(
+            `Cannot arm trigger: ${equitySymbol} shares are not currently held in account ${req.accountNumber}`,
+            'POSITION_NOT_FOUND',
+            404,
+          );
+        }
+        if (!eqPos.tradable) {
+          throw new ExecutionError(
+            `Cannot arm trigger on read-only position (${equitySymbol})`,
+            'POSITION_READ_ONLY',
+            422,
+          );
+        }
+      } else {
+        const acctObj = this.getAccount?.(req.accountNumber) ?? null;
+        if (acctObj && !acctObj.agenticAllowed) {
+          throw new ExecutionError(
+            `Cannot arm entry trigger on read-only account (${req.accountNumber})`,
+            'ACCOUNT_READ_ONLY',
+            422,
+          );
+        }
+        if (req.quantity == null || req.quantity <= 0) {
+          throw new ExecutionError(
+            'Cannot arm equity entry trigger: quantity must be > 0 shares',
+            'INVALID_TRIGGER_QUANTITY',
+            422,
+          );
+        }
+      }
+      underlyingSymbol = equitySymbol;
+      contractLabel = `${equitySymbol} Shares`;
+      positionType = 'long';
+      optionType = 'call'; // Rising price profits on long shares
+      quantity = req.quantity ?? null;
+    } else if (!isEntry) {
       if (!pos) {
         throw new ExecutionError(
-          `Cannot arm trigger: option position ${req.optionId} is not currently held in account ${req.accountNumber}`,
+          `Cannot arm trigger: option position ${resolvedOptionId} is not currently held in account ${req.accountNumber}`,
           'POSITION_NOT_FOUND',
           404,
         );
@@ -303,7 +376,7 @@ export class TriggerEngine {
       }
       if (!quote || !quote.symbol || quote.symbol === 'UNKNOWN' || quote.strikeSubCents <= 0) {
         throw new ExecutionError(
-          `Cannot arm entry trigger: live quote unavailable for option ${req.optionId}`,
+          `Cannot arm entry trigger: live quote unavailable for option ${resolvedOptionId}`,
           'QUOTE_UNAVAILABLE',
           422,
         );
@@ -490,7 +563,8 @@ export class TriggerEngine {
           id: randomUUID(),
           ocoGroupId,
           accountNumber: req.accountNumber,
-          optionId: req.optionId,
+          assetClass: isEquity ? 'equity' : 'option',
+          optionId: resolvedOptionId,
           contractLabel,
           underlyingSymbol,
           positionType,
@@ -1044,6 +1118,27 @@ export class TriggerEngine {
     for (const trigger of armed) {
       if (this.executingTriggerIds.has(trigger.id)) continue;
 
+      if (trigger.assetClass === 'equity') {
+        const eqTriggered = this.evaluateEquityTriggerCandidate(
+          trigger,
+          underlyingPricesSubCents,
+          quoteAsOfMsBySymbol,
+          policy,
+          storedPolicy,
+          now,
+        );
+        if (eqTriggered.changed) changed = true;
+        if (eqTriggered.fireObservedPx !== null) {
+          toFire.push({
+            trigger,
+            pos: null,
+            optQuote: null,
+            observedPx: eqTriggered.fireObservedPx,
+          });
+        }
+        continue;
+      }
+
       const isEntry = trigger.triggerRole === 'ENTRY_BUY' || trigger.triggerRole === 'ENTRY_SELL';
 
       // Account-scoped position lookup:
@@ -1357,6 +1452,10 @@ export class TriggerEngine {
       await Promise.allSettled(
         [...byOptionId.values()].map(async (group) => {
           for (const item of group) {
+            if (item.trigger.assetClass === 'equity') {
+              await this.executeEquityTrigger(item.trigger, item.observedPx, policy);
+              continue;
+            }
             if (
               item.trigger.triggerRole === 'ENTRY_BUY' ||
               item.trigger.triggerRole === 'ENTRY_SELL'
@@ -1378,6 +1477,280 @@ export class TriggerEngine {
     }
 
     if (changed) {
+      this.onTriggersChanged?.();
+    }
+  }
+
+  private evaluateEquityTriggerCandidate(
+    trigger: PriceTrigger,
+    underlyingPricesSubCents: ReadonlyMap<string, TriggerQuoteInput>,
+    quoteAsOfMsBySymbol: ReadonlyMap<string, number> | undefined,
+    policy: RiskPolicy,
+    storedPolicy: RiskPolicy,
+    now: number,
+  ): { changed: boolean; fireObservedPx: number | null } {
+    const sym = trigger.underlyingSymbol.trim().toUpperCase();
+    const isEntry = trigger.triggerRole === 'ENTRY_BUY' || trigger.triggerRole === 'ENTRY_SELL';
+
+    if (!isEntry && this.getEquityPositions) {
+      const eqList = this.getEquityPositions(trigger.accountNumber);
+      if (eqList === null) return { changed: false, fireObservedPx: null };
+      const held = eqList.find(
+        (p) => p.accountNumber === trigger.accountNumber && p.symbol.trim().toUpperCase() === sym,
+      );
+      if (!held || held.quantity <= 0) {
+        this.ledger.updatePriceTrigger(trigger.id, {
+          status: 'CANCELLED_FLAT',
+          statusReason: 'Share position closed before trigger fired',
+          updatedAtMs: now,
+        });
+        this.lastEvalPriceMap.delete(trigger.id);
+        return { changed: true, fireObservedPx: null };
+      }
+    }
+
+    if (!this.ignoreMarketClosed) {
+      const eqSession = getEquityMarketSessionStatus(now);
+      if (eqSession.state === 'CLOSED') return { changed: false, fireObservedPx: null };
+      if (eqSession.isExtendedHours && !storedPolicy.allowEquityExtendedHours) {
+        return { changed: false, fireObservedPx: null };
+      }
+      if (eqSession.is24HourSession && !storedPolicy.allow24HourMarket) {
+        return { changed: false, fireObservedPx: null };
+      }
+    }
+
+    const rawInput = underlyingPricesSubCents.get(sym);
+    const observedPx =
+      typeof rawInput === 'number'
+        ? rawInput
+        : rawInput && typeof rawInput === 'object'
+          ? rawInput.priceSubCents
+          : 0;
+    if (!Number.isFinite(observedPx) || observedPx <= 0) {
+      return { changed: false, fireObservedPx: null };
+    }
+    const asOfMs =
+      rawInput && typeof rawInput === 'object' && rawInput.asOfMs !== undefined
+        ? rawInput.asOfMs
+        : quoteAsOfMsBySymbol?.get(sym);
+    if (asOfMs !== undefined && now - asOfMs >= storedPolicy.frozenQuoteBlockMs) {
+      return { changed: false, fireObservedPx: null };
+    }
+
+    // Trailing stop watermark ratchet on long shares
+    let targetPx = trigger.targetUnderlyingSubCents;
+    let changed = false;
+    if (
+      !isEntry &&
+      trigger.condition === 'LTE' &&
+      (trigger.trailOffsetSubCents != null || trigger.trailPercentBps != null)
+    ) {
+      const prevHigh = trigger.trailWatermarkSubCents ?? observedPx;
+      if (observedPx > prevHigh) {
+        const newStop =
+          trigger.trailOffsetSubCents != null
+            ? Math.max(1, observedPx - trigger.trailOffsetSubCents)
+            : Math.max(1, Math.round(observedPx * (1 - (trigger.trailPercentBps ?? 500) / 10_000)));
+        if (newStop > targetPx) {
+          targetPx = newStop;
+          this.ledger.updatePriceTrigger(trigger.id, {
+            trailWatermarkSubCents: observedPx,
+            targetUnderlyingSubCents: newStop,
+            lastObservedUnderlyingSubCents: observedPx,
+            updatedAtMs: now,
+          });
+          changed = true;
+        }
+      }
+    }
+
+    const breached =
+      (trigger.condition === 'GTE' && observedPx >= targetPx) ||
+      (trigger.condition === 'LTE' && observedPx <= targetPx);
+    if (!breached) {
+      if (trigger.consecutiveHits > 0) {
+        this.ledger.updatePriceTrigger(trigger.id, {
+          consecutiveHits: 0,
+          lastObservedUnderlyingSubCents: observedPx,
+          updatedAtMs: now,
+        });
+        changed = true;
+      }
+      return { changed, fireObservedPx: null };
+    }
+
+    const nextHits = trigger.consecutiveHits + 1;
+    if (nextHits < trigger.confirmTicks) {
+      this.ledger.updatePriceTrigger(trigger.id, {
+        consecutiveHits: nextHits,
+        lastObservedUnderlyingSubCents: observedPx,
+        updatedAtMs: now,
+      });
+      return { changed: true, fireObservedPx: null };
+    }
+
+    if (policy.mode !== 'LIVE' || storedPolicy.mode !== 'LIVE') {
+      return { changed, fireObservedPx: null };
+    }
+
+    return { changed: true, fireObservedPx: observedPx };
+  }
+
+  private async executeEquityTrigger(
+    trigger: PriceTrigger,
+    observedPx: number,
+    evalPolicy: RiskPolicy,
+  ): Promise<void> {
+    if (!this.equityExecutionEngine) return;
+    if (this.executingTriggerIds.has(trigger.id)) return;
+    this.executingTriggerIds.add(trigger.id);
+
+    const refId = deriveDeterministicUuidV4(`price-trigger:${trigger.id}`);
+    const sym = trigger.underlyingSymbol.trim().toUpperCase();
+    const isEntry = trigger.triggerRole === 'ENTRY_BUY' || trigger.triggerRole === 'ENTRY_SELL';
+    let armedSiblingIds: string[] = [];
+    let claimed = false;
+
+    try {
+      const now = this.clock.now();
+      const freshTrigger = this.ledger.findPriceTriggerById(trigger.id);
+      if (!freshTrigger || freshTrigger.status !== 'ARMED') return;
+
+      const storedPolicy = this.ledger.getRiskPolicy();
+      const acctObj = this.getAccount?.(trigger.accountNumber) ?? null;
+      if (
+        evalPolicy.mode !== 'LIVE' ||
+        storedPolicy.mode !== 'LIVE' ||
+        (acctObj !== null && !acctObj.agenticAllowed)
+      ) {
+        return;
+      }
+
+      if (isEntry) {
+        const entitlementMode = this.entitlementManager?.getStatus().mode;
+        if (entitlementMode === 'exit_only' || entitlementMode === 'unauthenticated') {
+          this.ledger.updatePriceTrigger(trigger.id, {
+            status: 'CANCELLED',
+            statusReason: 'Entry trigger blocked in Exit-Only / Unauthenticated mode',
+            updatedAtMs: now,
+          });
+          this.onTriggersChanged?.();
+          return;
+        }
+      }
+
+      const claimRes = this.ledger.tryFirePriceTriggerWithSiblings(
+        trigger.id,
+        trigger.ocoGroupId,
+        observedPx,
+        now,
+      );
+      if (!claimRes) return;
+      armedSiblingIds = claimRes.cancelledSiblingIds;
+      claimed = true;
+
+      const eqSession = getEquityMarketSessionStatus(now);
+      const marketHours = eqSession.is24HourSession
+        ? 'all_day_hours'
+        : eqSession.isExtendedHours
+          ? 'extended_hours'
+          : 'regular_hours';
+
+      let orderId: string | null = null;
+      if (!isEntry) {
+        const eqPos = this.getEquityPositions?.(trigger.accountNumber)?.find(
+          (p) => p.symbol.trim().toUpperCase() === sym && p.accountNumber === trigger.accountNumber,
+        );
+        if (!eqPos || eqPos.quantity <= 0) {
+          this.ledger.updatePriceTrigger(trigger.id, {
+            status: 'CANCELLED_FLAT',
+            statusReason: 'Share position already closed',
+            updatedAtMs: this.clock.now(),
+          });
+          return;
+        }
+        const targetQty =
+          trigger.quantity != null && trigger.quantity > 0
+            ? Math.min(trigger.quantity, eqPos.quantity)
+            : Number(((eqPos.quantity * trigger.exitPercent) / 100).toFixed(6));
+        if (trigger.exitStyle === 'FLATTEN') {
+          const flatRes = await this.equityExecutionEngine.flattenEquityPosition({
+            accountNumber: trigger.accountNumber,
+            symbol: sym,
+            aggressionTicks: 1,
+            maxQuantity: trigger.exitPercent === 100 && trigger.quantity == null ? undefined : targetQty,
+            marketHours,
+          });
+          orderId = flatRes.order.id;
+        } else {
+          const useMarket =
+            trigger.exitStyle === 'MKT' && (this.ignoreMarketClosed || eqSession.isRegularHours);
+          const submitRes = await this.equityExecutionEngine.submitEquityOrder({
+            refId,
+            intent: {
+              accountNumber: trigger.accountNumber,
+              symbol: sym,
+              side: 'sell',
+              orderType: useMarket ? 'market' : 'smart_chase',
+              quantity: targetQty,
+              limitPriceSubCents: 0,
+              timeInForce: 'gfd',
+              marketHours,
+              skipBrokerReview: true,
+              ackWideSpread: true,
+              ackCollarOverride: true,
+            },
+          });
+          orderId = submitRes.order.id;
+        }
+      } else {
+        const submitRes = await this.equityExecutionEngine.submitEquityOrder({
+          refId,
+          intent: {
+            accountNumber: trigger.accountNumber,
+            symbol: sym,
+            side: trigger.triggerRole === 'ENTRY_SELL' ? 'sell' : 'buy',
+            orderType:
+              trigger.exitStyle === 'MKT' && (this.ignoreMarketClosed || eqSession.isRegularHours)
+                ? 'market'
+                : 'smart_chase',
+            quantity: trigger.quantity ?? 1,
+            limitPriceSubCents: 0,
+            timeInForce: 'gfd',
+            marketHours,
+            skipBrokerReview: true,
+            ackWideSpread: true,
+            ackCollarOverride: true,
+          },
+        });
+        orderId = submitRes.order.id;
+      }
+
+      this.ledger.updatePriceTrigger(trigger.id, {
+        status: 'EXECUTED',
+        firedOrderId: orderId,
+        statusReason: `Executed ${sym} trigger @ ${fmtDollars(observedPx)}`,
+        updatedAtMs: this.clock.now(),
+      });
+      this.emitToast(
+        'success',
+        `Equity Trigger Executed · ${sym}`,
+        `Observed ${fmtDollars(observedPx)} — order routed`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (claimed) {
+        this.ledger.updatePriceTrigger(trigger.id, {
+          status: 'FAILED',
+          statusReason: msg,
+          updatedAtMs: this.clock.now(),
+        });
+        this.restoreCancelledOcoSiblings(armedSiblingIds, this.clock.now());
+      }
+      this.emitToast('error', `Equity Trigger Failed · ${sym}`, msg);
+    } finally {
+      this.executingTriggerIds.delete(trigger.id);
       this.onTriggersChanged?.();
     }
   }

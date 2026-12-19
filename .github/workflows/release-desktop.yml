@@ -278,11 +278,11 @@ jobs:
           | **Mac (Intel — older Macs)** | [**Download Better-Robinhood-mac-Intel.dmg**](https://github.com/{repo}/releases/download/{tag}/Better-Robinhood-mac-Intel.dmg) |
           | **Windows (64-bit PC)** | [**Download Better-Robinhood-Windows.exe**](https://github.com/{repo}/releases/download/{tag}/Better-Robinhood-Windows.exe) |
 
-          > **First launch (free unsigned preview build — no Terminal needed):**
-          > - **macOS:** Drag **Better Robinhood** into **Applications**. If macOS blocks the first open, click **Done** → **System Settings → Privacy & Security** → scroll to **Security** → click **Open Anyway** → confirm with **Open Anyway** (or **Open**) and your password/Touch ID *(or Right-click → Open on older macOS)*.
-          > - **Windows:** Run the `.exe`. If Windows SmartScreen appears, click **More info** → **Run anyway**.
+          > **Install (No Terminal Required):**
+          > - **macOS (Apple Signed & Notarized):** Open the `.dmg`, drag **Better Robinhood** into **Applications**, and double-click to launch. Automatic in-app updates are enabled.
+          > - **Windows:** Run the `.exe`. If Windows SmartScreen appears on unsigned preview builds, click **More info** → **Run anyway**.
 
-          Includes Windows auto-update manifest (`latest.yml`) and macOS update feed (`latest-mac.yml`; macOS in-app auto-updates activate once Apple notarization is enabled). Verify downloads against `SHA256SUMS.txt`.""")
+          Includes automatic in-app update manifests (`latest-mac.yml` / `latest.yml`). Verify downloads against `SHA256SUMS.txt`.""")
           PY
           )
           if gh release view "$TAG" >/dev/null 2>&1; then

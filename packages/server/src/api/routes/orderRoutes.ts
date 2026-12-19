@@ -1,6 +1,10 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
   actionToSideEffect,
+  EquityFlattenRequestSchema,
+  EquityOrderIntentSchema,
+  EquityOrderSubmitRequestSchema,
+  EquityOrderWalkRequestSchema,
   OrderFlattenRequestSchema,
   OrderSubmitRequestSchema,
   OrderWalkRequestSchema,
@@ -8,6 +12,7 @@ import {
 } from '@better-robinhood/shared';
 import { z } from 'zod';
 import type { EntitlementManager } from '../../auth/entitlementManager.js';
+import type { EquityExecutionEngine } from '../../execution/equityExecutionEngine.js';
 import type { ExecutionEngine } from '../../execution/executionEngine.js';
 import type { TriggerEngine } from '../../execution/triggerEngine.js';
 import type { SqliteLedger } from '../../ledger/sqliteLedger.js';
@@ -16,6 +21,7 @@ export interface RegisterOrderRoutesDeps {
   ledger: SqliteLedger;
   entitlementManager?: EntitlementManager;
   executionEngine: ExecutionEngine;
+  equityExecutionEngine?: EquityExecutionEngine;
   triggerEngine: TriggerEngine;
   safeOptionIdRe: RegExp;
   getActiveAccountNumber: () => string | null;
@@ -30,6 +36,7 @@ export function registerOrderRoutes(
     ledger,
     entitlementManager,
     executionEngine,
+    equityExecutionEngine,
     triggerEngine,
     safeOptionIdRe,
     getActiveAccountNumber,
@@ -128,15 +135,21 @@ export function registerOrderRoutes(
           code: 'ACCOUNT_MISMATCH',
         });
       }
-      const res = await executionEngine.cancelAllOrders(
-        body.accountNumber ?? activeAccountNumber ?? undefined,
-      );
+      const targetAcct = body.accountNumber ?? activeAccountNumber ?? undefined;
+      const [optRes, eqRes] = await Promise.all([
+        executionEngine.cancelAllOrders(targetAcct),
+        equityExecutionEngine
+          ? equityExecutionEngine.cancelAllEquityOrders(targetAcct)
+          : Promise.resolve({ cancelledIds: [] as string[], failedIds: [] as string[] }),
+      ]);
+      const cancelledIds = [...optRes.cancelledIds, ...eqRes.cancelledIds];
+      const failedIds = [...optRes.failedIds, ...eqRes.failedIds];
       return reply.code(200).send({
-        ok: res.failedIds.length === 0,
-        cancelledCount: res.cancelledIds.length,
-        failedCount: res.failedIds.length,
-        cancelledIds: res.cancelledIds,
-        failedIds: res.failedIds,
+        ok: failedIds.length === 0,
+        cancelledCount: cancelledIds.length,
+        failedCount: failedIds.length,
+        cancelledIds,
+        failedIds,
       });
     } catch (err) {
       return sendDomainError(reply, err);
@@ -245,6 +258,129 @@ export function registerOrderRoutes(
       return sendDomainError(reply, err);
     }
   });
+
+  // -------------------------------------------------------------------------
+  // Equity (Shares) Order Routes
+  // -------------------------------------------------------------------------
+
+  if (equityExecutionEngine) {
+    app.post('/api/v1/equity-orders/preview', async (req, reply) => {
+      try {
+        entitlementManager?.assertAuthenticatedSessionAllowed();
+        const rawBody = req.body as Record<string, unknown>;
+        const intentRaw =
+          rawBody && typeof rawBody === 'object' && 'intent' in rawBody
+            ? rawBody['intent']
+            : rawBody;
+        const intent = EquityOrderIntentSchema.parse(intentRaw);
+        const activeAccountNumber = getActiveAccountNumber();
+        if (activeAccountNumber && intent.accountNumber !== activeAccountNumber) {
+          return reply.code(409).send({
+            error: `Request account (${intent.accountNumber}) does not match active cockpit account (${activeAccountNumber})`,
+            code: 'ACCOUNT_MISMATCH',
+          });
+        }
+        const res = await equityExecutionEngine.previewEquityOrder(intent);
+        return reply.code(200).send(res);
+      } catch (err) {
+        return sendDomainError(reply, err);
+      }
+    });
+
+    const handleEquitySubmit = async (req: FastifyRequest, reply: FastifyReply) => {
+      try {
+        const parsed = EquityOrderSubmitRequestSchema.parse(req.body);
+        // Exit-Only Recovery Mode: Buy = open (blocked when lapsed), Sell = close (always allowed)
+        entitlementManager?.assertOrderAllowed(parsed.intent.side === 'buy' ? 'open' : 'close');
+        const activeAccountNumber = getActiveAccountNumber();
+        if (activeAccountNumber && parsed.intent.accountNumber !== activeAccountNumber) {
+          return reply.code(409).send({
+            error: `Order account (${parsed.intent.accountNumber}) does not match active cockpit account (${activeAccountNumber})`,
+            code: 'ACCOUNT_MISMATCH',
+          });
+        }
+        const res = await equityExecutionEngine.submitEquityOrder(parsed);
+        return reply.code(res.idempotentReplay ? 200 : 201).send({
+          ok: true,
+          order: res.order,
+          brokerOrder: res.brokerOrder,
+          evaluation: res.evaluation,
+          idempotentReplay: res.idempotentReplay,
+          latencyMs: res.latencyMs,
+        });
+      } catch (err) {
+        return sendDomainError(reply, err);
+      }
+    };
+
+    app.post('/api/v1/equity-orders/submit', handleEquitySubmit);
+    app.post('/api/v1/equity-orders', handleEquitySubmit);
+
+    app.post('/api/v1/equity-orders/cancel', async (req, reply) => {
+      try {
+        entitlementManager?.assertAuthenticatedSessionAllowed();
+        const body = z.object({ brokerOrderId: z.string().min(1) }).parse(req.body);
+        const res = await equityExecutionEngine.cancelEquityOrder(
+          body.brokerOrderId,
+          getActiveAccountNumber() ?? undefined,
+          true,
+        );
+        return reply.code(200).send({ ok: true, ...res });
+      } catch (err) {
+        return sendDomainError(reply, err);
+      }
+    });
+
+    app.post('/api/v1/equity-orders/walk', async (req, reply) => {
+      try {
+        entitlementManager?.assertAuthenticatedSessionAllowed();
+        const parsed = EquityOrderWalkRequestSchema.parse(req.body);
+        const res = await equityExecutionEngine.walkEquityOrder(
+          parsed,
+          getActiveAccountNumber() ?? undefined,
+        );
+        return reply.code(200).send({ ok: !res.aborted, ...res });
+      } catch (err) {
+        return sendDomainError(reply, err);
+      }
+    });
+
+    app.post('/api/v1/equity-orders/flatten', async (req, reply) => {
+      try {
+        entitlementManager?.assertAuthenticatedSessionAllowed();
+        const parsed = EquityFlattenRequestSchema.parse(req.body);
+        const activeAccountNumber = getActiveAccountNumber();
+        if (activeAccountNumber && parsed.accountNumber !== activeAccountNumber) {
+          return reply.code(409).send({
+            error: `Flatten account (${parsed.accountNumber}) does not match active cockpit account (${activeAccountNumber})`,
+            code: 'ACCOUNT_MISMATCH',
+          });
+        }
+        const eqKey = `eq:${parsed.symbol}`;
+        if (!parsed.maxQuantity) {
+          triggerEngine.cancelTriggersForContract(parsed.accountNumber, eqKey, false);
+        }
+        const res = await equityExecutionEngine.flattenEquityPosition(parsed);
+        return reply.code(200).send({ ok: true, ...res });
+      } catch (err) {
+        return sendDomainError(reply, err);
+      }
+    });
+
+    app.post('/api/v1/equity-orders/unlock', async (req, reply) => {
+      try {
+        const body = z.object({ symbol: z.string().min(1).max(16) }).parse(req.body);
+        const acct = getActiveAccountNumber();
+        if (!acct) {
+          return reply.code(400).send({ error: 'No active account', code: 'NO_ACCOUNT' });
+        }
+        const unlockedCount = equityExecutionEngine.unlockSymbol(body.symbol, acct);
+        return reply.code(200).send({ ok: true, unlockedCount });
+      } catch (err) {
+        return sendDomainError(reply, err);
+      }
+    });
+  }
 
   app.get('/api/v1/audit', async (req, reply) => {
     const q = req.query as Record<string, unknown>;

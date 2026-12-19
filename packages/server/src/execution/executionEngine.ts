@@ -1512,6 +1512,8 @@ export class ExecutionEngine {
         parentOrderId: internalOpts?.parentOrderId ?? null,
         sagaId: internalOpts?.sagaId ?? null,
         accountNumber: intent.accountNumber,
+        assetClass: 'option',
+        symbol: intent.symbol,
         optionId: intent.optionId,
         contractLabel: buildContractLabel(intent),
         action: intent.action,
@@ -1936,7 +1938,9 @@ export class ExecutionEngine {
 
   async reconcileOnStartup(): Promise<void> {
     const activeSagas = this.ledger.listActiveSagas();
-    const pending = this.ledger.findReconcilingOrSubmittingOrders();
+    const pending = this.ledger
+      .findReconcilingOrSubmittingOrders()
+      .filter((o) => o.assetClass !== 'equity' && !o.optionId.startsWith('eq:'));
     if (pending.length === 0 && activeSagas.length === 0) return;
 
     this.startupReconciling = true;
@@ -2015,7 +2019,12 @@ export class ExecutionEngine {
     try {
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
         const order = this.ledger.findOrderById(orderId);
-        if (!order || order.state !== 'RECONCILING') {
+        if (
+          !order ||
+          order.state !== 'RECONCILING' ||
+          order.assetClass === 'equity' ||
+          order.optionId.startsWith('eq:')
+        ) {
           return order;
         }
 
@@ -2283,6 +2292,8 @@ export class ExecutionEngine {
       .filter(
         (o) =>
           o.state === 'RECONCILING' &&
+          o.assetClass !== 'equity' &&
+          !o.optionId.startsWith('eq:') &&
           !this.activeReconciles.has(o.id) &&
           now - o.updatedAtMs >= minAgeMs,
       );
@@ -2310,6 +2321,7 @@ export class ExecutionEngine {
 
     this.ledger.runInTransaction(() => {
       for (const local of nonTerminals) {
+        if (local.assetClass === 'equity' || local.optionId.startsWith('eq:')) continue;
         const bo =
           (local.brokerOrderId ? byBrokerId.get(local.brokerOrderId) : undefined) ??
           byRefId.get(local.refId);

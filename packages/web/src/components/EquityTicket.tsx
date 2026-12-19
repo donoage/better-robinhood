@@ -1,0 +1,843 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  EQUITY_MIN_TICKS,
+  computeNotionalCents,
+  computeSideFavorableMidSubCents,
+  formatCentsDisplay,
+  formatSubCentsDisplay,
+  getEquityMarketSessionStatus,
+  parseDecimalToSubCents,
+  roundToTick,
+  stepPriceByTicks,
+  SUBCENTS_PER_DOLLAR,
+  type CockpitSnapshot,
+  type EquityMarketHours,
+  type EquityOrderIntentInput,
+  type EquityOrderType,
+  type EquityPosition,
+  type EquityPriceBookSnapshot,
+  type EquityTimeInForce,
+  type GuardEvaluation,
+  type OptionSide,
+} from '@better-robinhood/shared';
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Layers,
+  Minus,
+  Plus,
+  ShieldAlert,
+  Zap,
+} from 'lucide-react';
+import { cockpitApi } from '../api/client';
+import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
+import {
+  PRIVACY_MASK_AMOUNT,
+  PRIVACY_MASK_QTY,
+  sanitizeGuardrailMessage,
+  usePrivacyMode,
+} from '../state/privacyMode';
+import { generateUuidV4 } from '../utils/format';
+import { HoldConfirmButton } from './HoldConfirmButton';
+import { TickerLogo } from './TickerLogo';
+
+export interface EquityTicketProps {
+  snapshot: CockpitSnapshot | null;
+  symbol: string;
+  spotSubCents: number;
+  position: EquityPosition | null;
+  safetyMode: ExecutionSafetyMode;
+  isFrozenQuotes: boolean;
+  isLiveMode: boolean;
+  onSubmitEquityOrder: (refId: string, intent: EquityOrderIntentInput) => Promise<boolean>;
+  onToggleTradingMode: (nextMode: 'READ_ONLY' | 'LIVE') => Promise<void>;
+}
+
+const SHARE_PRESETS = [1, 5, 10, 25, 100] as const;
+const DOLLAR_PRESETS = [100, 500, 1000, 2500] as const;
+
+export const EquityTicket: React.FC<EquityTicketProps> = ({
+  snapshot,
+  symbol,
+  spotSubCents,
+  position,
+  safetyMode,
+  isFrozenQuotes,
+  isLiveMode,
+  onSubmitEquityOrder,
+  onToggleTradingMode,
+}) => {
+  const privacyMode = usePrivacyMode();
+  const sym = symbol.trim().toUpperCase();
+  const [side, setSide] = useState<OptionSide>('buy');
+  const [orderType, setOrderType] = useState<EquityOrderType>('smart_chase');
+  const [sizingMode, setSizingMode] = useState<'shares' | 'dollars'>('shares');
+  const [qtyText, setQtyText] = useState<string>('10');
+  const [dollarText, setDollarText] = useState<string>('500');
+  const [limitPriceSubCents, setLimitPriceSubCents] = useState<number>(0);
+  const [limitPriceDraft, setLimitPriceDraft] = useState<string>('');
+  const [stopPriceSubCents, setStopPriceSubCents] = useState<number>(0);
+  const [stopPriceDraft, setStopPriceDraft] = useState<string>('');
+  const seededSymRef = useRef<string | null>(null);
+  const formatPriceDraft = useCallback(
+    (subCents: number) =>
+      subCents > 0
+        ? (subCents / SUBCENTS_PER_DOLLAR).toFixed(subCents < SUBCENTS_PER_DOLLAR ? 4 : 2)
+        : '',
+    [],
+  );
+  const updateLimitPrice = useCallback(
+    (nextSub: number) => {
+      setLimitPriceSubCents(nextSub);
+      setLimitPriceDraft(formatPriceDraft(nextSub));
+    },
+    [formatPriceDraft],
+  );
+  const updateStopPrice = useCallback(
+    (nextSub: number) => {
+      setStopPriceSubCents(nextSub);
+      setStopPriceDraft(formatPriceDraft(nextSub));
+    },
+    [formatPriceDraft],
+  );
+  const [timeInForce, setTimeInForce] = useState<EquityTimeInForce>('gfd');
+  const [marketHours, setMarketHours] = useState<EquityMarketHours>('regular_hours');
+  const [ackWideSpread, setAckWideSpread] = useState(false);
+  const [ackCollarOverride, setAckCollarOverride] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [previewEval, setPreviewEval] = useState<GuardEvaluation | null>(null);
+  const [showL2, setShowL2] = useState(false);
+  const [l2Book, setL2Book] = useState<EquityPriceBookSnapshot | null>(null);
+
+  const session = useMemo(
+    () => getEquityMarketSessionStatus(snapshot?.serverNowMs ?? Date.now()),
+    [snapshot?.serverNowMs],
+  );
+
+  // Sync default marketHours with current session when symbol changes
+  useEffect(() => {
+    if (session.is24HourSession) setMarketHours('all_day_hours');
+    else if (session.isExtendedHours) setMarketHours('extended_hours');
+    else setMarketHours('regular_hours');
+  }, [sym, session.is24HourSession, session.isExtendedHours]);
+
+  const bidSub = position?.bidSubCents && position.bidSubCents > 0 ? position.bidSubCents : spotSubCents;
+  const askSub = position?.askSubCents && position.askSubCents > 0 ? position.askSubCents : spotSubCents;
+  const midSub = useMemo(
+    () => computeSideFavorableMidSubCents(side, bidSub, askSub, EQUITY_MIN_TICKS, spotSubCents),
+    [side, bidSub, askSub, spotSubCents],
+  );
+
+  // Seed limit & stop price on symbol switch AND when async quote first arrives (spotSubCents > 0)
+  useEffect(() => {
+    if (seededSymRef.current !== sym) {
+      seededSymRef.current = null;
+      setAckWideSpread(false);
+      setAckCollarOverride(false);
+      if (spotSubCents <= 0) {
+        updateLimitPrice(0);
+        updateStopPrice(0);
+      }
+    }
+    if (seededSymRef.current === null && spotSubCents > 0) {
+      seededSymRef.current = sym;
+      updateLimitPrice(roundToTick(spotSubCents, EQUITY_MIN_TICKS, 'nearest'));
+      updateStopPrice(
+        roundToTick(
+          side === 'buy' ? Math.round(spotSubCents * 1.01) : Math.round(spotSubCents * 0.99),
+          EQUITY_MIN_TICKS,
+          'nearest',
+        ),
+      );
+    }
+  }, [sym, spotSubCents, side, updateLimitPrice, updateStopPrice]);
+
+  // Fetch L2 book when expanded
+  useEffect(() => {
+    if (!showL2 || !sym) return;
+    let alive = true;
+    const load = () => {
+      void cockpitApi
+        .getEquityPriceBook(sym)
+        .then((book) => {
+          if (alive) setL2Book(book);
+        })
+        .catch(() => {});
+    };
+    load();
+    const id = window.setInterval(load, 3_000);
+    return () => {
+      alive = false;
+      window.clearInterval(id);
+    };
+  }, [showL2, sym]);
+
+  const activeAccountNumber = snapshot?.activeAccountNumber ?? '';
+  const eqBpCents = snapshot?.portfolio?.buyingPowerCents ?? 0;
+  const availableShares = useMemo(() => {
+    if (!position) return 0;
+    if (position.availableQty !== undefined) return position.availableQty;
+    return Math.max(0, position.quantity - (position.workingCloseQty ?? 0) - (position.collateralHeldQty ?? 0));
+  }, [position]);
+
+  const parsedShares = useMemo(() => {
+    const n = Number(qtyText);
+    return Number.isFinite(n) && n > 0 ? Number(n.toFixed(6)) : 0;
+  }, [qtyText]);
+
+  const parsedNotionalCents = useMemo(() => {
+    const n = Number(dollarText);
+    return Number.isFinite(n) && n > 0 ? Math.round(n * 100) : 0;
+  }, [dollarText]);
+
+  const effectiveRefPriceSub =
+    orderType === 'limit' || orderType === 'stop_limit'
+      ? limitPriceSubCents || spotSubCents
+      : orderType === 'stop'
+        ? stopPriceSubCents || spotSubCents
+        : side === 'buy'
+          ? askSub || spotSubCents
+          : bidSub || spotSubCents;
+
+  const estShares =
+    sizingMode === 'shares'
+      ? parsedShares
+      : effectiveRefPriceSub > 0 && parsedNotionalCents > 0
+        ? Number(((parsedNotionalCents * 100) / effectiveRefPriceSub).toFixed(4))
+        : 0;
+
+  const estNotionalCents =
+    sizingMode === 'dollars'
+      ? parsedNotionalCents
+      : effectiveRefPriceSub > 0 && parsedShares > 0
+        ? computeNotionalCents(effectiveRefPriceSub, parsedShares, 1)
+        : 0;
+
+  const bpPct = eqBpCents > 0 && estNotionalCents > 0 ? (estNotionalCents / eqBpCents) * 100 : 0;
+
+  const buildIntent = useCallback((): EquityOrderIntentInput | null => {
+    if (!activeAccountNumber || !sym) return null;
+    if (sizingMode === 'shares' && parsedShares <= 0) return null;
+    if (sizingMode === 'dollars' && parsedNotionalCents <= 0) return null;
+    return {
+      accountNumber: activeAccountNumber,
+      symbol: sym,
+      side,
+      orderType: sizingMode === 'dollars' ? 'market' : orderType,
+      ...(sizingMode === 'shares' ? { quantity: parsedShares } : { notionalCents: parsedNotionalCents }),
+      limitPriceSubCents:
+        orderType === 'limit' || orderType === 'stop_limit' ? limitPriceSubCents : 0,
+      ...(orderType === 'stop' || orderType === 'stop_limit'
+        ? { stopPriceSubCents: stopPriceSubCents || spotSubCents }
+        : {}),
+      timeInForce: orderType === 'market' ? 'gfd' : timeInForce,
+      marketHours,
+      skipBrokerReview: true,
+      ackWideSpread,
+      ackCollarOverride,
+    };
+  }, [
+    activeAccountNumber,
+    sym,
+    sizingMode,
+    parsedShares,
+    parsedNotionalCents,
+    side,
+    orderType,
+    limitPriceSubCents,
+    stopPriceSubCents,
+    spotSubCents,
+    timeInForce,
+    marketHours,
+    ackWideSpread,
+    ackCollarOverride,
+  ]);
+
+  // Debounced preview check
+  useEffect(() => {
+    const intent = buildIntent();
+    if (!intent || !snapshot || snapshot.transportState !== 'READY') {
+      setPreviewEval(null);
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => {
+      void cockpitApi
+        .previewEquityOrder(intent, ctrl.signal)
+        .then((res) => setPreviewEval(res.evaluation))
+        .catch(() => {});
+    }, 180);
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [buildIntent, snapshot?.transportState, snapshot?.policy.mode]);
+
+  const blockingChecks = useMemo(
+    () => (previewEval?.checks ?? []).filter((c) => !c.allowed && c.code !== 'READ_ONLY_MODE'),
+    [previewEval],
+  );
+  const needsWideSpreadAck = blockingChecks.some((c) => c.requiresAck === 'WIDE_SPREAD');
+  const needsCollarAck = blockingChecks.some((c) => c.requiresAck === 'COLLAR');
+  const hasPlaceEquityCap = snapshot?.equityCapabilities?.hasPlaceEquityOrder ?? true;
+
+  const handleSubmit = async () => {
+    const intent = buildIntent();
+    if (!intent || submitting) return;
+    setSubmitting(true);
+    try {
+      await onSubmitEquityOrder(generateUuidV4(), intent);
+      setAckWideSpread(false);
+      setAckCollarOverride(false);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleMax = () => {
+    if (side === 'sell') {
+      setSizingMode('shares');
+      setQtyText(String(Number(availableShares.toFixed(4))));
+    } else if (effectiveRefPriceSub > 0 && eqBpCents > 0) {
+      const maxSh = Math.floor((eqBpCents * 100) / effectiveRefPriceSub);
+      setSizingMode('shares');
+      setQtyText(String(Math.max(1, maxSh)));
+    }
+  };
+
+  const sessionPillTone = session.isRegularHours
+    ? 'bg-[#26A69A]/15 text-[#33B8AB] border-[#26A69A]/30'
+    : session.isExtendedHours || session.is24HourSession
+      ? 'bg-[#D4A14B]/15 text-[#E5B869] border-[#D4A14B]/30'
+      : 'bg-white/[0.06] text-[#8F95A0] border-white/[0.1]';
+
+  const submitLabel =
+    sizingMode === 'dollars'
+      ? `${side === 'buy' ? 'BUY' : 'SELL'} $${(parsedNotionalCents / 100).toFixed(0)} ${sym} MKT`
+      : `${orderType === 'smart_chase' ? 'SMART ' : ''}${side === 'buy' ? 'BUY' : 'SELL'} ${estShares} ${sym}${
+          orderType === 'limit' || orderType === 'stop_limit'
+            ? ` @ ${formatSubCentsDisplay(limitPriceSubCents)}`
+            : orderType === 'stop'
+              ? ` STP ${formatSubCentsDisplay(stopPriceSubCents)}`
+              : ''
+        }`;
+
+  return (
+    <div className="flex flex-col gap-2.5 px-3 py-2.5 text-xs select-none" data-equity-ticket="true">
+      {/* Header: Symbol, Live Spot & Equity Session Badge */}
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          <TickerLogo symbol={sym} size={20} />
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <span className="font-display font-bold text-sm text-[#E8EAEE]">{sym}</span>
+              <span className="px-1.5 py-0.5 rounded text-2xs font-mono-num uppercase bg-white/[0.06] text-[#9BA1AE]">
+                SHARES
+              </span>
+            </div>
+            <div className="font-mono-num text-compact text-[#8F95A0]">
+              {position ? (
+                <>
+                  Held:{' '}
+                  <span className="text-[#E8EAEE] font-semibold">
+                    {privacyMode ? PRIVACY_MASK_QTY : `${position.quantity.toLocaleString('en-US', { maximumFractionDigits: 4 })} sh`}
+                  </span>
+                  {(position.collateralHeldQty ?? 0) > 0 && (
+                    <span className="ml-1 text-[#E5B869]">
+                      ({position.collateralHeldQty} CC locked)
+                    </span>
+                  )}
+                </>
+              ) : (
+                'No shares held'
+              )}
+            </div>
+          </div>
+        </div>
+        <div className="text-right shrink-0">
+          <div className="font-mono-num font-bold text-sm text-[#E8EAEE]">
+            {spotSubCents > 0 ? formatSubCentsDisplay(spotSubCents) : '—'}
+          </div>
+          <span
+            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-2xs font-mono-num ${sessionPillTone}`}
+          >
+            <Clock className="w-2.5 h-2.5" />
+            {session.isRegularHours
+              ? 'RTH'
+              : session.isExtendedHours
+                ? 'EXT'
+                : session.is24HourSession
+                  ? '24H'
+                  : 'CLOSED'}
+          </span>
+        </div>
+      </div>
+
+      {/* Buy / Sell Tabs */}
+      <div className="grid grid-cols-2 gap-1.5">
+        <button
+          type="button"
+          onClick={() => setSide('buy')}
+          className={`py-2 rounded font-display font-bold text-xs tracking-wide transition-colors ${
+            side === 'buy'
+              ? 'bg-[#26A69A] text-[#0B1211] shadow-sm'
+              : 'bg-[#181A1E] text-[#8F95A0] border border-white/[0.08] hover:text-[#E8EAEE]'
+          }`}
+        >
+          Buy {sym}
+        </button>
+        <button
+          type="button"
+          onClick={() => setSide('sell')}
+          className={`py-2 rounded font-display font-bold text-xs tracking-wide transition-colors ${
+            side === 'sell'
+              ? 'bg-[#D1594D] text-white shadow-sm'
+              : 'bg-[#181A1E] text-[#8F95A0] border border-white/[0.08] hover:text-[#E8EAEE]'
+          }`}
+        >
+          Sell {sym}
+        </button>
+      </div>
+
+      {/* Order Type Selector */}
+      <div className="grid grid-cols-5 gap-1 bg-[#111214] p-1 rounded border border-white/[0.07]">
+        {(
+          [
+            ['smart_chase', 'SMART'],
+            ['limit', 'Limit'],
+            ['market', 'MKT'],
+            ['stop', 'Stop'],
+            ['stop_limit', 'StpLmt'],
+          ] as const
+        ).map(([val, label]) => {
+          const disabledByDollars = sizingMode === 'dollars' && val !== 'market';
+          return (
+            <button
+              key={val}
+              type="button"
+              disabled={disabledByDollars}
+              onClick={() => setOrderType(val)}
+              className={`py-1 rounded text-2xs font-semibold transition-colors flex items-center justify-center gap-0.5 ${
+                orderType === val && !disabledByDollars
+                  ? 'bg-[#202328] text-[#E8EAEE] border border-white/[0.14]'
+                  : disabledByDollars
+                    ? 'text-[#4B515C] cursor-not-allowed'
+                    : 'text-[#8F95A0] hover:text-[#E8EAEE]'
+              }`}
+            >
+              {val === 'smart_chase' && <Zap className="w-2.5 h-2.5 text-[#D4A14B]" />}
+              {label}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Sizing: Shares vs $ Notional */}
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between text-compact">
+          <div className="inline-flex rounded bg-[#111214] p-0.5 border border-white/[0.08]">
+            <button
+              type="button"
+              onClick={() => setSizingMode('shares')}
+              className={`px-2 py-0.5 rounded text-2xs font-semibold ${
+                sizingMode === 'shares' ? 'bg-[#202328] text-[#E8EAEE]' : 'text-[#8F95A0]'
+              }`}
+            >
+              Shares
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSizingMode('dollars');
+                setOrderType('market');
+              }}
+              className={`px-2 py-0.5 rounded text-2xs font-semibold ${
+                sizingMode === 'dollars' ? 'bg-[#202328] text-[#E8EAEE]' : 'text-[#8F95A0]'
+              }`}
+            >
+              Dollars ($)
+            </button>
+          </div>
+          <span className="font-mono-num text-[#8F95A0]">
+            Est.{' '}
+            <strong className="text-[#E8EAEE]">
+              {privacyMode ? PRIVACY_MASK_AMOUNT : formatCentsDisplay(estNotionalCents)}
+            </strong>
+            {eqBpCents > 0 && (
+              <span className="ml-1 text-[#646A75]">
+                ({privacyMode ? '··%' : `${bpPct.toFixed(1)}%`} EQ BP)
+              </span>
+            )}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-1">
+          {sizingMode === 'shares' ? (
+            <>
+              <button
+                type="button"
+                aria-label="Decrease shares"
+                onClick={() => setQtyText(String(Math.max(1, Math.floor(parsedShares - 1))))}
+                className="p-1.5 rounded bg-[#181A1E] border border-white/[0.08] text-[#9BA1AE] hover:text-white"
+              >
+                <Minus className="w-3 h-3" />
+              </button>
+              <input
+                type="number"
+                min="0.0001"
+                step="any"
+                aria-label="Share quantity"
+                value={qtyText}
+                onChange={(e) => setQtyText(e.target.value)}
+                className="flex-1 min-w-0 px-2 py-1.5 rounded bg-[#111214] border border-white/[0.1] font-mono-num text-xs text-center text-[#E8EAEE] focus:outline-none focus:border-[#26A69A]"
+              />
+              <button
+                type="button"
+                aria-label="Increase shares"
+                onClick={() => setQtyText(String(Math.max(1, Math.floor(parsedShares + 1))))}
+                className="p-1.5 rounded bg-[#181A1E] border border-white/[0.08] text-[#9BA1AE] hover:text-white"
+              >
+                <Plus className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                onClick={handleMax}
+                className="px-2 py-1.5 rounded bg-[#181A1E] border border-white/[0.08] font-mono-num text-2xs font-semibold text-[#9BA1AE] hover:text-white"
+              >
+                Max
+              </button>
+            </>
+          ) : (
+            <div className="flex-1 flex items-center gap-1.5 px-2 py-1.5 rounded bg-[#111214] border border-white/[0.1]">
+              <span className="font-mono-num text-[#8F95A0]">$</span>
+              <input
+                type="number"
+                min="1"
+                step="any"
+                aria-label="Dollar amount"
+                value={dollarText}
+                onChange={(e) => setDollarText(e.target.value)}
+                className="flex-1 min-w-0 bg-transparent font-mono-num text-xs text-[#E8EAEE] focus:outline-none"
+              />
+              <span className="font-mono-num text-2xs text-[#8F95A0]">≈ {estShares} sh</span>
+            </div>
+          )}
+        </div>
+
+        {/* Quick Presets */}
+        <div className="grid grid-cols-5 gap-1">
+          {sizingMode === 'shares'
+            ? SHARE_PRESETS.map((n) => (
+                <button
+                  key={n}
+                  type="button"
+                  onClick={() => setQtyText(String(n))}
+                  className={`py-1 rounded font-mono-num text-2xs border transition-colors ${
+                    parsedShares === n
+                      ? 'bg-[#26A69A]/20 border-[#26A69A]/50 text-[#33B8AB]'
+                      : 'bg-[#181A1E] border-white/[0.07] text-[#8F95A0] hover:text-[#E8EAEE]'
+                  }`}
+                >
+                  {n}
+                </button>
+              ))
+            : [
+                ...DOLLAR_PRESETS.map((d) => (
+                  <button
+                    key={d}
+                    type="button"
+                    onClick={() => setDollarText(String(d))}
+                    className={`py-1 rounded font-mono-num text-2xs border transition-colors ${
+                      parsedNotionalCents === d * 100
+                        ? 'bg-[#26A69A]/20 border-[#26A69A]/50 text-[#33B8AB]'
+                        : 'bg-[#181A1E] border-white/[0.07] text-[#8F95A0] hover:text-[#E8EAEE]'
+                    }`}
+                  >
+                    ${d}
+                  </button>
+                )),
+                <button
+                  key="all"
+                  type="button"
+                  onClick={handleMax}
+                  className="py-1 rounded font-mono-num text-2xs border bg-[#181A1E] border-white/[0.07] text-[#8F95A0] hover:text-[#E8EAEE]"
+                >
+                  Max
+                </button>,
+              ]}
+        </div>
+      </div>
+
+      {/* Limit Price Controls (Limit / Stop-Limit) */}
+      {(orderType === 'limit' || orderType === 'stop_limit') && (
+        <div className="space-y-1">
+          <div className="flex items-center justify-between text-2xs text-[#8F95A0]">
+            <span>LIMIT PRICE</span>
+            <div className="flex gap-1">
+              <button
+                type="button"
+                onClick={() => updateLimitPrice(roundToTick(bidSub, EQUITY_MIN_TICKS, 'down'))}
+                className="px-1.5 py-0.5 rounded bg-[#181A1E] border border-white/[0.08] hover:text-white"
+              >
+                Bid
+              </button>
+              <button
+                type="button"
+                onClick={() => updateLimitPrice(midSub)}
+                className="px-1.5 py-0.5 rounded bg-[#181A1E] border border-white/[0.08] hover:text-white"
+              >
+                Mid
+              </button>
+              <button
+                type="button"
+                onClick={() => updateLimitPrice(roundToTick(askSub, EQUITY_MIN_TICKS, 'up'))}
+                className="px-1.5 py-0.5 rounded bg-[#181A1E] border border-white/[0.08] hover:text-white"
+              >
+                Ask
+              </button>
+            </div>
+          </div>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => updateLimitPrice(stepPriceByTicks(limitPriceSubCents, -1, EQUITY_MIN_TICKS))}
+              className="p-1.5 rounded bg-[#181A1E] border border-white/[0.08] text-[#9BA1AE] hover:text-white"
+            >
+              <Minus className="w-3 h-3" />
+            </button>
+            <input
+              type="number"
+              step="any"
+              aria-label="Equity limit price"
+              value={limitPriceDraft}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setLimitPriceDraft(raw);
+                if (raw.trim() === '') {
+                  setLimitPriceSubCents(0);
+                  return;
+                }
+                try {
+                  setLimitPriceSubCents(parseDecimalToSubCents(raw));
+                } catch {
+                  // allow mid-edit text like "12." or "0.000"
+                }
+              }}
+              onBlur={() => {
+                if (limitPriceSubCents > 0) {
+                  updateLimitPrice(roundToTick(limitPriceSubCents, EQUITY_MIN_TICKS, 'nearest'));
+                }
+              }}
+              className="flex-1 min-w-0 px-2 py-1.5 rounded bg-[#111214] border border-white/[0.1] font-mono-num text-xs text-center text-[#E8EAEE] focus:outline-none focus:border-[#26A69A]"
+            />
+            <button
+              type="button"
+              onClick={() => updateLimitPrice(stepPriceByTicks(limitPriceSubCents, 1, EQUITY_MIN_TICKS))}
+              className="p-1.5 rounded bg-[#181A1E] border border-white/[0.08] text-[#9BA1AE] hover:text-white"
+            >
+              <Plus className="w-3 h-3" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Stop Price Controls (Stop / Stop-Limit) */}
+      {(orderType === 'stop' || orderType === 'stop_limit') && (
+        <div className="space-y-1">
+          <div className="text-2xs text-[#8F95A0]">STOP TRIGGER PRICE</div>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => updateStopPrice(stepPriceByTicks(stopPriceSubCents, -1, EQUITY_MIN_TICKS))}
+              className="p-1.5 rounded bg-[#181A1E] border border-white/[0.08] text-[#9BA1AE] hover:text-white"
+            >
+              <Minus className="w-3 h-3" />
+            </button>
+            <input
+              type="number"
+              step="any"
+              aria-label="Equity stop price"
+              value={stopPriceDraft}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setStopPriceDraft(raw);
+                if (raw.trim() === '') {
+                  setStopPriceSubCents(0);
+                  return;
+                }
+                try {
+                  setStopPriceSubCents(parseDecimalToSubCents(raw));
+                } catch {
+                  // allow mid-edit
+                }
+              }}
+              onBlur={() => {
+                if (stopPriceSubCents > 0) {
+                  updateStopPrice(roundToTick(stopPriceSubCents, EQUITY_MIN_TICKS, 'nearest'));
+                }
+              }}
+              className="flex-1 min-w-0 px-2 py-1.5 rounded bg-[#111214] border border-white/[0.1] font-mono-num text-xs text-center text-[#E8EAEE] focus:outline-none focus:border-[#D4A14B]"
+            />
+            <button
+              type="button"
+              onClick={() => updateStopPrice(stepPriceByTicks(stopPriceSubCents, 1, EQUITY_MIN_TICKS))}
+              className="p-1.5 rounded bg-[#181A1E] border border-white/[0.08] text-[#9BA1AE] hover:text-white"
+            >
+              <Plus className="w-3 h-3" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Session & TIF Row */}
+      <div className="grid grid-cols-2 gap-1.5">
+        <label className="space-y-0.5">
+          <span className="text-2xs text-[#8F95A0]">SESSION</span>
+          <select
+            value={marketHours}
+            onChange={(e) => setMarketHours(e.target.value as EquityMarketHours)}
+            className="w-full px-2 py-1 rounded bg-[#111214] border border-white/[0.1] font-mono-num text-2xs text-[#E8EAEE]"
+          >
+            <option value="regular_hours">Regular (9:30–16:00)</option>
+            <option value="extended_hours">Extended (7:00–20:00)</option>
+            <option value="all_day_hours">24-Hour Market</option>
+          </select>
+        </label>
+        <label className="space-y-0.5">
+          <span className="text-2xs text-[#8F95A0]">TIME IN FORCE</span>
+          <select
+            value={timeInForce}
+            disabled={orderType === 'market'}
+            onChange={(e) => setTimeInForce(e.target.value as EquityTimeInForce)}
+            className="w-full px-2 py-1 rounded bg-[#111214] border border-white/[0.1] font-mono-num text-2xs text-[#E8EAEE] disabled:opacity-50"
+          >
+            <option value="gfd">Day (GFD)</option>
+            <option value="gtc">Good Til Cancel (GTC)</option>
+          </select>
+        </label>
+      </div>
+
+      {/* Collapsible Equity L2 Book */}
+      <div className="rounded border border-white/[0.07] bg-[#111214]">
+        <button
+          type="button"
+          onClick={() => setShowL2((v) => !v)}
+          className="w-full px-2 py-1.5 flex items-center justify-between text-2xs font-semibold text-[#9BA1AE] hover:text-[#E8EAEE]"
+        >
+          <span className="inline-flex items-center gap-1">
+            <Layers className="w-3 h-3 text-[#26A69A]" />
+            {sym} L2 Order Book
+          </span>
+          {showL2 ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+        </button>
+        {showL2 && (
+          <div className="px-2 pb-2 grid grid-cols-2 gap-2 font-mono-num text-2xs border-t border-white/[0.06] pt-1.5">
+            <div className="space-y-0.5">
+              <div className="text-[#26A69A] font-semibold">BIDS</div>
+              {(l2Book?.bids ?? []).slice(0, 5).map((lvl, idx) => (
+                <button
+                  key={`b-${idx}`}
+                  type="button"
+                  onClick={() => {
+                    setOrderType('limit');
+                    updateLimitPrice(lvl.priceSubCents);
+                  }}
+                  className="w-full flex justify-between hover:bg-white/[0.05] px-1 rounded"
+                >
+                  <span className="text-[#33B8AB]">{formatSubCentsDisplay(lvl.priceSubCents)}</span>
+                  <span className="text-[#8F95A0]">{lvl.quantity}</span>
+                </button>
+              ))}
+            </div>
+            <div className="space-y-0.5">
+              <div className="text-[#D1594D] font-semibold">ASKS</div>
+              {(l2Book?.asks ?? []).slice(0, 5).map((lvl, idx) => (
+                <button
+                  key={`a-${idx}`}
+                  type="button"
+                  onClick={() => {
+                    setOrderType('limit');
+                    updateLimitPrice(lvl.priceSubCents);
+                  }}
+                  className="w-full flex justify-between hover:bg-white/[0.05] px-1 rounded"
+                >
+                  <span className="text-[#E06D61]">{formatSubCentsDisplay(lvl.priceSubCents)}</span>
+                  <span className="text-[#8F95A0]">{lvl.quantity}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Preview Guardrail Warnings / Blocks */}
+      {blockingChecks.length > 0 && (
+        <div className="rounded border border-[#D1594D]/40 bg-[#D1594D]/10 px-2.5 py-2 space-y-1.5 text-compact text-[#F2B8B3]">
+          {blockingChecks.slice(0, 2).map((c) => (
+            <div key={c.code} className="flex items-start gap-1.5">
+              <ShieldAlert className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#E06D61]" />
+              <span>{privacyMode ? sanitizeGuardrailMessage(c.code, c.message, true) : c.message}</span>
+            </div>
+          ))}
+          {needsWideSpreadAck && (
+            <label className="flex items-center gap-1.5 text-2xs text-[#E8EAEE] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={ackWideSpread}
+                onChange={(e) => setAckWideSpread(e.target.checked)}
+              />
+              Acknowledge wide bid/ask spread
+            </label>
+          )}
+          {needsCollarAck && (
+            <label className="flex items-center gap-1.5 text-2xs text-[#E8EAEE] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={ackCollarOverride}
+                onChange={(e) => setAckCollarOverride(e.target.checked)}
+              />
+              Override 5% equity collar
+            </label>
+          )}
+        </div>
+      )}
+
+      {/* READ-ONLY Banner */}
+      {!isLiveMode && (
+        <div className="flex items-center justify-between gap-2 rounded border border-white/[0.08] bg-[#141517] px-2.5 py-1.5">
+          <span className="text-compact text-[#8F95A0] inline-flex items-center gap-1.5">
+            <AlertTriangle className="w-3.5 h-3.5 text-[#D4A14B]" />
+            READ-ONLY mode active
+          </span>
+          <button
+            type="button"
+            onClick={() => void onToggleTradingMode('LIVE')}
+            className="px-2.5 py-1 rounded bg-[#26A69A] text-[#0B1211] font-semibold text-2xs hover:bg-[#33B8AB]"
+          >
+            Enable LIVE
+          </button>
+        </div>
+      )}
+
+      {/* Primary Submit */}
+      <HoldConfirmButton
+        label={submitLabel}
+        tone={side === 'buy' ? 'emerald' : 'crimson'}
+        mode={safetyMode}
+        disabled={
+          !isLiveMode ||
+          !hasPlaceEquityCap ||
+          isFrozenQuotes ||
+          submitting ||
+          estShares <= 0 ||
+          blockingChecks.length > 0
+        }
+        onExecute={() => void handleSubmit()}
+        dataTestId="equity-ticket-submit"
+        className="w-full py-2.5 rounded font-display font-bold text-xs tracking-wide"
+      />
+    </div>
+  );
+};

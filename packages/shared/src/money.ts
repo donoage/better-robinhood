@@ -19,6 +19,17 @@ export const PENNY_MIN_TICKS: MinTicks = {
   cutoffPriceSubCents: 0,
 };
 
+/**
+ * SEC Rule 612 equity tick increments:
+ * - $0.0001 (1 sub-cent) strictly below $1.00
+ * - $0.01 (100 sub-cents) at or above $1.00
+ */
+export const EQUITY_MIN_TICKS: MinTicks = {
+  belowTickSubCents: 1, // $0.0001 below $1.00
+  aboveTickSubCents: 100, // $0.01 at/above $1.00
+  cutoffPriceSubCents: 10_000, // $1.00
+};
+
 export const STANDARD_MIN_TICKS: MinTicks = {
   belowTickSubCents: 500, // $0.05 below $3.00
   aboveTickSubCents: 1000, // $0.10 at/above $3.00
@@ -118,9 +129,9 @@ export function centsToDollars(cents: number): number {
 export function getTickForPrice(priceSubCents: number, minTicks: MinTicks): number {
   const cutoff = minTicks.cutoffPriceSubCents;
   if (cutoff > 0 && priceSubCents >= cutoff) {
-    return Math.max(100, minTicks.aboveTickSubCents);
+    return Math.max(1, minTicks.aboveTickSubCents);
   }
-  return Math.max(100, minTicks.belowTickSubCents);
+  return Math.max(1, minTicks.belowTickSubCents);
 }
 
 export function isValidTickPrice(priceSubCents: number, minTicks: MinTicks): boolean {
@@ -135,7 +146,7 @@ export function roundToTick(
   mode: 'nearest' | 'down' | 'up' = 'nearest',
 ): SubCents {
   if (!Number.isFinite(priceSubCents) || priceSubCents <= 0) {
-    return Math.max(100, minTicks.belowTickSubCents) as SubCents;
+    return Math.max(1, minTicks.belowTickSubCents) as SubCents;
   }
   const tick = getTickForPrice(priceSubCents, minTicks);
   const ratio = priceSubCents / tick;
@@ -147,7 +158,7 @@ export function roundToTick(
   } else {
     rounded = Math.round(ratio) * tick;
   }
-  const minFloor = Math.max(100, minTicks.belowTickSubCents);
+  const minFloor = Math.max(1, minTicks.belowTickSubCents);
   if (rounded < minFloor) rounded = minFloor;
   // Re-check boundary crossing (e.g. $2.98 rounded up to $3.00 is valid under both $0.05 and $0.10,
   // but $3.05 rounded down to $3.00 is valid; $2.99 with aboveTick 1000 rounding up hits $3.00).
@@ -166,7 +177,7 @@ export function roundToTick(
 }
 
 /**
- * Step a price up or down by N valid ticks, cleanly handling the $3.00 cutoff boundary.
+ * Step a price up or down by N valid ticks, cleanly handling cutoff boundaries ($1.00 equities, $3.00 options).
  */
 export function stepPriceByTicks(
   startPriceSubCents: number,
@@ -176,14 +187,14 @@ export function stepPriceByTicks(
   let current = roundToTick(startPriceSubCents, minTicks, 'nearest') as number;
   const dir = steps >= 0 ? 1 : -1;
   const count = Math.abs(Math.trunc(steps));
-  const minFloor = Math.max(100, minTicks.belowTickSubCents);
+  const minFloor = Math.max(1, minTicks.belowTickSubCents);
 
   for (let i = 0; i < count; i++) {
     if (dir > 0) {
       const tick = getTickForPrice(current, minTicks);
       current = current + tick;
     } else {
-      // Stepping down FROM cutoff (e.g. $3.00 -> $2.95) uses belowTick!
+      // Stepping down FROM cutoff (e.g. $3.00 -> $2.95 or $1.00 -> $0.9999) uses belowTick!
       const probePrice = current - 1;
       const tick = getTickForPrice(probePrice, minTicks);
       current = Math.max(minFloor, current - tick);
@@ -212,7 +223,7 @@ export function computeMidSubCents(
     if (fallbackMarkSubCents !== undefined && Number.isFinite(fallbackMarkSubCents) && fallbackMarkSubCents > 0) {
       return roundToTick(fallbackMarkSubCents, minTicks, 'nearest');
     }
-    return Math.max(100, minTicks.belowTickSubCents) as SubCents;
+    return Math.max(1, minTicks.belowTickSubCents) as SubCents;
   }
   if (bidSubCents <= 0) return roundToTick(askSubCents, minTicks, 'nearest');
   if (askSubCents <= 0) return roundToTick(bidSubCents, minTicks, 'nearest');
@@ -230,7 +241,7 @@ export function isTightOneTickSpread(
   minTicks: MinTicks,
 ): boolean {
   if (bidSubCents <= 0 || askSubCents <= 0) return false;
-  const minFloor = Math.max(100, minTicks.belowTickSubCents);
+  const minFloor = Math.max(1, minTicks.belowTickSubCents);
   const safeBid = Math.max(minFloor, roundToTick(bidSubCents, minTicks, 'down'));
   const safeAsk = Math.max(minFloor, roundToTick(askSubCents, minTicks, 'up'));
   if (safeAsk <= safeBid) return true;
@@ -251,7 +262,7 @@ export function computeSideFavorableMidSubCents(
   minTicks: MinTicks,
   fallbackMarkSubCents?: number,
 ): SubCents {
-  const minFloor = Math.max(100, minTicks.belowTickSubCents);
+  const minFloor = Math.max(1, minTicks.belowTickSubCents);
   if (bidSubCents <= 0 && askSubCents <= 0) {
     if (fallbackMarkSubCents !== undefined && Number.isFinite(fallbackMarkSubCents) && fallbackMarkSubCents > 0) {
       return roundToTick(fallbackMarkSubCents, minTicks, 'nearest');
@@ -295,10 +306,20 @@ export function computeSpreadBps(bidSubCents: number, askSubCents: number): numb
 }
 
 /**
- * Formats integer SubCents as exact 2-decimal string expected by Robinhood place_option_order (e.g. "2.60").
+ * Formats integer SubCents as exact decimal string expected by Robinhood order APIs:
+ * - 4 decimals (e.g. "0.4525") when `minTicks` allows sub-cent ticks (< 100) for prices below cutoff
+ * - 2 decimals (e.g. "2.60") otherwise.
  */
 export function formatSubCentsToBrokerPrice(priceSubCents: number, minTicks?: MinTicks): string {
   const safe = minTicks ? roundToTick(priceSubCents, minTicks, 'nearest') : Math.round(priceSubCents / 100) * 100;
+  const effectiveTick = minTicks ? getTickForPrice(safe, minTicks) : 100;
+  if (effectiveTick < SUBCENTS_PER_CENT) {
+    const abs = Math.abs(Math.round(safe));
+    const dollars = Math.floor(abs / SUBCENTS_PER_DOLLAR);
+    const remSubCents = abs % SUBCENTS_PER_DOLLAR;
+    const sign = safe < 0 ? '-' : '';
+    return `${sign}${dollars}.${String(remSubCents).padStart(4, '0')}`;
+  }
   const cents = Math.round(safe / SUBCENTS_PER_CENT);
   const dollars = Math.floor(Math.abs(cents) / 100);
   const remCents = Math.abs(cents) % 100;
@@ -309,6 +330,9 @@ export function formatSubCentsToBrokerPrice(priceSubCents: number, minTicks?: Mi
 export function formatSubCentsDisplay(priceSubCents: number): string {
   const abs = Math.abs(priceSubCents);
   const sign = priceSubCents < 0 ? '-' : '';
+  if (abs > 0 && abs < SUBCENTS_PER_DOLLAR && abs % SUBCENTS_PER_CENT !== 0) {
+    return `${sign}$${(abs / SUBCENTS_PER_DOLLAR).toFixed(4)}`;
+  }
   return `${sign}$${(abs / SUBCENTS_PER_DOLLAR).toFixed(2)}`;
 }
 

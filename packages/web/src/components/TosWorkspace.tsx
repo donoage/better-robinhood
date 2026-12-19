@@ -4,6 +4,7 @@ import {
   SUBCENTS_PER_DOLLAR,
   type CockpitSnapshot,
   type CreatePriceTriggerRequest,
+  type EquityOrderIntentInput,
   type EquityPosition,
   type EquityPriceBookSnapshot,
   type OptionContractQuote,
@@ -47,6 +48,9 @@ export interface TosWorkspaceProps {
   onSubmitOrder: (refId: string, intent: SingleLegOrderIntent) => Promise<boolean>;
   onCancelOrder: (brokerOrderId: string) => Promise<void>;
   onFlattenPosition: (pos: OptionPosition) => Promise<boolean | void>;
+  onSubmitEquityOrder?: (refId: string, intent: EquityOrderIntentInput) => Promise<boolean>;
+  onCancelEquityOrder?: (brokerOrderId: string) => Promise<void>;
+  onFlattenEquityPosition?: (pos: EquityPosition, maxQuantity?: number) => Promise<boolean | void>;
   onCreatePriceTrigger: (req: CreatePriceTriggerRequest) => Promise<void>;
   onVisibleOptionIdsChange?: (optionIds: string[]) => void;
 }
@@ -434,6 +438,9 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
     onSubmitOrder,
     onCancelOrder,
     onFlattenPosition,
+    onSubmitEquityOrder,
+    onCancelEquityOrder,
+    onFlattenEquityPosition,
     onCreatePriceTrigger,
     onVisibleOptionIdsChange,
   }) => {
@@ -2170,6 +2177,9 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
           onSubmitOrder={onSubmitOrder}
           onCancelOrder={onCancelOrder}
           onFlattenPosition={onFlattenPosition}
+          onSubmitEquityOrder={onSubmitEquityOrder}
+          onCancelEquityOrder={onCancelEquityOrder}
+          onFlattenEquityPosition={onFlattenEquityPosition}
           onCreatePriceTrigger={onCreatePriceTrigger}
           onLinkSymbol={handleSelectSymbolLocal}
         />

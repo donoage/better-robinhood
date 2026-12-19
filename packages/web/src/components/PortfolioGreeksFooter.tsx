@@ -1,5 +1,9 @@
 import React, { useMemo } from 'react';
-import { formatCentsDisplay, type OptionPosition } from '@better-robinhood/shared';
+import {
+  formatCentsDisplay,
+  type EquityPosition,
+  type OptionPosition,
+} from '@better-robinhood/shared';
 import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
 import { formatCompactDollars, formatPct } from '../utils/format';
 import {
@@ -11,6 +15,7 @@ import { HoldConfirmButton } from './HoldConfirmButton';
 
 export interface PortfolioGreeksFooterProps {
   optionPositions: OptionPosition[];
+  equityPositions?: EquityPosition[];
   activeAccountNumber?: string | null;
   safetyMode: ExecutionSafetyMode;
   isLiveMode: boolean;
@@ -53,6 +58,7 @@ function formatFooterPnl(cents: number): string {
 export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React.memo(
   ({
     optionPositions,
+    equityPositions = [],
     activeAccountNumber = null,
     safetyMode,
     isLiveMode,
@@ -62,6 +68,16 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
     onFlattenAll,
   }) => {
     const privacyMode = usePrivacyMode();
+    const tradableEquityCount = useMemo(
+      () =>
+        equityPositions.filter(
+          (p) =>
+            (!activeAccountNumber || p.accountNumber === activeAccountNumber) &&
+            p.tradable &&
+            p.quantity > 0,
+        ).length,
+      [equityPositions, activeAccountNumber],
+    );
     const metrics = useMemo(() => {
       let totalUnrealizedPnlCents = 0;
       let totalCostBasisCents = 0;
@@ -127,8 +143,10 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
       };
     }, [optionPositions, activeAccountNumber]);
 
-    // Slim h-9 collapsed status bar when options book is flat (or hydrating after account switch)
-    if (optionPositions.length === 0) {
+    const totalTradableCount = metrics.tradableCount + tradableEquityCount;
+
+    // Slim h-9 collapsed status bar when BOTH options and stocks books are flat
+    if (optionPositions.length === 0 && tradableEquityCount === 0) {
       return (
         <div className="h-9 shrink-0 border-t border-white/[0.075] bg-[#141517] px-3 flex items-center justify-between gap-2 text-compact font-mono-num text-[#646A75] select-none">
           <div className="flex items-center gap-1.5 min-w-0">
@@ -151,6 +169,46 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
       );
     }
 
+    if (optionPositions.length === 0 && tradableEquityCount > 0) {
+      const stockOnlyFlatDisabled =
+        !isLiveMode || safetyMode === 'SAFE' || isFrozenQuotes || isFlatteningAll;
+      return (
+        <div className="h-9 shrink-0 border-t border-white/[0.075] bg-[#141517] px-2.5 flex items-center justify-between gap-2 text-compact font-mono-num text-[#8F95A0] select-none">
+          <span className="truncate font-semibold">
+            {tradableEquityCount} Stock Position{tradableEquityCount === 1 ? '' : 's'}
+          </span>
+          <HoldConfirmButton
+            mode={safetyMode}
+            tone="crimson"
+            size="xs"
+            holdDurationMs={300}
+            requireHoldEvenWhenOneClick={true}
+            disabled={stockOnlyFlatDisabled}
+            disabledTitle={
+              isFlatteningAll
+                ? 'Closing open stock positions…'
+                : !isLiveMode
+                  ? 'Switch from READ-ONLY to LIVE to Close All'
+                  : safetyMode === 'SAFE'
+                    ? 'ARM execution in top bar to Close All (300ms hold)'
+                    : 'Quotes FROZEN — refresh before closing'
+            }
+            holdHint={`Hold 300ms to review & close all ${tradableEquityCount} stock position${tradableEquityCount === 1 ? '' : 's'}`}
+            label={
+              <span className="font-display font-semibold tracking-tight text-compact">
+                Close All ({tradableEquityCount})
+              </span>
+            }
+            confirmLabel={`Close All (${tradableEquityCount})`}
+            executingLabel="Closing…"
+            onExecute={onFlattenAll}
+            className="shrink-0"
+            dataTestId="flatten-all-btn"
+          />
+        </div>
+      );
+    }
+
     const pnlPositive = metrics.totalUnrealizedPnlCents >= 0;
     const deltaBias: 'BULL' | 'BEAR' | 'NEUT' =
       metrics.netDelta > 5 ? 'BULL' : metrics.netDelta < -5 ? 'BEAR' : 'NEUT';
@@ -161,16 +219,16 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
       safetyMode === 'SAFE' ||
       isFrozenQuotes ||
       isFlatteningAll ||
-      metrics.tradableCount === 0;
+      totalTradableCount === 0;
     const flattenDisabledTitle = isFlatteningAll
-      ? 'Closing open option positions…'
+      ? 'Closing open positions…'
       : !isLiveMode
         ? 'Switch from READ-ONLY to LIVE to close positions'
         : safetyMode === 'SAFE'
           ? 'ARM execution in top bar to Close All (300ms hold)'
           : isFrozenQuotes
             ? 'Quotes frozen — refresh before closing'
-            : 'No tradable option positions to close';
+            : 'No tradable option or stock positions to close';
 
     return (
       <div className="shrink-0 border-t border-white/[0.075] bg-[#141517] px-2.5 py-1.5 select-none">
@@ -287,7 +345,7 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
             requireHoldEvenWhenOneClick={true}
             disabled={flattenDisabled}
             disabledTitle={flattenDisabledTitle}
-            holdHint={`Hold 300ms to cancel resting orders & close all ${metrics.tradableCount} tradable option position${metrics.tradableCount === 1 ? '' : 's'}`}
+            holdHint={`Hold 300ms to review & close all ${metrics.tradableCount} option + ${tradableEquityCount} stock position${totalTradableCount === 1 ? '' : 's'}`}
             label={
               <span className="font-display font-semibold tracking-tight text-data">
                 Close All

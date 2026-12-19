@@ -21,9 +21,13 @@ import {
   type ChartBounds,
   type ChartInterval,
   type EarningsAlertInfo,
+  type EquityBrokerOrder,
+  type EquityMarketHours,
+  type EquityOrderType,
   type EquityPosition,
   type EquityPriceBookLevel,
   type EquityPriceBookSnapshot,
+  type EquityTimeInForce,
   type IndexQuotePulse,
   type OptionContractQuote,
   type OptionPosition,
@@ -45,6 +49,7 @@ import {
   extractOptionId,
   normalizeAccount,
   normalizeBrokerOrder,
+  normalizeEquityBrokerOrder,
   normalizeEquityPosition,
   normalizeOptionChain,
   normalizeOptionInstrument,
@@ -72,6 +77,7 @@ export {
   DecimalLike,
   normalizeAccount,
   normalizeBrokerOrder,
+  normalizeEquityBrokerOrder,
   normalizeEquityPosition,
   normalizeOptionChain,
   normalizeOptionInstrument,
@@ -105,6 +111,16 @@ export interface McpCapabilities {
   hasMarketOptionOrders: boolean;
   hasMarketHours: boolean;
   hasEquityHistoricals: boolean;
+  hasPlaceEquityOrder: boolean;
+  hasCancelEquityOrder: boolean;
+  hasGetEquityOrders: boolean;
+  hasReplaceEquityOrder: boolean;
+  hasReviewEquityOrder: boolean;
+  placeEquityOrderToolName: string | null;
+  getEquityOrdersToolName: string | null;
+  cancelEquityOrderToolName: string | null;
+  replaceEquityOrderToolName: string | null;
+  reviewEquityOrderToolName: string | null;
   marketHoursToolName: string | null;
   schemaFingerprint: string;
   toolNames: string[];
@@ -215,6 +231,30 @@ export interface ReplaceOptionOrderParams {
   limitPriceDecimal: string;
   quantity?: number;
   timeInForce?: 'gfd' | 'gtc';
+}
+
+export interface PlaceEquityOrderParams {
+  accountNumber: string;
+  refId: string;
+  symbol: string;
+  side: OptionSide;
+  orderType: EquityOrderType;
+  quantity?: number;
+  dollarAmountDecimal?: string;
+  limitPriceDecimal?: string;
+  stopPriceDecimal?: string;
+  timeInForce: EquityTimeInForce;
+  marketHours: EquityMarketHours;
+  skipBrokerReview?: boolean;
+}
+
+export interface ReplaceEquityOrderParams {
+  brokerOrderId: string;
+  accountNumber: string;
+  limitPriceDecimal: string;
+  stopPriceDecimal?: string;
+  quantity?: number;
+  timeInForce?: EquityTimeInForce;
 }
 
 export interface OfficialMcpClientOptions {
@@ -381,12 +421,48 @@ export function validateMcpToolsSchema(tools: Tool[], nowMs: number): SchemaVali
     }
   }
 
+  const placeEquityToolName = byName.has('place_equity_order')
+    ? 'place_equity_order'
+    : byName.has('place_stock_order')
+      ? 'place_stock_order'
+      : null;
+  const getEquityOrdersToolName = byName.has('get_equity_orders')
+    ? 'get_equity_orders'
+    : byName.has('get_stock_orders')
+      ? 'get_stock_orders'
+      : null;
+  const cancelEquityToolName = byName.has('cancel_equity_order')
+    ? 'cancel_equity_order'
+    : byName.has('cancel_stock_order')
+      ? 'cancel_stock_order'
+      : null;
+  const replaceEquityToolName = byName.has('replace_equity_order')
+    ? 'replace_equity_order'
+    : byName.has('replace_stock_order')
+      ? 'replace_stock_order'
+      : null;
+  const reviewEquityToolName = byName.has('review_equity_order')
+    ? 'review_equity_order'
+    : byName.has('review_stock_order')
+      ? 'review_stock_order'
+      : null;
+
   const capabilities: McpCapabilities = {
     hasReplaceOptionOrder: byName.has('replace_option_order'),
     hasReviewOptionOrder: byName.has('review_option_order'),
     hasMarketOptionOrders,
     hasMarketHours: marketHoursTool !== null,
     hasEquityHistoricals: byName.has('get_equity_historicals'),
+    hasPlaceEquityOrder: placeEquityToolName !== null,
+    hasCancelEquityOrder: cancelEquityToolName !== null,
+    hasGetEquityOrders: getEquityOrdersToolName !== null,
+    hasReplaceEquityOrder: replaceEquityToolName !== null,
+    hasReviewEquityOrder: reviewEquityToolName !== null,
+    placeEquityOrderToolName: placeEquityToolName,
+    getEquityOrdersToolName,
+    cancelEquityOrderToolName: cancelEquityToolName,
+    replaceEquityOrderToolName: replaceEquityToolName,
+    reviewEquityOrderToolName: reviewEquityToolName,
     marketHoursToolName: marketHoursTool?.name ?? null,
     schemaFingerprint: computeSchemaFingerprint(tools),
     toolNames: [...byName.keys()].sort(),
@@ -738,6 +814,14 @@ export class OfficialRobinhoodMcpClient {
     'cancel_option_order',
     'replace_option_order',
     'cancel_all_option_orders',
+    'get_equity_orders',
+    'get_stock_orders',
+    'place_equity_order',
+    'place_stock_order',
+    'cancel_equity_order',
+    'cancel_stock_order',
+    'replace_equity_order',
+    'replace_stock_order',
   ]);
 
   private setBoundedMapEntry<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
@@ -3908,6 +3992,236 @@ export class OfficialRobinhoodMcpClient {
       throw new McpToolError(
         'replace_option_order',
         'Broker returned unrecognized replace payload; reconciliation required',
+        { isDeterministicReject: false, rawPayload: raw },
+      );
+    }
+    return normalized;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Equity (Shares) Order Tools (schema-adaptive across Robinhood MCP versions)
+  // ---------------------------------------------------------------------------
+
+  async getEquityOrders(
+    accountNumber: string,
+    lane: RequestLane = RequestLane.BACKGROUND,
+    opts?: {
+      maxPages?: number;
+      status?: 'all' | 'open' | 'filled' | 'cancelled';
+      symbol?: string;
+      signal?: AbortSignal;
+    },
+  ): Promise<EquityBrokerOrder[]> {
+    const toolName = this.capabilities?.getEquityOrdersToolName;
+    if (!toolName) return [];
+    const schemaProps = this.toolSchemasByName.get(toolName);
+    const supportsCursor = Boolean(schemaProps && 'cursor' in schemaProps);
+    const maxPages = Math.max(1, Math.min(20, opts?.maxPages ?? 5));
+    const signal = opts?.signal;
+    const baseArgs: Record<string, unknown> = { account_number: accountNumber };
+    if (opts?.status && opts.status !== 'all') baseArgs['status'] = opts.status;
+    if (opts?.symbol) baseArgs['symbol'] = opts.symbol.toUpperCase();
+
+    const out: EquityBrokerOrder[] = [];
+    const seenOrderIds = new Set<string>();
+    const seenCursors = new Set<string>();
+    let cursor: string | null = null;
+
+    for (let page = 0; page < maxPages; page++) {
+      if (signal?.aborted) throw new AbortError('getEquityOrders aborted');
+      const pageArgs = cursor ? { ...baseArgs, cursor } : baseArgs;
+      const args = this.filterArgsBySchema(toolName, pageArgs);
+      const raw = await this.callToolRaw(toolName, args, {
+        lane,
+        coalesceKey:
+          lane === RequestLane.URGENT_TRADING || page > 0 || cursor
+            ? undefined
+            : `${toolName}:${accountNumber}:${opts?.status ?? 'all'}:${opts?.symbol?.toUpperCase() ?? '*'}`,
+        idempotent: true,
+        signal,
+      });
+      const nowMs = this.clock.now();
+      const items = extractArray(raw, ['orders', 'equity_orders', 'stock_orders', 'results', 'data']);
+      for (const item of items) {
+        const ord = normalizeEquityBrokerOrder(item, accountNumber, nowMs);
+        if (!ord) continue;
+        if (!seenOrderIds.has(ord.brokerOrderId)) {
+          seenOrderIds.add(ord.brokerOrderId);
+          out.push(ord);
+        }
+      }
+      if (!supportsCursor) break;
+      const nextCursor = extractNextCursor(raw);
+      if (nextCursor.length > 0 && !seenCursors.has(nextCursor)) {
+        seenCursors.add(nextCursor);
+        cursor = nextCursor;
+      } else {
+        break;
+      }
+    }
+    return out;
+  }
+
+  private buildEquityOrderToolArgs(
+    toolName: string,
+    params: PlaceEquityOrderParams,
+  ): Record<string, unknown> {
+    const schemaProps = this.toolSchemasByName.get(toolName);
+    const typeKey = schemaProps && 'type' in schemaProps && !('order_type' in schemaProps) ? 'type' : 'order_type';
+    const priceKey =
+      schemaProps && 'limit_price' in schemaProps && !('price' in schemaProps) ? 'limit_price' : 'price';
+    const dollarKey =
+      schemaProps && 'notional_amount' in schemaProps && !('dollar_amount' in schemaProps)
+        ? 'notional_amount'
+        : 'dollar_amount';
+    const rawOrderType = params.orderType === 'smart_chase' ? 'limit' : params.orderType;
+
+    const rawArgs: Record<string, unknown> = {
+      account_number: params.accountNumber,
+      ...(toolName === this.capabilities?.placeEquityOrderToolName ? { ref_id: params.refId } : {}),
+      symbol: params.symbol.toUpperCase(),
+      side: params.side,
+      [typeKey]: rawOrderType,
+      time_in_force: rawOrderType === 'market' ? 'gfd' : params.timeInForce,
+      market_hours: params.marketHours,
+      extended_hours: params.marketHours !== 'regular_hours',
+    };
+    if (params.quantity !== undefined) {
+      const qtyProp = schemaProps?.['quantity'] as Record<string, unknown> | undefined;
+      rawArgs['quantity'] = qtyProp?.['type'] === 'string' ? String(params.quantity) : params.quantity;
+    }
+    if (params.dollarAmountDecimal !== undefined) {
+      const dProp = schemaProps?.[dollarKey] as Record<string, unknown> | undefined;
+      rawArgs[dollarKey] =
+        dProp?.['type'] === 'number' ? Number(params.dollarAmountDecimal) : params.dollarAmountDecimal;
+    }
+    if (params.limitPriceDecimal !== undefined && (rawOrderType === 'limit' || rawOrderType === 'stop_limit')) {
+      rawArgs[priceKey] = params.limitPriceDecimal;
+    }
+    if (params.stopPriceDecimal !== undefined && (rawOrderType === 'stop' || rawOrderType === 'stop_limit')) {
+      rawArgs['stop_price'] = params.stopPriceDecimal;
+    }
+    return this.filterArgsBySchema(toolName, rawArgs);
+  }
+
+  async reviewEquityOrder(params: PlaceEquityOrderParams): Promise<Record<string, unknown> | null> {
+    const toolName = this.capabilities?.reviewEquityOrderToolName;
+    if (!toolName) return null;
+    const raw = await this.callToolRaw(toolName, this.buildEquityOrderToolArgs(toolName, params), {
+      lane: RequestLane.INTERACTIVE,
+      idempotent: true,
+      mutation: false,
+    });
+    return raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : { raw };
+  }
+
+  async placeEquityOrder(params: PlaceEquityOrderParams): Promise<EquityBrokerOrder> {
+    const toolName = this.capabilities?.placeEquityOrderToolName;
+    if (!toolName) {
+      throw new McpToolError(
+        'place_equity_order',
+        'Broker MCP server does not expose equity order placement tools',
+        { isDeterministicReject: true },
+      );
+    }
+    const raw = await this.callToolRaw(toolName, this.buildEquityOrderToolArgs(toolName, params), {
+      lane: RequestLane.URGENT_TRADING,
+      idempotent: false,
+      retryOnRateLimit: false,
+      mutation: true,
+    });
+    const unwrapped = unwrapMcpData(raw);
+    const payload =
+      unwrapped && typeof unwrapped === 'object' && 'order' in (unwrapped as Record<string, unknown>)
+        ? (unwrapped as Record<string, unknown>)['order']
+        : unwrapped;
+    const normalized = normalizeEquityBrokerOrder(payload, params.accountNumber, this.clock.now());
+    if (!normalized) {
+      throw new McpToolError(
+        toolName,
+        'Broker returned unrecognized equity order payload; reconciliation required',
+        { isDeterministicReject: false, rawPayload: raw },
+      );
+    }
+    return normalized;
+  }
+
+  async cancelEquityOrder(
+    brokerOrderId: string,
+    accountNumber?: string,
+    signal?: AbortSignal,
+  ): Promise<EquityBrokerOrder | { cancelled: true; brokerOrderId: string }> {
+    const toolName = this.capabilities?.cancelEquityOrderToolName;
+    if (!toolName) {
+      throw new McpToolError(
+        'cancel_equity_order',
+        'Broker MCP server does not expose equity order cancellation tools',
+        { isDeterministicReject: true },
+      );
+    }
+    const schemaProps = this.toolSchemasByName.get(toolName);
+    const orderIdKey =
+      !schemaProps || 'order_id' in schemaProps
+        ? 'order_id'
+        : 'orderId' in schemaProps
+          ? 'orderId'
+          : 'id' in schemaProps
+            ? 'id'
+            : 'order_id';
+    const rawArgs: Record<string, unknown> = { [orderIdKey]: brokerOrderId };
+    if (accountNumber) rawArgs['account_number'] = accountNumber;
+    const args = this.filterArgsBySchema(toolName, rawArgs);
+    const raw = await this.callToolRaw(toolName, args, {
+      lane: RequestLane.URGENT_TRADING,
+      idempotent: true,
+      retryOnRateLimit: true,
+      mutation: true,
+      signal,
+    });
+    const unwrapped = unwrapMcpData(raw);
+    const payload =
+      unwrapped && typeof unwrapped === 'object' && 'order' in (unwrapped as Record<string, unknown>)
+        ? (unwrapped as Record<string, unknown>)['order']
+        : unwrapped;
+    const normalized = normalizeEquityBrokerOrder(payload, accountNumber ?? '', this.clock.now());
+    if (normalized) return normalized;
+    return { cancelled: true, brokerOrderId };
+  }
+
+  async replaceEquityOrder(params: ReplaceEquityOrderParams): Promise<EquityBrokerOrder> {
+    const toolName = this.capabilities?.replaceEquityOrderToolName;
+    if (!toolName) {
+      throw new McpToolError('replace_equity_order', 'replace_equity_order not supported by broker', {
+        isDeterministicReject: true,
+      });
+    }
+    const schemaProps = this.toolSchemasByName.get(toolName);
+    const priceKey =
+      schemaProps && 'limit_price' in schemaProps && !('price' in schemaProps) ? 'limit_price' : 'price';
+    const rawArgs = this.filterArgsBySchema(toolName, {
+      order_id: params.brokerOrderId,
+      account_number: params.accountNumber,
+      [priceKey]: params.limitPriceDecimal,
+      ...(params.stopPriceDecimal ? { stop_price: params.stopPriceDecimal } : {}),
+      ...(params.quantity !== undefined ? { quantity: params.quantity } : {}),
+      ...(params.timeInForce ? { time_in_force: params.timeInForce } : {}),
+    });
+    const raw = await this.callToolRaw(toolName, rawArgs, {
+      lane: RequestLane.URGENT_TRADING,
+      idempotent: false,
+      retryOnRateLimit: false,
+      mutation: true,
+    });
+    const unwrapped = unwrapMcpData(raw);
+    const payload =
+      unwrapped && typeof unwrapped === 'object' && 'order' in (unwrapped as Record<string, unknown>)
+        ? (unwrapped as Record<string, unknown>)['order']
+        : unwrapped;
+    const normalized = normalizeEquityBrokerOrder(payload, params.accountNumber, this.clock.now());
+    if (!normalized) {
+      throw new McpToolError(
+        toolName,
+        'Broker returned unrecognized equity replace payload; reconciliation required',
         { isDeterministicReject: false, rawPayload: raw },
       );
     }

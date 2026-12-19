@@ -1,5 +1,8 @@
 import { z } from 'zod';
 
+export const AssetClassSchema = z.enum(['option', 'equity']);
+export type AssetClass = z.infer<typeof AssetClassSchema>;
+
 export const OptionSideSchema = z.enum(['buy', 'sell']);
 export type OptionSide = z.infer<typeof OptionSideSchema>;
 
@@ -14,6 +17,25 @@ export type OptionType = z.infer<typeof OptionTypeSchema>;
 
 export const OrderExecutionTypeSchema = z.enum(['limit', 'market', 'smart_chase']);
 export type OrderExecutionType = z.infer<typeof OrderExecutionTypeSchema>;
+
+export const EquityOrderTypeSchema = z.enum(['market', 'limit', 'stop', 'stop_limit', 'smart_chase']);
+export type EquityOrderType = z.infer<typeof EquityOrderTypeSchema>;
+
+export const EquityMarketHoursSchema = z.enum(['regular_hours', 'extended_hours', 'all_day_hours']);
+export type EquityMarketHours = z.infer<typeof EquityMarketHoursSchema>;
+
+export const EquityTimeInForceSchema = z.enum(['gfd', 'gtc']);
+export type EquityTimeInForce = z.infer<typeof EquityTimeInForceSchema>;
+
+export const EquityMarketSessionStateSchema = z.enum([
+  'PRE_MARKET',
+  'REGULAR_OPEN',
+  'AFTER_HOURS',
+  'OVERNIGHT_24H',
+  'CLOSED',
+  'EARLY_CLOSE_SOON',
+]);
+export type EquityMarketSessionState = z.infer<typeof EquityMarketSessionStateSchema>;
 
 export const TriggerConditionSchema = z.enum(['GTE', 'LTE']);
 export type TriggerCondition = z.infer<typeof TriggerConditionSchema>;
@@ -42,13 +64,14 @@ export const PriceTriggerSchema = z.object({
   id: z.string().min(1),
   ocoGroupId: z.string().nullable(),
   accountNumber: z.string().min(1),
-  optionId: z.string().min(1),
+  assetClass: AssetClassSchema.default('option'),
+  optionId: z.string().min(1), // For equity triggers: "eq:<SYMBOL>"
   contractLabel: z.string().min(1),
   underlyingSymbol: z.string().min(1),
   positionType: z.enum(['long', 'short']),
   priceBasis: TriggerPriceBasisSchema.default('UNDERLYING'),
   triggerRole: TriggerRoleSchema.default('EXIT'),
-  quantity: z.number().int().positive().nullable().default(null),
+  quantity: z.number().positive().nullable().default(null),
   condition: TriggerConditionSchema,
   targetUnderlyingSubCents: z.number().int().positive(),
   trailOffsetSubCents: z.number().int().positive().nullable().default(null),
@@ -69,10 +92,12 @@ export type PriceTrigger = z.infer<typeof PriceTriggerSchema>;
 
 export const CreatePriceTriggerRequestSchema = z.object({
   accountNumber: z.string().min(1),
-  optionId: z.string().min(1),
+  assetClass: AssetClassSchema.default('option'),
+  optionId: z.string().min(1).optional(),
+  symbol: z.string().min(1).optional(),
   priceBasis: TriggerPriceBasisSchema.default('UNDERLYING'),
   triggerRole: TriggerRoleSchema.default('EXIT'),
-  quantity: z.number().int().positive().nullable().optional(),
+  quantity: z.number().positive().nullable().optional(),
   exitPercent: z.number().int().min(1).max(100).default(100),
   exitStyle: TriggerExitStyleSchema.default('SMART'),
   confirmTicks: z.number().int().min(1).max(3).default(1),
@@ -192,7 +217,12 @@ export type OptionPosition = z.infer<typeof OptionPositionSchema>;
 export const EquityPositionSchema = z.object({
   accountNumber: z.string().min(1),
   symbol: z.string().min(1),
+  instrumentId: z.string().nullable().optional(),
   quantity: z.number(),
+  availableQty: z.number().nonnegative().optional(),
+  workingCloseQty: z.number().nonnegative().default(0),
+  collateralHeldQty: z.number().nonnegative().default(0),
+  pendingOptionsEventsQty: z.number().nonnegative().default(0),
   averageCostSubCents: z.number().int().nonnegative(),
   lastPriceSubCents: z.number().int().nonnegative(),
   bidSubCents: z.number().int().nonnegative(),
@@ -201,6 +231,7 @@ export const EquityPositionSchema = z.object({
   totalPnlCents: z.number().int(),
   totalPnlPct: z.number(),
   marketValueCents: z.number().int(),
+  quoteAsOfMs: z.number().int().optional(),
   tradable: z.boolean(),
 });
 export type EquityPosition = z.infer<typeof EquityPositionSchema>;
@@ -352,6 +383,33 @@ export const BrokerOrderSchema = z.object({
 });
 export type BrokerOrder = z.infer<typeof BrokerOrderSchema>;
 
+export const EquityBrokerOrderSchema = z.object({
+  brokerOrderId: z.string().min(1),
+  refId: z.string().nullable().optional(),
+  accountNumber: z.string().min(1),
+  symbol: z.string().min(1),
+  instrumentId: z.string().nullable().optional(),
+  side: OptionSideSchema,
+  orderType: z.string(),
+  quantity: z.number().nonnegative(),
+  processedQuantity: z.number().nonnegative(),
+  remainingQuantity: z.number().nonnegative(),
+  notionalCents: z.number().int().nonnegative().nullable().optional(),
+  limitPriceSubCents: z.number().int().nonnegative().nullable().optional(),
+  stopPriceSubCents: z.number().int().nonnegative().nullable().optional(),
+  averageFillPriceSubCents: z.number().int().nonnegative().nullable().optional(),
+  timeInForce: z.string(),
+  marketHours: z.string().default('regular_hours'),
+  state: z.string(),
+  isReplaceable: z.boolean().default(false),
+  rejectReason: z.string().nullable().optional(),
+  placedAgent: z.string().nullable().optional(),
+  agentInitiated: z.boolean().optional(),
+  createdAtMs: z.number().int(),
+  updatedAtMs: z.number().int(),
+});
+export type EquityBrokerOrder = z.infer<typeof EquityBrokerOrderSchema>;
+
 export const LocalOrderRecordSchema = z.object({
   id: z.string().min(1),
   refId: z.string().min(1),
@@ -360,15 +418,20 @@ export const LocalOrderRecordSchema = z.object({
   parentOrderId: z.string().nullable(),
   sagaId: z.string().nullable(),
   accountNumber: z.string().min(1),
-  optionId: z.string().min(1),
+  assetClass: AssetClassSchema.default('option'),
+  symbol: z.string().min(1).optional(),
+  optionId: z.string().min(1), // For equities: "eq:<SYMBOL>"
   contractLabel: z.string().min(1),
   action: OptionActionSchema,
-  orderType: OrderExecutionTypeSchema.optional(),
+  orderType: z.enum(['limit', 'market', 'smart_chase', 'stop', 'stop_limit']).optional(),
   side: OptionSideSchema,
   positionEffect: PositionEffectSchema,
-  quantity: z.number().int().positive(),
-  filledQuantity: z.number().int().nonnegative(),
+  quantity: z.number().positive(),
+  filledQuantity: z.number().nonnegative(),
   limitPriceSubCents: z.number().int().nonnegative(),
+  stopPriceSubCents: z.number().int().nonnegative().nullable().optional(),
+  notionalCents: z.number().int().nonnegative().nullable().optional(),
+  marketHours: z.string().nullable().optional(),
   multiplier: z.number().int().positive(),
   state: OrderStateSchema,
   rejectReason: z.string().nullable(),
@@ -376,6 +439,54 @@ export const LocalOrderRecordSchema = z.object({
   updatedAtMs: z.number().int(),
 });
 export type LocalOrderRecord = z.infer<typeof LocalOrderRecordSchema>;
+
+export const EquityOrderIntentSchema = z
+  .object({
+    accountNumber: z.string().min(1),
+    symbol: z.string().min(1).transform((s) => s.trim().toUpperCase()),
+    side: OptionSideSchema,
+    orderType: EquityOrderTypeSchema.default('limit'),
+    quantity: z.number().min(0.000001).optional(),
+    notionalCents: z.number().int().positive().optional(),
+    limitPriceSubCents: z.number().int().nonnegative().default(0),
+    stopPriceSubCents: z.number().int().positive().optional(),
+    timeInForce: EquityTimeInForceSchema.default('gfd'),
+    marketHours: EquityMarketHoursSchema.default('regular_hours'),
+    skipBrokerReview: z.boolean().default(true),
+    ackWideSpread: z.boolean().default(false),
+    ackCollarOverride: z.boolean().default(false),
+    smartMaxSteps: z.number().int().min(1).max(5).optional(),
+    smartStepIntervalMs: z.number().int().min(150).max(2_000).optional(),
+    smartFallbackToMarket: z.boolean().optional(),
+    smartFastPace: z.boolean().optional(),
+  })
+  .refine((v) => (v.quantity !== undefined) !== (v.notionalCents !== undefined), {
+    message: 'Specify exactly one of quantity (shares) or notionalCents (dollar amount)',
+  });
+export type EquityOrderIntent = z.infer<typeof EquityOrderIntentSchema>;
+export type EquityOrderIntentInput = z.input<typeof EquityOrderIntentSchema>;
+
+export const EquityOrderSubmitRequestSchema = z.object({
+  refId: z.string().uuid(),
+  intent: EquityOrderIntentSchema,
+});
+export type EquityOrderSubmitRequest = z.infer<typeof EquityOrderSubmitRequestSchema>;
+
+export const EquityOrderWalkRequestSchema = z.object({
+  brokerOrderId: z.string().min(1),
+  newLimitPriceSubCents: z.number().int().positive(),
+  ackCollarOverride: z.boolean().default(false),
+});
+export type EquityOrderWalkRequest = z.infer<typeof EquityOrderWalkRequestSchema>;
+
+export const EquityFlattenRequestSchema = z.object({
+  accountNumber: z.string().min(1),
+  symbol: z.string().min(1).transform((s) => s.trim().toUpperCase()),
+  aggressionTicks: z.number().int().min(0).max(10).default(0),
+  maxQuantity: z.number().positive().optional(),
+  marketHours: EquityMarketHoursSchema.optional(),
+});
+export type EquityFlattenRequest = z.infer<typeof EquityFlattenRequestSchema>;
 
 export const SingleLegOrderIntentSchema = z.object({
   accountNumber: z.string().min(1),
@@ -431,15 +542,20 @@ export const RiskPolicySchema = z.object({
   capSizingMode: z.enum(['ACCOUNT_PCT', 'FIXED']).default('ACCOUNT_PCT'),
   maxNotionalPctOfNetLiq: z.number().min(1).max(100).default(25),
   maxPctOfOptionsBp: z.number().min(1).max(100).default(50),
+  maxPctOfEquityBp: z.number().min(1).max(100).default(50),
   maxNotionalPerOrderCents: z.number().int().positive().nullable().default(null),
   maxContractsPerOrder: z.number().int().positive().nullable().default(null),
+  maxSharesPerOrder: z.number().positive().nullable().default(null),
   maxDailyGrossNotionalPctOfNetLiq: z.number().min(10).max(1000).default(150),
   maxDailyGrossNotionalCents: z.number().int().positive().nullable().default(null),
   allowShortOptions: z.boolean().default(true),
   allowMarketOrders: z.boolean().default(true),
+  allowEquityExtendedHours: z.boolean().default(true),
+  allow24HourMarket: z.boolean().default(true),
   staleQuoteWarningMs: z.number().int().min(1_000).max(30_000).default(5_000),
   frozenQuoteBlockMs: z.number().int().min(5_000).max(120_000).default(15_000),
   spreadWarningBps: z.number().int().min(50).max(5_000).default(500),
+  equitySpreadWarningBps: z.number().int().min(5).max(1_000).default(75),
   require0dteAck: z.boolean().default(true),
   armedDefaultTrigger: z.enum(['HOLD_300MS', 'ONE_CLICK']).default('HOLD_300MS'),
   armedAutoDisarmSec: z.number().int().min(60).max(3_600).default(600),
@@ -517,6 +633,71 @@ export function resolveEffectiveRiskCaps(
   };
 }
 
+export interface EffectiveEquityRiskCaps {
+  maxOrderNotionalCents: number;
+  maxDailyOpenNotionalCents: number;
+  maxSharesPerOrder: number | null;
+  source: 'ACCOUNT_PCT' | 'FIXED';
+  basisNetLiqCents: number;
+  basisEquityBpCents: number;
+}
+
+/**
+ * Resolves equity-specific order risk caps scaled off portfolio equity buying power
+ * (`buyingPowerCents`) and net liquidation (`totalValueCents`).
+ */
+export function resolveEffectiveEquityRiskCaps(
+  policy: RiskPolicy,
+  portfolio: Pick<PortfolioSummary, 'totalValueCents' | 'buyingPowerCents'> | null,
+): EffectiveEquityRiskCaps {
+  const netLiq = Math.max(0, portfolio?.totalValueCents ?? 0);
+  const eqBp = Math.max(0, portfolio?.buyingPowerCents ?? 0);
+
+  if (policy.capSizingMode === 'FIXED' && policy.maxNotionalPerOrderCents !== null) {
+    return {
+      maxOrderNotionalCents: policy.maxNotionalPerOrderCents,
+      maxDailyOpenNotionalCents:
+        policy.maxDailyGrossNotionalCents ?? policy.maxNotionalPerOrderCents * 5,
+      maxSharesPerOrder: policy.maxSharesPerOrder ?? null,
+      source: 'FIXED',
+      basisNetLiqCents: netLiq,
+      basisEquityBpCents: eqBp,
+    };
+  }
+
+  const hasNetLiq = portfolio?.totalValueCents != null;
+  const hasEqBp = portfolio?.buyingPowerCents != null;
+  const byNetLiq = Math.round((netLiq * policy.maxNotionalPctOfNetLiq) / 100);
+  const byEqBp = Math.round((eqBp * (policy.maxPctOfEquityBp ?? 50)) / 100);
+  let dynamicOrderCap: number;
+  if (hasNetLiq && hasEqBp) {
+    dynamicOrderCap = Math.min(byNetLiq, byEqBp);
+  } else if (hasEqBp) {
+    dynamicOrderCap = byEqBp;
+  } else if (hasNetLiq) {
+    dynamicOrderCap = byNetLiq;
+  } else {
+    dynamicOrderCap = 0;
+  }
+  dynamicOrderCap = Math.max(10_000, dynamicOrderCap);
+  if (policy.maxNotionalPerOrderCents !== null) {
+    dynamicOrderCap = Math.min(dynamicOrderCap, policy.maxNotionalPerOrderCents);
+  }
+
+  const dynamicDailyCap =
+    policy.maxDailyGrossNotionalCents ??
+    Math.max(dynamicOrderCap * 3, Math.round((netLiq * policy.maxDailyGrossNotionalPctOfNetLiq) / 100));
+
+  return {
+    maxOrderNotionalCents: dynamicOrderCap,
+    maxDailyOpenNotionalCents: dynamicDailyCap,
+    maxSharesPerOrder: policy.maxSharesPerOrder ?? null,
+    source: 'ACCOUNT_PCT',
+    basisNetLiqCents: netLiq,
+    basisEquityBpCents: eqBp,
+  };
+}
+
 export const GUARD_CHECK_CODES = {
   READ_ONLY_MODE: 'READ_ONLY_MODE',
   SCHEMA_MISMATCH: 'SCHEMA_MISMATCH',
@@ -563,6 +744,22 @@ export const GUARD_CHECK_CODES = {
   CONTRACT_EXPIRED: 'CONTRACT_EXPIRED',
   ZERO_DTE_ACK_REQUIRED: 'ZERO_DTE_ACK_REQUIRED',
   ZERO_DTE_ACKNOWLEDGED: 'ZERO_DTE_ACKNOWLEDGED',
+  // Equity-specific guardrail codes
+  EQUITY_TRADING_UNSUPPORTED: 'EQUITY_TRADING_UNSUPPORTED',
+  INSUFFICIENT_EQUITY_BUYING_POWER: 'INSUFFICIENT_EQUITY_BUYING_POWER',
+  NO_EQUITY_POSITION_TO_SELL: 'NO_EQUITY_POSITION_TO_SELL',
+  EXCEEDS_AVAILABLE_SHARES: 'EXCEEDS_AVAILABLE_SHARES',
+  SHARES_LOCKED_FOR_COLLATERAL: 'SHARES_LOCKED_FOR_COLLATERAL',
+  EXTENDED_HOURS_DISABLED: 'EXTENDED_HOURS_DISABLED',
+  OVERNIGHT_24H_DISABLED: 'OVERNIGHT_24H_DISABLED',
+  EXTENDED_HOURS_LIMIT_ONLY: 'EXTENDED_HOURS_LIMIT_ONLY',
+  FRACTIONAL_EXTENDED_HOURS_BLOCKED: 'FRACTIONAL_EXTENDED_HOURS_BLOCKED',
+  FRACTIONAL_NOTIONAL_ORDER_TYPE_UNSUPPORTED: 'FRACTIONAL_NOTIONAL_ORDER_TYPE_UNSUPPORTED',
+  STOP_PRICE_REQUIRED: 'STOP_PRICE_REQUIRED',
+  STOP_PRICE_INVALID: 'STOP_PRICE_INVALID',
+  INVALID_SHARE_QUANTITY: 'INVALID_SHARE_QUANTITY',
+  MAX_SHARES_EXCEEDED: 'MAX_SHARES_EXCEEDED',
+  EQUITY_MARKET_CLOSED: 'EQUITY_MARKET_CLOSED',
 } as const;
 export type GuardCheckCode = (typeof GUARD_CHECK_CODES)[keyof typeof GUARD_CHECK_CODES];
 
@@ -690,6 +887,17 @@ export const CockpitSnapshotSchema = z.object({
   rateLimitedUntilMs: z.number().int().nullable(),
   marketSession: MarketSessionStateSchema,
   marketSessionLabel: z.string(),
+  equityMarketSession: EquityMarketSessionStateSchema.optional(),
+  equityMarketSessionLabel: z.string().optional(),
+  equityCapabilities: z
+    .object({
+      hasPlaceEquityOrder: z.boolean(),
+      hasCancelEquityOrder: z.boolean(),
+      hasGetEquityOrders: z.boolean(),
+      hasReplaceEquityOrder: z.boolean(),
+      hasReviewEquityOrder: z.boolean(),
+    })
+    .optional(),
   policy: RiskPolicySchema,
   effectiveCaps: z.object({
     maxOrderNotionalCents: z.number().int(),
@@ -706,6 +914,7 @@ export const CockpitSnapshotSchema = z.object({
   optionPositions: z.array(OptionPositionSchema),
   equityPositions: z.array(EquityPositionSchema),
   brokerOrders: z.array(BrokerOrderSchema),
+  equityOrders: z.array(EquityBrokerOrderSchema).default([]),
   localOrders: z.array(LocalOrderRecordSchema),
   activeChain: ChainSnapshotSchema.nullable(),
   dailyOpenNotionalUsedCents: z.number().int(),
@@ -796,6 +1005,8 @@ export const OrderStateDeltaPayloadSchema = z.object({
   activeAccountNumber: z.string().nullable(),
   brokerOrders: z.array(BrokerOrderSchema),
   optionPositions: z.array(OptionPositionSchema),
+  equityOrders: z.array(EquityBrokerOrderSchema).optional(),
+  equityPositions: z.array(EquityPositionSchema).optional(),
 });
 export type OrderStateDeltaPayload = z.infer<typeof OrderStateDeltaPayloadSchema>;
 

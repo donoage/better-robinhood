@@ -961,42 +961,72 @@ test.describe('Better Robinhood E2E Suite', () => {
     // That specific strike's flatten button disappears as its qty drops to 0
     await expect(chain.getByTestId(perStrikeTestId!)).toHaveCount(0);
 
-    // 4. Execute Flatten All (300ms mandatory hold) from ChainPanel header -> closes ALL remaining tradable positions
+    // 4. Execute Flatten All (300ms mandatory hold) from ChainPanel header -> opens warning confirmation modal listing ALL options & stocks
     const chainFlatAllBtn = page.getByTestId('chain-flatten-all-btn');
     await expect(chainFlatAllBtn).toBeVisible();
     const flatAllBox = await chainFlatAllBtn.boundingBox();
     expect(flatAllBox).not.toBeNull();
 
-    const flattenResponses: Array<{ status: number; ok: boolean }> = [];
+    const flattenResponses: Array<{ status: number; ok: boolean; kind: 'option' | 'equity' }> = [];
     const onResp = async (res: import('@playwright/test').Response) => {
-      if (res.url().includes('/api/v1/orders/flatten') && res.request().method() === 'POST') {
+      if (
+        (res.url().includes('/api/v1/orders/flatten') ||
+          res.url().includes('/api/v1/equity-orders/flatten')) &&
+        res.request().method() === 'POST'
+      ) {
         try {
           const j = (await res.json()) as { ok?: boolean };
-          flattenResponses.push({ status: res.status(), ok: Boolean(j.ok) });
+          flattenResponses.push({
+            status: res.status(),
+            ok: Boolean(j.ok),
+            kind: res.url().includes('/equity-orders/') ? 'equity' : 'option',
+          });
         } catch {
-          flattenResponses.push({ status: res.status(), ok: false });
+          flattenResponses.push({
+            status: res.status(),
+            ok: false,
+            kind: res.url().includes('/equity-orders/') ? 'equity' : 'option',
+          });
         }
       }
     };
     page.on('response', onResp);
     try {
+      await page.mouse.move(flatAllBox!.x + flatAllBox!.width / 2, flatAllBox!.y + flatAllBox!.height / 2);
+      await page.mouse.down();
+      const flattenModal = page.getByTestId('flatten-all-modal');
+      await expect(flattenModal).toBeVisible({ timeout: 5_000 });
+      await page.mouse.up();
+
+      // Modal lists BOTH options and stocks before confirming
+      await expect(flattenModal.getByText(/Flatten ALL Options & Stocks/i)).toBeVisible();
+      await expect(flattenModal.getByText(/Stocks \/ ETFs/i)).toBeVisible();
+
       const firstFlattenPromise = page.waitForResponse(
         (res) => res.url().includes('/api/v1/orders/flatten') && res.request().method() === 'POST',
       );
-      await page.mouse.move(flatAllBox!.x + flatAllBox!.width / 2, flatAllBox!.y + flatAllBox!.height / 2);
-      await page.mouse.down();
-      const firstResp = await firstFlattenPromise;
-      await page.mouse.up();
+      const firstEquityFlattenPromise = page.waitForResponse(
+        (res) => res.url().includes('/api/v1/equity-orders/flatten') && res.request().method() === 'POST',
+      );
+      await page.getByTestId('confirm-flatten-all-btn').click();
+      const [firstResp, firstEqResp] = await Promise.all([
+        firstFlattenPromise,
+        firstEquityFlattenPromise,
+      ]);
       expect(firstResp.status()).toBe(200);
+      expect(firstEqResp.status()).toBe(200);
 
-      // Wait until Chain Flat All button disappears (0 open tradable positions remain!)
+      // Wait until ALL options AND ALL equities are flat (0 remaining)
       await expect(chainFlatAllBtn).toHaveCount(0, { timeout: 10_000 });
       await expect(page.getByTestId('holdings-header-flatten-all-btn')).toHaveCount(0);
+      const holdingsPane = page.locator('section[aria-label="Live Holdings and Instant Exit Ladder"]');
+      await expect(holdingsPane.getByRole('tab', { name: /Equities\s*0/i })).toBeVisible({ timeout: 10_000 });
     } finally {
       page.off('response', onResp);
     }
 
-    expect(flattenResponses.length).toBeGreaterThanOrEqual(2);
+    expect(flattenResponses.filter((r) => r.kind === 'option').length).toBeGreaterThanOrEqual(2);
+    expect(flattenResponses.filter((r) => r.kind === 'equity').length).toBeGreaterThanOrEqual(1);
     expect(flattenResponses.every((r) => r.status === 200 && r.ok)).toBe(true);
 
     clean.assertClean();
@@ -1515,6 +1545,45 @@ test.describe('Better Robinhood E2E Suite', () => {
     await expect(header.getByText(/••4821/)).toBeVisible();
     await expect(bpPct).toHaveText(/^\d+\.\d+% BP$/);
     await expect(blade.getByRole('button', { name: /^Max \d+$/ })).toBeVisible();
+
+    clean.assertClean();
+  });
+
+  test('15. Desk Shares Ticket (Options | Shares switcher) buys fractional shares and updates Equities tab live', async ({
+    page,
+  }) => {
+    const clean = attachCleanlinessListeners(page);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(baseUrl);
+    await expect(page.locator('header').getByText('MCP LIVE')).toBeVisible();
+
+    // Switch Desk Right Order Blade to Shares mode
+    await page.getByTestId('ticket-mode-shares').click();
+    const eqTicket = page.locator('[data-equity-ticket="true"]');
+    await expect(eqTicket).toBeVisible();
+
+    // Enable LIVE if currently READ-ONLY
+    const enableLiveBtn = eqTicket.getByRole('button', { name: /Enable LIVE/i });
+    if (await enableLiveBtn.isVisible().catch(() => false)) {
+      await enableLiveBtn.click();
+    }
+
+    // Buy 2.5 fractional shares via Market order
+    await eqTicket.getByRole('button', { name: 'MKT', exact: true }).click();
+    await eqTicket.getByLabel('Share quantity').fill('2.5');
+
+    const submitRespPromise = page.waitForResponse(
+      (res) => res.url().includes('/api/v1/equity-orders/submit') && res.request().method() === 'POST',
+    );
+    const submitBtn = page.getByTestId('equity-ticket-submit');
+    await confirmSafeTwoStepClick(submitBtn, /Confirm/i);
+    const submitResp = await submitRespPromise;
+    expect(submitResp.status()).toBe(201);
+
+    // Switch back to Options tab cleanly and verify Equities tab reflects updated shares
+    const holdings = page.locator('section[aria-label="Live Holdings and Instant Exit Ladder"]');
+    await holdings.getByRole('tab', { name: /Equities/i }).click();
+    await expect(holdings.getByRole('button', { name: 'Trade Shares' }).first()).toBeVisible();
 
     clean.assertClean();
   });

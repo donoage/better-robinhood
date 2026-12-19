@@ -125,15 +125,34 @@ export function registerTriggerRoutes(
       }
       const policy = ledger.getRiskPolicy();
       const nowMs = clock.now();
+      const isEquityTrigger =
+        parsed.assetClass === 'equity' || Boolean(parsed.optionId?.toLowerCase().startsWith('eq:'));
+      const resolvedOptionId = isEquityTrigger
+        ? `eq:${(parsed.symbol ?? parsed.optionId?.replace(/^eq:/i, '') ?? '').trim().toUpperCase()}`
+        : (parsed.optionId ?? '');
+      if (!resolvedOptionId || resolvedOptionId === 'eq:') {
+        return reply.code(400).send({
+          error: 'Either optionId or symbol is required to create a trigger',
+          code: 'VALIDATION_ERROR',
+        });
+      }
+      const normalizedParsed = {
+        ...parsed,
+        assetClass: isEquityTrigger ? ('equity' as const) : ('option' as const),
+        optionId: resolvedOptionId,
+      };
       const optionPositions = getOptionPositions();
-      const pos = optionPositions.find(
-        (p) => p.optionId === parsed.optionId && p.accountNumber === parsed.accountNumber,
-      );
+      const pos = isEquityTrigger
+        ? undefined
+        : optionPositions.find(
+            (p) => p.optionId === resolvedOptionId && p.accountNumber === parsed.accountNumber,
+          );
       const needsOptionQuote =
-        parsed.priceBasis === 'OPTION_MARK' ||
-        parsed.triggerRole === 'ENTRY_BUY' ||
-        parsed.triggerRole === 'ENTRY_SELL';
-      const cachedQuote = getQuote(parsed.optionId);
+        !isEquityTrigger &&
+        (parsed.priceBasis === 'OPTION_MARK' ||
+          parsed.triggerRole === 'ENTRY_BUY' ||
+          parsed.triggerRole === 'ENTRY_SELL');
+      const cachedQuote = isEquityTrigger ? null : getQuote(resolvedOptionId);
       const cachedOptionPrice = extractOptionQuotePrice(cachedQuote);
       const quoteMissingOrStale =
         !cachedQuote ||
@@ -148,9 +167,9 @@ export function registerTriggerRoutes(
         mcpClient.getTransportState() === 'READY'
       ) {
         try {
-          await ensurePositionInstruments([], RequestLane.INTERACTIVE, [parsed.optionId]);
+          await ensurePositionInstruments([], RequestLane.INTERACTIVE, [resolvedOptionId]);
           const optQuotes = await mcpClient.getOptionQuotes(
-            [parsed.optionId],
+            [resolvedOptionId],
             RequestLane.INTERACTIVE,
             instrumentCache,
           );
@@ -161,12 +180,14 @@ export function registerTriggerRoutes(
           // TriggerEngine will validate quote availability and return a clean 422 if still missing
         }
       }
-      const refSymbol = pos?.symbol ?? getQuote(parsed.optionId)?.symbol ?? null;
+      const refSymbol = isEquityTrigger
+        ? resolvedOptionId.slice(3)
+        : (pos?.symbol ?? getQuote(resolvedOptionId)?.symbol ?? null);
       let currentUnderlying = refSymbol
         ? getFreshCachedUnderlying(refSymbol, clock.now(), policy.staleQuoteWarningMs)
         : null;
       if (
-        parsed.priceBasis !== 'OPTION_MARK' &&
+        (isEquityTrigger || parsed.priceBasis !== 'OPTION_MARK') &&
         refSymbol &&
         currentUnderlying === null &&
         mcpClient.getTransportState() === 'READY'
@@ -183,7 +204,7 @@ export function registerTriggerRoutes(
           // Proceed with null reference if live fetch fails; TriggerEngine validates required reference
         }
       }
-      const created = triggerEngine.createTriggers(parsed, getOptionPositions(), currentUnderlying);
+      const created = triggerEngine.createTriggers(normalizedParsed, getOptionPositions(), currentUnderlying);
       return reply.code(201).send({ ok: true, triggers: created });
     } catch (err) {
       return sendDomainError(reply, err);

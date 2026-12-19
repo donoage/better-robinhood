@@ -143,7 +143,7 @@ export const ChainPanel = React.memo<ChainPanelProps>(
       return set;
     }, [snapshot?.optionPositions, activeAccountNumber, normActiveSymbol]);
 
-    const { openOptionPositionCount, tradableOptionIds, derivedHeldQtyByOptionId } = useMemo(() => {
+    const { openOptionPositionCount, openEquityPositionCount, tradableOptionIds, derivedHeldQtyByOptionId } = useMemo(() => {
       const ids = new Set<string>();
       const heldMap = new Map<string, number>();
       let count = 0;
@@ -157,13 +157,22 @@ export const ChainPanel = React.memo<ChainPanelProps>(
           ids.add(p.optionId);
         }
       }
+      let eqCount = 0;
+      for (const eq of snapshot?.equityPositions ?? []) {
+        if (activeAccountNumber && eq.accountNumber !== activeAccountNumber) continue;
+        if (eq.quantity > 0 && eq.tradable) {
+          eqCount += 1;
+        }
+      }
       return {
         openOptionPositionCount: count,
+        openEquityPositionCount: eqCount,
         tradableOptionIds: ids,
         derivedHeldQtyByOptionId: heldMap,
       };
-    }, [snapshot?.optionPositions, activeAccountNumber]);
+    }, [snapshot?.optionPositions, snapshot?.equityPositions, activeAccountNumber]);
 
+    const openTotalPositionCount = openOptionPositionCount + openEquityPositionCount;
     const effectiveHeldQtyByOptionId = heldQtyByOptionId ?? derivedHeldQtyByOptionId;
 
     const chainFlatAllDisabled =
@@ -171,16 +180,16 @@ export const ChainPanel = React.memo<ChainPanelProps>(
       safetyMode === 'SAFE' ||
       isFrozenQuotes ||
       isFlatteningAll ||
-      openOptionPositionCount === 0;
+      openTotalPositionCount === 0;
     const chainFlatAllDisabledTitle = isFlatteningAll
-      ? 'Closing open option positions…'
+      ? 'Closing open positions…'
       : !isLiveMode
         ? 'Switch from READ-ONLY to LIVE to Close All'
         : safetyMode === 'SAFE'
           ? 'ARM execution in top bar to Close All (300ms hold)'
           : isFrozenQuotes
             ? 'Quotes FROZEN — refresh before closing'
-            : 'No tradable open option positions';
+            : 'No tradable open option or stock positions';
 
     const visibleExpirations = useMemo(() => chain?.expirations ?? [], [chain?.expirations]);
 
@@ -327,7 +336,7 @@ export const ChainPanel = React.memo<ChainPanelProps>(
           <span>Direct Fire</span>
         </button>
 
-        {openOptionPositionCount > 0 && onFlattenAllPositions && (
+        {openTotalPositionCount > 0 && onFlattenAllPositions && (
           <HoldConfirmButton
             mode={safetyMode}
             tone="crimson"
@@ -336,16 +345,16 @@ export const ChainPanel = React.memo<ChainPanelProps>(
             requireHoldEvenWhenOneClick={true}
             disabled={chainFlatAllDisabled}
             disabledTitle={chainFlatAllDisabledTitle}
-            holdHint={`Hold 300ms to cancel resting orders & close all ${openOptionPositionCount} tradable option position${openOptionPositionCount === 1 ? '' : 's'}`}
+            holdHint={`Hold 300ms to review & close all ${openOptionPositionCount} option + ${openEquityPositionCount} stock position${openTotalPositionCount === 1 ? '' : 's'}`}
             label={
               <span className="inline-flex items-center gap-0.5 font-mono-num font-bold text-compact tracking-tight">
                 <Zap className="w-2.5 h-2.5 shrink-0" />
                 <span>
-                  Close<span className="hidden @[480px]:inline"> All</span> ({openOptionPositionCount})
+                  Close<span className="hidden @[480px]:inline"> All</span> ({openTotalPositionCount})
                 </span>
               </span>
             }
-            confirmLabel={`Close All (${openOptionPositionCount})`}
+            confirmLabel={`Close All (${openTotalPositionCount})`}
             executingLabel="Closing…"
             onExecute={onFlattenAllPositions}
             className={`!h-[22px] !px-1.5 shrink-0 ${

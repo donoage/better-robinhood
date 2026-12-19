@@ -7,7 +7,9 @@ import {
   DEFAULT_RISK_POLICY,
   RiskPolicySchema,
   TERMINAL_ORDER_STATES,
+  type AssetClass,
   type AuditEvent,
+  type EquityOrderType,
   type ExecutionScorecard,
   type LocalOrderRecord,
   type OptionAction,
@@ -83,6 +85,8 @@ export function sanitizeAuditPayload(value: unknown, depth = 0): unknown {
 }
 
 function rowToOrder(row: Record<string, unknown>): LocalOrderRecord {
+  const rawAssetClass = String(row['asset_class'] ?? 'option');
+  const assetClass: AssetClass = rawAssetClass === 'equity' ? 'equity' : 'option';
   return {
     id: String(row['id']),
     refId: String(row['ref_id']),
@@ -91,15 +95,29 @@ function rowToOrder(row: Record<string, unknown>): LocalOrderRecord {
     parentOrderId: row['parent_order_id'] !== null && row['parent_order_id'] !== undefined ? String(row['parent_order_id']) : null,
     sagaId: row['saga_id'] !== null && row['saga_id'] !== undefined ? String(row['saga_id']) : null,
     accountNumber: String(row['account_number']),
+    assetClass,
+    symbol: row['symbol'] !== null && row['symbol'] !== undefined ? String(row['symbol']) : undefined,
     optionId: String(row['option_id']),
     contractLabel: String(row['contract_label']),
     action: String(row['action']) as OptionAction,
-    orderType: (row['order_type'] ? String(row['order_type']) : 'limit') as OrderExecutionType,
+    orderType: (row['order_type'] ? String(row['order_type']) : 'limit') as LocalOrderRecord['orderType'],
     side: String(row['side']) as OptionSide,
     positionEffect: String(row['position_effect']) as PositionEffect,
     quantity: Number(row['quantity']),
     filledQuantity: Number(row['filled_quantity']),
     limitPriceSubCents: Number(row['limit_price_sub_cents']),
+    stopPriceSubCents:
+      row['stop_price_sub_cents'] !== null && row['stop_price_sub_cents'] !== undefined
+        ? Number(row['stop_price_sub_cents'])
+        : null,
+    notionalCents:
+      row['notional_cents'] !== null && row['notional_cents'] !== undefined
+        ? Number(row['notional_cents'])
+        : null,
+    marketHours:
+      row['market_hours'] !== null && row['market_hours'] !== undefined
+        ? String(row['market_hours'])
+        : null,
     multiplier: Number(row['multiplier']),
     state: String(row['state']) as OrderState,
     rejectReason: row['reject_reason'] !== null && row['reject_reason'] !== undefined ? String(row['reject_reason']) : null,
@@ -306,11 +324,29 @@ export class SqliteLedger {
     if (!orderColNames.has('opening_exposure_cents')) {
       this.db.exec('ALTER TABLE orders ADD COLUMN opening_exposure_cents INTEGER NOT NULL DEFAULT 0');
     }
+    if (!orderColNames.has('asset_class')) {
+      this.db.exec("ALTER TABLE orders ADD COLUMN asset_class TEXT NOT NULL DEFAULT 'option'");
+    }
+    if (!orderColNames.has('symbol')) {
+      this.db.exec('ALTER TABLE orders ADD COLUMN symbol TEXT');
+    }
+    if (!orderColNames.has('stop_price_sub_cents')) {
+      this.db.exec('ALTER TABLE orders ADD COLUMN stop_price_sub_cents INTEGER');
+    }
+    if (!orderColNames.has('notional_cents')) {
+      this.db.exec('ALTER TABLE orders ADD COLUMN notional_cents INTEGER');
+    }
+    if (!orderColNames.has('market_hours')) {
+      this.db.exec('ALTER TABLE orders ADD COLUMN market_hours TEXT');
+    }
 
     const triggerCols = this.db
       .prepare('PRAGMA table_info(price_triggers)')
       .all() as Array<Record<string, unknown>>;
     const triggerColNames = new Set(triggerCols.map((c) => String(c['name'])));
+    if (!triggerColNames.has('asset_class')) {
+      this.db.exec("ALTER TABLE price_triggers ADD COLUMN asset_class TEXT NOT NULL DEFAULT 'option'");
+    }
     if (!triggerColNames.has('price_basis')) {
       this.db.exec("ALTER TABLE price_triggers ADD COLUMN price_basis TEXT NOT NULL DEFAULT 'UNDERLYING'");
     }
@@ -417,22 +453,23 @@ export class SqliteLedger {
 
   insertOrder(
     order: LocalOrderRecord,
-    meta?: { orderType?: OrderExecutionType; openingExposureCents?: number },
+    meta?: { orderType?: OrderExecutionType | EquityOrderType; openingExposureCents?: number },
   ): LocalOrderRecord {
-    const orderType: OrderExecutionType = order.orderType ?? meta?.orderType ?? 'limit';
+    const orderType: LocalOrderRecord['orderType'] = order.orderType ?? meta?.orderType ?? 'limit';
+    const assetClass: AssetClass = order.assetClass ?? 'option';
     const openingExposureCents =
       meta?.openingExposureCents !== undefined
         ? Math.max(0, Math.round(meta.openingExposureCents))
         : order.positionEffect === 'open'
-          ? Math.round((order.limitPriceSubCents * order.quantity * order.multiplier) / 100)
+          ? order.notionalCents ?? Math.round((order.limitPriceSubCents * order.quantity * order.multiplier) / 100)
           : 0;
     const stmt = this.db.prepare(`
       INSERT INTO orders (
         id, ref_id, payload_hash, broker_order_id, parent_order_id, saga_id,
-        account_number, option_id, contract_label, action, order_type, side, position_effect,
-        quantity, filled_quantity, limit_price_sub_cents, multiplier, opening_exposure_cents, state,
-        reject_reason, created_at_ms, updated_at_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        account_number, asset_class, symbol, option_id, contract_label, action, order_type, side, position_effect,
+        quantity, filled_quantity, limit_price_sub_cents, stop_price_sub_cents, notional_cents, market_hours,
+        multiplier, opening_exposure_cents, state, reject_reason, created_at_ms, updated_at_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     stmt.run(
       order.id,
@@ -442,6 +479,8 @@ export class SqliteLedger {
       order.parentOrderId,
       order.sagaId,
       order.accountNumber,
+      assetClass,
+      order.symbol ?? null,
       order.optionId,
       order.contractLabel,
       order.action,
@@ -451,6 +490,9 @@ export class SqliteLedger {
       order.quantity,
       order.filledQuantity,
       order.limitPriceSubCents,
+      order.stopPriceSubCents ?? null,
+      order.notionalCents ?? null,
+      order.marketHours ?? null,
       order.multiplier,
       openingExposureCents,
       order.state,
@@ -460,6 +502,7 @@ export class SqliteLedger {
     );
     return {
       ...order,
+      assetClass,
       orderType,
       rejectReason: order.rejectReason ? sanitizeSensitiveText(order.rejectReason) : null,
     };
@@ -1008,10 +1051,13 @@ export class SqliteLedger {
     const rawRole = String(row['trigger_role'] ?? 'EXIT');
     const triggerRole: TriggerRole =
       rawRole === 'ENTRY_BUY' || rawRole === 'ENTRY_SELL' ? rawRole : 'EXIT';
+    const rawAssetClass = String(row['asset_class'] ?? 'option');
+    const assetClass: AssetClass = rawAssetClass === 'equity' ? 'equity' : 'option';
     return {
       id: String(row['id']),
       ocoGroupId: row['oco_group_id'] != null ? String(row['oco_group_id']) : null,
       accountNumber: String(row['account_number']),
+      assetClass,
       optionId: String(row['option_id']),
       contractLabel: String(row['contract_label']),
       underlyingSymbol: String(row['underlying_symbol']),
@@ -1047,18 +1093,19 @@ export class SqliteLedger {
     this.db
       .prepare(
         `INSERT INTO price_triggers (
-          id, oco_group_id, account_number, option_id, contract_label, underlying_symbol,
+          id, oco_group_id, account_number, asset_class, option_id, contract_label, underlying_symbol,
           position_type, price_basis, trigger_role, quantity, condition,
           target_underlying_sub_cents, trail_offset_sub_cents, trail_percent_bps,
           trail_watermark_sub_cents, exit_percent, exit_style,
           confirm_ticks, consecutive_hits, last_observed_underlying_sub_cents, status,
           fired_order_id, status_reason, created_at_ms, updated_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         trigger.id,
         trigger.ocoGroupId,
         trigger.accountNumber,
+        trigger.assetClass ?? 'option',
         trigger.optionId,
         trigger.contractLabel,
         trigger.underlyingSymbol,

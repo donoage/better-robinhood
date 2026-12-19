@@ -10,7 +10,9 @@ import {
   computeDte,
   computeMidSubCents,
   computeSpreadBps,
+  EQUITY_MIN_TICKS,
   getEasternParts,
+  getEquityMarketSessionStatus,
   getMarketSessionStatus,
   isAllHoursIndexOrderEligible,
   PENNY_MIN_TICKS,
@@ -19,6 +21,7 @@ import {
   type BrokerOrder,
   type CockpitSnapshot,
   type CreatePriceTriggerRequest,
+  type EquityOrderIntentInput,
   type EquityPosition,
   type EquityPriceBookLevel,
   type EquityPriceBookSnapshot,
@@ -87,6 +90,9 @@ export interface TosActiveTraderCellProps {
   onSubmitOrder: (refId: string, intent: SingleLegOrderIntent) => Promise<boolean>;
   onCancelOrder: (brokerOrderId: string) => Promise<void>;
   onFlattenPosition: (pos: OptionPosition) => Promise<boolean | void>;
+  onSubmitEquityOrder?: (refId: string, intent: EquityOrderIntentInput) => Promise<boolean>;
+  onCancelEquityOrder?: (brokerOrderId: string) => Promise<void>;
+  onFlattenEquityPosition?: (pos: EquityPosition, maxQuantity?: number) => Promise<boolean | void>;
   onCreatePriceTrigger?: (req: CreatePriceTriggerRequest) => Promise<void>;
   onLinkSymbol?: (symbol: string) => void;
 }
@@ -101,9 +107,22 @@ interface PendingOrderConfirm {
   tone: 'buy' | 'sell';
 }
 
+interface PendingEquityOrderConfirm {
+  kind: 'EQUITY_ORDER';
+  intent: EquityOrderIntentInput;
+  label: string;
+  tone: 'buy' | 'sell';
+}
+
 interface PendingFlattenConfirm {
   kind: 'FLATTEN';
   position: OptionPosition;
+  label: string;
+}
+
+interface PendingEquityFlattenConfirm {
+  kind: 'EQUITY_FLATTEN';
+  position: EquityPosition;
   label: string;
 }
 
@@ -115,7 +134,12 @@ interface PendingTriggerConfirm {
   label: string;
 }
 
-type PendingConfirm = PendingOrderConfirm | PendingFlattenConfirm | PendingTriggerConfirm;
+type PendingConfirm =
+  | PendingOrderConfirm
+  | PendingEquityOrderConfirm
+  | PendingFlattenConfirm
+  | PendingEquityFlattenConfirm
+  | PendingTriggerConfirm;
 
 interface StatusPill {
   tone: 'warn' | 'error' | 'info' | 'ok';
@@ -201,6 +225,9 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
     onSubmitOrder,
     onCancelOrder,
     onFlattenPosition,
+    onSubmitEquityOrder,
+    onCancelEquityOrder,
+    onFlattenEquityPosition,
     onCreatePriceTrigger,
     onLinkSymbol,
   }) => {
@@ -465,7 +492,19 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       return Array.from(map.values());
     }, [availableOptions, quote]);
 
-    // Working broker orders for this option contract
+    // Working broker orders for this option contract (or equity symbol in Stock mode)
+    const equityWorkingOrders = useMemo(() => {
+      if (mode !== 'equity' || !equitySymbol || !snapshot?.equityOrders) {
+        return [];
+      }
+      const sym = equitySymbol.trim().toUpperCase();
+      return snapshot.equityOrders.filter((order) => {
+        if (!WORKING_ORDER_STATE_SET.has(order.state.toLowerCase())) return false;
+        if (activeAccountNumber && order.accountNumber !== activeAccountNumber) return false;
+        return order.symbol.trim().toUpperCase() === sym;
+      });
+    }, [mode, equitySymbol, snapshot?.equityOrders, activeAccountNumber]);
+
     const contractWorkingOrders = useMemo(() => {
       if (mode !== 'option' || !quote?.optionId || !snapshot?.brokerOrders) {
         return [] as BrokerOrder[];
@@ -897,11 +936,17 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       [position?.positionType, qty, heldShortQty, heldLongQty, allowShortOptions, privacyMode],
     );
 
+    const hasPlaceEquityCap = snapshot?.equityCapabilities?.hasPlaceEquityOrder ?? Boolean(onSubmitEquityOrder);
+
     const checkLiveOrderGates = useCallback((): string | null => {
       if (mode === 'equity') {
-        return 'Equity L2 · View Only (option orders only)';
-      }
-      if (!quote || !activeAccountNumber) {
+        if (!hasPlaceEquityCap || !onSubmitEquityOrder) {
+          return 'Equity orders not supported on this MCP server';
+        }
+        if (!equitySymbol || !activeAccountNumber) {
+          return 'Select a stock symbol';
+        }
+      } else if (!quote || !activeAccountNumber) {
         return 'Select an option contract';
       }
       if (!isLiveMode) {
@@ -914,9 +959,99 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         return 'Read-Only';
       }
       return null;
-    }, [mode, quote, activeAccountNumber, isLiveMode, isFrozenQuotes, isAccountTradable]);
+    }, [mode, hasPlaceEquityCap, onSubmitEquityOrder, equitySymbol, quote, activeAccountNumber, isLiveMode, isFrozenQuotes, isAccountTradable]);
 
     const canDirectFire = isLiveMode && safetyMode === 'ARMED_ONE_CLICK' && autoSend;
+
+    const executeEquityIntentNow = useCallback(
+      async (intent: EquityOrderIntentInput, label: string) => {
+        if (!onSubmitEquityOrder || busyRef.current) return;
+        busyRef.current = true;
+        setBusy(true);
+        try {
+          const ok = await onSubmitEquityOrder(generateUuidV4(), intent);
+          if (ok) flashStatus('ok', `Sent ${label}`);
+          else flashStatus('error', 'Equity order rejected');
+        } catch {
+          flashStatus('error', 'Equity order failed');
+        } finally {
+          busyRef.current = false;
+          setBusy(false);
+        }
+      },
+      [onSubmitEquityOrder, flashStatus],
+    );
+
+    const stageOrSendEquityOrder = useCallback(
+      (params: { side: 'buy' | 'sell'; orderType: 'market' | 'limit' | 'smart_chase'; limitPriceSubCents: number }) => {
+        const gateErr = checkLiveOrderGates();
+        if (gateErr) {
+          flashStatus('warn', gateErr);
+          return;
+        }
+        const sym = equitySymbol.trim().toUpperCase();
+        const eqSession = getEquityMarketSessionStatus(nowMs);
+        const marketHours = eqSession.is24HourSession
+          ? 'all_day_hours'
+          : eqSession.isExtendedHours
+            ? 'extended_hours'
+            : 'regular_hours';
+        const effectiveOrderType =
+          params.orderType === 'market' && !eqSession.isRegularHours ? 'limit' : params.orderType;
+        if (effectiveOrderType === 'limit' && params.limitPriceSubCents <= 0) {
+          flashStatus('warn', `No live ${sym} quote available for Limit order`);
+          return;
+        }
+        const roundedLimit =
+          effectiveOrderType === 'limit'
+            ? roundToTick(
+                params.limitPriceSubCents,
+                EQUITY_MIN_TICKS,
+                params.side === 'buy' ? 'up' : 'down',
+              )
+            : 0;
+        const intent: EquityOrderIntentInput = {
+          accountNumber: activeAccountNumber,
+          symbol: sym,
+          side: params.side,
+          orderType: effectiveOrderType,
+          quantity: Math.max(1, Math.trunc(qty)),
+          limitPriceSubCents: roundedLimit,
+          timeInForce: 'gfd',
+          marketHours,
+          skipBrokerReview: true,
+          ackWideSpread: false,
+          ackCollarOverride: false,
+          smartFastPace,
+          smartFallbackToMarket,
+        };
+        const typeTag =
+          effectiveOrderType === 'market'
+            ? 'MKT'
+            : effectiveOrderType === 'smart_chase'
+              ? 'SMART'
+              : `@ $${formatSubCentsPlain(roundedLimit)}`;
+        const label = `${params.side.toUpperCase()} ${intent.quantity} ${sym} ${typeTag}`;
+        const mustConfirm = params.side === 'buy' && effectiveOrderType === 'market';
+        if (canDirectFire && !mustConfirm) {
+          void executeEquityIntentNow(intent, label);
+        } else {
+          setPendingConfirm({ kind: 'EQUITY_ORDER', intent, label, tone: params.side });
+        }
+      },
+      [
+        checkLiveOrderGates,
+        flashStatus,
+        equitySymbol,
+        nowMs,
+        activeAccountNumber,
+        qty,
+        smartFastPace,
+        smartFallbackToMarket,
+        canDirectFire,
+        executeEquityIntentNow,
+      ],
+    );
 
     const executeIntentNow = useCallback(
       async (intent: SingleLegOrderIntent, label: string) => {
@@ -1079,13 +1214,18 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
 
     const handleMarketButtonClick = useCallback(
       (side: 'buy' | 'sell') => {
-        if (mode === 'equity') {
-          flashStatus('info', 'Equity L2 · View Only (option orders only)');
-          return;
-        }
         const gateErr = checkLiveOrderGates();
         if (gateErr) {
           flashStatus('warn', gateErr);
+          return;
+        }
+        if (mode === 'equity') {
+          const refPx = equityPriceSubCents ?? equityPosition?.lastPriceSubCents ?? 0;
+          stageOrSendEquityOrder({
+            side,
+            orderType: template === 'SMART' ? 'smart_chase' : 'market',
+            limitPriceSubCents: refPx,
+          });
           return;
         }
 
@@ -1143,12 +1283,27 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
     );
 
     const handleCancelAllClick = useCallback(async () => {
-      if (mode === 'equity') {
-        flashStatus('info', 'Equity L2 · View Only (option orders only)');
-        return;
-      }
       if (!isAccountTradable) {
         flashStatus('warn', 'Read-Only');
+        return;
+      }
+      if (mode === 'equity') {
+        if (!onCancelEquityOrder || equityWorkingOrders.length === 0) {
+          flashStatus('info', 'No working equity orders');
+          return;
+        }
+        if (busyRef.current) return;
+        busyRef.current = true;
+        setBusy(true);
+        try {
+          await Promise.allSettled(
+            equityWorkingOrders.map((order) => onCancelEquityOrder(order.brokerOrderId)),
+          );
+          flashStatus('ok', `Cancel sent (${equityWorkingOrders.length})`);
+        } finally {
+          busyRef.current = false;
+          setBusy(false);
+        }
         return;
       }
       if (contractWorkingOrders.length === 0) {
@@ -1219,7 +1374,23 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
     const handleFlattenClick = useCallback(() => {
       const gateErr = checkLiveOrderGates();
       if (gateErr) {
-        flashStatus(mode === 'equity' ? 'info' : 'warn', gateErr);
+        flashStatus('warn', gateErr);
+        return;
+      }
+      if (mode === 'equity') {
+        if (!equityPosition || equityPosition.quantity <= 0 || !onFlattenEquityPosition) {
+          flashStatus('info', 'No open share position');
+          return;
+        }
+        if (!equityPosition.tradable) {
+          flashStatus('warn', 'Position is not tradable');
+          return;
+        }
+        setPendingConfirm({
+          kind: 'EQUITY_FLATTEN',
+          position: equityPosition,
+          label: `FLATTEN ${equityPosition.symbol} ${privacyMode ? PRIVACY_MASK_QTY : equityPosition.quantity} sh`,
+        });
         return;
       }
       if (!position || position.quantity <= 0) {
@@ -1244,7 +1415,11 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
     const handleDomCellClick = useCallback(
       (e: React.MouseEvent, rowPriceSubCents: number, side: 'buy' | 'sell') => {
         if (mode === 'equity') {
-          flashStatus('info', 'Equity L2 · View Only (option orders only)');
+          stageOrSendEquityOrder({
+            side,
+            orderType: 'limit',
+            limitPriceSubCents: rowPriceSubCents,
+          });
           return;
         }
         if (e.shiftKey && onCreatePriceTrigger && position && position.quantity > 0 && quote) {
@@ -1309,6 +1484,24 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       const gateErr = checkLiveOrderGates();
       if (gateErr) {
         flashStatus('warn', gateErr);
+        return;
+      }
+      if (item.kind === 'EQUITY_ORDER') {
+        await executeEquityIntentNow(item.intent, item.label);
+        return;
+      }
+      if (item.kind === 'EQUITY_FLATTEN') {
+        if (onFlattenEquityPosition && !busyRef.current) {
+          busyRef.current = true;
+          setBusy(true);
+          try {
+            await onFlattenEquityPosition(item.position);
+            flashStatus('ok', `Flatten sent (${item.position.symbol})`);
+          } finally {
+            busyRef.current = false;
+            setBusy(false);
+          }
+        }
         return;
       }
       if (item.kind === 'ORDER') {
@@ -1637,7 +1830,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
               }
               className="h-[22px] min-w-0 px-1 rounded-[4px] bg-[#163834] hover:bg-[#1D4943] active:bg-[#122D2A] border border-[#26A69A]/45 text-[#A7E6DF] font-display text-compact font-semibold tracking-tight whitespace-nowrap overflow-hidden truncate disabled:opacity-45 transition-colors"
             >
-              {template === 'SMART' && mode === 'option' ? 'Buy SMART' : 'Buy MKT'}
+              {template === 'SMART' ? 'Buy SMART' : 'Buy MKT'}
             </button>
             <button
               type="button"
@@ -1645,13 +1838,13 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
               onPointerDown={handleIntentWarmQuote}
               onClick={() => handleMarketButtonClick('sell')}
               title={
-                template === 'SMART' && mode === 'option'
+                template === 'SMART'
                   ? 'Sell via SMART Auto-Walk (starts at MID and walks to Bid)'
                   : 'Sell at Market price'
               }
               className="h-[22px] min-w-0 px-1 rounded-[4px] bg-[#3B1E1C] hover:bg-[#4C2623] active:bg-[#2F1715] border border-[#D1594D]/45 text-[#F2BCB6] font-display text-compact font-semibold tracking-tight whitespace-nowrap overflow-hidden truncate disabled:opacity-45 transition-colors"
             >
-              {template === 'SMART' && mode === 'option' ? 'Sell SMART' : 'Sell MKT'}
+              {template === 'SMART' ? 'Sell SMART' : 'Sell MKT'}
             </button>
             <button
               type="button"
@@ -1659,7 +1852,11 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
               onClick={() => void handleCancelAllClick()}
               className="h-[22px] min-w-0 px-1 rounded-[4px] bg-[#1E2025] hover:bg-[#262930] border border-white/[0.09] text-[#CFD4DC] font-display text-compact font-medium tracking-tight whitespace-nowrap overflow-hidden truncate disabled:opacity-45 transition-colors"
             >
-              Cancel{contractWorkingOrders.length > 0 ? ` (${contractWorkingOrders.length})` : ''}
+              Cancel{
+                (mode === 'equity' ? equityWorkingOrders.length : contractWorkingOrders.length) > 0
+                  ? ` (${mode === 'equity' ? equityWorkingOrders.length : contractWorkingOrders.length})`
+                  : ''
+              }
             </button>
             <button
               type="button"
@@ -1816,7 +2013,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
-              {mode === 'equity' ? (
+              {mode === 'equity' && !hasPlaceEquityCap ? (
                 <span className="px-1.5 py-px rounded-[4px] bg-white/[0.04] border border-white/[0.08] font-mono-num text-2xs text-[#858C98] whitespace-nowrap">
                   View Only
                 </span>
@@ -1837,7 +2034,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                 </span>
               ) : null}
 
-              {mode === 'option' && (
+              {(mode === 'option' || hasPlaceEquityCap) && (
                 <label
                   title={
                     safetyMode !== 'ARMED_ONE_CLICK'
@@ -2405,7 +2602,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                                     onClick={(e) => handleDomCellClick(e, row.priceSubCents, 'buy')}
                                     className="w-full h-full hover:bg-[#26A69A]/14 text-transparent hover:text-[#64CFC4]/85 text-2xs font-semibold transition-colors"
                                   >
-                                    VIEW
+                                    {hasPlaceEquityCap ? 'BUY' : 'VIEW'}
                                   </button>
                                 </div>
 
@@ -2470,7 +2667,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                                     onClick={(e) => handleDomCellClick(e, row.priceSubCents, 'sell')}
                                     className="w-full h-full hover:bg-[#D1594D]/14 text-transparent hover:text-[#EDA199]/85 text-2xs font-semibold transition-colors"
                                   >
-                                    VIEW
+                                    {hasPlaceEquityCap ? 'SELL' : 'VIEW'}
                                   </button>
                                 </div>
                               </div>

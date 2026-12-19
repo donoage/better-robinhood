@@ -21,6 +21,7 @@ import {
   type DesktopBuildConfig,
   type ReadyIpcMessage,
 } from './security.js';
+import { buildDesktopSplashDataUrl } from './splashHtml.js';
 import { TRAY_ICON_1X_PNG_B64, TRAY_ICON_2X_PNG_B64 } from './trayIcon.js';
 
 const currentDir = dirname(fileURLToPath(import.meta.url));
@@ -126,13 +127,6 @@ function buildSanitizedChildEnv(config: DesktopBuildConfig): NodeJS.ProcessEnv {
     ...(sealedKeyLocked ? { RH_SAFE_STORAGE_SEALED_KEY_LOCKED: '1' } : {}),
   };
 
-  if (config.entitlementRequired) {
-    childEnv['RH_ENTITLEMENT_REQUIRED'] = '1';
-    if (config.controlPlaneUrl) childEnv['RH_CONTROL_PLANE_URL'] = config.controlPlaneUrl;
-    if (config.entitlementPublicKeyPem) {
-      childEnv['RH_ENTITLEMENT_PUBLIC_KEY_PEM'] = config.entitlementPublicKeyPem;
-    }
-  }
   if (config.logoApiUrl) {
     childEnv['RH_LOGO_API_URL'] = config.logoApiUrl;
   }
@@ -296,14 +290,14 @@ function scheduleAutoUpdater(ready: ReadyIpcMessage, config: DesktopBuildConfig)
   runCheck();
 }
 
-function createMainWindow(ready: ReadyIpcMessage, config: DesktopBuildConfig): BrowserWindow {
+function createMainWindow(config: DesktopBuildConfig): BrowserWindow {
   const win = new BrowserWindow({
     width: 1480,
     height: 920,
     minWidth: 960,
     minHeight: 680,
     title: 'Better Robinhood',
-    backgroundColor: '#111214',
+    backgroundColor: '#090B0E',
     webPreferences: {
       preload: join(currentDir, 'preload.cjs'),
       contextIsolation: true,
@@ -321,7 +315,7 @@ function createMainWindow(ready: ReadyIpcMessage, config: DesktopBuildConfig): B
   });
 
   win.webContents.on('will-navigate', (event, url) => {
-    if (isLocalAppUrl(url, ready.port)) {
+    if (bffReady && isLocalAppUrl(url, bffReady.port)) {
       return;
     }
     event.preventDefault();
@@ -338,7 +332,7 @@ function createMainWindow(ready: ReadyIpcMessage, config: DesktopBuildConfig): B
     }
   });
 
-  void win.loadURL(ready.bootstrapUrl);
+  void win.loadURL(buildDesktopSplashDataUrl());
   return win;
 }
 
@@ -405,12 +399,18 @@ if (!gotSingleInstanceLock) {
     .whenReady()
     .then(async () => {
       const config = loadDesktopBuildConfig();
-      bffReady = await spawnLocalBff(config);
       setupTray();
-      mainWindow = createMainWindow(bffReady, config);
+      // Open animated splash window immediately while local BFF boots in parallel
+      mainWindow = createMainWindow(config);
+      bffReady = await spawnLocalBff(config);
+      if (isQuitting) return;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        void mainWindow.loadURL(bffReady.bootstrapUrl);
+      }
       scheduleAutoUpdater(bffReady, config);
     })
     .catch((err: unknown) => {
+      if (isQuitting) return;
       const msg = err instanceof Error ? err.message : String(err);
       dialog.showErrorBox('Better Robinhood failed to start', msg);
       void stopLocalBff().finally(() => {

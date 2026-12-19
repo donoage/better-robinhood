@@ -4,6 +4,12 @@ All notable changes to **Better Robinhood** are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.1] — 2026-12-18
+
+- **Public App (No Discord Gate):** Removed the "Continue with Discord" membership sign-in screen and disabled Discord entitlement gating in packaged desktop releases so anyone can open and connect directly to Robinhood MCP.
+- **Emerald Ignition Boot Animation:** Added an instant animated launch screen in Electron (opens immediately while the local BFF starts) and a matching Web SPA ignition reveal with animated candlesticks, laser momentum curve, rotating HUD rings, and holographic split-feather emblem.
+- **Zero-Shift Pane Switchers & Pane Keyboard Shortcuts:** Locked `[Chain | Ladder]`, `[Options | Shares]`, Holdings tabs, and Theme toggle to pixel-stable geometry with zero layout shift; added single-key pane shortcuts (`V` Chain/Ladder, `E` Options/Shares, `O/W/Q/H` Holdings tabs, `D` Audit Ledger, `T` Theme) with inline keycap hints, TopBar `?` trigger, and a 4-section Keyboard Shortcuts Guide.
+
 ## [0.2.0] — 2026-12-18
 
 - **Full Shares (Equities) Trading Support:** Buy/Sell Market, Limit, SMART Midpoint Chase, Stop, and Stop-Limit orders across the Desk `Options | Shares` blade, ToS Grid Stock Active Trader DOM, and Holdings `Equities` tab — including whole & fractional shares / `$` notional sizing, SEC Rule 612 sub-dollar `$0.0001` ticks, Regular + Extended (`07:00–20:00 ET`) + 24-Hour Market sessions, covered-call collateral protection, and local equity price triggers.

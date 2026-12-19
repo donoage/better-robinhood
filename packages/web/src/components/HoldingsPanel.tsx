@@ -81,7 +81,7 @@ const PriceTriggerPopover = React.lazy(() =>
 
 export type { ExitPeg } from './HoldingsSubRows';
 export type HoldingsSort = 'expiry' | 'ticker' | 'pnl_dollar' | 'pnl_pct';
-type HoldingsTab = 'options' | 'working' | 'equities' | 'activity';
+export type HoldingsTab = 'options' | 'working' | 'equities' | 'activity';
 
 export type RowFlashKind = 'fill' | 'submit' | 'reject';
 export interface RowFlashEntry {
@@ -98,6 +98,7 @@ export interface HoldingsPanelProps {
   activeAccountNumber?: string | null;
   isFlatteningAll?: boolean;
   flatteningOptionIds?: ReadonlySet<string>;
+  requestedTab?: { tab: HoldingsTab; nonce: number } | null;
   selectedOptionId: string | null;
   rowFlashByOptionId: Record<string, RowFlashEntry>;
   pendingCancels: ReadonlySet<string>;
@@ -1427,6 +1428,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
     activeAccountNumber: activeAccountNumberProp,
     isFlatteningAll = false,
     flatteningOptionIds,
+    requestedTab,
     selectedOptionId,
     rowFlashByOptionId,
     pendingCancels,
@@ -1457,6 +1459,11 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
     onPersistPreference,
   }) => {
     const [activeTab, setActiveTab] = useState<HoldingsTab>('options');
+    useEffect(() => {
+      if (requestedTab) {
+        setActiveTab(requestedTab.tab);
+      }
+    }, [requestedTab]);
     const [exitPeg, setExitPeg] = useState<ExitPeg>('SMART');
     const [sortBy, setSortBy] = useState<HoldingsSort>('expiry');
     const [isHoveringZone, setIsHoveringZone] = useState(false);
@@ -2003,10 +2010,10 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
           <div className="flex items-stretch justify-start gap-0.5 h-full flex-1 min-w-0 overflow-x-auto no-scrollbar" role="tablist">
             {(
               [
-                { id: 'options', shortLabel: 'Options', fullLabel: 'Options', count: optionPositions.length },
-                { id: 'working', shortLabel: 'Working', fullLabel: 'Working', count: workingOrders.length + workingEquityOrders.length },
-                { id: 'equities', shortLabel: 'Eq', fullLabel: 'Equities', count: equityPositions.length },
-                { id: 'activity', shortLabel: 'Log', fullLabel: 'Activity', count: activityItems.length },
+                { id: 'options', shortLabel: 'Options', fullLabel: 'Options', keyHint: 'O', count: optionPositions.length },
+                { id: 'working', shortLabel: 'Working', fullLabel: 'Working', keyHint: 'W', count: workingOrders.length + workingEquityOrders.length },
+                { id: 'equities', shortLabel: 'Eq', fullLabel: 'Equities', keyHint: 'Q', count: equityPositions.length },
+                { id: 'activity', shortLabel: 'Log', fullLabel: 'Activity', keyHint: 'H', count: activityItems.length },
               ] as const
             ).map((t) => {
               const active = activeTab === t.id;
@@ -2017,12 +2024,12 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
                   role="tab"
                   aria-selected={active}
                   type="button"
-                  title={t.fullLabel}
+                  title={`${t.fullLabel} tab (Press ${t.keyHint})`}
                   onClick={() => setActiveTab(t.id)}
-                  className={`h-full px-1.5 @[380px]:px-2.5 border-b-2 text-data @[380px]:text-xs flex items-center gap-1 whitespace-nowrap transition-colors shrink-0 ${
+                  className={`h-full px-1.5 @[380px]:px-2.5 border-b-2 text-data @[380px]:text-xs font-semibold flex items-center gap-1 whitespace-nowrap transition-colors shrink-0 ${
                     active
-                      ? 'border-[#F4F5F7] text-[#F4F5F7] font-semibold'
-                      : 'border-transparent text-[#7D8492] hover:text-[#F4F5F7] font-medium'
+                      ? 'border-[#F4F5F7] text-[#F4F5F7]'
+                      : 'border-transparent text-[#7D8492] hover:text-[#F4F5F7]'
                   }`}
                 >
                   <span>
@@ -2035,13 +2042,19 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
                         active
                           ? 'text-[#9BA1AE]'
                           : t.id === 'working' && t.count > 0
-                            ? 'text-[#D4A14B] font-semibold'
+                            ? 'text-[#D4A14B]'
                             : 'text-[#646A75]'
                       }`}
                     >
                       {t.count}
                     </span>
                   )}
+                  <kbd
+                    aria-hidden="true"
+                    className="hidden @[560px]:inline-flex items-center justify-center px-1 h-3.5 rounded bg-white/[0.04] border border-white/[0.08] font-mono-num text-[9px] text-[#646A75]"
+                  >
+                    {t.keyHint}
+                  </kbd>
                 </button>
               );
             })}

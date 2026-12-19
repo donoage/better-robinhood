@@ -948,26 +948,55 @@ export const AuditLogDrawer: React.FC<AuditDrawerProps> = ({
 
 /* ==================== Keyboard Shortcuts Modal (`?`) ==================== */
 
-const SHORTCUT_ROWS: Array<{ keys: string[]; desc: string }> = [
-  { keys: ['⌘K', '/'], desc: 'Open Command Palette & jump to any ticker' },
-  { keys: ['Alt', '1'], desc: 'Switch workspace: Active Desk' },
-  { keys: ['Alt', '2'], desc: 'Switch workspace: ToS Flexible Grid' },
-  { keys: ['1', '–', '6'], desc: 'Switch pinned watchlist (SPY, QQQ, NVDA, TSLA, AAPL, IWM)' },
-  { keys: ['0'], desc: 'Jump to nearest 0DTE / shortest expiration' },
-  { keys: ['↑', '↓'], desc: 'Step highlighted strike row up / down' },
-  { keys: ['Alt', '←/→'], desc: 'Previous / next expiration pill' },
-  { keys: ['C', 'P'], desc: 'Flip active Quick Ticket contract to Call / Put' },
-  { keys: ['S', 'L', 'K'], desc: 'Order execution mode: Smart Chase / Limit / Market' },
-  { keys: ['B', 'M', 'A'], desc: 'Snapshot live BID / MID / ASK into Quick Ticket' },
-  { keys: ['-', '='], desc: 'Step limit price down / up by 1 valid min_tick' },
-  { keys: ['[', ']'], desc: 'Decrease / increase contract quantity by 1' },
-  { keys: ['Hold 160ms'], desc: 'ARMED tactile dispatch (early release cancels cleanly)' },
-  { keys: ['⌘/Ctrl', '↵'], desc: 'Submit Quick Order Ticket (250ms anti-bounce + distinct keyup)' },
-  { keys: ['Shift', 'X'], desc: 'CANCEL ALL working orders immediately' },
-  { keys: ['Shift', 'P'], desc: 'Toggle Privacy Mode (mask balances, P&L, sizes & account IDs)' },
-  { keys: ['R'], desc: 'Force telemetry snapshot refresh' },
-  { keys: ['Shift', 'Click Chart'], desc: 'Pick chart price level to arm ⚡ Underlying Trigger' },
-  { keys: ['Esc'], desc: 'Cancel any inline confirm / close modals (always active)' },
+const SHORTCUT_SECTIONS: Array<{
+  title: string;
+  rows: Array<{ keys: string[]; desc: string }>;
+}> = [
+  {
+    title: 'Panes & Workspaces',
+    rows: [
+      { keys: ['V'], desc: 'Toggle Left Pane: Option Chain ⇄ Price Ladder' },
+      { keys: ['E'], desc: 'Toggle Order Blade: Options ⇄ Shares Ticket' },
+      { keys: ['O', 'W', 'Q', 'H'], desc: 'Holdings Tabs: Options / Working / Equities / Activity' },
+      { keys: ['Alt', '1'], desc: 'Switch Workspace: Active Desk' },
+      { keys: ['Alt', '2'], desc: 'Switch Workspace: ToS Flexible Grid' },
+      { keys: ['D'], desc: 'Open Execution Audit Ledger drawer' },
+      { keys: ['T'], desc: 'Toggle Dark ⇄ Paper Light theme' },
+      { keys: ['⌘K', '/'], desc: 'Open Command Palette & jump to any ticker' },
+    ],
+  },
+  {
+    title: 'Chain & Watchlist',
+    rows: [
+      { keys: ['1', '–', '6'], desc: 'Switch pinned watchlist (SPY, QQQ, NVDA, TSLA, AAPL, IWM)' },
+      { keys: ['0'], desc: 'Jump to nearest 0DTE / shortest expiration' },
+      { keys: ['↑', '↓'], desc: 'Step highlighted strike row up / down' },
+      { keys: ['Alt', '←/→'], desc: 'Previous / next expiration pill' },
+    ],
+  },
+  {
+    title: 'Order Execution',
+    rows: [
+      { keys: ['C', 'P'], desc: 'Flip active Quick Ticket contract to Call / Put' },
+      { keys: ['S', 'L', 'K'], desc: 'Order execution mode: Smart Chase / Limit / Market' },
+      { keys: ['B', 'M', 'A'], desc: 'Snapshot live BID / MID / ASK into Quick Ticket' },
+      { keys: ['-', '='], desc: 'Step limit price down / up by 1 valid min_tick' },
+      { keys: ['[', ']'], desc: 'Decrease / increase contract quantity by 1' },
+      { keys: ['Hold 160ms'], desc: 'ARMED tactile dispatch (early release cancels cleanly)' },
+      { keys: ['⌘/Ctrl', '↵'], desc: 'Submit Quick Order Ticket (250ms anti-bounce)' },
+    ],
+  },
+  {
+    title: 'Safety & Tools',
+    rows: [
+      { keys: ['Shift', 'X'], desc: 'CANCEL ALL working option & share orders immediately' },
+      { keys: ['Shift', 'P'], desc: 'Toggle Privacy Mode (mask balances, P&L, sizes & IDs)' },
+      { keys: ['R'], desc: 'Force telemetry snapshot refresh' },
+      { keys: ['Shift', 'Click Chart'], desc: 'Pick chart price level to arm ⚡ Underlying Trigger' },
+      { keys: ['?'], desc: 'Open this Keyboard Shortcuts guide' },
+      { keys: ['Esc'], desc: 'Cancel any inline confirm / close modals (always active)' },
+    ],
+  },
 ];
 
 export const ShortcutsModal: React.FC<{ open: boolean; onClose: () => void }> = ({
@@ -990,12 +1019,12 @@ export const ShortcutsModal: React.FC<{ open: boolean; onClose: () => void }> = 
         role="dialog"
         aria-modal="true"
         aria-label="Better Robinhood Keyboard Shortcuts"
-        className="animate-mode-pop w-full max-w-[490px] rounded-[6px] cockpit-elevated border border-white/[0.11] overflow-hidden focus:outline-none"
+        className="animate-mode-pop w-full max-w-[560px] rounded-[6px] cockpit-elevated border border-white/[0.11] overflow-hidden focus:outline-none"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-4 py-3 border-b border-white/[0.075] bg-[#181A1E] flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <Keyboard className="w-4 h-4 text-[#E8EAEE]" />
+            <Keyboard className="w-4 h-4 text-[#26A69A]" />
             <h2 className="font-display font-bold text-sm text-[#E8EAEE]">
               Better Robinhood Keyboard Shortcuts
             </h2>
@@ -1009,19 +1038,32 @@ export const ShortcutsModal: React.FC<{ open: boolean; onClose: () => void }> = 
             <X className="w-4 h-4" />
           </button>
         </div>
-        <div className="p-4 bg-[#141517] divide-y divide-white/[0.075] text-xs max-h-[75vh] overflow-y-auto cockpit-scroll">
-          {SHORTCUT_ROWS.map((row) => (
-            <div key={row.desc} className="py-2 flex items-center justify-between gap-3">
-              <span className="text-[#8F95A0]">{row.desc}</span>
-              <div className="flex items-center gap-1 shrink-0">
-                {row.keys.map((k) => (
-                  <kbd key={k} className="kbd-cap">
-                    {k}
-                  </kbd>
+        <div className="p-4 bg-[#141517] space-y-4 text-xs max-h-[76vh] overflow-y-auto cockpit-scroll">
+          {SHORTCUT_SECTIONS.map((sec) => (
+            <div key={sec.title}>
+              <div className="text-2xs font-mono-num font-bold uppercase tracking-[0.14em] text-[#26A69A] mb-1.5">
+                {sec.title}
+              </div>
+              <div className="divide-y divide-white/[0.06] border border-white/[0.06] rounded-[5px] bg-[#111214]/60 px-2.5">
+                {sec.rows.map((row) => (
+                  <div key={row.desc} className="py-1.5 flex items-center justify-between gap-3">
+                    <span className="text-[#C7CCD6]">{row.desc}</span>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {row.keys.map((k) => (
+                        <kbd key={k} className="kbd-cap">
+                          {k}
+                        </kbd>
+                      ))}
+                    </div>
+                  </div>
                 ))}
               </div>
             </div>
           ))}
+        </div>
+        <div className="px-4 py-2 border-t border-white/[0.075] bg-[#111214] flex items-center justify-between text-compact text-[#7D8492]">
+          <span>Single-key shortcuts pause automatically while typing in inputs or modals.</span>
+          <span className="font-mono-num shrink-0">Press <kbd className="kbd-cap">?</kbd> anytime</span>
         </div>
       </div>
     </div>

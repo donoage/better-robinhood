@@ -1933,23 +1933,22 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
           data-trade-ladder="true"
           className="h-full w-full flex flex-col rounded-[6px] cockpit-panel bg-[#141517] border border-white/[0.075] overflow-hidden"
         >
-          <div className="shrink-0 px-3 py-2.5 bg-[#181A1E] border-b border-white/[0.075] flex items-center justify-between gap-2">
-            <span className="font-display text-sm font-bold text-[#E8EAEE] tracking-tight">
-              Active Trader
-            </span>
-            <div className="flex items-center gap-1.5">
+          <div className="shrink-0 px-2 min-h-[36px] py-1.5 bg-[#141517] border-b border-white/[0.075] flex items-center justify-between gap-1.5">
+            <div className="flex items-center gap-1.5 min-w-0">
               {onSwitchToChain && (
                 <div
                   role="group"
                   aria-label="Left pane view mode"
-                  className="inline-flex items-center bg-[#141517] border border-white/[0.075] rounded-[4px] p-0.5 font-display text-compact"
+                  title="Switch left pane between Option Chain and Price Ladder (Press V)"
+                  className="inline-flex items-center bg-[#181A1E] border border-white/[0.08] rounded-md p-0.5 font-display text-compact shrink-0"
                 >
                   <button
                     type="button"
                     data-testid="left-pane-chain"
                     aria-pressed={false}
                     onClick={onSwitchToChain}
-                    className="h-5 px-2 rounded-[3px] text-[#858C98] hover:text-[#E8EAEE] hover:bg-white/[0.06] font-semibold transition-colors"
+                    title="Switch to Option Chain (V)"
+                    className="h-5 w-[52px] rounded inline-flex items-center justify-center text-[#8F95A0] hover:text-[#E8EAEE] hover:bg-white/[0.06] font-semibold transition-colors"
                   >
                     Chain
                   </button>
@@ -1957,23 +1956,32 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                     type="button"
                     data-testid="left-pane-ladder"
                     aria-pressed={true}
-                    className="h-5 px-2 rounded-[3px] bg-[#E8EAEE] text-[#141517] font-bold"
+                    className="h-5 w-[56px] rounded inline-flex items-center justify-center bg-[#E8EAEE] text-[#111214] font-semibold"
                   >
                     Ladder
                   </button>
+                  <kbd
+                    aria-hidden="true"
+                    className="ml-0.5 mr-0.5 px-1 h-4 inline-flex items-center justify-center rounded bg-white/[0.05] border border-white/[0.08] font-mono-num text-[9px] text-[#7D8492]"
+                  >
+                    V
+                  </kbd>
                 </div>
               )}
-              {onCloseBlade && (
-                <button
-                  type="button"
-                  onClick={onCloseBlade}
-                  aria-label="Close order blade"
-                  className="h-6 w-6 rounded-[4px] text-[#858C98] hover:text-[#E8EAEE] hover:bg-white/[0.07] inline-flex items-center justify-center transition-colors"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              )}
+              <span className="font-display text-xs font-semibold text-[#8F95A0] tracking-tight truncate">
+                Active Trader
+              </span>
             </div>
+            {onCloseBlade && (
+              <button
+                type="button"
+                onClick={onCloseBlade}
+                aria-label="Close order blade"
+                className="h-6 w-6 rounded-[4px] text-[#858C98] hover:text-[#E8EAEE] hover:bg-white/[0.07] inline-flex items-center justify-center transition-colors shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
           <div className="flex-1 flex flex-col items-center justify-center px-5 text-center">
             <div className="font-display text-xs font-semibold text-[#E8EAEE]">
@@ -2047,23 +2055,25 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         data-trade-ladder="true"
         className="h-full w-full flex flex-col rounded-[6px] cockpit-panel bg-[#141517] border border-white/[0.075] overflow-hidden select-none"
       >
-        {/* 1. HEADER BAR */}
-        <div className="shrink-0 px-3 pt-2.5 pb-2 border-b border-white/[0.075] bg-[#181A1E]">
+        {/* 1. HEADER BAR (Row 1 shares exact px-2 py-1.5 min-h-[36px] geometry with ChainPanel for 0px shift) */}
+        <div className="shrink-0 px-2 pt-1.5 pb-2 border-b border-white/[0.075] bg-[#141517]">
           {/* Row 1: Chain|Ladder Toggle + Logo + Contract + Exp + DTE + Live Mark + Close */}
-          <div className="flex items-center justify-between gap-1.5">
+          <div className="min-h-[24px] flex items-center justify-between gap-1.5">
             <div className="flex items-center gap-1.5 min-w-0">
               {onSwitchToChain && (
                 <div
                   role="group"
                   aria-label="Left pane view mode"
-                  className="inline-flex items-center bg-[#141517] border border-white/[0.075] rounded-[4px] p-0.5 font-display text-compact shrink-0"
+                  title="Switch left pane between Option Chain and Price Ladder (Press V)"
+                  className="inline-flex items-center bg-[#181A1E] border border-white/[0.08] rounded-md p-0.5 font-display text-compact shrink-0"
                 >
                   <button
                     type="button"
                     data-testid="left-pane-chain"
                     aria-pressed={false}
                     onClick={onSwitchToChain}
-                    className="h-5 px-2 rounded-[3px] text-[#858C98] hover:text-[#E8EAEE] hover:bg-white/[0.06] font-semibold transition-colors"
+                    title="Switch to Option Chain (V)"
+                    className="h-5 w-[52px] rounded inline-flex items-center justify-center text-[#8F95A0] hover:text-[#E8EAEE] hover:bg-white/[0.06] font-semibold transition-colors"
                   >
                     Chain
                   </button>
@@ -2071,10 +2081,16 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                     type="button"
                     data-testid="left-pane-ladder"
                     aria-pressed={true}
-                    className="h-5 px-2 rounded-[3px] bg-[#E8EAEE] text-[#141517] font-bold"
+                    className="h-5 w-[56px] rounded inline-flex items-center justify-center bg-[#E8EAEE] text-[#111214] font-semibold"
                   >
                     Ladder
                   </button>
+                  <kbd
+                    aria-hidden="true"
+                    className="ml-0.5 mr-0.5 px-1 h-4 inline-flex items-center justify-center rounded bg-white/[0.05] border border-white/[0.08] font-mono-num text-[9px] text-[#7D8492]"
+                  >
+                    V
+                  </kbd>
                 </div>
               )}
               <TickerLogo symbol={quote.symbol} size={18} />

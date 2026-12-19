@@ -3,12 +3,8 @@ name: Build & Publish Desktop Installers
 on:
   workflow_dispatch:
     inputs:
-      require_entitlement:
-        description: Embed Discord entitlement config in installers (requires repo secrets)
-        type: boolean
-        default: true
       release_tag:
-        description: Optional tag name (e.g. v0.1.1) to publish a public GitHub Release
+        description: Optional tag name (e.g. v0.2.1) to publish a public GitHub Release
         type: string
         default: ''
   push:
@@ -39,28 +35,19 @@ jobs:
       - run: npm ci
       - run: npm run build:desktop-runtime
 
-      - name: Write optional build-config.json
-        if: ${{ inputs.require_entitlement || startsWith(github.ref, 'refs/tags/v') }}
+      - name: Write public desktop build-config.json
         env:
-          CONTROL_PLANE_URL: ${{ secrets.BRH_CONTROL_PLANE_URL }}
-          ENTITLEMENT_PUBKEY_PEM: ${{ secrets.BRH_ENTITLEMENT_PUBLIC_KEY_PEM }}
-          UPDATE_FEED_URL: ${{ secrets.BRH_UPDATE_FEED_URL }}
           GITHUB_UPDATE_REPO: ${{ github.repository }}
           LOGO_API_URL: ${{ secrets.BRH_LOGO_API_URL }}
         run: |
-          if [ -n "$CONTROL_PLANE_URL" ] && [ -n "$ENTITLEMENT_PUBKEY_PEM" ]; then
-            node -e '
-              const fs = require("fs");
-              fs.writeFileSync("packages/desktop/build-config.json", JSON.stringify({
-                entitlementRequired: true,
-                controlPlaneUrl: process.env.CONTROL_PLANE_URL,
-                entitlementPublicKeyPem: process.env.ENTITLEMENT_PUBKEY_PEM,
-                githubUpdateRepo: process.env.GITHUB_UPDATE_REPO || null,
-                updateFeedUrl: process.env.UPDATE_FEED_URL || process.env.CONTROL_PLANE_URL,
-                logoApiUrl: process.env.LOGO_API_URL || null
-              }, null, 2));
-            '
-          fi
+          node -e '
+            const fs = require("fs");
+            fs.writeFileSync("packages/desktop/build-config.json", JSON.stringify({
+              entitlementRequired: false,
+              githubUpdateRepo: process.env.GITHUB_UPDATE_REPO || null,
+              logoApiUrl: process.env.LOGO_API_URL || null
+            }, null, 2));
+          '
 
       - name: Stage desktop runtime
         run: npm run stage:runtime -w @better-robinhood/desktop
@@ -115,29 +102,20 @@ jobs:
       - run: npm ci
       - run: npm run build:desktop-runtime
 
-      - name: Write optional build-config.json
-        if: ${{ inputs.require_entitlement || startsWith(github.ref, 'refs/tags/v') }}
+      - name: Write public desktop build-config.json
         shell: bash
         env:
-          CONTROL_PLANE_URL: ${{ secrets.BRH_CONTROL_PLANE_URL }}
-          ENTITLEMENT_PUBKEY_PEM: ${{ secrets.BRH_ENTITLEMENT_PUBLIC_KEY_PEM }}
-          UPDATE_FEED_URL: ${{ secrets.BRH_UPDATE_FEED_URL }}
           GITHUB_UPDATE_REPO: ${{ github.repository }}
           LOGO_API_URL: ${{ secrets.BRH_LOGO_API_URL }}
         run: |
-          if [ -n "$CONTROL_PLANE_URL" ] && [ -n "$ENTITLEMENT_PUBKEY_PEM" ]; then
-            node -e '
-              const fs = require("fs");
-              fs.writeFileSync("packages/desktop/build-config.json", JSON.stringify({
-                entitlementRequired: true,
-                controlPlaneUrl: process.env.CONTROL_PLANE_URL,
-                entitlementPublicKeyPem: process.env.ENTITLEMENT_PUBKEY_PEM,
-                githubUpdateRepo: process.env.GITHUB_UPDATE_REPO || null,
-                updateFeedUrl: process.env.UPDATE_FEED_URL || process.env.CONTROL_PLANE_URL,
-                logoApiUrl: process.env.LOGO_API_URL || null
-              }, null, 2));
-            '
-          fi
+          node -e '
+            const fs = require("fs");
+            fs.writeFileSync("packages/desktop/build-config.json", JSON.stringify({
+              entitlementRequired: false,
+              githubUpdateRepo: process.env.GITHUB_UPDATE_REPO || null,
+              logoApiUrl: process.env.LOGO_API_URL || null
+            }, null, 2));
+          '
 
       - name: Stage desktop runtime
         shell: bash

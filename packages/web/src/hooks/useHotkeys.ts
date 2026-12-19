@@ -20,6 +20,11 @@ export interface CockpitHotkeyActions {
   onRefresh: () => void;
   onToggleHelpModal: () => void;
   onTogglePrivacyMode?: () => void;
+  onToggleLeftPaneView?: () => void;
+  onToggleTicketAssetClass?: () => void;
+  onSelectHoldingsTab?: (tab: 'options' | 'working' | 'equities' | 'activity') => void;
+  onToggleAuditDrawer?: () => void;
+  onToggleTheme?: () => void;
   onEscape: () => void;
   onMobileTabSwitch: (tab: 'holdings' | 'chain') => void;
   onWorkspaceViewSwitch?: (view: 'desk' | 'tos') => void;
@@ -257,6 +262,46 @@ export function useHotkeys(actions: CockpitHotkeyActions): void {
       if (lower === 'r') {
         e.preventDefault();
         a.onRefresh();
+        return;
+      }
+      if (lower === 'v') {
+        e.preventDefault();
+        a.onToggleLeftPaneView?.();
+        return;
+      }
+      if (lower === 'e') {
+        e.preventDefault();
+        a.onToggleTicketAssetClass?.();
+        return;
+      }
+      if (lower === 'o') {
+        e.preventDefault();
+        a.onSelectHoldingsTab?.('options');
+        return;
+      }
+      if (lower === 'w') {
+        e.preventDefault();
+        a.onSelectHoldingsTab?.('working');
+        return;
+      }
+      if (lower === 'q') {
+        e.preventDefault();
+        a.onSelectHoldingsTab?.('equities');
+        return;
+      }
+      if (lower === 'h') {
+        e.preventDefault();
+        a.onSelectHoldingsTab?.('activity');
+        return;
+      }
+      if (lower === 'd') {
+        e.preventDefault();
+        a.onToggleAuditDrawer?.();
+        return;
+      }
+      if (lower === 't') {
+        e.preventDefault();
+        a.onToggleTheme?.();
       }
     };
 

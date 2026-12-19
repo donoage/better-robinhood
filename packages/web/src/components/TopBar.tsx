@@ -1001,15 +1001,15 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             </button>
           )}
 
-          {/* Dark / Light Color Theme Toggle */}
+          {/* Dark / Light Color Theme Toggle (T) — fixed width prevents horizontal shift */}
           {onToggleTheme && (
             <button
               type="button"
               data-testid="theme-toggle-btn"
               onClick={onToggleTheme}
               aria-label={themeMode === 'dark' ? 'Switch to Light theme' : 'Switch to Dark theme'}
-              title="Switch between Dark and Light color theme"
-              className="h-7 px-1.5 lg:px-2 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7] flex items-center justify-center gap-1 text-data font-display font-medium active:scale-[0.98] transition-all duration-150 shrink-0 whitespace-nowrap"
+              title="Switch between Dark and Light color theme (T)"
+              className="h-7 px-1.5 lg:w-[64px] rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7] flex items-center justify-center gap-1 text-data font-display font-medium active:scale-[0.98] transition-all duration-150 shrink-0 whitespace-nowrap"
             >
               {themeMode === 'dark' ? (
                 <Sun className="w-3 h-3 shrink-0" strokeWidth={1.65} aria-hidden="true" />
@@ -1019,6 +1019,21 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               <span className="hidden lg:inline">{themeMode === 'dark' ? 'Light' : 'Dark'}</span>
             </button>
           )}
+
+          {/* Direct Keyboard Shortcuts Guide Trigger (?) */}
+          <button
+            type="button"
+            data-testid="shortcuts-help-btn"
+            onClick={() => {
+              setOpenMenu(null);
+              onOpenHelpModal();
+            }}
+            aria-label="Open keyboard shortcuts guide"
+            title="Keyboard Shortcuts Guide (Press ?)"
+            className="hidden min-[1240px]:flex h-7 w-7 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7] items-center justify-center font-mono-num text-xs font-bold active:scale-[0.98] transition-all duration-150 shrink-0"
+          >
+            ?
+          </button>
 
           {/* Clearly Labeled Command Palette Trigger (Search ⌘K) */}
           <button

@@ -388,20 +388,21 @@ export const ChainPanel = React.memo<ChainPanelProps>(
           ref={toolbarRef}
           className="shrink-0 bg-[#141517] border-b border-white/[0.075] flex flex-col"
         >
-          {/* Row 1: Chain|Ladder Switcher + Fixed Active Symbol Badge + Status/1σ Pills (+ Controls on wide panes) */}
-          <div className="px-2 py-1.5 flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1 min-w-0">
+          {/* Row 1: Fixed-position Chain|Ladder Switcher (zero layout shift vs TradeLadder) + Symbol Badge */}
+          <div className="px-2 min-h-[36px] py-1.5 flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1 min-w-0">
             <div className="flex items-center gap-1.5 min-w-0">
               {onSwitchToLadder && (
                 <div
                   role="group"
                   aria-label="Left pane view mode"
+                  title="Switch left pane between Option Chain and Price Ladder (Press V)"
                   className="inline-flex items-center bg-[#181A1E] border border-white/[0.08] rounded-md p-0.5 font-display text-compact shrink-0"
                 >
                   <button
                     type="button"
                     data-testid="left-pane-chain"
                     aria-pressed={true}
-                    className="h-5 px-2 rounded bg-[#E8EAEE] text-[#111214] font-bold"
+                    className="h-5 w-[52px] rounded inline-flex items-center justify-center bg-[#E8EAEE] text-[#111214] font-semibold"
                   >
                     Chain
                   </button>
@@ -412,11 +413,17 @@ export const ChainPanel = React.memo<ChainPanelProps>(
                     onMouseEnter={onPreloadLadder}
                     onFocus={onPreloadLadder}
                     onClick={onSwitchToLadder}
-                    title="Switch left pane to Thinkorswim-style Active Trader Price Ladder (DOM)"
-                    className="h-5 px-2 rounded text-[#8F95A0] hover:text-[#E8EAEE] hover:bg-white/[0.06] font-semibold transition-colors"
+                    title="Switch to Active Trader Price Ladder (V)"
+                    className="h-5 w-[56px] rounded inline-flex items-center justify-center text-[#8F95A0] hover:text-[#E8EAEE] hover:bg-white/[0.06] font-semibold transition-colors"
                   >
                     Ladder
                   </button>
+                  <kbd
+                    aria-hidden="true"
+                    className="ml-0.5 mr-0.5 px-1 h-4 inline-flex items-center justify-center rounded bg-white/[0.05] border border-white/[0.08] font-mono-num text-[9px] text-[#7D8492]"
+                  >
+                    V
+                  </kbd>
                 </div>
               )}
               {/* Active Symbol & Live Spot Pill + Live Quote Freshness Dot */}

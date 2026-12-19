@@ -14,7 +14,6 @@ import {
   type ChainSnapshot,
   type CockpitSnapshot,
   type CreatePriceTriggerRequest,
-  type EntitlementStatus,
   type LocalOrderRecord,
   type OptionAction,
   type OptionContractQuote,
@@ -27,6 +26,7 @@ import {
 } from '@better-robinhood/shared';
 import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { BetterRobinhoodMark } from './components/BrandMark';
+import { BootSplash } from './components/BootSplash';
 import { ApiError, cockpitApi } from './api/client';
 import { ChainPanel, PINNED_WATCHLIST } from './components/ChainPanel';
 import { EquityTicket } from './components/EquityTicket';
@@ -34,6 +34,7 @@ import { FlattenAllModal } from './components/FlattenAllModal';
 import {
   HoldingsPanel,
   type ExitPeg,
+  type HoldingsTab,
   type RowFlashEntry,
   type RowFlashKind,
 } from './components/HoldingsPanel';
@@ -261,9 +262,6 @@ function useDeadlineActive(untilMs: number | null | undefined): boolean {
 export const App: React.FC = () => {
   const [authState, setAuthState] = useState<'loading' | 'authenticated' | 'unauthorized'>('loading');
   const [authError, setAuthError] = useState<string | null>(null);
-  const [entitlement, setEntitlement] = useState<EntitlementStatus | null>(null);
-  const [entitlementBusy, setEntitlementBusy] = useState(false);
-  const [entitlementError, setEntitlementError] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<CockpitSnapshot | null>(null);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isChainLoading, setIsChainLoading] = useState(false);
@@ -1003,9 +1001,6 @@ export const App: React.FC = () => {
         return;
       }
       setAuthState('authenticated');
-      void cockpitApi.getEntitlement().then((status) => {
-        if (status) setEntitlement(status);
-      });
       if (res.snapshot) {
         applyIncomingSnapshot(res.snapshot, { source: 'http', startSeq });
       } else {
@@ -2319,6 +2314,10 @@ export const App: React.FC = () => {
 
   const [deskTicketMode, setDeskTicketMode] = useState<'option' | 'equity'>('option');
   const [flattenAllModalOpen, setFlattenAllModalOpen] = useState(false);
+  const [requestedHoldingsTab, setRequestedHoldingsTab] = useState<{
+    tab: HoldingsTab;
+    nonce: number;
+  } | null>(null);
 
   const handleRequestFlattenAll = useCallback(async () => {
     const snap = snapshotRef.current;
@@ -2456,6 +2455,7 @@ export const App: React.FC = () => {
     auditDrawerOpen ||
     helpModalOpen ||
     commandPaletteOpen ||
+    flattenAllModalOpen ||
     activeChartTriggerPos !== null ||
     rollTargetPosition !== null;
 
@@ -2540,6 +2540,29 @@ export const App: React.FC = () => {
     onRefresh: () => void handleRefresh(),
     onToggleHelpModal: () => setHelpModalOpen((o) => !o),
     onTogglePrivacyMode: handleTogglePrivacyMode,
+    onToggleLeftPaneView: () => {
+      soundEngine.playGlassyTick();
+      if (workspaceView !== 'desk') handleChangeWorkspaceView('desk');
+      handleChangeLeftPaneView(leftPaneView === 'chain' ? 'ladder' : 'chain');
+      setCompactTab('chain');
+    },
+    onToggleTicketAssetClass: () => {
+      soundEngine.playGlassyTick();
+      if (workspaceView !== 'desk') handleChangeWorkspaceView('desk');
+      setDeskTicketMode((m) => (m === 'option' ? 'equity' : 'option'));
+      setCompactTab('order');
+    },
+    onSelectHoldingsTab: (tab) => {
+      soundEngine.playGlassyTick();
+      if (workspaceView !== 'desk') handleChangeWorkspaceView('desk');
+      setRequestedHoldingsTab((prev) => ({ tab, nonce: (prev?.nonce ?? 0) + 1 }));
+      setCompactTab('holdings');
+    },
+    onToggleAuditDrawer: () => {
+      soundEngine.playGlassyTick();
+      setAuditDrawerOpen((o) => !o);
+    },
+    onToggleTheme: handleToggleTheme,
     onEscape: () => {
       setCommandPaletteOpen(false);
       setOauthModalOpen(false);
@@ -2670,47 +2693,6 @@ export const App: React.FC = () => {
     return fromPulse ?? 0;
   }, [snapshot?.activeChain, snapshot?.underlyingQuotes, snapshot?.marketPulse, equityTicketSymbol, equityTicketPosition]);
 
-  useEffect(() => {
-    if (authState !== 'authenticated' || !entitlement?.required) return;
-    const onFocus = () => {
-      void cockpitApi.getEntitlement().then((status) => {
-        if (status) setEntitlement(status);
-      });
-    };
-    window.addEventListener('focus', onFocus);
-    return () => window.removeEventListener('focus', onFocus);
-  }, [authState, entitlement?.required]);
-
-  const handleStartDiscordEntitlement = useCallback(async () => {
-    setEntitlementBusy(true);
-    setEntitlementError(null);
-    try {
-      const { authorizeUrl } = await cockpitApi.startEntitlementLogin();
-      window.open(authorizeUrl, '_blank', 'noopener,noreferrer');
-    } catch (err) {
-      setEntitlementError(err instanceof Error ? err.message : 'Unable to start Discord sign-in');
-    } finally {
-      setEntitlementBusy(false);
-    }
-  }, []);
-
-  const handleCheckEntitlement = useCallback(async (forceRefresh = false) => {
-    setEntitlementBusy(true);
-    setEntitlementError(null);
-    try {
-      const status = forceRefresh
-        ? await cockpitApi.refreshEntitlement()
-        : await cockpitApi.getEntitlement();
-      if (status) {
-        setEntitlement(status);
-      }
-    } catch (err) {
-      setEntitlementError(err instanceof Error ? err.message : 'Unable to verify membership');
-    } finally {
-      setEntitlementBusy(false);
-    }
-  }, []);
-
   /* ==================== Unauthorized Local Bootstrap Gate ==================== */
 
   if (authState === 'unauthorized') {
@@ -2747,52 +2729,12 @@ export const App: React.FC = () => {
     );
   }
 
-  if (entitlement?.required && entitlement.mode === 'unauthenticated') {
-    return (
-      <div className="h-full w-full flex items-center justify-center bg-[#111214] p-6">
-        <div className="max-w-md w-full rounded-xl cockpit-elevated border border-white/[0.08] p-6 text-center space-y-4">
-          <div className="mx-auto flex items-center justify-center">
-            <BetterRobinhoodMark size={44} tone="live" />
-          </div>
-          <div>
-            <h1 className="font-display font-bold text-lg text-[#F4F5F7]">
-              Sign In to Better Robinhood
-            </h1>
-            <p className="text-xs text-[#9BA1AE] mt-1.5 leading-relaxed">
-              Official signed builds verify your Discord membership before unlocking live Robinhood MCP
-              execution. Your Robinhood credentials stay strictly on this computer.
-            </p>
-            {entitlementError && (
-              <div className="mt-2.5 text-data font-mono-num text-[#E5C886] bg-[#D4A14B]/10 border border-[#D4A14B]/30 rounded-lg px-2.5 py-1.5">
-                {entitlementError}
-              </div>
-            )}
-          </div>
-          <div className="flex items-center justify-center gap-2">
-            <button
-              type="button"
-              disabled={entitlementBusy}
-              onClick={() => void handleStartDiscordEntitlement()}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#5865F2] text-white hover:bg-[#4752C4] disabled:opacity-50 text-xs font-display font-bold transition-colors"
-            >
-              Continue with Discord
-            </button>
-            <button
-              type="button"
-              disabled={entitlementBusy}
-              onClick={() => void handleCheckEntitlement(false)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-white/[0.08] text-[#E8EAEE] hover:bg-white/[0.14] disabled:opacity-50 text-xs font-display font-semibold transition-colors"
-            >
-              <RefreshCw className="w-3.5 h-3.5" /> Check Status
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   return (
     <PrivacyModeProvider value={privacyMode}>
+    <BootSplash
+      ready={authState === 'authenticated' && snapshot !== null}
+      transportState={snapshot?.transportState ?? null}
+    />
     <div className="relative h-full w-full flex flex-col overflow-hidden bg-[#111214]">
       {/* Compact SIM Telemetry Strip */}
       {isSim && (
@@ -2806,27 +2748,6 @@ export const App: React.FC = () => {
             </span>
           </span>
           <span className="text-[#5E6472] hidden sm:inline">BETTER ROBINHOOD // SIM</span>
-        </div>
-      )}
-
-      {/* Lapsed Membership Exit-Only Recovery Strip */}
-      {entitlement?.required && entitlement.mode === 'exit_only' && (
-        <div className="relative z-30 h-6 shrink-0 bg-[#2A1F12] border-b border-[#D4A14B]/40 px-2.5 flex items-center justify-between text-compact font-mono-num">
-          <span className="inline-flex items-center gap-1.5 font-semibold tracking-wider text-[#F5C16C]">
-            <AlertTriangle className="w-3 h-3 shrink-0" />
-            <span>MEMBERSHIP EXPIRED · EXIT-ONLY MODE</span>
-            <span className="text-[#9BA1AE] font-normal hidden md:inline">
-              Opening orders disabled; closing, flattening, and cancelling remain enabled.
-            </span>
-          </span>
-          <button
-            type="button"
-            disabled={entitlementBusy}
-            onClick={() => void handleCheckEntitlement(true)}
-            className="px-2 py-0.5 rounded bg-[#D4A14B]/20 hover:bg-[#D4A14B]/30 text-[#F5C16C] font-semibold transition-colors"
-          >
-            Refresh Membership
-          </button>
         </div>
       )}
 
@@ -3146,6 +3067,7 @@ export const App: React.FC = () => {
                     activeAccountNumber={snapshot?.activeAccountNumber ?? null}
                     isFlatteningAll={isFlatteningAll}
                     flatteningOptionIds={flatteningOptionIds}
+                    requestedTab={requestedHoldingsTab}
                     selectedOptionId={selectedOptionId}
                     activeSymbol={snapshot?.activeChain?.symbol ?? 'SPY'}
                     rowFlashByOptionId={rowFlashByOptionId}
@@ -3210,22 +3132,23 @@ export const App: React.FC = () => {
                     : 'min-[1380px]:w-[312px] min-[1440px]:w-[328px]'
                 } ${compactTab === 'order' ? 'flex h-full' : 'hidden min-[1100px]:flex'}`}
               >
-                {/* Options | Shares Mode Switcher */}
-                <div className="shrink-0 px-2 py-1.5 border-b border-white/[0.075] bg-[#141517] flex items-center justify-between gap-2">
+                {/* Options | Shares Mode Switcher (fixed h-[36px] + constant border prevents 2px shift) */}
+                <div className="shrink-0 h-[36px] px-2 border-b border-white/[0.075] bg-[#141517] flex items-center justify-between gap-1.5">
                   <div
                     role="group"
                     aria-label="Order ticket asset class"
-                    className="grid grid-cols-2 w-full rounded bg-[#111214] p-0.5 border border-white/[0.08]"
+                    title="Switch Order Blade between Options and Shares (Press E)"
+                    className="grid grid-cols-2 flex-1 rounded bg-[#111214] p-0.5 border border-white/[0.08]"
                   >
                     <button
                       type="button"
                       data-testid="ticket-mode-options"
                       aria-pressed={deskTicketMode === 'option'}
                       onClick={() => setDeskTicketMode('option')}
-                      className={`py-1 rounded text-2xs font-display font-bold tracking-wide transition-colors ${
+                      className={`h-6 rounded text-2xs font-display font-semibold tracking-wide border transition-colors ${
                         deskTicketMode === 'option'
-                          ? 'bg-[#202328] text-[#E8EAEE] shadow-xs'
-                          : 'text-[#8F95A0] hover:text-[#E8EAEE]'
+                          ? 'bg-[#202328] text-[#E8EAEE] border-white/[0.12] shadow-xs'
+                          : 'text-[#8F95A0] border-transparent hover:text-[#E8EAEE]'
                       }`}
                     >
                       Options
@@ -3235,15 +3158,22 @@ export const App: React.FC = () => {
                       data-testid="ticket-mode-shares"
                       aria-pressed={deskTicketMode === 'equity'}
                       onClick={() => setDeskTicketMode('equity')}
-                      className={`py-1 rounded text-2xs font-display font-bold tracking-wide transition-colors ${
+                      className={`h-6 rounded text-2xs font-display font-semibold tracking-wide border transition-colors ${
                         deskTicketMode === 'equity'
-                          ? 'bg-[#26A69A]/20 text-[#33B8AB] border border-[#26A69A]/35 shadow-xs'
-                          : 'text-[#8F95A0] hover:text-[#E8EAEE]'
+                          ? 'bg-[#26A69A]/20 text-[#33B8AB] border-[#26A69A]/35 shadow-xs'
+                          : 'text-[#8F95A0] border-transparent hover:text-[#E8EAEE]'
                       }`}
                     >
                       Shares
                     </button>
                   </div>
+                  <kbd
+                    aria-hidden="true"
+                    title="Press E to toggle Options / Shares"
+                    className="px-1.5 h-5 inline-flex items-center justify-center rounded bg-[#181A1E] border border-white/[0.08] font-mono-num text-[10px] text-[#7D8492] shrink-0"
+                  >
+                    E
+                  </kbd>
                 </div>
                 <div className="flex-1 min-h-0 overflow-y-auto">
                   {deskTicketMode === 'option' ? (

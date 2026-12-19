@@ -4,6 +4,11 @@ All notable changes to **Better Robinhood** are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.3] — 2026-12-19
+
+- **Options SMART Chase Pricing & Fill Speed:** Eliminated intermediate tick-rounding stalls in `computeLiveSmartChaseTarget` so resting orders inside live touch always step forward instead of idling for a dwell cycle; calibrated order-book imbalance nudges (2-tick advance on extreme `>0.70` adverse imbalance on wide `>=6`-tick spreads; tighter `55%` Step-1 HFR cap on strongly favorable wide opens for deeper midpoint price improvement); switched post-touch market-fallback dwell to the fast `<=110ms` touch-verify schedule.
+- **Equity (Shares) SMART Chase & Lane 0 Speed Parity:** Routed equity quote refreshes and position refreshes onto `RequestLane.URGENT_TRADING`, added `getEquityOrderById` for targeted single-order lookups, upgraded equity SMART Chase to cross 1-tick ($0.01) spreads directly to touch in 1 RTT, added `RateGovernor` urgent saga protection, parallelized order status + live NBBO checks, added partial-fill momentum grace, adaptive RTT-credited dwell, slippage collar, monotonic non-backwards guard, adaptive cancel-confirmation polling, parallel flatten quote+position refresh, and accurate multi-leg VWAP fill telemetry.
+
 ## [0.2.2] — 2026-12-18
 
 - **Execution & Financial Safety Hardening:** Threaded deterministic `refId` from equity triggers into `flattenEquityPosition` for crash-safe OCO recovery, added SQLite `FLATTEN` saga locks and parallel open-sell cancels for equities, deferred equity trigger disarming until flatten succeeds, enforced `ACCOUNT_MISMATCH` on option `cancel`/`walk` routes, wired real Eastern-day `dailyOpenNotionalUsedCents` into snapshots & execution, made equity SMART chase abortable via `Clock`, fetched fresh open broker orders in `cancelAllEquityOrders`, respected `ackWideSpread` on equity walks, and canonicalized `hashEquityIntent`.

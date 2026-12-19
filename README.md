@@ -41,10 +41,25 @@
 </p>
 
 <p>
-  <a href="#download-installers"><strong>Download</strong></a> &nbsp;·&nbsp;
+  <a href="https://github.com/donoage/better-robinhood/releases/latest/download/Better-Robinhood-mac-Apple-Silicon.dmg">
+    <img src="https://img.shields.io/badge/Download_for_Mac-Apple_Silicon_(M1--M4)-10B981?style=for-the-badge&logo=apple&logoColor=white" alt="Download for Mac (Apple Silicon M1-M4)" />
+  </a>
+  &nbsp;
+  <a href="https://github.com/donoage/better-robinhood/releases/latest/download/Better-Robinhood-mac-Intel.dmg">
+    <img src="https://img.shields.io/badge/Download_for_Mac-Intel-1E293B?style=for-the-badge&logo=apple&logoColor=white" alt="Download for Mac (Intel)" />
+  </a>
+  &nbsp;
+  <a href="https://github.com/donoage/better-robinhood/releases/latest/download/Better-Robinhood-Windows.exe">
+    <img src="https://img.shields.io/badge/Download_for_Windows-64--bit_PC-2563EB?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows (64-bit)" />
+  </a>
+</p>
+
+<p><sub><strong>No coding or terminal required.</strong> Click your computer above to download, then follow the <a href="#download--install-no-terminal-required">30-second Mac / Windows install guide</a>.</sub></p>
+
+<p>
+  <a href="#download--install-no-terminal-required"><strong>Download &amp; Install</strong></a> &nbsp;·&nbsp;
   <a href="#interface-showcase"><strong>Live Demo &amp; Screenshots</strong></a> &nbsp;·&nbsp;
   <a href="#key-features"><strong>Features</strong></a> &nbsp;·&nbsp;
-  <a href="#getting-started"><strong>User Guide</strong></a> &nbsp;·&nbsp;
   <a href="#keyboard-shortcuts"><strong>Shortcuts</strong></a> &nbsp;·&nbsp;
   <a href="#architecture"><strong>Architecture</strong></a> &nbsp;·&nbsp;
   <a href="#faq"><strong>FAQ</strong></a> &nbsp;·&nbsp;
@@ -160,97 +175,70 @@ Monitor and trade `2` (`2×1`), `4` (`2×2`), or `6` (`2×3`) paired chart + Act
 
 ---
 
-## Download Installers
+## Download & Install (No Terminal Required)
 
-Prebuilt **macOS** (Apple Silicon & Intel) and **Windows** (x64) installers with built-in auto-updates (`latest-mac.yml` / `latest.yml`) and `SHA256SUMS.txt` verification are published on **[GitHub Releases](https://github.com/donoage/better-robinhood/releases/latest)**:
+You do **not** need Node.js, Git, or any command-line tools. Pick the one-click download for your computer below — Windows installs auto-update automatically, and macOS preview builds update anytime by re-downloading the Mac link below (automatic macOS updates activate once Apple notarization is enabled).
 
-| Platform | Architecture | Installer Artifact | Download |
-| :--- | :--- | :--- | :--- |
-| **macOS** | Apple Silicon (M1–M4) | `Better-Robinhood-*-mac-arm64.dmg` | [Latest Release](https://github.com/donoage/better-robinhood/releases/latest) |
-| **macOS** | Intel (x64) | `Better-Robinhood-*-mac-x64.dmg` | [Latest Release](https://github.com/donoage/better-robinhood/releases/latest) |
-| **Windows** | 64-bit (x64) | `Better-Robinhood-*-win-x64.exe` | [Latest Release](https://github.com/donoage/better-robinhood/releases/latest) |
-| **Checksums** | All platforms | `SHA256SUMS.txt` | [Verify Integrity](https://github.com/donoage/better-robinhood/releases/latest) |
+### Step 1 — Download the Right Installer
+
+| Your Computer | Which One Is Mine? | Direct 1-Click Download |
+| :--- | :--- | :--- |
+| **Mac (Apple Silicon)** | Most Macs bought in **late 2020 or newer** (M1, M2, M3, M4 chip) | [**Download for Mac (Apple Silicon)**](https://github.com/donoage/better-robinhood/releases/latest/download/Better-Robinhood-mac-Apple-Silicon.dmg) |
+| **Mac (Intel)** | Older Macs with an **Intel** processor | [**Download for Mac (Intel)**](https://github.com/donoage/better-robinhood/releases/latest/download/Better-Robinhood-mac-Intel.dmg) |
+| **Windows PC** | Any standard **Windows 10 / 11 (64-bit)** computer | [**Download for Windows (.exe)**](https://github.com/donoage/better-robinhood/releases/latest/download/Better-Robinhood-Windows.exe) |
+
+> [!TIP]
+> **Not sure which Mac you have?** Click the **Apple menu ()** in the top-left corner of your screen → **About This Mac**.
+> - If **Chip** says **Apple M1 / M2 / M3 / M4** → download **Mac (Apple Silicon)**.
+> - If **Processor** says **Intel** → download **Mac (Intel)**.
+
+---
+
+### Step 2 — Install & Open (Zero Terminal Commands)
+
+#### On Mac (macOS)
+1. Double-click the downloaded `.dmg` file (`Better-Robinhood-mac-Apple-Silicon.dmg` or `Better-Robinhood-mac-Intel.dmg`).
+2. Drag **Better Robinhood** into your **Applications** folder, then open **Applications** and double-click **Better Robinhood**.
+3. **First launch only (Apple security prompt):** Because this is a free open-source preview build (not yet notarized with a paid Apple Developer certificate), macOS will show a security warning the very first time you open it. **No Terminal commands are needed:**
+   - **macOS Sequoia (15+) & Sonoma:** Click **Done** (or **OK**) on the popup → open **System Settings** → **Privacy & Security** → scroll down to the **Security** section → click **Open Anyway** next to *"Better Robinhood was blocked"* → click **Open Anyway** (or **Open**) and confirm with your Mac password or Touch ID.
+   - **Older macOS:** In **Applications**, **Right-click** (or Control-click) **Better Robinhood** → click **Open** → click **Open** on the confirmation dialog.
+4. That's it! From now on, Better Robinhood opens with a normal double-click. *(To update while macOS builds are unsigned preview releases, simply re-download the Mac link above and replace the app in **Applications**.)*
+
+#### On Windows (Windows 10 / 11)
+1. Double-click the downloaded **`Better-Robinhood-Windows.exe`** file.
+2. **First launch only (Windows SmartScreen prompt):** Because this is an unsigned open-source preview build, Windows may show a blue *"Windows protected your PC"* box. Click **More info**, then click **Run anyway**.
+3. The one-click installer finishes automatically and adds **Better Robinhood** to your Desktop and Start Menu.
 
 <details>
-<summary><strong>First-Launch Instructions (Unsigned Preview Builds — macOS Gatekeeper & Windows SmartScreen)</strong></summary>
+<summary><strong>All Release Files &amp; Optional SHA-256 Checksum Verification</strong></summary>
 
 <br />
 
-Until platform code-signing certificates are enrolled in CI, your OS may show a standard unverified-publisher prompt on first launch:
-
-- **macOS (Gatekeeper):** Drag **Better Robinhood** into `/Applications`, then **Right-click → Open** (or open **System Settings → Privacy & Security → Open Anyway**).
-- **Windows (SmartScreen):** Run the `.exe` installer and click **More info → Run anyway**.
-
-Verify installer integrity anytime against `SHA256SUMS.txt`:
+Browse every release, versioned installer, and `SHA256SUMS.txt` on **[GitHub Releases](https://github.com/donoage/better-robinhood/releases/latest)**.
 
 ```bash
-# macOS
-shasum -a 256 Better-Robinhood-*-mac-arm64.dmg
+# macOS (optional integrity check)
+shasum -a 256 Better-Robinhood-mac-Apple-Silicon.dmg
 
-# Windows (PowerShell)
-Get-FileHash .\Better-Robinhood-*-win-x64.exe -Algorithm SHA256
+# Windows PowerShell (optional integrity check)
+Get-FileHash .\Better-Robinhood-Windows.exe -Algorithm SHA256
 ```
 
 </details>
 
 ---
 
-## Getting Started
+### Step 3 — Connect Robinhood & Start Trading (2 Minutes)
 
-### Option 1 — Live Trading Setup (Desktop App)
+When Better Robinhood opens, it starts safely in **`READ-ONLY`** mode (so you can click around charts, chains, and ladders without any chance of placing an accidental trade). Click **Tools → Setup Guide** (or press `Cmd/Ctrl+K`) to walk through the live-checked 4-step checklist:
 
-Launch the desktop app and follow the built-in **4-Step Setup Guide** (accessible anytime from **Tools → Setup Guide** or `Cmd/Ctrl+K`):
+1. **Connect Robinhood:** Click **Connect Robinhood** in the app. Your browser opens Robinhood's official login page and connects straight back to your computer (`127.0.0.1`) — your password and tokens never touch any third-party server.
+2. **Select & Fund Your Agentic Account:** Robinhood only allows MCP desktop apps to place and cancel orders on your dedicated **Agentic Brokerage** account. *(Your Primary account still connects in view-only mode. If you haven't enabled Agentic yet, turn it on and fund it in the Robinhood mobile app, then click **Switch to Agentic Account** inside Better Robinhood.)*
+3. **Turn Off Per-Order Trade Approvals:** On your phone, open the **Robinhood app → Settings → Agentic Settings** and toggle **Trade Approvals** to **OFF**. This lets SMART chase and stop-loss/take-profit brackets execute immediately instead of waiting for manual phone approvals.
+4. **Unlock `LIVE` Mode When Ready:** Click **`READ-ONLY`** in the top-left bar and switch to **`LIVE`**. Better Robinhood still defaults to **`SAFE` (2-step confirmation)** — you can optionally switch to **`ARMED · Hold 160ms`** or **`ARMED · 1-Click`** once you're comfortable.
 
-1. **Connect Robinhood MCP Locally:** Click **Connect Robinhood** to complete native OAuth 2.1 + PKCE via `http://127.0.0.1:41973/oauth/callback`. No tokens leave your machine.
-2. **Select & Fund Your Agentic Account:** Robinhood MCP permits placing and cancelling orders exclusively on your **Agentic** brokerage account (`agenticAllowed: true`). Your Primary account connects safely in read-only mode.
-3. **Disable Per-Order Trade Approvals:** In the Robinhood mobile app → **Agentic Settings**, toggle **Trade Approvals** OFF so SMART chase and bracket exits route without manual phone prompts.
-4. **Unlock Live Mode When Ready:** Better Robinhood always boots in `READ-ONLY`. Switch to `LIVE` in the top bar (and choose `SAFE` 2-step confirmation, `ARMED · Hold 160ms`, or `ARMED · 1-Click` execution) when you're ready to trade.
-
-> [!TIP]
-> Want to test every button, ladder, chart, trigger, and SMART chase order with zero real broker calls? Use **Simulation Mode** below — it takes 30 seconds and requires no Robinhood account.
-
----
-
-### Option 2 — Try in 30 Seconds (Offline Simulation Mode)
-
-Prerequisites: **Node.js 22+** and **npm**.
-
-```bash
-git clone https://github.com/donoage/better-robinhood.git
-cd better-robinhood
-npm install
-npm run build
-npm run dev:sim
-```
-
-Open **`http://127.0.0.1:41974`** in your browser. Simulation Mode runs against the in-process `FakeRobinhoodMcpServer` with seeded options positions, live ticking quotes, realistic chains, and zero external network calls.
-
----
-
-### Option 3 — Run Live or Package Installers From Source
-
-```bash
-# Live Local Mode (connects to official Robinhood MCP)
-npm run build
-npm start
-# Open the one-time bootstrap URL written to ~/.better-robinhood/launch-url.txt (chmod 0600)
-
-# Run the Electron Desktop App locally
-npm run dev:desktop
-```
-
-<details>
-<summary><strong>Build Native macOS / Windows Installers Locally</strong></summary>
-
-```bash
-# macOS (.dmg + .zip for Apple Silicon & Intel)
-npm run package:mac -w @better-robinhood/desktop
-
-# Windows (.exe NSIS installer for x64)
-npm run package:win -w @better-robinhood/desktop
-```
-
-</details>
+> [!NOTE]
+> **Want to practice without a Robinhood account?** Developers can run the built-in offline Simulation Mode (`npm run dev:sim`) — see [For Developers: Build & Run From Source](#for-developers-build--run-from-source) below.
 
 ---
 
@@ -400,6 +388,7 @@ Yes — run `npm run dev:sim` and open `http://127.0.0.1:41974`. Simulation Mode
 - [x] Desk (`Alt+1`) & ToS Flexible Grid (`Alt+2`) with 161-rung Active Trader DOM & 40-level L2 Book
 - [x] SMART Midpoint Chase, 3-lane `RateGovernor`, and `ORDER_STATE_DELTA` WebSocket frames
 - [x] Local Price Triggers, Trailing Stops, OCO Brackets, 1-Click Roll, Privacy Mode (`Shift+P`), OS `safeStorage`, Desktop Fill Alerts & Audit CSV export
+- [ ] Full **Shares (Equities)** trading support (Desk ticket, ToS Grid Stock DOM, covered-call collateral protection & equity OCO brackets)
 - [ ] Apple Developer notarization & Windows Authenticode code-signing in release CI
 - [ ] Native multi-leg spread order builder & combo payoff analytics
 - [ ] Linux desktop packaging (`.AppImage` / `.deb`)
@@ -409,7 +398,40 @@ Have an idea or want to vote on priorities? Join **[GitHub Discussions](https://
 
 ---
 
-## Development & Testing
+## For Developers: Build & Run From Source
+
+Prerequisites: **Node.js 22+** and **npm**.
+
+```bash
+git clone https://github.com/donoage/better-robinhood.git
+cd better-robinhood
+npm install
+npm run build
+```
+
+### Offline Simulation Mode (30 Seconds — No Robinhood Account Needed)
+
+```bash
+npm run dev:sim
+```
+
+Open **`http://127.0.0.1:41974`**. Runs against the deterministic in-process `FakeRobinhoodMcpServer` with seeded options positions, live ticking chains, and zero external broker requests.
+
+### Live Local Mode, Desktop Dev & Packaging
+
+```bash
+# Live Local Mode (open the one-time URL saved to ~/.better-robinhood/launch-url.txt, chmod 0600)
+npm start
+
+# Run Electron desktop shell locally
+npm run dev:desktop
+
+# Package installers locally
+npm run package:mac -w @better-robinhood/desktop   # macOS (.dmg + .zip for arm64 & x64)
+npm run package:win -w @better-robinhood/desktop   # Windows (.exe NSIS installer for x64)
+```
+
+### Verification & Tests
 
 ```bash
 # Build all workspaces, typecheck, and run deterministic Vitest unit + integration tests

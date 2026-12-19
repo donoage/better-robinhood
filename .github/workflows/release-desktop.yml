@@ -251,15 +251,46 @@ jobs:
               x64.rename("latest-mac.yml")
           PY
 
+          shopt -s nullglob
+          for f in Better-Robinhood-*-mac-arm64.dmg; do cp -f "$f" Better-Robinhood-mac-Apple-Silicon.dmg; done
+          for f in Better-Robinhood-*-mac-x64.dmg; do cp -f "$f" Better-Robinhood-mac-Intel.dmg; done
+          for f in Better-Robinhood-*-win-x64.exe; do cp -f "$f" Better-Robinhood-Windows.exe; done
+          shopt -u nullglob
+          for alias_file in \
+            Better-Robinhood-mac-Apple-Silicon.dmg \
+            Better-Robinhood-mac-Intel.dmg \
+            Better-Robinhood-Windows.exe; do
+            test -f "$alias_file" || { echo "Missing expected release alias: $alias_file" >&2; exit 1; }
+          done
+
           ls -lh
           sha256sum -- *.dmg *.zip *.exe > SHA256SUMS.txt
           cat SHA256SUMS.txt
+          RELEASE_NOTES=$(python3 - "$TAG" <<'PY'
+          import os, sys
+          tag = sys.argv[1]
+          repo = os.environ.get("GITHUB_REPOSITORY", "donoage/better-robinhood")
+          print(f"""## Download Better Robinhood {tag} (No Coding or Terminal Required)
+
+          | Your Computer | Direct Download |
+          | :--- | :--- |
+          | **Mac (Apple Silicon — M1 / M2 / M3 / M4)** | [**Download Better-Robinhood-mac-Apple-Silicon.dmg**](https://github.com/{repo}/releases/download/{tag}/Better-Robinhood-mac-Apple-Silicon.dmg) |
+          | **Mac (Intel — older Macs)** | [**Download Better-Robinhood-mac-Intel.dmg**](https://github.com/{repo}/releases/download/{tag}/Better-Robinhood-mac-Intel.dmg) |
+          | **Windows (64-bit PC)** | [**Download Better-Robinhood-Windows.exe**](https://github.com/{repo}/releases/download/{tag}/Better-Robinhood-Windows.exe) |
+
+          > **First launch (free unsigned preview build — no Terminal needed):**
+          > - **macOS:** Drag **Better Robinhood** into **Applications**. If macOS blocks the first open, click **Done** → **System Settings → Privacy & Security** → scroll to **Security** → click **Open Anyway** → confirm with **Open Anyway** (or **Open**) and your password/Touch ID *(or Right-click → Open on older macOS)*.
+          > - **Windows:** Run the `.exe`. If Windows SmartScreen appears, click **More info** → **Run anyway**.
+
+          Includes Windows auto-update manifest (`latest.yml`) and macOS update feed (`latest-mac.yml`; macOS in-app auto-updates activate once Apple notarization is enabled). Verify downloads against `SHA256SUMS.txt`.""")
+          PY
+          )
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" --clobber -- *
           else
             gh release create "$TAG" \
               --target "$TARGET_SHA" \
               --title "Better Robinhood $TAG" \
-              --notes "Cross-platform desktop installers for Better Robinhood (macOS Apple Silicon, macOS Intel, Windows x64) with GitHub Releases auto-update manifests. Verify downloads against SHA256SUMS.txt." \
+              --notes "$RELEASE_NOTES" \
               -- *
           fi

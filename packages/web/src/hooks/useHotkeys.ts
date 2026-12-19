@@ -1,8 +1,21 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { OrderExecutionType } from '@better-robinhood/shared';
+import {
+  HOTKEYS_STORAGE_KEY,
+  HOTKEYS_UPDATED_EVENT,
+  loadHotkeyOverrides,
+  matchesCombo,
+  parseCombo,
+  resolveHotkeyBindings,
+  type HotkeyActionId,
+  type HotkeyBindingsMap,
+  type HotkeyOverrides,
+} from '../lib/hotkeyConfig';
 
 export interface CockpitHotkeyActions {
   modalOpen?: boolean;
+  /** Optional controlled hotkey overrides. When omitted, reads from localStorage (`brh:hotkeys:v1`) and updates live. */
+  customBindings?: HotkeyOverrides | null;
   onFocusTickerSearch: () => void;
   onSelectWatchlistIndex: (idx: number) => void; // 1..6 -> idx 0..5 (SPY, QQQ, NVDA, TSLA, AAPL, IWM)
   onSelect0Dte: () => void;
@@ -39,25 +52,225 @@ function isEditableTarget(target: EventTarget | null): boolean {
   return false;
 }
 
+const DISPATCH_ORDER: readonly HotkeyActionId[] = [
+  'workspace_desk',
+  'workspace_tos',
+  'expiration_prev',
+  'expiration_next',
+  'cancel_all',
+  'toggle_privacy',
+  'focus_ticker_search',
+  'toggle_help_modal',
+  'watchlist_1',
+  'watchlist_2',
+  'watchlist_3',
+  'watchlist_4',
+  'watchlist_5',
+  'watchlist_6',
+  'select_0dte',
+  'strike_up',
+  'strike_down',
+  'step_tick_down',
+  'step_tick_up',
+  'adjust_qty_down',
+  'adjust_qty_up',
+  'peg_bid',
+  'peg_mid',
+  'peg_ask',
+  'flip_call',
+  'flip_put',
+  'order_type_smart',
+  'order_type_limit',
+  'order_type_market',
+  'refresh_snapshot',
+  'toggle_left_pane',
+  'toggle_ticket_asset_class',
+  'holdings_tab_options',
+  'holdings_tab_working',
+  'holdings_tab_equities',
+  'holdings_tab_activity',
+  'toggle_audit_drawer',
+  'toggle_theme',
+];
+
+function invokeHotkeyAction(a: CockpitHotkeyActions, id: HotkeyActionId): void {
+  switch (id) {
+    case 'workspace_desk':
+      if (a.onWorkspaceViewSwitch) a.onWorkspaceViewSwitch('desk');
+      else a.onMobileTabSwitch('holdings');
+      return;
+    case 'workspace_tos':
+      if (a.onWorkspaceViewSwitch) a.onWorkspaceViewSwitch('tos');
+      else a.onMobileTabSwitch('chain');
+      return;
+    case 'expiration_prev':
+      a.onSwitchExpiration(-1);
+      return;
+    case 'expiration_next':
+      a.onSwitchExpiration(1);
+      return;
+    case 'cancel_all':
+      a.onCancelAll();
+      return;
+    case 'toggle_privacy':
+      a.onTogglePrivacyMode?.();
+      return;
+    case 'focus_ticker_search':
+      a.onFocusTickerSearch();
+      return;
+    case 'toggle_help_modal':
+      a.onToggleHelpModal();
+      return;
+    case 'watchlist_1':
+      a.onSelectWatchlistIndex(0);
+      return;
+    case 'watchlist_2':
+      a.onSelectWatchlistIndex(1);
+      return;
+    case 'watchlist_3':
+      a.onSelectWatchlistIndex(2);
+      return;
+    case 'watchlist_4':
+      a.onSelectWatchlistIndex(3);
+      return;
+    case 'watchlist_5':
+      a.onSelectWatchlistIndex(4);
+      return;
+    case 'watchlist_6':
+      a.onSelectWatchlistIndex(5);
+      return;
+    case 'select_0dte':
+      a.onSelect0Dte();
+      return;
+    case 'strike_up':
+      a.onMoveStrike(-1);
+      return;
+    case 'strike_down':
+      a.onMoveStrike(1);
+      return;
+    case 'step_tick_down':
+      a.onStepTick(-1);
+      return;
+    case 'step_tick_up':
+      a.onStepTick(1);
+      return;
+    case 'adjust_qty_down':
+      a.onAdjustQty(-1);
+      return;
+    case 'adjust_qty_up':
+      a.onAdjustQty(1);
+      return;
+    case 'peg_bid':
+      a.onPegBid();
+      return;
+    case 'peg_mid':
+      a.onPegMid();
+      return;
+    case 'peg_ask':
+      a.onPegAsk();
+      return;
+    case 'flip_call':
+      a.onFlipCallPut?.('call');
+      return;
+    case 'flip_put':
+      a.onFlipCallPut?.('put');
+      return;
+    case 'order_type_smart':
+      a.onSetOrderType?.('smart_chase');
+      return;
+    case 'order_type_limit':
+      a.onSetOrderType?.('limit');
+      return;
+    case 'order_type_market':
+      a.onSetOrderType?.('market');
+      return;
+    case 'refresh_snapshot':
+      a.onRefresh();
+      return;
+    case 'toggle_left_pane':
+      a.onToggleLeftPaneView?.();
+      return;
+    case 'toggle_ticket_asset_class':
+      a.onToggleTicketAssetClass?.();
+      return;
+    case 'holdings_tab_options':
+      a.onSelectHoldingsTab?.('options');
+      return;
+    case 'holdings_tab_working':
+      a.onSelectHoldingsTab?.('working');
+      return;
+    case 'holdings_tab_equities':
+      a.onSelectHoldingsTab?.('equities');
+      return;
+    case 'holdings_tab_activity':
+      a.onSelectHoldingsTab?.('activity');
+      return;
+    case 'toggle_audit_drawer':
+      a.onToggleAuditDrawer?.();
+      return;
+    case 'toggle_theme':
+      a.onToggleTheme?.();
+      return;
+    case 'command_palette':
+      a.onOpenCommandPalette?.();
+      return;
+    case 'submit_ticket':
+      a.onTicketPrimarySubmit();
+      return;
+  }
+}
+
 /**
  * Global cockpit keyboard shortcut manager.
+ * - Consumes customizable bindings from `hotkeyConfig.ts` (`brh:hotkeys:v1`) with 100% backward-compatible defaults.
  * - `Escape` always fires (closes modals/popovers or cancels inline confirmation).
- * - `Cmd/Ctrl + K` opens/toggles Command Palette (works inside inputs unless a different modal is open).
+ * - `command_palette` (default `Cmd/Ctrl + K`) opens/toggles Command Palette (works inside inputs unless a different modal is open).
  * - When `modalOpen` is true or any `[aria-modal="true"]` / `[role="dialog"]` is mounted, all other hotkeys are suppressed.
- * - Disabled inside text inputs / selects, EXCEPT `Escape`, `Cmd/Ctrl + K`, and `Cmd/Ctrl + Enter` (strictly inside `[data-quick-ticket="true"]`).
- * - `Cmd/Ctrl + Enter` is strictly bound to Quick Order Ticket with 250ms anti-bounce + distinct keyup.
+ * - Disabled inside text inputs / selects, EXCEPT `Escape`, `command_palette`, and `submit_ticket` (strictly inside `[data-quick-ticket="true"]`).
+ * - `submit_ticket` (default `Cmd/Ctrl + Enter`) is strictly bound to Quick Order Ticket with 250ms anti-bounce + distinct keyup.
  */
 export function useHotkeys(actions: CockpitHotkeyActions): void {
   const actionsRef = useRef(actions);
   actionsRef.current = actions;
 
-  // Anti-bounce + distinct keyup guard for Cmd/Ctrl+Enter
-  const cmdEnterArmedRef = useRef(true);
-  const lastCmdEnterMsRef = useRef(0);
+  const [storedOverrides, setStoredOverrides] = useState<HotkeyOverrides>(() =>
+    loadHotkeyOverrides(),
+  );
+
+  useEffect(() => {
+    const syncFromStorage = () => {
+      setStoredOverrides(loadHotkeyOverrides());
+    };
+    const onCustomUpdate = () => {
+      syncFromStorage();
+    };
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === null || ev.key === HOTKEYS_STORAGE_KEY) {
+        syncFromStorage();
+      }
+    };
+    window.addEventListener(HOTKEYS_UPDATED_EVENT, onCustomUpdate);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(HOTKEYS_UPDATED_EVENT, onCustomUpdate);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
+  const effectiveBindings: HotkeyBindingsMap = resolveHotkeyBindings(
+    actions.customBindings !== undefined ? actions.customBindings : storedOverrides,
+  );
+  const bindingsRef = useRef<HotkeyBindingsMap>(effectiveBindings);
+  bindingsRef.current = effectiveBindings;
+
+  // Anti-bounce + distinct keyup guard for submit_ticket (default Cmd/Ctrl+Enter)
+  const submitArmedRef = useRef(true);
+  const lastSubmitMsRef = useRef(0);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const a = actionsRef.current;
+      const bindings = bindingsRef.current;
 
       if (e.key === 'Escape') {
         a.onEscape();
@@ -66,13 +279,13 @@ export function useHotkeys(actions: CockpitHotkeyActions): void {
 
       if (e.defaultPrevented) return;
 
-      // Cmd/Ctrl + K -> Command Palette (works even inside inputs unless another modal is open)
-      if (
-        (e.metaKey || e.ctrlKey) &&
-        !e.altKey &&
-        !e.shiftKey &&
-        (e.key === 'k' || e.key === 'K')
-      ) {
+      // Command Palette (default Cmd/Ctrl + K) works even inside inputs unless another modal is open,
+      // but requires a Mod/Alt modifier while focused in an editable control so bare keys never hijack typing.
+      if (matchesCombo(e, bindings.command_palette)) {
+        const parsedCmd = parseCombo(bindings.command_palette);
+        if (isEditableTarget(e.target) && !parsedCmd?.mod && !parsedCmd?.alt) {
+          return;
+        }
         const openDialogs = document.querySelectorAll('[aria-modal="true"], [role="dialog"]');
         const paletteDialog = document.querySelector('[data-testid="command-palette"]');
         const hasOtherModal =
@@ -93,21 +306,25 @@ export function useHotkeys(actions: CockpitHotkeyActions): void {
         return;
       }
 
-      // Cmd/Ctrl + Enter strictly bound to Quick Order Ticket (when focused in an editable control,
-      // ONLY allow if inside [data-quick-ticket="true"]; gated by 250ms anti-bounce + distinct keyup!)
-      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-        if (
-          isEditableTarget(e.target) &&
-          (e.target as HTMLElement).closest('[data-quick-ticket="true"]') === null
-        ) {
-          return;
+      // Submit Quick Ticket (default Cmd/Ctrl + Enter) strictly bound to Quick Order Ticket
+      // (when focused in an editable control, ONLY allow if inside [data-quick-ticket="true"]
+      // AND the binding includes Mod/Alt; gated by 250ms anti-bounce + distinct keyup!)
+      if (matchesCombo(e, bindings.submit_ticket)) {
+        if (isEditableTarget(e.target)) {
+          const parsedSubmit = parseCombo(bindings.submit_ticket);
+          if (
+            (!parsedSubmit?.mod && !parsedSubmit?.alt) ||
+            (e.target as HTMLElement).closest('[data-quick-ticket="true"]') === null
+          ) {
+            return;
+          }
         }
         e.preventDefault();
-        if (e.repeat || !cmdEnterArmedRef.current) return;
+        if (e.repeat || !submitArmedRef.current) return;
         const now = Date.now();
-        if (now - lastCmdEnterMsRef.current < 250) return;
-        cmdEnterArmedRef.current = false;
-        lastCmdEnterMsRef.current = now;
+        if (now - lastSubmitMsRef.current < 250) return;
+        submitArmedRef.current = false;
+        lastSubmitMsRef.current = now;
         a.onTicketPrimarySubmit();
         return;
       }
@@ -115,204 +332,32 @@ export function useHotkeys(actions: CockpitHotkeyActions): void {
       // Disable all other shortcuts inside editable controls
       if (isEditableTarget(e.target)) return;
 
-      // Alt+1 / Alt+2 workspace layout switch (check e.code too for macOS Option-digit characters!)
-      if (e.altKey && (e.key === '1' || e.code === 'Digit1')) {
-        e.preventDefault();
-        if (a.onWorkspaceViewSwitch) a.onWorkspaceViewSwitch('desk');
-        else a.onMobileTabSwitch('holdings');
-        return;
-      }
-      if (e.altKey && (e.key === '2' || e.code === 'Digit2')) {
-        e.preventDefault();
-        if (a.onWorkspaceViewSwitch) a.onWorkspaceViewSwitch('tos');
-        else a.onMobileTabSwitch('chain');
-        return;
-      }
-
-      // Alt+ArrowLeft / Alt+ArrowRight expiration switcher
-      if (e.altKey && e.key === 'ArrowLeft') {
-        e.preventDefault();
-        a.onSwitchExpiration(-1);
-        return;
-      }
-      if (e.altKey && e.key === 'ArrowRight') {
-        e.preventDefault();
-        a.onSwitchExpiration(1);
-        return;
-      }
-
-      // Shift+X -> Cancel All (immediate 1-click safety exit)
-      if (e.shiftKey && (e.key === 'X' || e.key === 'x')) {
-        e.preventDefault();
-        a.onCancelAll();
-        return;
-      }
-
-      // Shift+P -> Toggle Privacy Mode (hide balances, P&L, account IDs & position sizes)
-      if (e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && (e.key === 'P' || e.key === 'p')) {
-        e.preventDefault();
-        a.onTogglePrivacyMode?.();
-        return;
-      }
-
-      // Ignore any other meta/ctrl/alt chords
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
-
-      if (e.key === '/') {
-        e.preventDefault();
-        a.onFocusTickerSearch();
-        return;
-      }
-
-      if (e.key === '?') {
-        e.preventDefault();
-        a.onToggleHelpModal();
-        return;
-      }
-
-      if (e.key >= '1' && e.key <= '6') {
-        e.preventDefault();
-        a.onSelectWatchlistIndex(Number(e.key) - 1);
-        return;
-      }
-
-      if (e.key === '0') {
-        e.preventDefault();
-        a.onSelect0Dte();
-        return;
-      }
-
-      if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        a.onMoveStrike(-1);
-        return;
-      }
-
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        a.onMoveStrike(1);
-        return;
-      }
-
-      if (e.key === '-' || e.key === '_') {
-        e.preventDefault();
-        a.onStepTick(-1);
-        return;
-      }
-      if (e.key === '=' || e.key === '+') {
-        e.preventDefault();
-        a.onStepTick(1);
-        return;
-      }
-      if (e.key === '[') {
-        e.preventDefault();
-        a.onAdjustQty(-1);
-        return;
-      }
-      if (e.key === ']') {
-        e.preventDefault();
-        a.onAdjustQty(1);
-        return;
-      }
-
-      // Ignore Shift+<letter> chords beyond Shift+X above
-      if (e.shiftKey) return;
-
-      const lower = e.key.toLowerCase();
-      if (lower === 'b') {
-        e.preventDefault();
-        a.onPegBid();
-        return;
-      }
-      if (lower === 'm') {
-        e.preventDefault();
-        a.onPegMid();
-        return;
-      }
-      if (lower === 'a') {
-        e.preventDefault();
-        a.onPegAsk();
-        return;
-      }
-      if (lower === 'c') {
-        e.preventDefault();
-        a.onFlipCallPut?.('call');
-        return;
-      }
-      if (lower === 'p') {
-        e.preventDefault();
-        a.onFlipCallPut?.('put');
-        return;
-      }
-      if (lower === 's') {
-        e.preventDefault();
-        a.onSetOrderType?.('smart_chase');
-        return;
-      }
-      if (lower === 'l') {
-        e.preventDefault();
-        a.onSetOrderType?.('limit');
-        return;
-      }
-      if (lower === 'k') {
-        e.preventDefault();
-        a.onSetOrderType?.('market');
-        return;
-      }
-      if (lower === 'r') {
-        e.preventDefault();
-        a.onRefresh();
-        return;
-      }
-      if (lower === 'v') {
-        e.preventDefault();
-        a.onToggleLeftPaneView?.();
-        return;
-      }
-      if (lower === 'e') {
-        e.preventDefault();
-        a.onToggleTicketAssetClass?.();
-        return;
-      }
-      if (lower === 'o') {
-        e.preventDefault();
-        a.onSelectHoldingsTab?.('options');
-        return;
-      }
-      if (lower === 'w') {
-        e.preventDefault();
-        a.onSelectHoldingsTab?.('working');
-        return;
-      }
-      if (lower === 'q') {
-        e.preventDefault();
-        a.onSelectHoldingsTab?.('equities');
-        return;
-      }
-      if (lower === 'h') {
-        e.preventDefault();
-        a.onSelectHoldingsTab?.('activity');
-        return;
-      }
-      if (lower === 'd') {
-        e.preventDefault();
-        a.onToggleAuditDrawer?.();
-        return;
-      }
-      if (lower === 't') {
-        e.preventDefault();
-        a.onToggleTheme?.();
+      for (const actionId of DISPATCH_ORDER) {
+        if (matchesCombo(e, bindings[actionId])) {
+          e.preventDefault();
+          invokeHotkeyAction(a, actionId);
+          return;
+        }
       }
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.key === 'Enter' || e.key === 'Meta' || e.key === 'Control') {
-        cmdEnterArmedRef.current = true;
+      const submitParsed = parseCombo(bindingsRef.current.submit_ticket);
+      const submitKey = submitParsed?.key ?? 'Enter';
+      if (
+        e.key === 'Enter' ||
+        e.key === 'Meta' ||
+        e.key === 'Control' ||
+        e.key === 'Alt' ||
+        e.key === 'Shift' ||
+        e.key.toLowerCase() === submitKey.toLowerCase()
+      ) {
+        submitArmedRef.current = true;
       }
     };
 
     const onBlur = () => {
-      cmdEnterArmedRef.current = true;
+      submitArmedRef.current = true;
     };
 
     window.addEventListener('keydown', onKeyDown);

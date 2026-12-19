@@ -55,6 +55,11 @@ import { useCockpitWebSocket } from './hooks/useCockpitWebSocket';
 import { useOrderActions } from './hooks/useOrderActions';
 import type { ExecutionSafetyMode } from './hooks/useHoldAction';
 import { useHotkeys } from './hooks/useHotkeys';
+import { loadHotkeyOverrides, type HotkeyOverrides } from './lib/hotkeyConfig';
+import {
+  captureCurrentWorkspaceLayout,
+  type WorkspacePreset,
+} from './lib/workspacePresets';
 import {
   DEFAULT_DESK_CHART_PCT,
   DESK_CHAIN_WIDTH_STORAGE_KEY,
@@ -90,8 +95,11 @@ const OAuthModal = React.lazy(() =>
 const AuditLogDrawer = React.lazy(() =>
   import('./components/ModalsAndDrawers').then((m) => ({ default: m.AuditLogDrawer })),
 );
-const ShortcutsModal = React.lazy(() =>
-  import('./components/ModalsAndDrawers').then((m) => ({ default: m.ShortcutsModal })),
+const HotkeyManagerModal = React.lazy(() =>
+  import('./components/HotkeyManagerModal').then((m) => ({ default: m.HotkeyManagerModal })),
+);
+const SpreadBuilderModal = React.lazy(() =>
+  import('./components/SpreadBuilderModal').then((m) => ({ default: m.SpreadBuilderModal })),
 );
 const PriceTriggerPopover = React.lazy(() =>
   import('./components/PriceTriggerPopover').then((m) => ({ default: m.PriceTriggerPopover })),
@@ -434,6 +442,12 @@ export const App: React.FC = () => {
   const [oauthDismissedOnce, setOauthDismissedOnce] = useState(false);
   const [auditDrawerOpen, setAuditDrawerOpen] = useState(false);
   const [helpModalOpen, setHelpModalOpen] = useState(false);
+  const [spreadBuilderOpen, setSpreadBuilderOpen] = useState(false);
+  const [hotkeyOverrides, setHotkeyOverrides] = useState<HotkeyOverrides>(() =>
+    loadHotkeyOverrides(),
+  );
+  const [activePresetId, setActivePresetId] = useState<string | null>(null);
+  const [workspacePresetNonce, setWorkspacePresetNonce] = useState<number>(0);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   // Refs for hot React.memo callbacks, SWR chain cache, and race guards
@@ -2468,6 +2482,7 @@ export const App: React.FC = () => {
     oauthModalOpen ||
     auditDrawerOpen ||
     helpModalOpen ||
+    spreadBuilderOpen ||
     commandPaletteOpen ||
     flattenAllModalOpen ||
     activeChartTriggerPos !== null ||
@@ -2475,6 +2490,7 @@ export const App: React.FC = () => {
 
   useHotkeys({
     modalOpen: anyModalOpen,
+    customBindings: hotkeyOverrides,
     onOpenCommandPalette: () => {
       soundEngine.playGlassyTick();
       setCommandPaletteOpen((o) => !o);
@@ -2582,6 +2598,7 @@ export const App: React.FC = () => {
       setOauthModalOpen(false);
       setAuditDrawerOpen(false);
       setHelpModalOpen(false);
+      setSpreadBuilderOpen(false);
       setChartTriggerTarget(null);
       // Only blur activeElement when focus is inside an editable input/textarea/select!
       if (isEditableElement(document.activeElement)) {
@@ -2598,6 +2615,10 @@ export const App: React.FC = () => {
   const handleOpenAuthModal = useCallback(() => setOauthModalOpen(true), []);
   const handleOpenAuditDrawer = useCallback(() => setAuditDrawerOpen(true), []);
   const handleOpenHelpModal = useCallback(() => setHelpModalOpen(true), []);
+  const handleOpenSpreadBuilder = useCallback(() => {
+    soundEngine.playGlassyTick();
+    setSpreadBuilderOpen(true);
+  }, []);
   const handleOpenCommandPalette = useCallback(() => {
     soundEngine.playGlassyTick();
     setCommandPaletteOpen(true);
@@ -2605,6 +2626,73 @@ export const App: React.FC = () => {
   const handleRefreshSync = useCallback(() => {
     void handleRefresh();
   }, [handleRefresh]);
+
+  const activeChainQuotes = useMemo(() => {
+    const quotes: OptionContractQuote[] = [];
+    for (const row of liveActiveChain?.strikes ?? []) {
+      if (row.call) quotes.push(row.call);
+      if (row.put) quotes.push(row.put);
+    }
+    return quotes;
+  }, [liveActiveChain]);
+
+  const getCurrentWorkspaceLayout = useCallback(
+    () =>
+      captureCurrentWorkspaceLayout({
+        workspaceView,
+        leftPaneView,
+        deskChartPct,
+        deskChainWidthPx,
+        deskTicketWidthPx,
+        strikeRadius,
+        orderType,
+        smartFastPace,
+        smartFallbackToMarket,
+        themeMode,
+      }),
+    [
+      workspaceView,
+      leftPaneView,
+      deskChartPct,
+      deskChainWidthPx,
+      deskTicketWidthPx,
+      strikeRadius,
+      orderType,
+      smartFastPace,
+      smartFallbackToMarket,
+      themeMode,
+    ],
+  );
+
+  const handleApplyWorkspacePreset = useCallback(
+    (
+      preset: WorkspacePreset,
+      options: { applyHotkeys: boolean; preferencesPatch: Record<string, unknown> },
+    ) => {
+      const { layout } = preset;
+      setWorkspaceView(layout.workspaceView);
+      setLeftPaneView(layout.desk.leftPaneView);
+      setDeskChartPct(layout.desk.deskChartPct);
+      setDeskChainWidthPx(layout.desk.deskChainWidthPx);
+      setDeskTicketWidthPx(layout.desk.deskTicketWidthPx);
+      setStrikeRadius(layout.preferences.strikeRadius);
+      setOrderType(layout.preferences.orderType);
+      setSmartFastPace(layout.preferences.smartFastPace);
+      setSmartFallbackToMarket(layout.preferences.smartFallbackToMarket);
+      if (layout.preferences.themeMode) {
+        setThemeMode(layout.preferences.themeMode);
+      }
+      if (options.applyHotkeys && preset.hotkeyOverrides) {
+        setHotkeyOverrides(loadHotkeyOverrides());
+      }
+      persistPreferences(options.preferencesPatch);
+      setActivePresetId(preset.id);
+      setWorkspacePresetNonce((n) => n + 1);
+      soundEngine.playGlassyTick();
+      pushToast('info', 'Workspace Preset Applied', preset.name);
+    },
+    [persistPreferences, pushToast],
+  );
 
   // Project currently selected contract Strike & Breakeven LIVE onto the Hero Chart!
   const selectedContractLevels = useMemo(() => {
@@ -2795,6 +2883,11 @@ export const App: React.FC = () => {
         onOpenAuthModal={handleOpenAuthModal}
         onOpenAuditDrawer={handleOpenAuditDrawer}
         onOpenHelpModal={handleOpenHelpModal}
+        onOpenSpreadBuilder={handleOpenSpreadBuilder}
+        activePresetId={activePresetId}
+        hotkeyOverrides={hotkeyOverrides}
+        getCurrentWorkspaceLayout={getCurrentWorkspaceLayout}
+        onApplyWorkspacePreset={handleApplyWorkspacePreset}
       />
 
       {/* Rate-Limit or Frozen Telemetry Warning Strip */}
@@ -3033,6 +3126,7 @@ export const App: React.FC = () => {
                       }
                     >
                       <MultiChartGrid
+                        key={workspacePresetNonce}
                         embeddedDeskMode
                         isAuthenticated={authState === 'authenticated'}
                         activeChainSymbol={snapshot?.activeChain?.symbol ?? 'SPY'}
@@ -3252,6 +3346,7 @@ export const App: React.FC = () => {
               }
             >
               <TosWorkspace
+                key={workspacePresetNonce}
                 snapshot={snapshot}
                 isAuthenticated={authState === 'authenticated'}
                 safetyMode={safetyMode}
@@ -3363,6 +3458,38 @@ export const App: React.FC = () => {
         </Suspense>
       )}
 
+      {/* Multi-Leg Spread Builder Modal */}
+      {spreadBuilderOpen && (
+        <Suspense fallback={null}>
+          <SpreadBuilderModal
+            symbol={liveActiveChain?.symbol ?? 'SPY'}
+            underlyingPriceSubCents={liveActiveChain?.underlyingPriceSubCents ?? 0}
+            quotes={activeChainQuotes}
+            selectedExpiration={liveActiveChain?.selectedExpiration}
+            accountNumber={snapshot?.activeAccountNumber ?? ''}
+            isLiveMode={isLiveMode}
+            isAccountTradable={Boolean(
+              snapshot?.accounts.find((a) => a.accountNumber === snapshot.activeAccountNumber)
+                ?.agenticAllowed,
+            )}
+            onOrderSubmitted={(res) => {
+              if (res.order.state === 'FILLED') {
+                soundEngine.playFill();
+              } else {
+                soundEngine.playSubmit();
+              }
+              pushToast(
+                'success',
+                'Multi-Leg Spread Submitted',
+                `${res.order.symbol} ${res.order.quantity}× (${res.order.state})`,
+              );
+              void handleRefresh();
+            }}
+            onClose={() => setSpreadBuilderOpen(false)}
+          />
+        </Suspense>
+      )}
+
       {/* Global Command Palette (⌘K or /) — mount only when open so hidden ticks incur 0 rebuilds */}
       {commandPaletteOpen && (
         <Suspense fallback={null}>
@@ -3384,6 +3511,7 @@ export const App: React.FC = () => {
             onOpenAuditDrawer={handleOpenAuditDrawer}
             onOpenAuthModal={handleOpenAuthModal}
             onOpenHelpModal={handleOpenHelpModal}
+            onOpenSpreadBuilder={handleOpenSpreadBuilder}
           />
         </Suspense>
       )}
@@ -3422,7 +3550,12 @@ export const App: React.FC = () => {
       )}
       {helpModalOpen && (
         <Suspense fallback={null}>
-          <ShortcutsModal open={helpModalOpen} onClose={() => setHelpModalOpen(false)} />
+          <HotkeyManagerModal
+            open={helpModalOpen}
+            onClose={() => setHelpModalOpen(false)}
+            overrides={hotkeyOverrides}
+            onChangeOverrides={setHotkeyOverrides}
+          />
         </Suspense>
       )}
     </div>

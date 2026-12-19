@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   CONTRACT_LOCKING_STATES,
+  GUARD_CHECK_CODES,
+  MultiLegOrderSubmitRequestSchema,
   OrderFlattenRequestSchema,
   OrderSubmitRequestSchema,
   OrderWalkRequestSchema,
@@ -8,19 +10,25 @@ import {
   TERMINAL_ORDER_STATES,
   actionToSideEffect,
   computeDte,
+  computeEstimatedShortCollateralCents,
+  computeNotionalCents,
   formatSubCentsToBrokerPrice,
   getMarketSessionStatus,
   getStartOfEasternDayMs,
   getTickForPrice,
   isAllHoursIndexOrderEligible,
   isValidTickPrice,
+  resolveEffectiveRiskCaps,
   roundToTick,
   sideEffectToAction,
   stepPriceByTicks,
   type Account,
   type BrokerOrder,
+  type GuardCheckResult,
   type GuardEvaluation,
   type LocalOrderRecord,
+  type MultiLegOrderIntent,
+  type MultiLegOrderSubmitRequest,
   type OptionAction,
   type OptionContractQuote,
   type OptionPosition,
@@ -335,6 +343,14 @@ export interface PreviewOrderResult {
 
 export interface SubmitOrderResult {
   order: LocalOrderRecord;
+  evaluation: GuardEvaluation;
+  idempotentReplay: boolean;
+  latencyMs: number;
+}
+
+export interface SubmitMultiLegOrderResult {
+  order: LocalOrderRecord;
+  brokerOrder: BrokerOrder | null;
   evaluation: GuardEvaluation;
   idempotentReplay: boolean;
   latencyMs: number;
@@ -5895,5 +5911,420 @@ export class ExecutionEngine {
         unregister();
       }
     })();
+  }
+
+  /**
+   * Evaluates risk guardrails for a 2–4 leg option spread order.
+   */
+  public evaluateMultiLegGuards(intent: MultiLegOrderIntent): GuardEvaluation {
+    const nowMs = this.clock.now();
+    const policy = this.ledger.getRiskPolicy();
+    const portfolio = this.stateProvider.getPortfolio();
+    const effectiveCaps = resolveEffectiveRiskCaps(policy, portfolio);
+    const checks: GuardCheckResult[] = [];
+
+    if (policy.mode === 'READ_ONLY') {
+      checks.push({
+        allowed: false,
+        code: GUARD_CHECK_CODES.READ_ONLY_MODE,
+        severity: 'BLOCK',
+        message: 'Cockpit is in READ-ONLY mode. Arm LIVE trading to submit multi-leg orders.',
+      });
+    }
+
+    const transport = this.mcpClient.getTransportState();
+    if (transport !== 'READY') {
+      checks.push({
+        allowed: false,
+        code: GUARD_CHECK_CODES.TRANSPORT_NOT_READY,
+        severity: 'BLOCK',
+        message: `Broker transport is ${transport}; cannot submit multi-leg order.`,
+      });
+    }
+
+    const caps = this.mcpClient.getCapabilities();
+    if (caps && !caps.hasPlaceMultiLegOptionOrder) {
+      checks.push({
+        allowed: false,
+        code: GUARD_CHECK_CODES.MULTI_LEG_UNSUPPORTED,
+        severity: 'BLOCK',
+        message: 'Connected broker MCP does not advertise place_multi_leg_option_order.',
+      });
+    }
+
+    const account = this.stateProvider
+      .getAccounts()
+      .find((a) => a.accountNumber === intent.accountNumber);
+    if (!account) {
+      checks.push({
+        allowed: false,
+        code: GUARD_CHECK_CODES.ACCOUNT_NOT_FOUND,
+        severity: 'BLOCK',
+        message: `Account ${intent.accountNumber} was not found.`,
+      });
+    } else if (!account.agenticAllowed) {
+      checks.push({
+        allowed: false,
+        code: GUARD_CHECK_CODES.AGENTIC_TRADING_DISABLED,
+        severity: 'BLOCK',
+        message: `Account ${intent.accountNumber} is not agentic-enabled for trading.`,
+      });
+    }
+
+    if (!this.ignoreMarketClosed) {
+      const marketStatus = getMarketSessionStatus(nowMs);
+      if (marketStatus.state === 'CLOSED') {
+        checks.push({
+          allowed: false,
+          code: GUARD_CHECK_CODES.MARKET_CLOSED,
+          severity: 'BLOCK',
+          message: marketStatus.label || 'Options market is currently closed.',
+        });
+      }
+    }
+
+    const hasOpeningLeg = intent.legs.some((l) => l.action === 'BTO' || l.action === 'STO');
+    const hasShortOpen = intent.legs.some((l) => l.action === 'STO');
+
+    if (hasShortOpen && !policy.allowShortOptions) {
+      checks.push({
+        allowed: false,
+        code: GUARD_CHECK_CODES.SHORT_OPTIONS_DISABLED,
+        severity: 'BLOCK',
+        message: 'Short option legs (STO) are disabled in your risk settings.',
+      });
+    }
+
+    const has0dteLeg = intent.legs.some((l) => computeDte(l.expirationDate, nowMs) === 0);
+    if (has0dteLeg && policy.require0dteAck && !intent.ack0dte) {
+      checks.push({
+        allowed: false,
+        code: GUARD_CHECK_CODES.ZERO_DTE_ACK_REQUIRED,
+        severity: 'BLOCK',
+        message: 'Spread contains a 0DTE leg — acknowledge 0DTE risk before submitting.',
+        requiresAck: '0DTE',
+      });
+    }
+
+    const maxLegContracts = intent.legs.reduce(
+      (max, l) => Math.max(max, intent.quantity * l.ratioQuantity),
+      intent.quantity,
+    );
+    if (
+      hasOpeningLeg &&
+      policy.maxContractsPerOrder !== null &&
+      maxLegContracts > policy.maxContractsPerOrder
+    ) {
+      checks.push({
+        allowed: false,
+        code: GUARD_CHECK_CODES.MAX_CONTRACTS_EXCEEDED,
+        severity: 'BLOCK',
+        message: `Order leg contracts (${maxLegContracts}) exceeds max contracts per order (${policy.maxContractsPerOrder}).`,
+      });
+    }
+
+    // Estimate max capital at risk in cents:
+    // - Debit spread: net debit * qty * 100
+    // - Credit spread: defined-risk vertical/condor width scaled by short ratio minus credit,
+    //   plus uncovered short collateral when an STO leg has no covering same-type long wing.
+    const baseNotionalCents = computeNotionalCents(intent.limitPriceSubCents, intent.quantity, 100) as number;
+    let estimatedRiskCents = baseNotionalCents;
+    let estimatedCollateralCents = 0;
+    if (intent.direction === 'credit' || hasShortOpen) {
+      let definedSideRiskCents = 0;
+      let uncoveredCollateralCents = 0;
+      for (const optType of ['call', 'put'] as const) {
+        const sideLegs = intent.legs.filter((l) => l.optionType === optType);
+        const shortOpenLegs = sideLegs.filter((l) => l.action === 'STO');
+        if (shortOpenLegs.length === 0) continue;
+        const longLegs = sideLegs.filter((l) => l.action === 'BTO' || l.action === 'BTC');
+        const shortRatioTotal = shortOpenLegs.reduce((s, l) => s + l.ratioQuantity, 0);
+        const longRatioTotal = longLegs.reduce((s, l) => s + l.ratioQuantity, 0);
+
+        if (longRatioTotal >= shortRatioTotal && sideLegs.length >= 2) {
+          const strikes = sideLegs.map((l) => l.strikeSubCents);
+          const widthSubCents = Math.max(...strikes) - Math.min(...strikes);
+          const netRiskPerShare = Math.max(
+            100,
+            widthSubCents * shortRatioTotal - (intent.direction === 'credit' ? intent.limitPriceSubCents : 0),
+          );
+          const sideRisk = computeNotionalCents(netRiskPerShare, intent.quantity, 100) as number;
+          definedSideRiskCents = Math.max(definedSideRiskCents, sideRisk);
+        } else {
+          // Uncovered short leg(s) (e.g. short straddle/strangle or ratio short)
+          let remainingCovered = longRatioTotal;
+          for (const sl of shortOpenLegs) {
+            const uncoveredRatio = Math.max(0, sl.ratioQuantity - remainingCovered);
+            remainingCovered = Math.max(0, remainingCovered - sl.ratioQuantity);
+            if (uncoveredRatio > 0) {
+              uncoveredCollateralCents += computeEstimatedShortCollateralCents({
+                optionType: optType,
+                strikeSubCents: sl.strikeSubCents,
+                limitPriceSubCents: intent.direction === 'credit' ? intent.limitPriceSubCents : 0,
+                quantity: intent.quantity * uncoveredRatio,
+                multiplier: 100,
+              }) as number;
+            }
+          }
+        }
+      }
+      estimatedCollateralCents = Math.max(
+        intent.direction === 'credit' ? baseNotionalCents : 0,
+        definedSideRiskCents + uncoveredCollateralCents,
+      );
+      estimatedRiskCents = Math.max(baseNotionalCents, estimatedCollateralCents);
+    }
+
+    if (hasOpeningLeg) {
+      if (estimatedRiskCents > effectiveCaps.maxOrderNotionalCents) {
+        checks.push({
+          allowed: false,
+          code: GUARD_CHECK_CODES.MAX_ORDER_NOTIONAL_EXCEEDED,
+          severity: 'BLOCK',
+          message: `Estimated spread risk ($${(estimatedRiskCents / 100).toFixed(2)}) exceeds max order cap ($${(effectiveCaps.maxOrderNotionalCents / 100).toFixed(2)}).`,
+        });
+      }
+      if (!portfolio) {
+        checks.push({
+          allowed: false,
+          code: GUARD_CHECK_CODES.PORTFOLIO_UNAVAILABLE,
+          severity: 'BLOCK',
+          message: 'Portfolio telemetry unavailable — cannot verify options buying power for opening spread.',
+        });
+      } else if (estimatedRiskCents > portfolio.optionsBuyingPowerCents) {
+        checks.push({
+          allowed: false,
+          code: GUARD_CHECK_CODES.INSUFFICIENT_OPTIONS_BUYING_POWER,
+          severity: 'BLOCK',
+          message: `Estimated spread risk ($${(estimatedRiskCents / 100).toFixed(2)}) exceeds available options buying power ($${(portfolio.optionsBuyingPowerCents / 100).toFixed(2)}).`,
+        });
+      }
+    }
+
+    const allowed = checks.every((c) => c.allowed);
+    return {
+      allowed,
+      checks,
+      estimatedNotionalCents: baseNotionalCents,
+      estimatedCollateralCents,
+      spreadBps: 0,
+      quoteAgeMs: 0,
+      effectiveMaxOrderNotionalCents: effectiveCaps.maxOrderNotionalCents,
+    };
+  }
+
+  /**
+   * Submits a 2–4 leg option spread order with idempotency, risk guardrails, and ledger auditing.
+   */
+  public async submitMultiLegOrder(
+    req: MultiLegOrderSubmitRequest,
+  ): Promise<SubmitMultiLegOrderResult> {
+    const startMs = this.clock.now();
+    const parsed = MultiLegOrderSubmitRequestSchema.parse(req);
+    const { refId, intent } = parsed;
+
+    const hasOpeningLeg = intent.legs.some((l) => l.action === 'BTO' || l.action === 'STO');
+    this.entitlementManager?.assertOrderAllowed(hasOpeningLeg ? 'open' : 'close');
+
+    const payloadHash = createHash('sha256')
+      .update(
+        JSON.stringify({
+          type: 'multi_leg',
+          accountNumber: intent.accountNumber,
+          symbol: intent.symbol,
+          strategy: intent.strategy,
+          direction: intent.direction,
+          quantity: intent.quantity,
+          limitPriceSubCents: intent.limitPriceSubCents,
+          timeInForce: intent.timeInForce,
+          legs: intent.legs.map((l) => ({
+            optionId: l.optionId,
+            action: l.action,
+            ratioQuantity: l.ratioQuantity,
+          })),
+        }),
+      )
+      .digest('hex');
+
+    // 1. Idempotency check BEFORE risk checks / broker calls
+    const existing = this.ledger.findOrderByRefId(refId);
+    if (existing) {
+      if (existing.payloadHash !== payloadHash) {
+        throw new IdempotencyConflictError(
+          `refId ${refId} already used for a different multi-leg order payload`,
+        );
+      }
+      return {
+        order: existing,
+        brokerOrder: null,
+        evaluation: {
+          allowed: true,
+          checks: [],
+          estimatedNotionalCents: computeNotionalCents(intent.limitPriceSubCents, intent.quantity, 100) as number,
+          estimatedCollateralCents: 0,
+          spreadBps: 0,
+          quoteAgeMs: 0,
+          effectiveMaxOrderNotionalCents: 0,
+        },
+        idempotentReplay: true,
+        latencyMs: this.clock.now() - startMs,
+      };
+    }
+
+    // 2. Risk & safety guardrails
+    const evaluation = this.evaluateMultiLegGuards(intent);
+    if (!evaluation.allowed) {
+      throw new GuardRejectedError(evaluation);
+    }
+
+    const firstLeg = intent.legs[0]!;
+    const firstSideEffect = actionToSideEffect(firstLeg.action);
+    const strikesSummary = intent.legs
+      .map((l) => `${(l.strikeSubCents / 10_000).toFixed(l.strikeSubCents % 10_000 === 0 ? 0 : 1)}${l.optionType === 'call' ? 'C' : 'P'}`)
+      .join('/');
+    const contractLabel = `${intent.symbol} ${intent.strategy.replace(/_/g, ' ')} (${strikesSummary})`;
+
+    const localId = `ml-${randomUUID()}`;
+    const nowMs = this.clock.now();
+    const submittingOrder: LocalOrderRecord = {
+      id: localId,
+      refId,
+      payloadHash,
+      brokerOrderId: null,
+      parentOrderId: null,
+      sagaId: null,
+      accountNumber: intent.accountNumber,
+      assetClass: 'option',
+      symbol: intent.symbol,
+      optionId: firstLeg.optionId,
+      contractLabel,
+      action: firstLeg.action,
+      orderType: 'limit',
+      side: firstSideEffect.side,
+      positionEffect: firstSideEffect.positionEffect,
+      quantity: intent.quantity,
+      filledQuantity: 0,
+      limitPriceSubCents: intent.limitPriceSubCents,
+      multiplier: 100,
+      state: 'SUBMITTING',
+      rejectReason: null,
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+    };
+
+    this.ledger.insertOrder(submittingOrder, {
+      orderType: 'limit',
+      openingExposureCents: hasOpeningLeg
+        ? Math.max(evaluation.estimatedNotionalCents, evaluation.estimatedCollateralCents)
+        : 0,
+    });
+    this.onOrderUpdate?.(submittingOrder);
+
+    try {
+      const limitPriceDecimal = formatSubCentsToBrokerPrice(intent.limitPriceSubCents, PENNY_MIN_TICKS);
+      const brokerOrder = await this.mcpClient.placeMultiLegOptionOrder({
+        accountNumber: intent.accountNumber,
+        refId,
+        symbol: intent.symbol,
+        direction: intent.direction,
+        quantity: intent.quantity,
+        limitPriceDecimal,
+        timeInForce: intent.timeInForce,
+        marketHours: intent.marketHours,
+        openingStrategy: intent.strategy,
+        legs: intent.legs.map((l) => {
+          const se = actionToSideEffect(l.action);
+          return {
+            optionId: l.optionId,
+            side: se.side,
+            positionEffect: se.positionEffect,
+            ratioQuantity: l.ratioQuantity,
+          };
+        }),
+      });
+
+      const brokerStateLower = brokerOrder.state.toLowerCase();
+      let mappedState: OrderState = 'ACCEPTED_WORKING';
+      if (brokerStateLower === 'filled') {
+        mappedState = 'FILLED';
+      } else if (brokerStateLower === 'partially_filled') {
+        mappedState = 'PARTIALLY_FILLED';
+      } else if (brokerStateLower === 'cancelled' || brokerStateLower === 'canceled') {
+        mappedState = 'CANCELLED';
+      } else if (brokerStateLower === 'rejected' || brokerStateLower === 'failed') {
+        mappedState = 'REJECTED';
+      } else if (
+        brokerStateLower === 'pending_approval' ||
+        brokerStateLower === 'awaiting_approval' ||
+        brokerStateLower === 'awaiting_broker_approval'
+      ) {
+        mappedState = 'AWAITING_BROKER_APPROVAL';
+      }
+
+      const updated: LocalOrderRecord =
+        this.ledger.updateOrder(submittingOrder.id, {
+          brokerOrderId: brokerOrder.brokerOrderId,
+          filledQuantity: brokerOrder.processedQuantity,
+          state: mappedState,
+          rejectReason: brokerOrder.rejectReason ?? null,
+          updatedAtMs: this.clock.now(),
+        }) ?? {
+          ...submittingOrder,
+          brokerOrderId: brokerOrder.brokerOrderId,
+          filledQuantity: brokerOrder.processedQuantity,
+          state: mappedState,
+          rejectReason: brokerOrder.rejectReason ?? null,
+          updatedAtMs: this.clock.now(),
+        };
+      this.ledger.appendAuditEvent({
+        tsMs: this.clock.now(),
+        eventType: 'MULTI_LEG_ORDER_SUBMITTED',
+        correlationId: randomUUID(),
+        refId,
+        orderId: localId,
+        payload: {
+          brokerOrderId: brokerOrder.brokerOrderId,
+          symbol: intent.symbol,
+          strategy: intent.strategy,
+          direction: intent.direction,
+          quantity: intent.quantity,
+          limitPriceSubCents: intent.limitPriceSubCents,
+          legCount: intent.legs.length,
+          state: mappedState,
+        },
+      });
+      this.onOrderUpdate?.(updated);
+      this.emitToast(
+        mappedState === 'FILLED' ? 'success' : 'info',
+        mappedState === 'FILLED' ? `Spread Filled · ${intent.symbol}` : `Spread Working · ${intent.symbol}`,
+        `${intent.quantity}× ${strikesSummary} @ $${limitPriceDecimal} ${intent.direction}`,
+      );
+      this.onStateMutated?.();
+
+      return {
+        order: updated,
+        brokerOrder,
+        evaluation,
+        idempotentReplay: false,
+        latencyMs: this.clock.now() - startMs,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isDeterministic = err instanceof McpToolError && err.isDeterministicReject;
+      const failedState: OrderState = isDeterministic ? 'REJECTED' : 'RECONCILING';
+      const failedOrder: LocalOrderRecord =
+        this.ledger.updateOrder(submittingOrder.id, {
+          state: failedState,
+          rejectReason: msg,
+          updatedAtMs: this.clock.now(),
+        }) ?? {
+          ...submittingOrder,
+          state: failedState,
+          rejectReason: msg,
+          updatedAtMs: this.clock.now(),
+        };
+      this.onOrderUpdate?.(failedOrder);
+      throw err;
+    }
   }
 }

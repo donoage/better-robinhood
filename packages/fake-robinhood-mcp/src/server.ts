@@ -392,6 +392,40 @@ function buildDefaultToolDefinitions(): McpToolDefinition[] {
       },
     },
     {
+      name: 'place_multi_leg_option_order',
+      description: 'Place a multi-leg (2-4 leg) option spread limit order with ref_id idempotency and agentic check.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          account_number: { type: 'string' },
+          ref_id: { type: 'string' },
+          direction: { type: 'string', enum: ['debit', 'credit'] },
+          price: { type: 'string' },
+          quantity: { type: 'integer', minimum: 1 },
+          order_type: { type: 'string', enum: ['limit'] },
+          time_in_force: { type: 'string', enum: ['gfd', 'gtc'] },
+          market_hours: { type: 'string', enum: ['regular_hours', 'regular_curb_hours', 'regular_curb_overnight_hours'] },
+          opening_strategy: { type: 'string' },
+          legs: {
+            type: 'array',
+            minItems: 2,
+            maxItems: 4,
+            items: {
+              type: 'object',
+              properties: {
+                option_id: { type: 'string' },
+                side: { type: 'string', enum: ['buy', 'sell'] },
+                position_effect: { type: 'string', enum: ['open', 'close'] },
+                ratio_quantity: { type: 'integer', minimum: 1, maximum: 10 },
+              },
+              required: ['option_id', 'side', 'position_effect'],
+            },
+          },
+        },
+        required: ['account_number', 'ref_id', 'direction', 'price', 'quantity', 'legs'],
+      },
+    },
+    {
       name: 'cancel_option_order',
       description: 'Cancel an active single-leg or multi-leg option order by order_id.',
       inputSchema: {
@@ -1807,6 +1841,8 @@ export class FakeRobinhoodMcpServer {
         return this.toolReviewOptionOrder(args);
       case 'place_option_order':
         return this.toolPlaceOptionOrder(args, opts.forceAwaitingApproval);
+      case 'place_multi_leg_option_order':
+        return this.toolPlaceMultiLegOptionOrder(args, opts.forceAwaitingApproval);
       case 'cancel_option_order':
         return this.toolCancelOptionOrder(args);
       case 'get_index_quotes':
@@ -3915,6 +3951,323 @@ export class FakeRobinhoodMcpServer {
         processedQty,
         fillPriceSubCents,
       );
+    }
+
+    return { isError: false, payload: this.formatOrderWire(order) };
+  }
+
+  private toolPlaceMultiLegOptionOrder(
+    args: Record<string, unknown>,
+    forceAwaitingApproval: boolean,
+  ): { isError: boolean; payload: unknown } {
+    const refId = asString(args['ref_id']);
+    if (!refId) {
+      return {
+        isError: true,
+        payload: { error: 'INVALID_PARAMS', message: 'ref_id is required for idempotency' },
+      };
+    }
+
+    const accountNumber = asString(args['account_number']);
+    const direction = asString(args['direction'])?.toLowerCase();
+    const quantity = parsePositiveInt(args['quantity']);
+    const timeInForce = (asString(args['time_in_force']) ?? 'gfd').toLowerCase() as 'gfd' | 'gtc';
+    const rawMarketHours = asString(args['market_hours']) ?? 'regular_hours';
+    const marketHours: 'regular_hours' | 'regular_curb_hours' =
+      rawMarketHours === 'regular_curb_hours' || rawMarketHours === 'regular_curb_overnight_hours'
+        ? 'regular_curb_hours'
+        : 'regular_hours';
+    const strategyTag = asString(args['opening_strategy']) ?? 'multi_leg_spread';
+
+    let limitPriceSubCents: number;
+    try {
+      if (typeof args['price'] !== 'string' && typeof args['price'] !== 'number') {
+        throw new Error('missing price');
+      }
+      limitPriceSubCents = parseDecimalToSubCents(args['price']) as number;
+    } catch {
+      return {
+        isError: true,
+        payload: { error: 'INVALID_PRICE', message: 'A valid positive limit price is required' },
+      };
+    }
+
+    const rawLegs = Array.isArray(args['legs']) ? args['legs'] : null;
+    if (!rawLegs || rawLegs.length < 2 || rawLegs.length > 4) {
+      return {
+        isError: true,
+        payload: { error: 'INVALID_LEGS', message: 'Multi-leg order requires between 2 and 4 legs' },
+      };
+    }
+
+    interface ParsedLegInput {
+      optionId: string;
+      side: OptionSide;
+      positionEffect: PositionEffect;
+      ratioQuantity: number;
+    }
+
+    const parsedLegs: ParsedLegInput[] = [];
+    for (let i = 0; i < rawLegs.length; i++) {
+      const rec = rawLegs[i] as Record<string, unknown> | null;
+      if (!rec || typeof rec !== 'object') {
+        return {
+          isError: true,
+          payload: { error: 'INVALID_LEGS', message: `Leg ${i + 1} must be an object` },
+        };
+      }
+      const optionId = asString(rec['option_id']);
+      const side = asString(rec['side'])?.toLowerCase();
+      const positionEffect = asString(rec['position_effect'])?.toLowerCase();
+      const ratioQuantity = rec['ratio_quantity'] === undefined ? 1 : parsePositiveInt(rec['ratio_quantity']);
+      if (
+        !optionId ||
+        (side !== 'buy' && side !== 'sell') ||
+        (positionEffect !== 'open' && positionEffect !== 'close') ||
+        !ratioQuantity ||
+        ratioQuantity > 10
+      ) {
+        return {
+          isError: true,
+          payload: { error: 'INVALID_LEGS', message: `Leg ${i + 1} has invalid option_id, side, position_effect, or ratio_quantity` },
+        };
+      }
+      parsedLegs.push({ optionId, side, positionEffect, ratioQuantity });
+    }
+
+    // 1. Idempotency check on ref_id BEFORE mutating anything
+    const existingOrderId = this.state.ordersByRefId.get(refId);
+    if (existingOrderId) {
+      const existingOrd = this.state.orders.get(existingOrderId);
+      if (existingOrd) {
+        const legsMatch =
+          existingOrd.legs.length === parsedLegs.length &&
+          existingOrd.legs.every((el, idx) => {
+            const pl = parsedLegs[idx]!;
+            return (
+              el.optionId === pl.optionId &&
+              el.side === pl.side &&
+              el.positionEffect === pl.positionEffect &&
+              el.ratioQuantity === pl.ratioQuantity
+            );
+          });
+        const samePayload =
+          existingOrd.accountNumber === accountNumber &&
+          existingOrd.direction === direction &&
+          existingOrd.quantity === quantity &&
+          existingOrd.limitPriceSubCents === limitPriceSubCents &&
+          legsMatch;
+
+        if (!samePayload) {
+          return {
+            isError: true,
+            payload: {
+              error: 'DUPLICATE_REF_ID_CONFLICT',
+              message: `ref_id ${refId} was already used for a different multi-leg order payload`,
+            },
+          };
+        }
+        return { isError: false, payload: this.formatOrderWire(existingOrd) };
+      }
+    }
+
+    // 2. Validate account, direction, price, legs
+    if (!accountNumber) {
+      return {
+        isError: true,
+        payload: { error: 'INVALID_PARAMS', message: 'account_number is required' },
+      };
+    }
+    const account = this.state.accounts.get(accountNumber);
+    if (!account) {
+      return {
+        isError: true,
+        payload: { error: 'ACCOUNT_NOT_FOUND', message: `Unknown account: ${accountNumber}` },
+      };
+    }
+    if (!account.agenticAllowed) {
+      return {
+        isError: true,
+        payload: { error: 'AGENTIC_DISABLED', message: `Account ${accountNumber} is not agentic-enabled` },
+      };
+    }
+    if (direction !== 'debit' && direction !== 'credit') {
+      return {
+        isError: true,
+        payload: { error: 'INVALID_PARAMS', message: 'direction must be debit or credit' },
+      };
+    }
+    if (!quantity) {
+      return {
+        isError: true,
+        payload: { error: 'INVALID_PARAMS', message: 'quantity must be a positive integer' },
+      };
+    }
+    if (!Number.isInteger(limitPriceSubCents) || limitPriceSubCents <= 0) {
+      return {
+        isError: true,
+        payload: { error: 'INVALID_PRICE', message: 'price must be positive' },
+      };
+    }
+
+    const seenOptionIds = new Set<string>();
+    const resolvedLegs: Array<{ input: ParsedLegInput; instrument: SimOptionInstrument; quote?: SimOptionQuote }> = [];
+    let chainSymbol: string | null = null;
+    let chainId: string | null = null;
+
+    for (const leg of parsedLegs) {
+      if (seenOptionIds.has(leg.optionId)) {
+        return {
+          isError: true,
+          payload: { error: 'INVALID_LEGS', message: `Duplicate option_id in spread: ${leg.optionId}` },
+        };
+      }
+      seenOptionIds.add(leg.optionId);
+      const instrument = this.state.instruments.get(leg.optionId);
+      if (!instrument) {
+        return {
+          isError: true,
+          payload: { error: 'INSTRUMENT_NOT_FOUND', message: `Unknown option_id: ${leg.optionId}` },
+        };
+      }
+      if (chainSymbol === null) {
+        chainSymbol = instrument.symbol;
+        chainId = instrument.chainId;
+      } else if (instrument.symbol !== chainSymbol) {
+        return {
+          isError: true,
+          payload: {
+            error: 'INVALID_LEGS',
+            message: `All legs must share the same underlying (${chainSymbol} vs ${instrument.symbol})`,
+          },
+        };
+      }
+
+      if (leg.positionEffect === 'close') {
+        const key = positionKey(account.accountNumber, instrument.optionId);
+        const pos = this.state.optionPositions.get(key);
+        const requiredType = leg.side === 'sell' ? 'long' : 'short';
+        const neededQty = quantity * leg.ratioQuantity;
+        if (!pos || pos.type !== requiredType || pos.quantity < neededQty) {
+          return {
+            isError: true,
+            payload: {
+              error: 'INSUFFICIENT_POSITION',
+              message: `Insufficient ${requiredType} position to close ${neededQty}x ${instrument.optionId}`,
+            },
+          };
+        }
+      }
+
+      resolvedLegs.push({
+        input: leg,
+        instrument,
+        quote: this.state.quotes.get(instrument.optionId),
+      });
+    }
+
+    // 3. Determine immediate fill vs working order based on natural combo market
+    let naturalDebitSubCents = 0;
+    let naturalCreditSubCents = 0;
+    let allQuotesAvailable = true;
+    for (const rl of resolvedLegs) {
+      if (!rl.quote) {
+        allQuotesAvailable = false;
+        break;
+      }
+      const r = rl.input.ratioQuantity;
+      if (rl.input.side === 'buy') {
+        naturalDebitSubCents += (rl.quote.askSubCents > 0 ? rl.quote.askSubCents : rl.quote.markSubCents) * r;
+        naturalCreditSubCents -= (rl.quote.askSubCents > 0 ? rl.quote.askSubCents : rl.quote.markSubCents) * r;
+      } else {
+        naturalDebitSubCents -= (rl.quote.bidSubCents > 0 ? rl.quote.bidSubCents : rl.quote.markSubCents) * r;
+        naturalCreditSubCents += (rl.quote.bidSubCents > 0 ? rl.quote.bidSubCents : rl.quote.markSubCents) * r;
+      }
+    }
+
+    let state: SimOptionOrder['state'] = 'confirmed';
+    let processedQty = 0;
+    let remainingQty = quantity;
+    let fillPriceSubCents = limitPriceSubCents;
+
+    if (forceAwaitingApproval) {
+      state = 'queued';
+    } else if (allQuotesAvailable) {
+      const crossesDebit = direction === 'debit' && naturalDebitSubCents > 0 && limitPriceSubCents >= naturalDebitSubCents;
+      const crossesCredit = direction === 'credit' && naturalCreditSubCents > 0 && limitPriceSubCents <= naturalCreditSubCents;
+      if (crossesDebit) {
+        state = 'filled';
+        processedQty = quantity;
+        remainingQty = 0;
+        fillPriceSubCents = naturalDebitSubCents;
+      } else if (crossesCredit) {
+        state = 'filled';
+        processedQty = quantity;
+        remainingQty = 0;
+        fillPriceSubCents = naturalCreditSubCents;
+      }
+    }
+
+    const nowMs = Date.now();
+    const orderId = `ord-sim-ml-${String(this.state.orderSeq++).padStart(4, '0')}`;
+    const hasOpenLeg = resolvedLegs.some((rl) => rl.input.positionEffect === 'open');
+    const order: SimOptionOrder = {
+      id: orderId,
+      refId,
+      accountNumber: account.accountNumber,
+      chainId: chainId ?? '',
+      chainSymbol: chainSymbol ?? '',
+      direction,
+      orderType: 'limit',
+      timeInForce: timeInForce === 'gtc' ? 'gtc' : 'gfd',
+      marketHours,
+      limitPriceSubCents,
+      averageFillPriceSubCents: state === 'filled' ? fillPriceSubCents : null,
+      quantity,
+      processedQuantity: processedQty,
+      remainingQuantity: remainingQty,
+      canceledQuantity: 0,
+      state,
+      isReplaceable: false,
+      openingStrategy: hasOpenLeg ? strategyTag : null,
+      closingStrategy: hasOpenLeg ? null : strategyTag,
+      rejectReason: null,
+      placedAgent: forceAwaitingApproval ? 'user' : 'cockpit',
+      agentInitiated: true,
+      legs: resolvedLegs.map((rl, idx) => ({
+        id: `leg-${orderId}-${idx + 1}`,
+        optionId: rl.instrument.optionId,
+        symbol: rl.instrument.symbol,
+        strikeSubCents: rl.instrument.strikeSubCents,
+        expirationDate: rl.instrument.expirationDate,
+        optionType: rl.instrument.optionType,
+        side: rl.input.side,
+        positionEffect: rl.input.positionEffect,
+        ratioQuantity: rl.input.ratioQuantity,
+      })),
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+    };
+
+    this.state.orders.set(orderId, order);
+    this.state.ordersByRefId.set(refId, orderId);
+
+    if (state === 'filled') {
+      for (const rl of resolvedLegs) {
+        const legFill = rl.quote
+          ? rl.input.side === 'buy'
+            ? (rl.quote.askSubCents > 0 ? rl.quote.askSubCents : rl.quote.markSubCents)
+            : (rl.quote.bidSubCents > 0 ? rl.quote.bidSubCents : rl.quote.markSubCents)
+          : limitPriceSubCents;
+        this.applyPositionFill(
+          account,
+          rl.instrument,
+          rl.input.side,
+          rl.input.positionEffect,
+          processedQty * rl.input.ratioQuantity,
+          Math.max(100, legFill),
+        );
+      }
     }
 
     return { isError: false, payload: this.formatOrderWire(order) };

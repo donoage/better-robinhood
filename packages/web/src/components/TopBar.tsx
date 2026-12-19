@@ -11,6 +11,7 @@ import {
   Bell,
   BellOff,
   BookOpen,
+  Bookmark,
   ChevronDown,
   ChevronRight,
   ClipboardCopy,
@@ -18,6 +19,7 @@ import {
   Eye,
   EyeOff,
   Keyboard,
+  Layers,
   LayoutDashboard,
   LayoutGrid,
   Lock,
@@ -53,6 +55,9 @@ import {
 } from '../utils/desktopNotify';
 import { RiskSettingsPopover } from './RiskSettingsPopover';
 import { TickerLogo } from './TickerLogo';
+import { WorkspacePresetsPopover } from './WorkspacePresetsPopover';
+import type { HotkeyOverrides } from '../lib/hotkeyConfig';
+import type { WorkspaceLayoutSnapshot, WorkspacePreset } from '../lib/workspacePresets';
 
 export type WorkspaceView = 'desk' | 'tos';
 export type ThemeMode = 'dark' | 'paper';
@@ -86,6 +91,14 @@ export interface TopBarProps {
   onOpenAuditDrawer: () => void;
   onOpenHelpModal: () => void;
   onOpenCommandPalette: () => void;
+  onOpenSpreadBuilder?: () => void;
+  activePresetId?: string | null;
+  hotkeyOverrides?: HotkeyOverrides;
+  getCurrentWorkspaceLayout?: () => WorkspaceLayoutSnapshot;
+  onApplyWorkspacePreset?: (
+    preset: WorkspacePreset,
+    options: { applyHotkeys: boolean; preferencesPatch: Record<string, unknown> },
+  ) => void;
 }
 
 /* ==================== Isolated 1Hz Freshness Leaves ==================== */
@@ -250,11 +263,16 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     onOpenAuditDrawer,
     onOpenHelpModal,
     onOpenCommandPalette,
+    onOpenSpreadBuilder,
+    activePresetId = null,
+    hotkeyOverrides,
+    getCurrentWorkspaceLayout,
+    onApplyWorkspacePreset,
   }) => {
     const formatAcct = (acctNum: string | null | undefined) =>
       privacyMode ? PRIVACY_MASK_ACCOUNT : maskAccountNumber(acctNum);
 
-    const [openMenu, setOpenMenu] = useState<'mode' | 'tools' | 'settings' | 'armed' | null>(null);
+    const [openMenu, setOpenMenu] = useState<'mode' | 'tools' | 'settings' | 'armed' | 'presets' | null>(null);
     const [copiedDiag, setCopiedDiag] = useState(false);
     const [desktopAlertsOn, setDesktopAlertsOn] = useState<boolean>(() => isDesktopAlertsEnabled());
     const [desktopAlertsBlocked, setDesktopAlertsBlocked] = useState<boolean>(() =>
@@ -750,6 +768,28 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             })}
           </div>
 
+          {/* Compact Multi-Leg Spread Builder Trigger */}
+          {onOpenSpreadBuilder && (
+            <button
+              type="button"
+              data-testid="spread-builder-btn"
+              onClick={() => {
+                setOpenMenu(null);
+                onOpenSpreadBuilder();
+              }}
+              aria-label="Open Multi-Leg Spread Builder"
+              title="Multi-Leg Spread Builder (Verticals, Iron Condors, Straddles & Payoff)"
+              className="h-7 px-1.5 min-[1360px]:px-2 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-[#26A69A]/40 text-[#9BA1AE] hover:text-[#F4F5F7] flex items-center gap-1 text-data font-display font-medium active:scale-[0.98] transition-all duration-150 shrink-0 whitespace-nowrap"
+            >
+              <Layers
+                className="w-3 h-3 text-[#26A69A] shrink-0"
+                strokeWidth={1.75}
+                aria-hidden="true"
+              />
+              <span className="hidden min-[1360px]:inline">Spread</span>
+            </button>
+          )}
+
           {/* Quiet Account Type Caption (visible on >=1560px) */}
           {activeAccount && (
             <div className="hidden min-[1560px]:inline-flex items-center gap-1 text-data text-[#7A8190] font-mono-num pl-1 shrink-0 whitespace-nowrap">
@@ -972,8 +1012,39 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
           </div>
         </div>
 
-        {/* Group 3 (Right): Flat Matte Action Strip (Theme + Search ⌘K + MCP/Tools + SAFE/ARMED + CANCEL ALL) */}
+        {/* Group 3 (Right): Flat Matte Action Strip (Presets + Privacy + Theme + Search ⌘K + MCP/Tools + SAFE/ARMED + CANCEL ALL) */}
         <div className="flex items-center gap-1 min-[1180px]:gap-1.5 shrink-0">
+          {/* Workspace Layout Presets Popover Trigger */}
+          {getCurrentWorkspaceLayout && onApplyWorkspacePreset && (
+            <div className="relative shrink-0">
+              <button
+                type="button"
+                data-testid="workspace-presets-btn"
+                onClick={() => setOpenMenu((m) => (m === 'presets' ? null : 'presets'))}
+                aria-expanded={openMenu === 'presets'}
+                aria-label="Workspace layout presets"
+                title="Workspace Layout Presets (Save, switch & export layouts)"
+                className={`h-7 px-1.5 min-[1440px]:px-2 rounded-md border flex items-center justify-center gap-1 text-data font-display font-medium active:scale-[0.98] transition-all duration-150 shrink-0 whitespace-nowrap ${
+                  openMenu === 'presets'
+                    ? 'border-[#26A69A]/45 bg-[#26A69A]/14 text-[#4DC4B8]'
+                    : 'border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7]'
+                }`}
+              >
+                <Bookmark className="w-3 h-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
+                <span className="hidden min-[1440px]:inline">Presets</span>
+              </button>
+              {openMenu === 'presets' && (
+                <WorkspacePresetsPopover
+                  currentLayout={getCurrentWorkspaceLayout()}
+                  activePresetId={activePresetId}
+                  currentHotkeyOverrides={hotkeyOverrides}
+                  onApplyPreset={onApplyWorkspacePreset}
+                  onClose={() => setOpenMenu(null)}
+                />
+              )}
+            </div>
+          )}
+
           {/* Streamer / Screenshot Privacy Mode Toggle (Shift+P) */}
           {onTogglePrivacyMode && (
             <button

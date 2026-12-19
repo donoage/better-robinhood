@@ -12,6 +12,7 @@ import {
   Eye,
   EyeOff,
   Keyboard,
+  Layers,
   LayoutDashboard,
   LayoutGrid,
   RefreshCw,
@@ -46,6 +47,7 @@ export interface CommandPaletteProps {
   onOpenAuditDrawer: () => void;
   onOpenAuthModal?: () => void;
   onOpenHelpModal: () => void;
+  onOpenSpreadBuilder?: () => void;
 }
 
 const WATCHLIST_SYMBOLS = ['SPY', 'QQQ', 'NVDA', 'TSLA', 'AAPL', 'IWM'] as const;
@@ -60,6 +62,9 @@ const COMMAND_WORDS = new Set([
   'SAFE',
   'HELP',
   'KEYS',
+  'HOTKEY',
+  'SPREAD',
+  'COMBO',
   'REFRESH',
   'CANCEL',
   'DISARM',
@@ -141,6 +146,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   onOpenAuditDrawer,
   onOpenAuthModal,
   onOpenHelpModal,
+  onOpenSpreadBuilder,
 }) => {
   const [query, setQuery] = useState('');
   const [activeItemId, setActiveItemId] = useState<string | null>(null);
@@ -486,14 +492,30 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             },
           ]
         : []),
+      ...(onOpenSpreadBuilder
+        ? [
+            {
+              id: 'act-spread-builder',
+              section: 'Actions' as const,
+              label: 'Open Multi-Leg Spread Builder',
+              sublabel: 'Build verticals, iron condors, straddles & strangles with combo payoff analytics',
+              icon: <Layers className="w-4 h-4 text-[#26A69A]" />,
+              keywords: 'multi-leg spread builder vertical iron condor straddle strangle butterfly combo payoff',
+              run: () => {
+                onClose();
+                onOpenSpreadBuilder();
+              },
+            },
+          ]
+        : []),
       {
         id: 'act-help',
         section: 'Actions',
-        label: 'Keyboard Shortcuts',
-        sublabel: 'View full keyboard shortcut reference',
+        label: 'Customize Hotkeys / Keybindings',
+        sublabel: 'View, remap, reset, and export/import keyboard shortcuts',
         shortcut: ['?'],
         icon: <Keyboard className="w-4 h-4 text-[#9BA1AE]" />,
-        keywords: 'keyboard shortcuts hotkeys help cheatsheet keys',
+        keywords: 'keyboard shortcuts hotkeys keybindings remap customize help cheatsheet keys',
         run: () => {
           onClose();
           onOpenHelpModal();
@@ -578,6 +600,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     onOpenAuditDrawer,
     onOpenAuthModal,
     onOpenHelpModal,
+    onOpenSpreadBuilder,
     onClose,
   ]);
 

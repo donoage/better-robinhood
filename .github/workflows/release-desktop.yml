@@ -127,17 +127,50 @@ jobs:
         env:
           WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          WIN_RFC3161_TIME_STAMP_SERVER: ${{ secrets.WIN_RFC3161_TIME_STAMP_SERVER }}
+          WIN_PUBLISHER_NAME: ${{ secrets.WIN_PUBLISHER_NAME }}
+          CSC_IDENTITY_AUTO_DISCOVERY: ${{ secrets.WIN_CSC_LINK != '' && 'true' || 'false' }}
           GH_OWNER: ${{ github.repository_owner }}
           GH_REPO: ${{ github.event.repository.name }}
         run: |
+          EXTRA_ARGS=()
           if [ -z "${WIN_CSC_LINK:-}" ]; then
-            unset WIN_CSC_LINK WIN_CSC_KEY_PASSWORD
+            unset WIN_CSC_LINK WIN_CSC_KEY_PASSWORD WIN_PUBLISHER_NAME
+          else
+            TIMESTAMP_SERVER="${WIN_RFC3161_TIME_STAMP_SERVER:-http://timestamp.digicert.com}"
+            EXTRA_ARGS+=("-c.win.signtoolOptions.rfc3161TimeStampServer=${TIMESTAMP_SERVER}")
+            if [ -n "${WIN_PUBLISHER_NAME:-}" ]; then
+              EXTRA_ARGS+=("-c.win.signtoolOptions.publisherName=${WIN_PUBLISHER_NAME}")
+            fi
           fi
           npx electron-builder --win --x64 --publish never \
             --config ./electron-builder.yml \
             -c.publish.provider=github \
             -c.publish.owner="$GH_OWNER" \
-            -c.publish.repo="$GH_REPO"
+            -c.publish.repo="$GH_REPO" \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Verify Windows Authenticode signature
+        shell: pwsh
+        env:
+          WIN_SIGNED: ${{ secrets.WIN_CSC_LINK != '' && 'true' || 'false' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:WIN_SIGNED -ne 'true') {
+            Write-Host "Skipping Authenticode verification (WIN_CSC_LINK not configured; unsigned build)."
+            exit 0
+          }
+          $installers = Get-ChildItem -Path "packages/desktop/release" -Filter "*.exe" -File
+          if (-not $installers -or $installers.Count -eq 0) {
+            throw "No built .exe installer found under packages/desktop/release"
+          }
+          foreach ($exe in $installers) {
+            $sig = Get-AuthenticodeSignature -FilePath $exe.FullName
+            Write-Host "Authenticode check for $($exe.Name): Status=$($sig.Status), Subject=$($sig.SignerCertificate.Subject), Timestamp=$($sig.TimeStamperCertificate.Subject)"
+            if ($sig.Status -ne 'Valid') {
+              throw "Authenticode signature verification failed for $($exe.Name): Status=$($sig.Status) ($($sig.StatusMessage))"
+            }
+          }
 
       - name: Smoke-test packaged Windows app bundle (x64)
         shell: bash
@@ -153,9 +186,65 @@ jobs:
             packages/desktop/release/*.blockmap
             packages/desktop/release/latest.yml
 
+  package-linux:
+    name: Package Linux (x64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build:desktop-runtime
+
+      - name: Write public desktop build-config.json
+        env:
+          GITHUB_UPDATE_REPO: ${{ github.repository }}
+          LOGO_API_URL: ${{ secrets.BRH_LOGO_API_URL }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            fs.writeFileSync("packages/desktop/build-config.json", JSON.stringify({
+              entitlementRequired: false,
+              githubUpdateRepo: process.env.GITHUB_UPDATE_REPO || null,
+              logoApiUrl: process.env.LOGO_API_URL || null
+            }, null, 2));
+          '
+
+      - name: Stage desktop runtime
+        run: npm run stage:runtime -w @better-robinhood/desktop
+
+      - name: Build Linux installers (x64)
+        working-directory: packages/desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          GH_OWNER: ${{ github.repository_owner }}
+          GH_REPO: ${{ github.event.repository.name }}
+        run: |
+          npx electron-builder --linux AppImage deb --x64 --publish never \
+            --config ./electron-builder.yml \
+            -c.publish.provider=github \
+            -c.publish.owner="$GH_OWNER" \
+            -c.publish.repo="$GH_REPO"
+
+      - name: Smoke-test packaged Linux app bundle (x64)
+        env:
+          BRH_SMOKE_REQUIRE_PACKAGED: '1'
+        run: node packages/desktop/scripts/smoke-staged-runtime.mjs
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: better-robinhood-linux-x64
+          path: |
+            packages/desktop/release/*.AppImage
+            packages/desktop/release/*.deb
+            packages/desktop/release/*.blockmap
+            packages/desktop/release/latest-linux.yml
+
   publish-release:
     name: Publish Public GitHub Release
-    needs: [package-mac, package-win]
+    needs: [package-mac, package-win, package-linux]
     if: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '' }}
     permissions:
       contents: write
@@ -236,17 +325,21 @@ jobs:
           for f in Better-Robinhood-*-mac-arm64.dmg; do cp -f "$f" Better-Robinhood-mac-Apple-Silicon.dmg; done
           for f in Better-Robinhood-*-mac-x64.dmg; do cp -f "$f" Better-Robinhood-mac-Intel.dmg; done
           for f in Better-Robinhood-*-win-x64.exe; do cp -f "$f" Better-Robinhood-Windows.exe; done
+          for f in Better-Robinhood-*-linux-*.AppImage; do cp -f "$f" Better-Robinhood-Linux-x64.AppImage; done
+          for f in Better-Robinhood-*-linux-*.deb; do cp -f "$f" Better-Robinhood-Linux-x64.deb; done
           shopt -u nullglob
           for alias_file in \
             Better-Robinhood-mac-Apple-Silicon.dmg \
             Better-Robinhood-mac-Intel.dmg \
-            Better-Robinhood-Windows.exe; do
+            Better-Robinhood-Windows.exe \
+            Better-Robinhood-Linux-x64.AppImage \
+            Better-Robinhood-Linux-x64.deb; do
             test -f "$alias_file" || { echo "Missing expected release alias: $alias_file" >&2; exit 1; }
           done
 
           ls -lh
           shopt -s nullglob
-          CHECKSUM_FILES=(*.dmg *.zip *.exe *.blockmap latest*.yml)
+          CHECKSUM_FILES=(*.dmg *.zip *.exe *.AppImage *.deb *.blockmap latest*.yml)
           shopt -u nullglob
           sha256sum -- "${CHECKSUM_FILES[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -262,9 +355,12 @@ jobs:
               else "**macOS (Unsigned Preview Build):** Open the `.dmg`, drag **Better Robinhood** into **Applications**, then allow via **System Settings → Privacy & Security → Open Anyway**."
           )
           win_note = (
-              "**Windows (Code-Signed):** Run the `.exe` installer to install and launch."
+              "**Windows (Authenticode Code-Signed):** Run the `.exe` installer to install and launch."
               if win_signed
               else "**Windows:** Run the `.exe`. If Windows SmartScreen appears on unsigned preview builds, click **More info** → **Run anyway**."
+          )
+          linux_note = (
+              "**Linux:** Make the `.AppImage` executable (`chmod +x Better-Robinhood-Linux-x64.AppImage`) and run it, or install the `.deb` package with `sudo apt install ./Better-Robinhood-Linux-x64.deb`."
           )
           print(f"""## Download Better Robinhood {tag} (No Coding or Terminal Required)
 
@@ -273,12 +369,15 @@ jobs:
           | **Mac (Apple Silicon — M1 / M2 / M3 / M4)** | [**Download Better-Robinhood-mac-Apple-Silicon.dmg**](https://github.com/{repo}/releases/download/{tag}/Better-Robinhood-mac-Apple-Silicon.dmg) |
           | **Mac (Intel — older Macs)** | [**Download Better-Robinhood-mac-Intel.dmg**](https://github.com/{repo}/releases/download/{tag}/Better-Robinhood-mac-Intel.dmg) |
           | **Windows (64-bit PC)** | [**Download Better-Robinhood-Windows.exe**](https://github.com/{repo}/releases/download/{tag}/Better-Robinhood-Windows.exe) |
+          | **Linux (AppImage — Universal 64-bit)** | [**Download Better-Robinhood-Linux-x64.AppImage**](https://github.com/{repo}/releases/download/{tag}/Better-Robinhood-Linux-x64.AppImage) |
+          | **Linux (Debian / Ubuntu `.deb` — 64-bit)** | [**Download Better-Robinhood-Linux-x64.deb**](https://github.com/{repo}/releases/download/{tag}/Better-Robinhood-Linux-x64.deb) |
 
           > **Install (No Terminal Required):**
           > - {mac_note}
           > - {win_note}
+          > - {linux_note}
 
-          Includes automatic in-app update manifests (`latest-mac.yml` / `latest.yml`). Verify downloads against `SHA256SUMS.txt`.""")
+          Includes automatic in-app update manifests (`latest-mac.yml` / `latest.yml` / `latest-linux.yml`). Verify downloads against `SHA256SUMS.txt`.""")
           PY
           )
           if gh release view "$TAG" >/dev/null 2>&1; then

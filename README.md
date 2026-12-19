@@ -33,7 +33,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/Platform-macOS%20(ARM64%20%2F%20x64)%20%7C%20Windows%20(x64)-181A1E?style=flat-square" alt="Platforms" />
+  <img src="https://img.shields.io/badge/Platform-macOS%20(ARM64%20%2F%20x64)%20%7C%20Windows%20(x64)%20%7C%20Linux%20(x64%20%2F%20ARM64)-181A1E?style=flat-square" alt="Platforms" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node 22+" />
   <img src="https://img.shields.io/badge/TypeScript-5.8-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript" />
   <img src="https://img.shields.io/badge/React-19-20232A?style=flat-square&logo=react&logoColor=61DAFB" alt="React 19" />
@@ -186,6 +186,7 @@ You do **not** need Node.js, Git, or any command-line tools. Pick the one-click 
 | **Mac (Apple Silicon)** | Most Macs bought in **late 2020 or newer** (M1, M2, M3, M4 chip) | [**Download for Mac (Apple Silicon)**](https://github.com/donoage/better-robinhood/releases/latest/download/Better-Robinhood-mac-Apple-Silicon.dmg) |
 | **Mac (Intel)** | Older Macs with an **Intel** processor | [**Download for Mac (Intel)**](https://github.com/donoage/better-robinhood/releases/latest/download/Better-Robinhood-mac-Intel.dmg) |
 | **Windows PC** | Any standard **Windows 10 / 11 (64-bit)** computer | [**Download for Windows (.exe)**](https://github.com/donoage/better-robinhood/releases/latest/download/Better-Robinhood-Windows.exe) |
+| **Linux (x64 / ARM64)** | Ubuntu, Debian, Fedora, Arch, etc. | [**Download AppImage (x64)**](https://github.com/donoage/better-robinhood/releases/latest/download/Better-Robinhood-Linux-x64.AppImage) · [**Download .deb (x64)**](https://github.com/donoage/better-robinhood/releases/latest/download/Better-Robinhood-Linux-x64.deb) |
 
 > [!TIP]
 > **Not sure which Mac you have?** Click the **Apple menu ()** in the top-left corner of your screen → **About This Mac**.
@@ -203,8 +204,19 @@ You do **not** need Node.js, Git, or any command-line tools. Pick the one-click 
 
 #### On Windows (Windows 10 / 11)
 1. Double-click the downloaded **`Better-Robinhood-Windows.exe`** file.
-2. **First launch only (Windows SmartScreen prompt):** Because this is an unsigned open-source preview build, Windows may show a blue *"Windows protected your PC"* box. Click **More info**, then click **Run anyway**.
+2. When release builds are signed with Windows Authenticode (`WIN_CSC_LINK`), Windows SmartScreen validates the publisher automatically. For unsigned local/preview builds, click **More info** → **Run anyway**.
 3. The one-click installer finishes automatically and adds **Better Robinhood** to your Desktop and Start Menu.
+
+#### On Linux (`.AppImage` & `.deb`)
+- **AppImage (any distro, x64 / ARM64):**
+  ```bash
+  chmod +x Better-Robinhood-Linux-x64.AppImage
+  ./Better-Robinhood-Linux-x64.AppImage
+  ```
+- **Debian / Ubuntu (`.deb`):**
+  ```bash
+  sudo apt install ./Better-Robinhood-Linux-x64.deb
+  ```
 
 <details>
 <summary><strong>All Release Files &amp; Optional SHA-256 Checksum Verification</strong></summary>
@@ -387,10 +399,10 @@ Yes — run `npm run dev:sim` and open `http://127.0.0.1:41974`. Simulation Mode
 - [x] Local Price Triggers, Trailing Stops, OCO Brackets, 1-Click Roll, Privacy Mode (`Shift+P`), OS `safeStorage`, Desktop Fill Alerts & Audit CSV export
 - [x] Apple Developer ID code signing & notarization for macOS (Apple Silicon & Intel) with automatic in-app updates
 - [x] Full **Shares (Equities)** trading support (Desk ticket, ToS Grid Stock DOM, fractional shares & `$` notional, Extended/24H sessions, covered-call collateral protection & Flatten All confirmation modal)
-- [ ] Windows Authenticode code-signing in release CI
-- [ ] Native multi-leg spread order builder & combo payoff analytics
-- [ ] Linux desktop packaging (`.AppImage` / `.deb`)
-- [ ] Customizable hotkey remapping & exportable workspace layout presets
+- [x] Windows Authenticode code-signing in release CI
+- [x] Native multi-leg spread order builder & combo payoff analytics
+- [x] Linux desktop packaging (`.AppImage` / `.deb`)
+- [x] Customizable hotkey remapping & exportable workspace layout presets
 
 Have an idea or want to vote on priorities? Join **[GitHub Discussions](https://github.com/donoage/better-robinhood/discussions)** or see **[CHANGELOG.md](CHANGELOG.md)** for full release history.
 
@@ -427,7 +439,11 @@ npm run dev:desktop
 # Package installers locally
 npm run package:mac -w @better-robinhood/desktop   # macOS (.dmg + .zip for arm64 & x64)
 npm run package:win -w @better-robinhood/desktop   # Windows (.exe NSIS installer for x64)
+npm run package:linux -w @better-robinhood/desktop # Linux (.AppImage + .deb for x64 / arm64)
 ```
+
+> [!NOTE]
+> **Windows Authenticode CI Secrets:** To enable signed Windows builds in `.github/workflows/release-desktop.yml`, configure repository secrets `WIN_CSC_LINK` (base64 `.pfx`/`.p12` certificate), `WIN_CSC_KEY_PASSWORD`, and optional `WIN_RFC3161_TIME_STAMP_SERVER` / `WIN_PUBLISHER_NAME`. When `WIN_CSC_LINK` is omitted, release CI falls back cleanly to unsigned builds.
 
 ### Verification & Tests
 

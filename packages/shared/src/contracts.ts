@@ -522,6 +522,183 @@ export const OrderSubmitRequestSchema = z.object({
 });
 export type OrderSubmitRequest = z.infer<typeof OrderSubmitRequestSchema>;
 
+export const SpreadStrategyTemplateIdSchema = z.enum([
+  'custom',
+  'bull_call_spread',
+  'bear_put_spread',
+  'bull_put_spread',
+  'bear_call_spread',
+  'iron_condor',
+  'straddle',
+  'strangle',
+  'butterfly',
+  'calendar',
+]);
+export type SpreadStrategyTemplateId = z.infer<typeof SpreadStrategyTemplateIdSchema>;
+
+export interface SpreadStrategyTemplateMeta {
+  id: SpreadStrategyTemplateId;
+  name: string;
+  shortName: string;
+  category: 'vertical' | 'neutral' | 'volatility' | 'calendar' | 'custom';
+  defaultDirection: 'debit' | 'credit' | 'either';
+  legCount: number;
+  description: string;
+}
+
+export const SPREAD_STRATEGY_TEMPLATES: readonly SpreadStrategyTemplateMeta[] = [
+  {
+    id: 'custom',
+    name: 'Custom Spread',
+    shortName: 'Custom',
+    category: 'custom',
+    defaultDirection: 'either',
+    legCount: 2,
+    description: 'Build any 2–4 leg option combination manually',
+  },
+  {
+    id: 'bull_call_spread',
+    name: 'Bull Call Spread',
+    shortName: 'Bull Call',
+    category: 'vertical',
+    defaultDirection: 'debit',
+    legCount: 2,
+    description: 'Buy lower-strike call, sell higher-strike call (net debit)',
+  },
+  {
+    id: 'bear_put_spread',
+    name: 'Bear Put Spread',
+    shortName: 'Bear Put',
+    category: 'vertical',
+    defaultDirection: 'debit',
+    legCount: 2,
+    description: 'Buy higher-strike put, sell lower-strike put (net debit)',
+  },
+  {
+    id: 'bull_put_spread',
+    name: 'Bull Put Spread',
+    shortName: 'Bull Put',
+    category: 'vertical',
+    defaultDirection: 'credit',
+    legCount: 2,
+    description: 'Sell higher-strike put, buy lower-strike put (net credit)',
+  },
+  {
+    id: 'bear_call_spread',
+    name: 'Bear Call Spread',
+    shortName: 'Bear Call',
+    category: 'vertical',
+    defaultDirection: 'credit',
+    legCount: 2,
+    description: 'Sell lower-strike call, buy higher-strike call (net credit)',
+  },
+  {
+    id: 'iron_condor',
+    name: 'Iron Condor',
+    shortName: 'Iron Condor',
+    category: 'neutral',
+    defaultDirection: 'credit',
+    legCount: 4,
+    description: 'Sell OTM put spread + sell OTM call spread (4 legs, net credit)',
+  },
+  {
+    id: 'straddle',
+    name: 'Long Straddle',
+    shortName: 'Straddle',
+    category: 'volatility',
+    defaultDirection: 'debit',
+    legCount: 2,
+    description: 'Buy ATM call + buy ATM put at the same strike',
+  },
+  {
+    id: 'strangle',
+    name: 'Long Strangle',
+    shortName: 'Strangle',
+    category: 'volatility',
+    defaultDirection: 'debit',
+    legCount: 2,
+    description: 'Buy OTM call + buy OTM put across the spot price',
+  },
+  {
+    id: 'butterfly',
+    name: 'Call Butterfly',
+    shortName: 'Butterfly',
+    category: 'neutral',
+    defaultDirection: 'debit',
+    legCount: 3,
+    description: 'Buy 1 lower call, sell 2 ATM calls, buy 1 upper call',
+  },
+  {
+    id: 'calendar',
+    name: 'Calendar Spread',
+    shortName: 'Calendar',
+    category: 'calendar',
+    defaultDirection: 'debit',
+    legCount: 2,
+    description: 'Sell near-term ATM call, buy further-dated ATM call',
+  },
+] as const;
+
+export const MultiLegOrderDirectionSchema = z.enum(['debit', 'credit']);
+export type MultiLegOrderDirection = z.infer<typeof MultiLegOrderDirectionSchema>;
+
+export const MultiLegOrderLegSchema = z.object({
+  optionId: z.string().min(1),
+  symbol: z.string().min(1).transform((s) => s.trim().toUpperCase()),
+  strikeSubCents: z.number().int().positive(),
+  expirationDate: z.string().min(1),
+  optionType: OptionTypeSchema,
+  action: OptionActionSchema,
+  ratioQuantity: z.number().int().min(1).max(10).default(1),
+});
+export type MultiLegOrderLeg = z.infer<typeof MultiLegOrderLegSchema>;
+export type MultiLegOrderLegInput = z.input<typeof MultiLegOrderLegSchema>;
+
+export const MultiLegOrderIntentSchema = z
+  .object({
+    accountNumber: z.string().min(1),
+    symbol: z.string().min(1).transform((s) => s.trim().toUpperCase()),
+    strategy: SpreadStrategyTemplateIdSchema.default('custom'),
+    direction: MultiLegOrderDirectionSchema,
+    legs: z.array(MultiLegOrderLegSchema).min(2).max(4),
+    quantity: z.number().int().positive(),
+    limitPriceSubCents: z.number().int().positive(),
+    timeInForce: z.enum(['gfd', 'gtc']).default('gfd'),
+    marketHours: z.enum(['regular_hours', 'regular_curb_hours']).default('regular_hours'),
+    ack0dte: z.boolean().default(false),
+    ackWideSpread: z.boolean().default(false),
+  })
+  .superRefine((val, ctx) => {
+    const seen = new Set<string>();
+    for (let i = 0; i < val.legs.length; i++) {
+      const leg = val.legs[i]!;
+      if (seen.has(leg.optionId)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['legs', i, 'optionId'],
+          message: `Duplicate option contract (${leg.optionId}) across legs`,
+        });
+      }
+      seen.add(leg.optionId);
+      if (leg.symbol !== val.symbol) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['legs', i, 'symbol'],
+          message: `Leg symbol (${leg.symbol}) must match spread underlying (${val.symbol})`,
+        });
+      }
+    }
+  });
+export type MultiLegOrderIntent = z.infer<typeof MultiLegOrderIntentSchema>;
+export type MultiLegOrderIntentInput = z.input<typeof MultiLegOrderIntentSchema>;
+
+export const MultiLegOrderSubmitRequestSchema = z.object({
+  refId: z.string().uuid(),
+  intent: MultiLegOrderIntentSchema,
+});
+export type MultiLegOrderSubmitRequest = z.infer<typeof MultiLegOrderSubmitRequestSchema>;
+export type MultiLegOrderSubmitRequestInput = z.input<typeof MultiLegOrderSubmitRequestSchema>;
+
 export const OrderWalkRequestSchema = z.object({
   brokerOrderId: z.string().min(1),
   newLimitPriceSubCents: z.number().int().positive(),
@@ -762,6 +939,9 @@ export const GUARD_CHECK_CODES = {
   INVALID_SHARE_QUANTITY: 'INVALID_SHARE_QUANTITY',
   MAX_SHARES_EXCEEDED: 'MAX_SHARES_EXCEEDED',
   EQUITY_MARKET_CLOSED: 'EQUITY_MARKET_CLOSED',
+  // Multi-leg option spread guardrail codes
+  MULTI_LEG_UNSUPPORTED: 'MULTI_LEG_UNSUPPORTED',
+  MULTI_LEG_INVALID_LEGS: 'MULTI_LEG_INVALID_LEGS',
 } as const;
 export type GuardCheckCode = (typeof GUARD_CHECK_CODES)[keyof typeof GUARD_CHECK_CODES];
 

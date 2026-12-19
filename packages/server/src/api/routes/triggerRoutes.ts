@@ -7,6 +7,7 @@ import {
   type OptionPosition,
 } from '@better-robinhood/shared';
 import type { EntitlementManager } from '../../auth/entitlementManager.js';
+import type { Clock } from '../../clock.js';
 import type { TriggerEngine } from '../../execution/triggerEngine.js';
 import type { SqliteLedger } from '../../ledger/sqliteLedger.js';
 import type { EquityQuoteInfo, OfficialRobinhoodMcpClient, OptionInstrumentInfo } from '../../mcp/officialMcpClient.js';
@@ -14,11 +15,13 @@ import { RequestLane } from '../../mcp/rateGovernor.js';
 
 export interface RegisterTriggerRoutesDeps {
   ledger: SqliteLedger;
+  clock: Clock;
   entitlementManager?: EntitlementManager;
   triggerEngine: TriggerEngine;
   mcpClient: OfficialRobinhoodMcpClient;
   instrumentCache: Map<string, OptionInstrumentInfo>;
   underlyingQuotesCache: Map<string, number>;
+  underlyingQuoteAsOfCache: Map<string, number>;
   maxArmedTriggersPerAccount: number;
   getActiveAccountNumber: () => string | null;
   getOptionPositions: () => OptionPosition[];
@@ -39,11 +42,13 @@ export function registerTriggerRoutes(
 ): void {
   const {
     ledger,
+    clock,
     entitlementManager,
     triggerEngine,
     mcpClient,
     instrumentCache,
     underlyingQuotesCache,
+    underlyingQuoteAsOfCache,
     maxArmedTriggersPerAccount,
     getActiveAccountNumber,
     getOptionPositions,
@@ -53,6 +58,37 @@ export function registerTriggerRoutes(
     recordEquityQuotes,
     sendDomainError,
   } = deps;
+
+  const extractOptionQuotePrice = (q: OptionContractQuote | null | undefined): number => {
+    if (!q || q.overnightStaleRth) return 0;
+    if (q.markSubCents > 0) return q.markSubCents;
+    if (q.bidSubCents > 0 && q.askSubCents > 0) {
+      return Math.round((q.bidSubCents + q.askSubCents) / 2);
+    }
+    if (q.lastTradeSubCents > 0) return q.lastTradeSubCents;
+    if (q.askSubCents > 0) return q.askSubCents;
+    if (q.bidSubCents > 0) return q.bidSubCents;
+    return 0;
+  };
+
+  const getFreshCachedUnderlying = (
+    symbol: string,
+    nowMs: number,
+    maxAgeMs: number,
+  ): number | null => {
+    const upper = symbol.trim().toUpperCase();
+    if (!upper) return null;
+    const canon = resolveIndexQuoteSymbol(upper);
+    const keys = upper === canon ? [upper] : [upper, canon];
+    for (const key of keys) {
+      const px = underlyingQuotesCache.get(key);
+      const asOf = underlyingQuoteAsOfCache.get(key);
+      if (px !== undefined && px > 0 && asOf !== undefined && nowMs - asOf <= maxAgeMs) {
+        return px;
+      }
+    }
+    return null;
+  };
 
   app.get('/api/v1/triggers', async (_req, reply) => {
     return reply.code(200).send({
@@ -87,6 +123,8 @@ export function registerTriggerRoutes(
           code: 'MAX_TRIGGERS_REACHED',
         });
       }
+      const policy = ledger.getRiskPolicy();
+      const nowMs = clock.now();
       const optionPositions = getOptionPositions();
       const pos = optionPositions.find(
         (p) => p.optionId === parsed.optionId && p.accountNumber === parsed.accountNumber,
@@ -96,14 +134,17 @@ export function registerTriggerRoutes(
         parsed.triggerRole === 'ENTRY_BUY' ||
         parsed.triggerRole === 'ENTRY_SELL';
       const cachedQuote = getQuote(parsed.optionId);
-      const quoteMissingOrUnknown =
+      const cachedOptionPrice = extractOptionQuotePrice(cachedQuote);
+      const quoteMissingOrStale =
         !cachedQuote ||
         !cachedQuote.symbol ||
         cachedQuote.symbol === 'UNKNOWN' ||
-        cachedQuote.strikeSubCents <= 0;
+        cachedQuote.strikeSubCents <= 0 ||
+        cachedOptionPrice <= 0 ||
+        nowMs - cachedQuote.quoteAsOfMs > policy.staleQuoteWarningMs;
       if (
         needsOptionQuote &&
-        quoteMissingOrUnknown &&
+        quoteMissingOrStale &&
         mcpClient.getTransportState() === 'READY'
       ) {
         try {
@@ -122,22 +163,24 @@ export function registerTriggerRoutes(
       }
       const refSymbol = pos?.symbol ?? getQuote(parsed.optionId)?.symbol ?? null;
       let currentUnderlying = refSymbol
-        ? (underlyingQuotesCache.get(refSymbol.toUpperCase()) ??
-          underlyingQuotesCache.get(resolveIndexQuoteSymbol(refSymbol)) ??
-          null)
+        ? getFreshCachedUnderlying(refSymbol, clock.now(), policy.staleQuoteWarningMs)
         : null;
       if (
         parsed.priceBasis !== 'OPTION_MARK' &&
         refSymbol &&
-        !currentUnderlying &&
+        currentUnderlying === null &&
         mcpClient.getTransportState() === 'READY'
       ) {
-        const eqMap = await mcpClient.getEquityQuotes([refSymbol], RequestLane.INTERACTIVE);
-        recordEquityQuotes(eqMap);
-        const eq =
-          eqMap.get(refSymbol.toUpperCase()) ?? eqMap.get(resolveIndexQuoteSymbol(refSymbol));
-        if (eq && eq.lastPriceSubCents > 0) {
-          currentUnderlying = eq.lastPriceSubCents;
+        try {
+          const eqMap = await mcpClient.getEquityQuotes([refSymbol], RequestLane.INTERACTIVE);
+          recordEquityQuotes(eqMap);
+          const eq =
+            eqMap.get(refSymbol.toUpperCase()) ?? eqMap.get(resolveIndexQuoteSymbol(refSymbol));
+          if (eq && eq.lastPriceSubCents > 0) {
+            currentUnderlying = eq.lastPriceSubCents;
+          }
+        } catch {
+          // Proceed with null reference if live fetch fails; TriggerEngine validates required reference
         }
       }
       const created = triggerEngine.createTriggers(parsed, getOptionPositions(), currentUnderlying);
@@ -164,23 +207,69 @@ export function registerTriggerRoutes(
       }
       let currentRef: number | null = null;
       if (existing) {
+        const policy = ledger.getRiskPolicy();
+        const nowMs = clock.now();
         if (existing.priceBasis === 'OPTION_MARK') {
-          const q = getQuote(existing.optionId);
-          const p = getOptionPositions().find(
-            (x) => x.optionId === existing.optionId && x.accountNumber === existing.accountNumber,
+          let q = getQuote(existing.optionId);
+          let qPx = extractOptionQuotePrice(q);
+          const qFresh = Boolean(
+            q && qPx > 0 && nowMs - q.quoteAsOfMs <= policy.staleQuoteWarningMs,
           );
-          if (q && q.markSubCents > 0) {
-            currentRef = q.markSubCents;
-          } else if (q && q.bidSubCents > 0 && q.askSubCents > 0) {
-            currentRef = Math.round((q.bidSubCents + q.askSubCents) / 2);
-          } else if (p && p.markSubCents > 0) {
-            currentRef = p.markSubCents;
+          if (!qFresh && mcpClient.getTransportState() === 'READY') {
+            try {
+              const optQuotes = await mcpClient.getOptionQuotes(
+                [existing.optionId],
+                RequestLane.INTERACTIVE,
+                instrumentCache,
+              );
+              for (const fetched of optQuotes.values()) {
+                upsertQuoteRaceSafe(fetched);
+              }
+              q = getQuote(existing.optionId);
+              qPx = extractOptionQuotePrice(q);
+            } catch {
+              // Best-effort live refresh before move validation
+            }
+          }
+          const checkNowMs = clock.now();
+          if (q && qPx > 0 && checkNowMs - q.quoteAsOfMs <= policy.staleQuoteWarningMs) {
+            currentRef = qPx;
+          } else {
+            const p = getOptionPositions().find(
+              (x) => x.optionId === existing.optionId && x.accountNumber === existing.accountNumber,
+            );
+            if (
+              p &&
+              !p.overnightStaleRth &&
+              p.markSubCents > 0 &&
+              checkNowMs - p.quoteAsOfMs <= policy.staleQuoteWarningMs
+            ) {
+              currentRef = p.markSubCents;
+            }
           }
         } else {
-          currentRef =
-            underlyingQuotesCache.get(existing.underlyingSymbol.toUpperCase()) ??
-            underlyingQuotesCache.get(resolveIndexQuoteSymbol(existing.underlyingSymbol)) ??
-            null;
+          currentRef = getFreshCachedUnderlying(
+            existing.underlyingSymbol,
+            nowMs,
+            policy.staleQuoteWarningMs,
+          );
+          if (currentRef === null && mcpClient.getTransportState() === 'READY') {
+            try {
+              const eqMap = await mcpClient.getEquityQuotes(
+                [existing.underlyingSymbol],
+                RequestLane.INTERACTIVE,
+              );
+              recordEquityQuotes(eqMap);
+              const eq =
+                eqMap.get(existing.underlyingSymbol.toUpperCase()) ??
+                eqMap.get(resolveIndexQuoteSymbol(existing.underlyingSymbol));
+              if (eq && eq.lastPriceSubCents > 0) {
+                currentRef = eq.lastPriceSubCents;
+              }
+            } catch {
+              // Best-effort live refresh before move validation
+            }
+          }
         }
       }
       const trigger = triggerEngine.updateTriggerTarget(

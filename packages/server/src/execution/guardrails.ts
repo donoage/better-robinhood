@@ -334,6 +334,29 @@ export function evaluateOrderGuards(input: GuardrailInput): GuardEvaluation {
     quoteAgeMs = Math.max(0, nowMs - quote.quoteAsOfMs);
     spreadBps = computeSpreadBps(quote.bidSubCents, quote.askSubCents);
 
+    const isCrossedQuote =
+      quote.bidSubCents > 0 &&
+      quote.askSubCents > 0 &&
+      quote.bidSubCents > quote.askSubCents;
+    if (isCrossedQuote) {
+      checks.push({
+        allowed: false,
+        code: GUARD_CHECK_CODES.CROSSED_QUOTE,
+        severity: 'BLOCK',
+        message: `Option quote is crossed (bid ${formatSubCentsDisplay(quote.bidSubCents)} > ask ${formatSubCentsDisplay(quote.askSubCents)}). Order blocked until valid NBBO resumes.`,
+      });
+    }
+
+    if (quote.overnightStaleRth) {
+      checks.push({
+        allowed: false,
+        code: GUARD_CHECK_CODES.STALE_OVERNIGHT_RTH_QUOTE,
+        severity: 'BLOCK',
+        message:
+          'Overnight GTH quote is still showing a stale RTH close (live 24/5 mark unavailable). Wait for live overnight enrichment before submitting.',
+      });
+    }
+
     // Decoupled quote freshness (based strictly on MCP poll timestamp, NOT trade recency)
     if (quoteAgeMs > policy.frozenQuoteBlockMs) {
       checks.push({
@@ -361,7 +384,7 @@ export function evaluateOrderGuards(input: GuardrailInput): GuardEvaluation {
       });
     }
 
-    if (quote.overnightMarkOnly) {
+    if (quote.overnightMarkOnly && !quote.overnightStaleRth) {
       if (!isClosing) {
         if (!intent.ackWideSpread) {
           checks.push({
@@ -389,7 +412,7 @@ export function evaluateOrderGuards(input: GuardrailInput): GuardEvaluation {
             'Overnight GTH quote provides live 15s mark only (NBBO bid/ask paused outside RTH); closing exit permitted without wide-spread block.',
         });
       }
-    } else if (spreadBps > policy.spreadWarningBps) {
+    } else if (!isCrossedQuote && !quote.overnightStaleRth && spreadBps > policy.spreadWarningBps) {
       if (!intent.ackWideSpread) {
         checks.push({
           allowed: false,

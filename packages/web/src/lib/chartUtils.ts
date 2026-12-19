@@ -2,6 +2,7 @@ import {
   getEasternParts,
   getMarketSessionStatus,
   is24HourMarketOpen,
+  isGthCurbEligibleSymbol,
   resolveIndexQuoteSymbol,
 } from '@better-robinhood/shared';
 import { type CandleBar, type ChartBounds, type ChartInterval } from './chartsAndAnalytics';
@@ -121,6 +122,56 @@ const CASH_INDEX_SYMBOLS = new Set<string>([
   'MRUT',
 ]);
 
+export const CHART_INTERVAL_STEP_SEC: Partial<Record<ChartInterval, number>> = {
+  '15second': 15,
+  '30second': 30,
+  minute: 60,
+  '5minute': 300,
+  '10minute': 600,
+  '15minute': 900,
+  '30minute': 1_800,
+  hour: 3_600,
+  '4hour': 14_400,
+};
+
+/**
+ * Returns true during US equity extended trading hours (Mon–Fri, non-holiday, 04:00–20:00 ET),
+ * covering Pre-Market, Regular Trading Hours, and After-Hours (e.g. Nasdaq TotalView L2 & extended candles).
+ */
+export function isUsEquityExtendedSessionOpen(nowMs: number): boolean {
+  const session = getMarketSessionStatus(nowMs, 'SPY');
+  if (session.state === 'REGULAR_OPEN' || session.state === 'EARLY_CLOSE_SOON') {
+    return true;
+  }
+  if (session.label === 'Market Holiday') return false;
+  const et = getEasternParts(nowMs);
+  if (et.dayOfWeek === 0 || et.dayOfWeek === 6) return false;
+  return et.minutesFromMidnight >= 4 * 60 && et.minutesFromMidnight < 20 * 60;
+}
+
+/**
+ * Returns true only when `nowMs` falls inside the active candle bucket `[lastBarTimeSec, lastBarTimeSec + stepSec)`
+ * (or matches the same ET trading calendar date for `day` candles).
+ * Prevents stale ticks or delayed bar refreshes from mutating a prior completed candle's wicks/close.
+ */
+export function isTickInCandleBucket(
+  lastBarTimeSec: number,
+  interval: ChartInterval,
+  nowMs: number,
+  stepSecOverride?: number,
+): boolean {
+  if (!Number.isFinite(lastBarTimeSec) || lastBarTimeSec <= 0 || !Number.isFinite(nowMs)) {
+    return false;
+  }
+  if (interval === 'day' && !stepSecOverride) {
+    return getEasternParts(lastBarTimeSec * 1000).dateStr === getEasternParts(nowMs).dateStr;
+  }
+  const stepSec = stepSecOverride ?? CHART_INTERVAL_STEP_SEC[interval];
+  if (!stepSec || !Number.isFinite(stepSec) || stepSec <= 0) return false;
+  const nowSec = Math.floor(nowMs / 1000);
+  return nowSec >= lastBarTimeSec && nowSec < lastBarTimeSec + stepSec;
+}
+
 /**
  * Returns true only when live spot ticks belong to an actively trading session for the
  * selected symbol, interval, and bounds. Prevents after-hours / overnight / weekend ticks
@@ -131,11 +182,16 @@ export function canMutateLiveCandle(
   interval: ChartInterval,
   bounds: ChartBounds,
   nowMs: number,
+  isOptionContract = false,
 ): boolean {
   const session = getMarketSessionStatus(nowMs, symbol);
-  const isRthOpen = session.state !== 'CLOSED';
+  const isRthOpen =
+    session.state === 'REGULAR_OPEN' || session.state === 'EARLY_CLOSE_SOON';
   if (bounds === 'regular' || interval === 'day') {
     return isRthOpen;
+  }
+  if (isOptionContract && isGthCurbEligibleSymbol(symbol)) {
+    return isRthOpen || session.state === 'EXTENDED_CURB';
   }
   if (CASH_INDEX_SYMBOLS.has(resolveIndexQuoteSymbol(symbol))) {
     return isRthOpen;
@@ -144,11 +200,7 @@ export function canMutateLiveCandle(
     return isRthOpen || is24HourMarketOpen(nowMs);
   }
   // bounds === 'extended': US pre-market + after-hours (Mon–Fri 04:00–20:00 ET, non-holidays)
-  if (isRthOpen) return true;
-  if (session.label === 'Market Holiday') return false;
-  const et = getEasternParts(nowMs);
-  if (et.dayOfWeek === 0 || et.dayOfWeek === 6) return false;
-  return et.minutesFromMidnight >= 4 * 60 && et.minutesFromMidnight < 20 * 60;
+  return isUsEquityExtendedSessionOpen(nowMs);
 }
 
 /**

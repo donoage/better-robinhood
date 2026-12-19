@@ -37,6 +37,7 @@ import {
   canMutateLiveCandle,
   computeSessionReferenceOpen,
   getOpenMarketChartPalette,
+  isTickInCandleBucket,
 } from '../lib/chartUtils';
 import { useIsPaperTheme } from '../hooks/useIsPaperTheme';
 import { TickerLogo } from './TickerLogo';
@@ -961,12 +962,14 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
     }
 
     const palette = getOpenMarketChartPalette(isPaper);
+    const renderNowMs = Date.now();
+    const stepSecOverride = timeframeId === '12h' ? 12 * 3_600 : undefined;
     const allowLiveMutation = canMutateTosLiveCandle(
       symbol,
       timeframeId,
       interval,
       bounds,
-      Date.now(),
+      renderNowMs,
     );
 
     const candleData: CandlestickData<UTCTimestamp>[] = new Array(sanitizedBars.length);
@@ -980,6 +983,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       const livePx =
         isLast &&
         allowLiveMutation &&
+        isTickInCandleBucket(b.timeSec, interval, renderNowMs, stepSecOverride) &&
         liveSpotRef.current &&
         Number.isFinite(liveSpotRef.current) &&
         liveSpotRef.current > 0
@@ -1186,13 +1190,14 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
   // Realtime quote ticks: safely update ONLY active intraday bar (never mutate D/Wk/Mo historicals)
   useEffect(() => {
     if (!liveSpotSubCents || liveSpotSubCents <= 0) return;
+    const nowMs = Date.now();
     if (
       !canMutateTosLiveCandle(
         symbolRef.current,
         timeframeIdRef.current,
         intervalRef.current,
         boundsRef.current,
-        Date.now(),
+        nowMs,
       )
     ) {
       return;
@@ -1201,6 +1206,10 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
     const candleSeries = candleSeriesRef.current;
     const lastBarCur = lastBarRef.current;
     if (!candleSeries || !lastBarCur) return;
+    const stepSecOverride = timeframeIdRef.current === '12h' ? 12 * 3_600 : undefined;
+    if (!isTickInCandleBucket(lastBarCur.timeSec, intervalRef.current, nowMs, stepSecOverride)) {
+      return;
+    }
 
     const spot = liveSpotSubCents / SUBCENTS_PER_DOLLAR;
     if (!Number.isFinite(spot) || spot <= 0) return;

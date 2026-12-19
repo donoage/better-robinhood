@@ -1071,7 +1071,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                 {mcpStatusMeta.label}
               </span>
               <FreshnessTicker
-                lastPollSuccessMs={snapshot?.lastPollSuccessMs ?? 0}
+                lastPollSuccessMs={snapshot?.lastQuotePollSuccessMs ?? snapshot?.lastPollSuccessMs ?? 0}
                 staleMs={policy?.staleQuoteWarningMs ?? 5_000}
                 frozenMs={policy?.frozenQuoteBlockMs ?? 15_000}
                 variant="compact"
@@ -1142,7 +1142,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                       </div>
                     </div>
                     <FreshnessTicker
-                      lastPollSuccessMs={snapshot?.lastPollSuccessMs ?? 0}
+                      lastPollSuccessMs={snapshot?.lastQuotePollSuccessMs ?? snapshot?.lastPollSuccessMs ?? 0}
                       staleMs={policy?.staleQuoteWarningMs ?? 5_000}
                       frozenMs={policy?.frozenQuoteBlockMs ?? 15_000}
                       variant="detail"

@@ -2728,5 +2728,185 @@ describe('TriggerEngine (Underlying Price Exits & OCO Brackets)', () => {
 
       ledger.close();
     });
+
+    it('Live Pricing Safety (CRITICAL #2 & HIGH #5): skips unenriched overnightStaleRth quotes during EXTENDED_CURB and preserves position quoteAsOfMs when OPTION_MARK falls back to position mark', async () => {
+      const thu2020Et = Date.UTC(2026, 11, 18, 1, 20, 0); // Thu 20:20 ET (live GTH EXTENDED_CURB)
+      const clock = new FakeClock(thu2020Et);
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+
+      const mock = makeMockExec();
+      const spxPos = makePosition({
+        optionId: 'opt-spx-gth-stale',
+        symbol: 'SPX',
+        expirationDate: '2026-12-18',
+        quantity: 2,
+        availableQty: 2,
+        markSubCents: 20_000,
+        quoteAsOfMs: clock.now(),
+      });
+      const quotes = new Map<string, OptionContractQuote>([
+        [
+          spxPos.optionId,
+          makeQuote({
+            optionId: spxPos.optionId,
+            symbol: 'SPX',
+            expirationDate: '2026-12-18',
+            markSubCents: 20_000,
+            bidSubCents: 19_500,
+            askSubCents: 20_500,
+            quoteAsOfMs: clock.now(),
+          }),
+        ],
+      ]);
+
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: mock.engine,
+        clock,
+        ignoreMarketClosed: false,
+        getPositions: () => [spxPos],
+        getQuote: (id) => quotes.get(id) ?? null,
+      });
+
+      const [gthExitTrig] = te.createTriggers(
+        {
+          accountNumber: spxPos.accountNumber,
+          optionId: spxPos.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          exitStyle: 'FLATTEN',
+          condition: 'LTE',
+          targetUnderlyingSubCents: 18_000,
+          confirmTicks: 1,
+        },
+        [spxPos],
+        69_000_000,
+      );
+
+      // 1. Unenriched stale RTH quote (overnightStaleRth=true) with mark <= target MUST be skipped!
+      quotes.set(
+        spxPos.optionId,
+        makeQuote({
+          optionId: spxPos.optionId,
+          symbol: 'SPX',
+          expirationDate: '2026-12-18',
+          markSubCents: 17_000,
+          bidSubCents: 0,
+          askSubCents: 0,
+          overnightMarkOnly: true,
+          overnightStaleRth: true,
+          quoteAsOfMs: clock.now(),
+        }),
+      );
+      await te.evaluateTick(
+        new Map([['SPX', 69_000_000]]),
+        [spxPos],
+        livePolicy,
+        spxPos.accountNumber,
+        'stale-rth-tick-1',
+      );
+      expect(mock.flattenPosition).not.toHaveBeenCalled();
+      expect(ledger.findPriceTriggerById(gthExitTrig!.id)?.status).toBe('ARMED');
+      expect(ledger.findPriceTriggerById(gthExitTrig!.id)?.consecutiveHits).toBe(0);
+
+      // 2. OPTION_MARK fallback timestamp attribution (HIGH #5):
+      //    When optQuote has fresh poll quoteAsOfMs=now but $0 prices, and pos has a breached mark
+      //    with FROZEN pos.quoteAsOfMs (now - 60s), TriggerEngine MUST attribute quoteAsOfMs=pos.quoteAsOfMs
+      //    and SKIP firing instead of stamping fresh optQuote.quoteAsOfMs onto the stale position mark!
+      const frozenPos: OptionPosition = {
+        ...spxPos,
+        markSubCents: 17_000,
+        bidSubCents: 0,
+        askSubCents: 0,
+        lastTradeSubCents: 17_000,
+        quoteAsOfMs: clock.now() - 60_000, // 60s old > 15s frozenQuoteBlockMs
+      };
+      quotes.set(
+        spxPos.optionId,
+        makeQuote({
+          optionId: spxPos.optionId,
+          symbol: 'SPX',
+          expirationDate: '2026-12-18',
+          markSubCents: 0,
+          bidSubCents: 0,
+          askSubCents: 0,
+          lastTradeSubCents: 0,
+          quoteAsOfMs: clock.now(), // fresh poll timestamp, but zero prices!
+        }),
+      );
+      await te.evaluateTick(
+        new Map([['SPX', 69_000_000]]),
+        [frozenPos],
+        livePolicy,
+        spxPos.accountNumber,
+        'frozen-pos-fallback-tick',
+      );
+      expect(mock.flattenPosition).not.toHaveBeenCalled();
+      expect(ledger.findPriceTriggerById(gthExitTrig!.id)?.status).toBe('ARMED');
+
+      // 3. Once live 24/5 enrichment succeeds (overnightMarkOnly=true, overnightStaleRth cleared, bid=0, ask=0, mark=$1.75),
+      //    BOTH FLATTEN and default SMART exit triggers route via flattenPosition cleanly (no SMART_CHASE_NO_VALID_QUOTE re-arm loop)!
+      const [gthSmartExitTrig] = te.createTriggers(
+        {
+          accountNumber: spxPos.accountNumber,
+          optionId: spxPos.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          exitStyle: 'SMART',
+          condition: 'LTE',
+          targetUnderlyingSubCents: 18_000,
+          confirmTicks: 1,
+          allowImmediateTrigger: true,
+        },
+        [spxPos],
+        69_000_000,
+      );
+      quotes.set(
+        spxPos.optionId,
+        makeQuote({
+          optionId: spxPos.optionId,
+          symbol: 'SPX',
+          expirationDate: '2026-12-18',
+          markSubCents: 17_500,
+          bidSubCents: 0,
+          askSubCents: 0,
+          overnightMarkOnly: true,
+          quoteAsOfMs: clock.now(),
+        }),
+      );
+      await te.evaluateTick(
+        new Map([['SPX', 69_000_000]]),
+        [spxPos],
+        livePolicy,
+        spxPos.accountNumber,
+        'enriched-gth-tick-1',
+      );
+      expect(mock.flattenPosition).toHaveBeenCalledTimes(2);
+      expect(mock.submitOrder).not.toHaveBeenCalled();
+      expect(ledger.findPriceTriggerById(gthExitTrig!.id)?.status).toBe('EXECUTED');
+      expect(ledger.findPriceTriggerById(gthSmartExitTrig!.id)?.status).toBe('EXECUTED');
+
+      // 4. Stale cached OPTION_MARK (> staleQuoteWarningMs) is NOT trusted by createTriggers trailing stop
+      //    or updateTriggerTarget when live refresh fails and passes null reference
+      await clock.advance(10_000); // > 5s staleQuoteWarningMs while quotes keep old quoteAsOfMs
+      expect(() =>
+        te.createTriggers(
+          {
+            accountNumber: spxPos.accountNumber,
+            optionId: spxPos.optionId,
+            priceBasis: 'OPTION_MARK',
+            triggerRole: 'EXIT',
+            exitStyle: 'SMART',
+            trailOffsetSubCents: 1_000,
+            confirmTicks: 1,
+          },
+          [{ ...spxPos, quoteAsOfMs: clock.now() - 10_000 }],
+          null,
+        ),
+      ).toThrow(/live option mark unavailable/i);
+
+      ledger.close();
+    });
   });
 });

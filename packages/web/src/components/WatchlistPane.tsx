@@ -455,14 +455,26 @@ export const WatchlistPane = React.memo<WatchlistPaneProps>(
       setWatchlistTicks((prev) => {
         let changed = false;
         const next: Record<string, number[]> = { ...prev };
+        const activeSymbols = new Set<string>();
         for (const rawSym of effectiveWatchlistSymbols) {
           const sym = rawSym.trim().toUpperCase();
           if (!sym) continue;
-          const px = underlyingQuotes[sym] ?? underlyingQuotes[rawSym];
+          activeSymbols.add(sym);
+          const canonicalSym = resolveIndexQuoteSymbol(sym);
+          const px =
+            underlyingQuotes[sym] ??
+            underlyingQuotes[canonicalSym] ??
+            underlyingQuotes[rawSym];
           if (!px || px <= 0) continue;
           const arr = prev[sym] ?? [];
           if (arr[arr.length - 1] !== px) {
             next[sym] = [...arr.slice(-19), px];
+            changed = true;
+          }
+        }
+        for (const key of Object.keys(next)) {
+          if (!activeSymbols.has(key)) {
+            delete next[key];
             changed = true;
           }
         }

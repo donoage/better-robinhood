@@ -37,6 +37,7 @@ import {
   canMutateLiveCandle,
   computeSessionReferenceOpen,
   getOpenMarketChartPalette,
+  isTickInCandleBucket,
   type OpenMarketChartPalette,
 } from '../lib/chartUtils';
 import { useIsPaperTheme } from '../hooks/useIsPaperTheme';
@@ -83,6 +84,7 @@ export {
   canMutateLiveCandle,
   computeSessionReferenceOpen,
   getOpenMarketChartPalette,
+  isTickInCandleBucket,
   useIsPaperTheme,
   type OpenMarketChartPalette,
 };
@@ -1160,7 +1162,14 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     const isContractSeries = Boolean(seriesKey?.startsWith('opt:'));
     const liveMutationBounds: ChartBounds =
       isContractSeries && !isGthCurbEligibleSymbol(symbol) ? 'regular' : bounds;
-    const allowLiveMutation = canMutateLiveCandle(symbol, interval, liveMutationBounds, Date.now());
+    const renderNowMs = Date.now();
+    const allowLiveMutation = canMutateLiveCandle(
+      symbol,
+      interval,
+      liveMutationBounds,
+      renderNowMs,
+      isContractSeries,
+    );
     for (let i = 0; i < sanitizedBars.length; i++) {
       const b = sanitizedBars[i]!;
       const t = b.timeSec as UTCTimestamp;
@@ -1168,6 +1177,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       const livePx =
         isLast &&
         allowLiveMutation &&
+        isTickInCandleBucket(b.timeSec, interval, renderNowMs) &&
         liveSpotRef.current &&
         Number.isFinite(liveSpotRef.current) &&
         liveSpotRef.current > 0
@@ -1340,17 +1350,29 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
   // Realtime quote ticks: update ONLY the latest active-session bar via candleSeries.update() (120fps, preserves zoom/pan!)
   useEffect(() => {
     if (!liveSpotSubCents || liveSpotSubCents <= 0) return;
+    const nowMs = Date.now();
     const isContractSeries = Boolean(seriesKey?.startsWith('opt:'));
     const liveMutationBounds: ChartBounds =
       isContractSeries && !isGthCurbEligibleSymbol(symbolRef.current)
         ? 'regular'
         : boundsRef.current;
-    if (!canMutateLiveCandle(symbolRef.current, intervalRef.current, liveMutationBounds, Date.now())) {
+    if (
+      !canMutateLiveCandle(
+        symbolRef.current,
+        intervalRef.current,
+        liveMutationBounds,
+        nowMs,
+        isContractSeries,
+      )
+    ) {
       return;
     }
     const candleSeries = candleSeriesRef.current;
     const lastBar = lastBarRef.current;
     if (!candleSeries || !lastBar) return;
+    if (!isTickInCandleBucket(lastBar.timeSec, intervalRef.current, nowMs)) {
+      return;
+    }
 
     const spot = liveSpotSubCents / SUBCENTS_PER_DOLLAR;
     if (!Number.isFinite(spot) || spot <= 0) return;

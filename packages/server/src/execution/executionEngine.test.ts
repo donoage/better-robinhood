@@ -20,6 +20,7 @@ import { McpToolError, type OfficialRobinhoodMcpClient } from '../mcp/officialMc
 import { RateGovernor, RequestLane } from '../mcp/rateGovernor.js';
 import {
   ExecutionEngine,
+  ExecutionError,
   GuardRejectedError,
   OrderFSM,
   buildSmartChaseLadder,
@@ -7330,6 +7331,500 @@ describe('ExecutionEngine & SqliteLedger Pass-1 Hardening + Best-Price SMART Cha
     expect(caughtDomainErr).toBeInstanceOf(GuardRejectedError);
     expect((caughtDomainErr as GuardRejectedError).evaluation).toBeDefined();
     expect((caughtDomainErr as Error).message).toContain('1 armed trigger was disarmed');
+
+    rateGovernor.dispose();
+    ledger.close();
+  });
+
+  it('Live Pricing Safety (CRITICAL #1 & HIGH #3 & MEDIUM #10): stale SMART walk skip, urgent market quote refresh, post-cancel SMART fallback re-fetch & abort, zero-quote flatten guard, and bounded cancelEpochs', async () => {
+    const clock = new FakeClock(OPEN_MARKET_NOW_MS);
+    const ledger = new SqliteLedger(':memory:');
+    ledger.saveRiskPolicy(
+      {
+        ...DEFAULT_RISK_POLICY,
+        mode: 'LIVE',
+        allowMarketOrders: true,
+        staleQuoteWarningMs: 5_000,
+        frozenQuoteBlockMs: 15_000,
+      },
+      clock.now(),
+    );
+    const rateGovernor = new RateGovernor({ clock, totalBurst: 10, totalRatePerSec: 10 });
+    const toasts: ToastPayload[] = [];
+    const account: Account = {
+      accountNumber: 'ACCT-A',
+      type: 'margin',
+      brokerageAccountType: 'individual',
+      agenticAllowed: true,
+      optionLevel: 'option_level_3',
+      state: 'active',
+    };
+    const portfolio: PortfolioSummary = {
+      accountNumber: 'ACCT-A',
+      totalValueCents: 2_500_000,
+      equityValueCents: 2_000_000,
+      optionsValueCents: 500_000,
+      cashCents: 1_500_000,
+      buyingPowerCents: 1_500_000,
+      optionsBuyingPowerCents: 1_500_000,
+      dayPnlCents: 0,
+      dayPnlPct: 0,
+      asOfMs: clock.now(),
+    };
+
+    const optionId = 'opt-spy-550c';
+    let cachedQuote: OptionContractQuote | null = makeQuote({
+      optionId,
+      bidSubCents: 20_000,
+      askSubCents: 22_000,
+      markSubCents: 21_000,
+      quoteAsOfMs: clock.now(),
+    });
+    let brokerOrders: BrokerOrder[] = [];
+    let positions: OptionPosition[] = [makePosition({ optionId, quantity: 2, availableQty: 2 })];
+
+    const getOptionQuotesSpy = vi.fn(async () => {
+      if (!cachedQuote) return new Map<string, OptionContractQuote>();
+      const refreshed: OptionContractQuote = { ...cachedQuote, quoteAsOfMs: clock.now() };
+      return new Map([[optionId, refreshed]]);
+    });
+    const placeOptionOrderSpy = vi.fn();
+    const replaceOptionOrderSpy = vi.fn();
+    const cancelOptionOrderSpy = vi.fn();
+    const getOptionOrderByIdSpy = vi.fn(async (id: string) => {
+      return brokerOrders.find((o) => o.brokerOrderId === id) ?? null;
+    });
+    const getOptionOrdersSpy = vi.fn(async () => brokerOrders);
+    const getOptionPositionsSpy = vi.fn(async () => positions);
+
+    const mcpClient = {
+      getTransportState: () => 'READY' as const,
+      getTransportMessage: () => null,
+      getServerClockOffsetMs: () => 0,
+      getCapabilities: () => ({
+        hasReplaceOptionOrder: true,
+        hasReviewOptionOrder: false,
+        hasGetOptionOrderById: true,
+      }),
+      getRateGovernor: () => rateGovernor,
+      getOptionQuotes: getOptionQuotesSpy,
+      placeOptionOrder: placeOptionOrderSpy,
+      replaceOptionOrder: replaceOptionOrderSpy,
+      cancelOptionOrder: cancelOptionOrderSpy,
+      getOptionOrderById: getOptionOrderByIdSpy,
+      getOptionOrders: getOptionOrdersSpy,
+      getOptionPositions: getOptionPositionsSpy,
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const stateProvider: BrokerStateProvider = {
+      getAccounts: () => [account],
+      getPortfolio: () => portfolio,
+      getOptionPositions: () => positions,
+      updateOptionPositions: (next) => {
+        positions = next;
+      },
+      getBrokerOrders: () => brokerOrders,
+      updateBrokerOrders: (next) => {
+        brokerOrders = next;
+      },
+      getQuote: (id) => (id === optionId ? cachedQuote : null),
+      upsertQuote: (q) => {
+        if (q.optionId === optionId) cachedQuote = q;
+      },
+    };
+
+    const engine = new ExecutionEngine({
+      ledger,
+      mcpClient,
+      stateProvider,
+      rateGovernor,
+      clock,
+      sagaPollDelayMs: 25,
+      onToast: (t) => toasts.push(t),
+    });
+
+    // 1. submitOrder applies getUrgentQuoteMaxAgeMs (1000ms) to reqOrderType='market'
+    //    Cached quote is 1500ms old (< 5s staleQuoteWarningMs, > 1s urgent threshold) -> MUST fetch live quote!
+    await clock.advance(1_500);
+    getOptionQuotesSpy.mockClear();
+    placeOptionOrderSpy.mockResolvedValueOnce({
+      brokerOrderId: 'brk-mkt-1',
+      refId: '11111111-1111-4111-8111-111111111111',
+      accountNumber: 'ACCT-A',
+      chainSymbol: 'SPY',
+      legs: [{ optionId, side: 'buy', positionEffect: 'open', ratioQuantity: 1 }],
+      isMultiLeg: false,
+      quantity: 1,
+      processedQuantity: 1,
+      remainingQuantity: 0,
+      limitPriceSubCents: 0,
+      averageFillPriceSubCents: 22_000,
+      orderType: 'market',
+      timeInForce: 'gfd',
+      state: 'filled',
+      isReplaceable: false,
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    } satisfies BrokerOrder);
+    await engine.submitOrder({
+      refId: '11111111-1111-4111-8111-111111111111',
+      intent: makeIntent({
+        optionId,
+        action: 'BTO',
+        orderType: 'market',
+        quantity: 1,
+        ackWideSpread: true,
+      }),
+    });
+    expect(getOptionQuotesSpy).toHaveBeenCalledTimes(1);
+    expect(getOptionQuotesSpy).toHaveBeenCalledWith(
+      [optionId],
+      RequestLane.URGENT_TRADING,
+      expect.anything(),
+    );
+
+    // 2. SMART chase background walk MUST skip step when live quote refresh fails/stays stale
+    //    and NEVER fall back to stale static ladder prices
+    const restingChase: BrokerOrder = {
+      brokerOrderId: 'brk-chase-stale-1',
+      refId: '22222222-2222-4222-8222-222222222222',
+      accountNumber: 'ACCT-A',
+      chainSymbol: 'SPY',
+      legs: [{ optionId, side: 'buy', positionEffect: 'open', ratioQuantity: 1 }],
+      isMultiLeg: false,
+      quantity: 1,
+      processedQuantity: 0,
+      remainingQuantity: 1,
+      limitPriceSubCents: 20_500,
+      orderType: 'limit',
+      timeInForce: 'gfd',
+      state: 'confirmed',
+      isReplaceable: true,
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    };
+    brokerOrders = [restingChase];
+    placeOptionOrderSpy.mockResolvedValueOnce(restingChase);
+    replaceOptionOrderSpy.mockClear();
+    cancelOptionOrderSpy.mockClear();
+
+    cachedQuote = makeQuote({
+      optionId,
+      bidSubCents: 20_000,
+      askSubCents: 22_000,
+      markSubCents: 21_000,
+      quoteAsOfMs: clock.now(),
+    });
+    await engine.submitOrder({
+      refId: '22222222-2222-4222-8222-222222222222',
+      intent: makeIntent({
+        optionId,
+        action: 'BTO',
+        orderType: 'smart_chase',
+        quantity: 1,
+        smartMaxSteps: 2,
+        smartStepIntervalMs: 300,
+        smartFallbackToMarket: false,
+        ackWideSpread: true,
+      }),
+    });
+
+    // Make live quote refresh fail on step 1 -> cached quote is 300ms old (> 150ms walkQuoteMaxAgeMs)
+    getOptionQuotesSpy.mockRejectedValueOnce(new Error('transient MCP timeout'));
+    await clock.advance(300);
+    expect(replaceOptionOrderSpy).not.toHaveBeenCalled();
+    expect(cancelOptionOrderSpy).not.toHaveBeenCalled();
+
+    // Clean up resting chase so contract is unlocked
+    engine.abortAllActiveChases();
+    brokerOrders = [];
+
+    // 2b. SMART chase walk tolerates Promise.all RTT skew (quote returns fresh at T+50ms,
+    //     order status returns at T+250ms -> 200ms > 150ms cache threshold, <= 1000ms urgent limit)
+    const restingSkewChase: BrokerOrder = {
+      ...restingChase,
+      brokerOrderId: 'brk-chase-skew-1',
+      refId: '22222222-2222-4222-8222-222222222223',
+      limitPriceSubCents: 20_500,
+    };
+    placeOptionOrderSpy.mockResolvedValueOnce(restingSkewChase);
+    cachedQuote = makeQuote({
+      optionId,
+      bidSubCents: 20_000,
+      askSubCents: 22_000,
+      markSubCents: 21_000,
+      quoteAsOfMs: clock.now(),
+    });
+    await engine.submitOrder({
+      refId: '22222222-2222-4222-8222-222222222223',
+      intent: makeIntent({
+        optionId,
+        action: 'BTO',
+        orderType: 'smart_chase',
+        quantity: 1,
+        smartMaxSteps: 2,
+        smartStepIntervalMs: 300,
+        smartFallbackToMarket: false,
+        ackWideSpread: true,
+      }),
+    });
+    brokerOrders = [restingSkewChase];
+    replaceOptionOrderSpy.mockResolvedValueOnce({
+      ...restingSkewChase,
+      limitPriceSubCents: 22_000,
+      state: 'filled',
+      processedQuantity: 1,
+      remainingQuantity: 0,
+    } satisfies BrokerOrder);
+    // Simulate quote arriving 50ms into the parallel call while order status finishes 200ms later
+    getOptionQuotesSpy.mockImplementationOnce(async () => {
+      const q = makeQuote({
+        optionId,
+        bidSubCents: 20_000,
+        askSubCents: 22_000,
+        markSubCents: 21_000,
+        quoteAsOfMs: clock.now() + 50,
+      });
+      return new Map([[optionId, q]]);
+    });
+    getOptionOrderByIdSpy.mockImplementationOnce(async () => {
+      clock.setNow(clock.now() + 250);
+      return restingSkewChase;
+    });
+    await clock.advance(300);
+    await new Promise<void>((r) => setImmediate(r));
+    expect(replaceOptionOrderSpy).toHaveBeenCalledTimes(1);
+    engine.abortAllActiveChases();
+    brokerOrders = [];
+
+    // 3. SMART market fallback re-fetches fresh quote AFTER refreshPositionsAfterCancel and aborts if spread blows out
+    const restingFallbackBlowout: BrokerOrder = {
+      brokerOrderId: 'brk-fb-blowout-1',
+      refId: '33333333-3333-4333-8333-333333333333',
+      accountNumber: 'ACCT-A',
+      chainSymbol: 'SPY',
+      legs: [{ optionId, side: 'sell', positionEffect: 'close', ratioQuantity: 1 }],
+      isMultiLeg: false,
+      quantity: 2,
+      processedQuantity: 0,
+      remainingQuantity: 2,
+      limitPriceSubCents: 20_000,
+      orderType: 'limit',
+      timeInForce: 'gfd',
+      state: 'confirmed',
+      isReplaceable: false,
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    };
+    brokerOrders = [];
+    positions = [makePosition({ optionId, quantity: 2, availableQty: 2 })];
+    cachedQuote = makeQuote({
+      optionId,
+      bidSubCents: 20_000,
+      askSubCents: 21_000,
+      markSubCents: 20_500,
+      quoteAsOfMs: clock.now(),
+    });
+    placeOptionOrderSpy.mockClear();
+    placeOptionOrderSpy.mockResolvedValueOnce(restingFallbackBlowout);
+
+    await engine.submitOrder({
+      refId: '33333333-3333-4333-8333-333333333333',
+      intent: makeIntent({
+        optionId,
+        action: 'STC',
+        orderType: 'smart_chase',
+        quantity: 2,
+        smartMaxSteps: 1,
+        smartStepIntervalMs: 200,
+        smartFallbackToMarket: true,
+        ackWideSpread: true,
+      }),
+    });
+    brokerOrders = [restingFallbackBlowout];
+
+    // Pre-cancel cached quote is fresh (200ms <= 1000ms) & healthy ($2.00 x $2.10), cancel succeeds immediately,
+    // then the FORCED post-cancel quote re-fetch returns a blown-out flash stub quote ($0.05 x $3.10)!
+    let postCancelFetchCalled = 0;
+    getOptionQuotesSpy.mockImplementation(async () => {
+      postCancelFetchCalled += 1;
+      const stub = makeQuote({
+        optionId,
+        bidSubCents: 500, // $0.05 stub bid
+        askSubCents: 31_000, // $3.10 blown-out ask
+        markSubCents: 15_750,
+        quoteAsOfMs: clock.now(),
+      });
+      return new Map([[optionId, stub]]);
+    });
+    cancelOptionOrderSpy.mockImplementationOnce(async () => {
+      positions = [makePosition({ optionId, quantity: 2, availableQty: 2 })];
+      return {
+        ...restingFallbackBlowout,
+        state: 'cancelled',
+        remainingQuantity: 0,
+      } satisfies BrokerOrder;
+    });
+
+    toasts.length = 0;
+    await clock.advance(200);
+    await new Promise<void>((r) => setImmediate(r));
+    // Only the initial SMART limit order was placed — market fallback was ABORTED after post-cancel quote re-fetch!
+    expect(placeOptionOrderSpy).toHaveBeenCalledTimes(1);
+    expect(postCancelFetchCalled).toBe(1);
+    expect(
+      toasts.some(
+        (t) =>
+          /SMART Market Fallback Aborted/i.test(t.title) &&
+          /NO resting order remains/i.test(t.detail ?? ''),
+      ),
+    ).toBe(true);
+
+    // 4. SMART market fallback ALSO aborts when post-cancel quote refresh fails (rejects)
+    const restingFallbackFail: BrokerOrder = {
+      ...restingFallbackBlowout,
+      brokerOrderId: 'brk-fb-fail-2',
+      refId: '44444444-4444-4444-8444-444444444444',
+    };
+    brokerOrders = [];
+    cachedQuote = makeQuote({
+      optionId,
+      bidSubCents: 20_000,
+      askSubCents: 21_000,
+      markSubCents: 20_500,
+      quoteAsOfMs: clock.now(),
+    });
+    placeOptionOrderSpy.mockClear();
+    placeOptionOrderSpy.mockResolvedValueOnce(restingFallbackFail);
+    getOptionQuotesSpy.mockImplementation(async () => {
+      return new Map([[optionId, { ...cachedQuote!, quoteAsOfMs: clock.now() }]]);
+    });
+
+    await engine.submitOrder({
+      refId: '44444444-4444-4444-8444-444444444444',
+      intent: makeIntent({
+        optionId,
+        action: 'STC',
+        orderType: 'smart_chase',
+        quantity: 2,
+        smartMaxSteps: 1,
+        smartStepIntervalMs: 200,
+        smartFallbackToMarket: true,
+        ackWideSpread: true,
+      }),
+    });
+    brokerOrders = [restingFallbackFail];
+
+    getOptionQuotesSpy.mockImplementation(async () => {
+      throw new Error('MCP quote stream hung');
+    });
+    cancelOptionOrderSpy.mockImplementationOnce(async () => {
+      positions = [makePosition({ optionId, quantity: 2, availableQty: 2 })];
+      return {
+        ...restingFallbackFail,
+        state: 'cancelled',
+        remainingQuantity: 0,
+      } satisfies BrokerOrder;
+    });
+
+    toasts.length = 0;
+    await clock.advance(200);
+    await new Promise<void>((r) => setImmediate(r));
+    expect(placeOptionOrderSpy).toHaveBeenCalledTimes(1);
+    expect(
+      toasts.some(
+        (t) =>
+          /SMART Market Fallback Aborted/i.test(t.title) &&
+          /Live quote refresh failed/i.test(t.detail ?? ''),
+      ),
+    ).toBe(true);
+
+    // 5. flattenPosition throws ExecutionError(..., 'QUOTE_UNAVAILABLE', 422) on zero quote instead of clamping to $0.01
+    brokerOrders = [];
+    positions = [makePosition({ optionId, quantity: 2, availableQty: 2 })];
+    cachedQuote = makeQuote({
+      optionId,
+      bidSubCents: 0,
+      askSubCents: 0,
+      markSubCents: 0,
+      lastTradeSubCents: 0,
+      quoteAsOfMs: clock.now(),
+    });
+    getOptionQuotesSpy.mockResolvedValue(new Map([[optionId, cachedQuote]]));
+    cancelOptionOrderSpy.mockClear();
+    placeOptionOrderSpy.mockClear();
+
+    let zeroFlattenErr: unknown = null;
+    try {
+      await engine.flattenPosition({ accountNumber: 'ACCT-A', optionId, aggressionTicks: 1 });
+    } catch (err) {
+      zeroFlattenErr = err;
+    }
+    expect(zeroFlattenErr).toBeInstanceOf(ExecutionError);
+    expect((zeroFlattenErr as ExecutionError).code).toBe('QUOTE_UNAVAILABLE');
+    expect((zeroFlattenErr as ExecutionError).statusCode).toBe(422);
+    expect(cancelOptionOrderSpy).not.toHaveBeenCalled();
+    expect(placeOptionOrderSpy).not.toHaveBeenCalled();
+
+    // 5b. Post-cancel zero quote ALSO throws ExecutionError('QUOTE_UNAVAILABLE', 422) and NEVER submits $0.01 limit!
+    cachedQuote = makeQuote({
+      optionId,
+      bidSubCents: 20_000,
+      askSubCents: 21_000,
+      markSubCents: 20_500,
+      quoteAsOfMs: clock.now(),
+    });
+    const restingBeforeZero: BrokerOrder = {
+      ...restingFallbackBlowout,
+      brokerOrderId: 'brk-zero-post-cancel',
+      refId: '55555555-5555-4555-8555-555555555556',
+      quantity: 1,
+      remainingQuantity: 1,
+    };
+    brokerOrders = [restingBeforeZero];
+    getOptionOrdersSpy.mockResolvedValue([restingBeforeZero]);
+    cancelOptionOrderSpy.mockImplementation(async (brokerOrderId: string) => {
+      await clock.advance(1_500);
+      const cancelledOrder: BrokerOrder = {
+        ...restingBeforeZero,
+        brokerOrderId,
+        state: 'cancelled',
+        remainingQuantity: 0,
+      };
+      brokerOrders = [cancelledOrder];
+      getOptionOrdersSpy.mockResolvedValue([cancelledOrder]);
+      // Quote collapses to $0.00 during cancel!
+      cachedQuote = makeQuote({
+        optionId,
+        bidSubCents: 0,
+        askSubCents: 0,
+        markSubCents: 0,
+        lastTradeSubCents: 0,
+        quoteAsOfMs: clock.now(),
+      });
+      getOptionQuotesSpy.mockResolvedValue(new Map([[optionId, cachedQuote]]));
+      return cancelledOrder;
+    });
+    let postCancelZeroErr: unknown = null;
+    try {
+      await engine.flattenPosition({ accountNumber: 'ACCT-A', optionId, aggressionTicks: 1 });
+    } catch (err) {
+      postCancelZeroErr = err;
+    }
+    expect(postCancelZeroErr).toBeInstanceOf(ExecutionError);
+    expect((postCancelZeroErr as ExecutionError).code).toBe('QUOTE_UNAVAILABLE');
+    expect((postCancelZeroErr as ExecutionError).statusCode).toBe(422);
+    expect(placeOptionOrderSpy).not.toHaveBeenCalled();
+
+    // 6. cancelEpochs map is bounded to MAX_CANCEL_EPOCHS (1000)
+    const internalEngine = engine as unknown as {
+      bumpCancelEpoch: (optId?: string) => void;
+      cancelEpochs: Map<string, number>;
+    };
+    for (let idx = 0; idx < 1_200; idx++) {
+      internalEngine.bumpCancelEpoch(`opt-bounded-${idx}`);
+    }
+    expect(internalEngine.cancelEpochs.size).toBeLessThanOrEqual(1_000);
 
     rateGovernor.dispose();
     ledger.close();

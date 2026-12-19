@@ -117,6 +117,7 @@ interface StrikeLadderProps {
   isLiveMode?: boolean;
   isFrozenQuotes: boolean;
   isStaleTransition?: boolean;
+  isChainLoading?: boolean;
   ticketQty: number;
   orderType: OrderExecutionType;
   tradableOptionIds?: ReadonlySet<string>;
@@ -310,8 +311,17 @@ const TickCellButton = React.memo<TickCellButtonProps>(
     onSelectSide,
     onDirectFire,
   }) => {
-    const flashRef = usePriceFlashRef(priceSubCents, contractKey);
-    const canDirectFire = directFireActive && Boolean(quote) && priceSubCents > 0;
+    const overnightLiveMarkSubCents =
+      priceSubCents <= 0 &&
+      quote?.overnightMarkOnly &&
+      !quote?.overnightStaleRth &&
+      quote.markSubCents > 0
+        ? quote.markSubCents
+        : 0;
+    const displayPriceSubCents = priceSubCents > 0 ? priceSubCents : overnightLiveMarkSubCents;
+    const flashRef = usePriceFlashRef(displayPriceSubCents, contractKey);
+    const canDirectFire =
+      directFireActive && Boolean(quote) && priceSubCents > 0 && !quote?.overnightMarkOnly;
     const isShortEntry = action === 'STO';
     const isOpeningMarket = (action === 'BTO' || action === 'STO') && orderType === 'market';
 
@@ -359,9 +369,11 @@ const TickCellButton = React.memo<TickCellButtonProps>(
       ? `⚡ DIRECT ${modeTag} ${action} ${ticketQty}× @ $${formatSubCentsPlain(priceSubCents)} (${
           hold.effectiveMode === 'ARMED_HOLD' ? `Hold ${directHoldMs}ms` : '1-Click'
         })`
-      : quote?.overnightMarkOnly
-        ? `GTH 15s Mark $${formatSubCentsPlain(priceSubCents)} (NBBO paused overnight) — click to load ${action}`
-        : side === 'bid'
+      : quote?.overnightStaleRth
+        ? `Overnight GTH quote stale (awaiting live 24/5 mark) — click to inspect`
+        : quote?.overnightMarkOnly
+          ? `GTH 15s Mark $${formatSubCentsPlain(quote.markSubCents)} (NBBO paused overnight) — click to load ${action}`
+          : side === 'bid'
           ? action === 'STC'
             ? 'Load STC (Sell to Close) @ BID'
             : 'Load STO (Sell to Open SHORT) @ BID'
@@ -450,6 +462,8 @@ const TickCellButton = React.memo<TickCellButtonProps>(
             <span className="text-compact font-bold text-white tracking-tight">{action}</span>
           ) : priceSubCents > 0 ? (
             formatSubCentsPlain(priceSubCents)
+          ) : overnightLiveMarkSubCents > 0 ? (
+            <span className="opacity-70">{formatSubCentsPlain(overnightLiveMarkSubCents)}</span>
           ) : (
             '—'
           )}
@@ -472,6 +486,7 @@ export const StrikeLadder = React.memo<StrikeLadderProps>(
     isLiveMode = false,
     isFrozenQuotes,
     isStaleTransition = false,
+    isChainLoading = false,
     ticketQty,
     orderType,
     tradableOptionIds,
@@ -651,7 +666,13 @@ export const StrikeLadder = React.memo<StrikeLadderProps>(
         }
         // Respect held inventory on row-body click!
         const action: OptionAction = heldQty > 0 ? 'STC' : heldQty < 0 ? 'BTC' : 'BTO';
-        const mid = computeMidSubCents(quote.bidSubCents, quote.askSubCents, quote.minTicks);
+        const mid = computeMidSubCents(
+          quote.bidSubCents,
+          quote.askSubCents,
+          quote.minTicks,
+          undefined,
+          quote.markSubCents,
+        );
         onSelectContract({ quote, action, limitPriceSubCents: mid, pegSource: 'MID' });
       },
       [onSelectContract, onFocusStrikeIndex],
@@ -690,7 +711,12 @@ export const StrikeLadder = React.memo<StrikeLadderProps>(
 
     const upUnderlying = chain.underlyingChangePct >= 0;
     const directFireActive =
-      directFireEnabled && isLiveMode && safetyMode !== 'SAFE' && !isFrozenQuotes && !isStaleTransition;
+      directFireEnabled &&
+      isLiveMode &&
+      safetyMode !== 'SAFE' &&
+      !isFrozenQuotes &&
+      !isStaleTransition &&
+      !isChainLoading;
     const directHintPrefix = directFireActive ? '⚡ ' : '';
 
     const sizeRatioOf = (sz: number | null | undefined) => {

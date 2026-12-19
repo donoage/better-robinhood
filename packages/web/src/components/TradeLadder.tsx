@@ -247,7 +247,13 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       quote && quote.askSubCents > 0 ? roundToTick(quote.askSubCents, quote.minTicks, 'up') : 0;
 
     const liveMidSubCents = quote
-      ? computeMidSubCents(quote.bidSubCents, quote.askSubCents, quote.minTicks)
+      ? computeMidSubCents(
+          quote.bidSubCents,
+          quote.askSubCents,
+          quote.minTicks,
+          undefined,
+          quote.markSubCents,
+        )
       : 0;
 
     const liveMarkSubCents = quote
@@ -276,8 +282,12 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     const requires0DteAckForOpen = is0Dte && (policy?.require0dteAck ?? true);
 
     const spreadBps = quote ? computeSpreadBps(quote.bidSubCents, quote.askSubCents) : 0;
-    const isOvernightMarkOnly = Boolean(quote?.overnightMarkOnly);
-    const isWideSpread = isOvernightMarkOnly || spreadBps >= (policy?.spreadWarningBps ?? 500);
+    const isOvernightStaleRth = Boolean(quote?.overnightStaleRth);
+    const isOvernightMarkOnly = Boolean(quote?.overnightMarkOnly && !isOvernightStaleRth);
+    const hasOvernightNbboPause = isOvernightMarkOnly || isOvernightStaleRth;
+    const isWideSpread =
+      !isOvernightStaleRth &&
+      (isOvernightMarkOnly || spreadBps >= (policy?.spreadWarningBps ?? 500));
 
     const heldLongQty = position && position.positionType === 'long' ? position.availableQty : 0;
     const heldShortQty = position && position.positionType === 'short' ? position.availableQty : 0;
@@ -1223,6 +1233,9 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         if (!isAccountTradable) return 'Active account is read-only — switch to Agentic account';
         if (!isLiveMode) return 'READ-ONLY mode active — enable LIVE trading to execute';
         if (isFrozenQuotes) return 'Quotes are FROZEN — execution paused';
+        if (isOvernightStaleRth) {
+          return 'Stale RTH quote — execution blocked awaiting live 24/5 mark';
+        }
         if (resolved.blockedReason) return resolved.blockedReason;
         const isOpeningOrder =
           resolved.action === 'BTO' ||
@@ -1252,6 +1265,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         isAccountTradable,
         isLiveMode,
         isFrozenQuotes,
+        isOvernightStaleRth,
         requires0DteAckForOpen,
         ack0dte,
         isWideSpread,
@@ -2144,7 +2158,14 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
             </div>
 
             <div className="flex items-center gap-1.5">
-              {isWideSpread && (
+              {isOvernightStaleRth ? (
+                <span
+                  title="Stale RTH close quote — awaiting live 24/5 overnight mark (execution blocked)"
+                  className="px-1 py-px rounded-[4px] font-mono-num text-2xs font-semibold bg-[#D1594D]/14 text-[#EDA199] border border-[#D1594D]/35"
+                >
+                  Stale RTH
+                </span>
+              ) : isWideSpread ? (
                 <span
                   title={
                     isOvernightMarkOnly
@@ -2159,7 +2180,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                 >
                   {isOvernightMarkOnly ? 'GTH 15s' : `${(spreadBps / 100).toFixed(0)}% spread`}
                 </span>
-              )}
+              ) : null}
               <span
                 title={executionBadge.title}
                 className={`font-mono-num text-compact font-semibold ${executionBadge.className}`}
@@ -2200,14 +2221,16 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
             <button
               type="button"
               disabled={
-                busy || !isLiveMode || !isAccountTradable || isFrozenQuotes || isOvernightMarkOnly || safeBidSubCents <= 0
+                busy || !isLiveMode || !isAccountTradable || isFrozenQuotes || hasOvernightNbboPause || safeBidSubCents <= 0
               }
               onPointerDown={handleIntentWarmQuote}
               onClick={handleJoinBid}
               title={
-                isOvernightMarkOnly
-                  ? 'NBBO paused overnight — click any price row to place a limit order'
-                  : `Join Bid @ $${formatSubCentsPlain(safeBidSubCents)}`
+                isOvernightStaleRth
+                  ? 'Stale RTH quote — execution blocked awaiting live 24/5 mark'
+                  : isOvernightMarkOnly
+                    ? 'NBBO paused overnight — click any price row to place a limit order'
+                    : `Join Bid @ $${formatSubCentsPlain(safeBidSubCents)}`
               }
               className="h-6 rounded-[4px] border font-medium text-data tracking-tight transition-colors bg-[#26A69A]/10 border-[#26A69A]/30 text-[#A7E6DF] hover:bg-[#163834] hover:border-[#26A69A]/50 disabled:opacity-40 disabled:cursor-not-allowed"
             >
@@ -2216,14 +2239,16 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
             <button
               type="button"
               disabled={
-                busy || !isLiveMode || !isAccountTradable || isFrozenQuotes || isOvernightMarkOnly || safeAskSubCents <= 0
+                busy || !isLiveMode || !isAccountTradable || isFrozenQuotes || hasOvernightNbboPause || safeAskSubCents <= 0
               }
               onPointerDown={handleIntentWarmQuote}
               onClick={handleJoinAsk}
               title={
-                isOvernightMarkOnly
-                  ? 'NBBO paused overnight — click any price row to place a limit order'
-                  : `Join Ask @ $${formatSubCentsPlain(safeAskSubCents)}`
+                isOvernightStaleRth
+                  ? 'Stale RTH quote — execution blocked awaiting live 24/5 mark'
+                  : isOvernightMarkOnly
+                    ? 'NBBO paused overnight — click any price row to place a limit order'
+                    : `Join Ask @ $${formatSubCentsPlain(safeAskSubCents)}`
               }
               className="h-6 rounded-[4px] border font-medium text-data tracking-tight transition-colors bg-[#D1594D]/10 border-[#D1594D]/30 text-[#F2BCB6] hover:bg-[#3B1E1C] hover:border-[#D1594D]/50 disabled:opacity-40 disabled:cursor-not-allowed"
             >
@@ -2813,8 +2838,8 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
             {priceRows.map((rowPrice) => {
               const isMarkRow = roundedMarkSubCents > 0 && rowPrice === roundedMarkSubCents;
               const isAnchorRow = effectiveAnchorSubCents > 0 && rowPrice === effectiveAnchorSubCents;
-              const isBidRow = !isOvernightMarkOnly && safeBidSubCents > 0 && rowPrice === safeBidSubCents;
-              const isAskRow = !isOvernightMarkOnly && safeAskSubCents > 0 && rowPrice === safeAskSubCents;
+              const isBidRow = !hasOvernightNbboPause && safeBidSubCents > 0 && rowPrice === safeBidSubCents;
+              const isAskRow = !hasOvernightNbboPause && safeAskSubCents > 0 && rowPrice === safeAskSubCents;
               const isLastRow = roundedLastSubCents > 0 && rowPrice === roundedLastSubCents;
               const isAvgRow = hasPosition && roundedAvgCostSubCents > 0 && rowPrice === roundedAvgCostSubCents;
 
@@ -2925,9 +2950,11 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
           <span className="inline-flex items-center gap-1 min-w-0 truncate">
             <Zap className="w-2.5 h-2.5 text-[#D4A14B] shrink-0" />
             <span className="truncate">
-              {isOvernightMarkOnly
-                ? `GTH 15s Mark $${formatSubCentsPlain(roundedMarkSubCents)} · NBBO paused`
-                : `Bid $${formatSubCentsPlain(safeBidSubCents)} · Ask $${formatSubCentsPlain(safeAskSubCents)}`}
+              {isOvernightStaleRth
+                ? `Stale RTH Close $${formatSubCentsPlain(roundedMarkSubCents)} · Exec blocked`
+                : isOvernightMarkOnly
+                  ? `GTH 15s Mark $${formatSubCentsPlain(roundedMarkSubCents)} · NBBO paused`
+                  : `Bid $${formatSubCentsPlain(safeBidSubCents)} · Ask $${formatSubCentsPlain(safeAskSubCents)}`}
             </span>
           </span>
           <div className="inline-flex items-center gap-1 shrink-0">

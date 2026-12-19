@@ -671,11 +671,13 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                                   costBasisCents,
                                 )}`
                           }${
-                            pos.overnightMarkOnly
-                              ? ' · GTH 15s Mark (NBBO paused)'
-                              : ` · NBBO $${formatSubCentsPlain(pos.bidSubCents)} × $${formatSubCentsPlain(
-                                  pos.askSubCents,
-                                )}`
+                            pos.overnightStaleRth
+                              ? ' · Stale RTH Close (awaiting 24/5 mark)'
+                              : pos.overnightMarkOnly
+                                ? ' · GTH 15s Mark (NBBO paused)'
+                                : ` · NBBO $${formatSubCentsPlain(pos.bidSubCents)} × $${formatSubCentsPlain(
+                                    pos.askSubCents,
+                                  )}`
                           }${!pos.overnightMarkOnly && isWideSpread ? ` · Spread ${(spreadBps / 100).toFixed(1)}%` : ''}${
                             pos.delta != null ? ` · Δ ${pos.delta.toFixed(2)}` : ''
                           }${pos.theta != null ? ` · θ ${pos.theta.toFixed(2)}` : ''}`}
@@ -696,7 +698,14 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                               className="text-[#D1D5DB] font-semibold"
                             />
                           </span>
-                          {pos.overnightMarkOnly ? (
+                          {pos.overnightStaleRth ? (
+                            <span
+                              title="Stale RTH close quote (awaiting live 24/5 overnight mark — execution blocked)"
+                              className="hidden @[440px]:inline-flex items-center px-1 py-px rounded-[3px] bg-[#D4A14B]/14 border border-[#D4A14B]/35 text-2xs font-semibold text-[#E6C27D] shrink-0"
+                            >
+                              Stale RTH
+                            </span>
+                          ) : pos.overnightMarkOnly ? (
                             <span
                               title="Live 15s overnight mark via Robinhood 24/5 feed (Robinhood MCP option bid/ask pauses outside RTH)"
                               className="hidden @[440px]:inline-flex items-center px-1 py-px rounded-[3px] bg-[#26A69A]/12 border border-[#26A69A]/28 text-2xs font-semibold text-[#64CFC4] shrink-0"

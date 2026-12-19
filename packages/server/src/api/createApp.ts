@@ -412,6 +412,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
   // Live in-memory broker cache
   let snapshotSeq = 0;
   let lastPollSuccessMs = 0;
+  let lastQuotePollSuccessMs = 0;
   let accounts: Account[] = [];
   let activeAccountNumber: string | null = null;
   let loadedPositionsAccountNumber: string | null = null;
@@ -488,7 +489,8 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     let result: OptionContractQuote;
     const isStaleRthRegression =
       Boolean(prev?.overnightMarkOnly) &&
-      !incoming.overnightMarkOnly &&
+      !prev?.overnightStaleRth &&
+      (!incoming.overnightMarkOnly || Boolean(incoming.overnightStaleRth)) &&
       (prev?.quoteUpdatedAtMs ?? 0) > 0 &&
       (incoming.quoteUpdatedAtMs ?? 0) > 0 &&
       prev!.quoteUpdatedAtMs! > incoming.quoteUpdatedAtMs!;
@@ -986,6 +988,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       snapshotSeq,
       serverNowMs: nowMs,
       lastPollSuccessMs,
+      lastQuotePollSuccessMs,
       isSimServer,
       transportState: mcpClient.getTransportState(),
       transportMessage: mcpClient.getTransportMessage(),
@@ -1019,6 +1022,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
 
   let hasEverHadWsClient = false;
   let lastIdleBackgroundTickMs = 0;
+  let lastClosedBackgroundTickMs = 0;
 
   function broadcastSnapshot(): void {
     if (wsClients.size === 0) return;
@@ -1082,6 +1086,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     const data: QuoteDeltaPayload = {
       serverNowMs: clock.now(),
       lastPollSuccessMs,
+      lastQuotePollSuccessMs,
       activeAccountNumber,
       optionQuotes: latestOptionQuotes,
       underlyingQuotes: latestUnderlyingQuotes,
@@ -1368,7 +1373,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     lane: RequestLane,
     signal?: AbortSignal,
     optsHint?: { underlyingPriceSubCents?: number; strikeRadius?: number },
-  ): Promise<OptionInstrumentInfo[]> {
+  ): Promise<{ instruments: OptionInstrumentInfo[]; complete: boolean }> {
     const key = `${symbol.toUpperCase()}:${chainId}:${expirationDate}`;
     const cached = chainInstrumentsCache.get(key);
     const spot = optsHint?.underlyingPriceSubCents ?? 0;
@@ -1376,13 +1381,22 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     const wantsAll = radius >= 50 || spot <= 0;
     const minAbove = wantsAll ? 0 : Math.max(radius + 8, 20);
 
+    const countSidesAboveSpot = (list: OptionInstrumentInfo[]): { calls: number; puts: number } => {
+      const callAbove = new Set<number>();
+      const putAbove = new Set<number>();
+      for (const inst of list) {
+        if (inst.strikeSubCents > spot) {
+          if (inst.optionType === 'call') callAbove.add(inst.strikeSubCents);
+          else putAbove.add(inst.strikeSubCents);
+        }
+      }
+      return { calls: callAbove.size, puts: putAbove.size };
+    };
+
     const hasEnoughAboveSpot = (list: OptionInstrumentInfo[]): boolean => {
       if (wantsAll) return false;
-      const above = new Set<number>();
-      for (const inst of list) {
-        if (inst.strikeSubCents > spot) above.add(inst.strikeSubCents);
-      }
-      return above.size >= minAbove;
+      const counts = countSidesAboveSpot(list);
+      return counts.calls >= minAbove && counts.puts >= minAbove;
     };
 
     const cacheFresh = Boolean(cached && clock.now() - cached.fetchedAtMs < 5 * 60_000);
@@ -1391,7 +1405,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       cached &&
       (cached.complete || (cached.ascendingOrdered && hasEnoughAboveSpot(cached.instruments)))
     ) {
-      return cached.instruments;
+      return { instruments: cached.instruments, complete: cached.complete };
     }
 
     const startCursor = cacheFresh && cached && !cached.complete ? cached.nextCursor : null;
@@ -1399,11 +1413,8 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     const baseAscendingOrdered = startCursor && cached ? cached.ascendingOrdered : true;
     const existingAboveCount = (() => {
       if (wantsAll || !baseAscendingOrdered || baseList.length === 0) return 0;
-      const above = new Set<number>();
-      for (const inst of baseList) {
-        if (inst.strikeSubCents > spot) above.add(inst.strikeSubCents);
-      }
-      return above.size;
+      const counts = countSidesAboveSpot(baseList);
+      return Math.min(counts.calls, counts.puts);
     })();
     const remainingAboveNeeded = wantsAll ? 0 : Math.max(1, minAbove - existingAboveCount);
     const startEpoch = authSessionEpoch;
@@ -1465,7 +1476,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       signal,
     );
 
-    return persistInstrumentsProgress(paged);
+    return { instruments: persistInstrumentsProgress(paged), complete: paged.complete };
   }
 
   /**
@@ -1662,11 +1673,15 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
             if (isFresh && existing) {
               if (existing.complete) continue;
               if (existing.ascendingOrdered && minAboveTarget > 0) {
-                const above = new Set<number>();
+                const callAbove = new Set<number>();
+                const putAbove = new Set<number>();
                 for (const inst of existing.instruments) {
-                  if (inst.strikeSubCents > spotSubCents) above.add(inst.strikeSubCents);
+                  if (inst.strikeSubCents > spotSubCents) {
+                    if (inst.optionType === 'call') callAbove.add(inst.strikeSubCents);
+                    else putAbove.add(inst.strikeSubCents);
+                  }
                 }
-                if (above.size >= minAboveTarget) continue;
+                if (callAbove.size >= minAboveTarget && putAbove.size >= minAboveTarget) continue;
               }
             }
             if (chainPrefetchInFlight.has(cacheKey)) continue;
@@ -1933,6 +1948,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         unrealizedPnlPct,
         quoteAsOfMs: q.quoteAsOfMs,
         ...(q.overnightMarkOnly ? { overnightMarkOnly: true } : { overnightMarkOnly: undefined }),
+        ...(q.overnightStaleRth ? { overnightStaleRth: true } : { overnightStaleRth: undefined }),
       };
     });
   }
@@ -2001,6 +2017,9 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
 
       if (!hasFreshCachedEq) {
         recordEquityQuotes(eqQuotes);
+        if (eqQuotes.size > 0) {
+          lastQuotePollSuccessMs = clock.now();
+        }
         equityPositions = mergeQuotesIntoEquityPositions(equityPositions);
       }
 
@@ -2034,10 +2053,17 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         if (exactSymOpt) chosenChainId = exactSymOpt.chainId;
       }
 
-      const instruments = await getCachedInstruments(upper, chosenChainId, chosenExp, lane, myAbort.signal, {
-        underlyingPriceSubCents,
-        strikeRadius: clampedRadius,
-      });
+      const { instruments, complete: instrumentsComplete } = await getCachedInstruments(
+        upper,
+        chosenChainId,
+        chosenExp,
+        lane,
+        myAbort.signal,
+        {
+          underlyingPriceSubCents,
+          strikeRadius: clampedRadius,
+        },
+      );
       if (myAbort.signal.aborted) {
         throw new AbortError('Chain load aborted');
       }
@@ -2095,6 +2121,9 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         const mergedQuote = upsertQuoteRaceSafe(q);
         mergedQuotes.set(mergedQuote.optionId, mergedQuote);
       }
+      if (quotes.size > 0) {
+        lastQuotePollSuccessMs = clock.now();
+      }
 
       // Build held quantities lookup from active positions
       const heldByOptionId = new Map<string, number>();
@@ -2126,6 +2155,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         expirations: chainMeta.expirations,
         selectedExpiration: chosenExp,
         strikes,
+        truncated: !instrumentsComplete,
         asOfMs: clock.now(),
       };
       if (!previewOnly && reqSeq === chainRequestSeq && startEpoch === authSessionEpoch && !isClosing) {
@@ -2298,6 +2328,67 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     const startEpoch = authSessionEpoch;
     try {
       const now = clock.now();
+      const polledAcct = activeAccountNumber;
+      const armedSymbols = triggerEngine.getArmedUnderlyingSymbols(polledAcct);
+      const armedOptionIds = triggerEngine.getArmedOptionIdsForWarmth(polledAcct);
+
+      // Gate idle zero-tab & off-hours backoff BEFORE advancing fastQuoteTickCount or rotation cursors
+      // so off-hours cadence never causes fastQuoteTickCount % 3 watchlist starvation or cursor skips.
+      const hasArmedTriggers = armedSymbols.length > 0 || armedOptionIds.length > 0;
+      const hasWorkingPre = brokerOrders.some((o) =>
+        ['queued', 'confirmed', 'partially_filled', 'unconfirmed', 'pending_approval'].includes(
+          o.state.toLowerCase(),
+        ),
+      );
+      if (
+        hasEverHadWsClient &&
+        wsClients.size === 0 &&
+        !hasWorkingPre &&
+        !hasArmedTriggers &&
+        now - lastIdleBackgroundTickMs < 15_000
+      ) {
+        return;
+      }
+      if (hasEverHadWsClient && wsClients.size === 0 && !hasWorkingPre && !hasArmedTriggers) {
+        lastIdleBackgroundTickMs = now;
+      }
+
+      // Off-hours conservation: when options markets for both activeChain and held positions are CLOSED
+      // (and no working orders, armed triggers, or active equity extended-hours session exist), slow
+      // background polling while keeping safe headroom below policy.frozenQuoteBlockMs when a tab is open.
+      const ignoreClosed = opts.ignoreMarketClosed ?? isSimServer;
+      const activeSession = getMarketSessionStatus(
+        now,
+        activeChain?.symbol ?? selectedChainSymbol,
+        activeChain?.selectedExpiration,
+      );
+      const etNow = getEasternParts(now);
+      const isUsEquityExtended =
+        activeSession.label !== 'Market Holiday' &&
+        etNow.dayOfWeek >= 1 &&
+        etNow.dayOfWeek <= 5 &&
+        etNow.minutesFromMidnight >= 4 * 60 &&
+        etNow.minutesFromMidnight < 20 * 60;
+      const isAllClosed =
+        !ignoreClosed &&
+        activeSession.state === 'CLOSED' &&
+        !(isUsEquityExtended && (wsClients.size > 0 || equityPositions.length > 0)) &&
+        !optionPositions.some(
+          (p) =>
+            getMarketSessionStatus(now, p.symbol, p.expirationDate, p.settleOnOpen).state !==
+            'CLOSED',
+        );
+      if (isAllClosed && !hasWorkingPre && !hasArmedTriggers) {
+        const closedIntervalMs =
+          wsClients.size > 0
+            ? Math.min(12_000, Math.max(2_000, ledger.getRiskPolicy().frozenQuoteBlockMs - 4_000))
+            : 15_000;
+        if (now - lastClosedBackgroundTickMs < closedIntervalMs) {
+          return;
+        }
+        lastClosedBackgroundTickMs = now;
+      }
+
       fastQuoteTickCount += 1;
 
       // 1. Collect held option IDs + active chain option IDs ordered outward from ATM
@@ -2324,10 +2415,6 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       // then held positions (rotating if >25),
       // then ALL visible activeChain contracts up to MAX_BATCH=50 in ONE single MCP call
       // (so a full ±12 chain of 50 contracts refreshes 100% live every tick, and ±20 rotates in 2 ticks).
-      const polledAcct = activeAccountNumber;
-      const armedSymbols = triggerEngine.getArmedUnderlyingSymbols(polledAcct);
-      const armedOptionIds = triggerEngine.getArmedOptionIdsForWarmth(polledAcct);
-
       const MAX_BATCH = 50;
       const batchSet = new Set<string>();
       for (const fId of focusedOptionIds) {
@@ -2381,27 +2468,6 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         }
       }
       const batchIds = [...batchSet];
-
-      // Check idle zero-tab conservation: once a browser tab has connected and later all tabs close,
-      // back off to 15s polling when no working orders or armed triggers exist (keeping 6-token burst primed).
-      const hasArmedTriggers = armedSymbols.length > 0 || armedOptionIds.length > 0;
-      const hasWorkingPre = brokerOrders.some((o) =>
-        ['queued', 'confirmed', 'partially_filled', 'unconfirmed', 'pending_approval'].includes(
-          o.state.toLowerCase(),
-        ),
-      );
-      if (
-        hasEverHadWsClient &&
-        wsClients.size === 0 &&
-        !hasWorkingPre &&
-        !hasArmedTriggers &&
-        now - lastIdleBackgroundTickMs < 15_000
-      ) {
-        return;
-      }
-      if (hasEverHadWsClient && wsClients.size === 0 && !hasWorkingPre && !hasArmedTriggers) {
-        lastIdleBackgroundTickMs = now;
-      }
 
       // 1 & 2. Run 50-contract option quotes AND underlying equity/index quotes IN PARALLEL:
       //        poll priority symbols (armed + activeChain + held option/equity positions) every tick,
@@ -2458,6 +2524,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
           deltaTouchedChain = true;
         }
         lastPollSuccessMs = clock.now();
+        lastQuotePollSuccessMs = lastPollSuccessMs;
         quotesUpdatedForBroadcast = true;
       }
 
@@ -2465,6 +2532,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         const eqResult = applyEquityQuotesUpdate(eqQuotesRes.value, deltaUnderlyingSymbols);
         deltaTouchedEquityPositions = eqResult.touchedEquityPositions;
         if (eqResult.touchedChain) deltaTouchedChain = true;
+        lastQuotePollSuccessMs = clock.now();
         quotesUpdatedForBroadcast = true;
       }
 
@@ -2723,6 +2791,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         if (applyActiveChainOptionQuotes(mergedFreshQuotes, false)) {
           deltaTouchedChain = true;
         }
+        lastQuotePollSuccessMs = clock.now();
         updatedSnapshotState = true;
       }
 
@@ -2730,6 +2799,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         const eqResult = applyEquityQuotesUpdate(eqQuotesRes.value, deltaUnderlyingSymbols);
         deltaTouchedEquityPositions = eqResult.touchedEquityPositions;
         if (eqResult.touchedChain) deltaTouchedChain = true;
+        lastQuotePollSuccessMs = clock.now();
         updatedSnapshotState = true;
       }
 
@@ -2922,6 +2992,9 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
             for (const q of posQuotesRes.value.values()) {
               upsertQuoteRaceSafe(q);
             }
+            if (posQuotesRes.value.size > 0) {
+              lastQuotePollSuccessMs = clock.now();
+            }
           }
           const refreshedPositions = mergeQuotesIntoOptionPositions(rawOptPos);
           optionPositions = refreshedPositions;
@@ -2930,6 +3003,9 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
 
           if (eqQuotesRes.status === 'fulfilled' && eqQuotesRes.value) {
             recordEquityQuotes(eqQuotesRes.value);
+            if (eqQuotesRes.value.size > 0) {
+              lastQuotePollSuccessMs = clock.now();
+            }
             if (acct === activeAccountNumber) {
               equityPositions = mergeQuotesIntoEquityPositions(equityPositions);
             }
@@ -3032,6 +3108,9 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       for (const q of posQuotes.values()) {
         upsertQuoteRaceSafe(q);
       }
+      if (posQuotes.size > 0) {
+        lastQuotePollSuccessMs = clock.now();
+      }
     }
     const missingEqSyms = [
       ...new Set(eqPos.map((p) => p.symbol.toUpperCase()).filter((s) => s && !equityQuoteCache.has(s))),
@@ -3043,6 +3122,9 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
           return buildSnapshot();
         }
         recordEquityQuotes(eqMap);
+        if (eqMap.size > 0) {
+          lastQuotePollSuccessMs = clock.now();
+        }
       } catch {
         // Best-effort quote enrichment on account switch
       }
@@ -3739,6 +3821,8 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       focusedOptionIds = [];
       quoteWarmInFlight.clear();
       lastPollSuccessMs = 0;
+      lastQuotePollSuccessMs = 0;
+      lastClosedBackgroundTickMs = 0;
       lastEquityPositionsPollMs = 0;
       lastOrdersPositionsPollMs = 0;
       quoteCache.clear();
@@ -3969,11 +4053,13 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
 
   registerTriggerRoutes(app, {
     ledger,
+    clock,
     entitlementManager,
     triggerEngine,
     mcpClient,
     instrumentCache,
     underlyingQuotesCache,
+    underlyingQuoteAsOfCache,
     maxArmedTriggersPerAccount: MAX_ARMED_TRIGGERS_PER_ACCOUNT,
     getActiveAccountNumber: () => activeAccountNumber,
     getOptionPositions: () => optionPositions,

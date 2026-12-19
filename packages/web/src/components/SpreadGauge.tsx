@@ -15,6 +15,7 @@ export interface SpreadGaugeProps {
   bidSize?: number | null;
   askSize?: number | null;
   overnightMarkOnly?: boolean;
+  overnightStaleRth?: boolean;
   action: OptionAction;
   spreadWarningBps: number;
   orderType?: OrderExecutionType;
@@ -38,6 +39,7 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
     bidSize,
     askSize,
     overnightMarkOnly,
+    overnightStaleRth,
     action,
     spreadWarningBps,
     orderType = 'limit',
@@ -196,8 +198,11 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
       }
     };
 
+    const canSnapMid =
+      isInteractive && midSubCents > 0 && !(Boolean(overnightStaleRth) && !hasBid && !hasAsk);
+
     const handleSnapMid = () => {
-      if (!isInteractive || midSubCents <= 0) return;
+      if (!canSnapMid) return;
       if (onPegMid) {
         onPegMid();
       } else {
@@ -221,7 +226,7 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
       const clickX = ((e.clientX - rect.left) / rect.width) * W;
       const targets: Array<{ x: number; run: () => void }> = [];
       if (hasBid) targets.push({ x: bidX, run: handleSnapBid });
-      if (midSubCents > 0) targets.push({ x: midX, run: handleSnapMid });
+      if (canSnapMid) targets.push({ x: midX, run: handleSnapMid });
       if (hasAsk) targets.push({ x: askX, run: handleSnapAsk });
       if (targets.length === 0) return;
       let best = targets[0]!;
@@ -252,39 +257,51 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
                 isPaper ? 'text-[#5C626E]' : 'text-[#8F95A0]'
               }`}
             >
-              {overnightMarkOnly ? 'GTH Overnight' : 'NBBO Depth'}
+              {overnightStaleRth
+                ? 'Stale RTH'
+                : overnightMarkOnly
+                  ? 'GTH Overnight'
+                  : 'NBBO Depth'}
             </span>
             <span
               title={
-                overnightMarkOnly
-                  ? 'Live 15s overnight mark from Robinhood 24/5 feed (Robinhood MCP option NBBO pauses outside RTH)'
-                  : hasBothSides
-                    ? `Bid-Ask spread: $${(spreadSubCents / SUBCENTS_PER_DOLLAR).toFixed(2)} (${(spreadBps / 100).toFixed(1)}% of mid)`
-                    : undefined
+                overnightStaleRth
+                  ? 'Stale RTH close quote — awaiting live 24/5 overnight mark (execution blocked)'
+                  : overnightMarkOnly
+                    ? 'Live 15s overnight mark from Robinhood 24/5 feed (Robinhood MCP option NBBO pauses outside RTH)'
+                    : hasBothSides
+                      ? `Bid-Ask spread: $${(spreadSubCents / SUBCENTS_PER_DOLLAR).toFixed(2)} (${(spreadBps / 100).toFixed(1)}% of mid)`
+                      : undefined
               }
               className={`font-mono-num px-1.5 py-px rounded-[4px] text-compact font-medium ${
-                overnightMarkOnly
+                overnightStaleRth
                   ? isPaper
-                    ? 'bg-[#1E8A7E]/[0.12] text-[#125C54]'
-                    : 'bg-[#26A69A]/[0.14] text-[#64CFC4]'
-                  : !hasBothSides || isWide
+                    ? 'bg-[#A97A26]/[0.14] text-[#8C641C]'
+                    : 'bg-[#D4A14B]/[0.14] text-[#D4A14B]'
+                  : overnightMarkOnly
                     ? isPaper
-                      ? 'bg-[#A97A26]/[0.14] text-[#8C641C]'
-                      : 'bg-[#D4A14B]/[0.14] text-[#D4A14B]'
-                    : isPaper
-                      ? 'bg-[#181A1E]/[0.06] text-[#5C626E]'
-                      : 'bg-white/[0.05] text-[#8F95A0]'
+                      ? 'bg-[#1E8A7E]/[0.12] text-[#125C54]'
+                      : 'bg-[#26A69A]/[0.14] text-[#64CFC4]'
+                    : !hasBothSides || isWide
+                      ? isPaper
+                        ? 'bg-[#A97A26]/[0.14] text-[#8C641C]'
+                        : 'bg-[#D4A14B]/[0.14] text-[#D4A14B]'
+                      : isPaper
+                        ? 'bg-[#181A1E]/[0.06] text-[#5C626E]'
+                        : 'bg-white/[0.05] text-[#8F95A0]'
               }`}
             >
-              {overnightMarkOnly
-                ? 'NBBO paused'
-                : hasBothSides
-                  ? `$${(spreadSubCents / SUBCENTS_PER_DOLLAR).toFixed(2)} · ${(spreadBps / 100).toFixed(1)}%`
-                  : hasBid
-                    ? 'No ask'
-                    : hasAsk
-                      ? 'No bid'
-                      : 'No NBBO'}
+              {overnightStaleRth
+                ? 'Awaiting 24/5 mark'
+                : overnightMarkOnly
+                  ? 'NBBO paused'
+                  : hasBothSides
+                    ? `$${(spreadSubCents / SUBCENTS_PER_DOLLAR).toFixed(2)} · ${(spreadBps / 100).toFixed(1)}%`
+                    : hasBid
+                      ? 'No ask'
+                      : hasAsk
+                        ? 'No bid'
+                        : 'No NBBO'}
             </span>
           </div>
 
@@ -299,7 +316,13 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
               >
                 <span className={isPaper ? 'text-[#A97A26]' : 'text-[#D4A14B]'}>⚡</span>
                 <span>
-                  {overnightMarkOnly ? 'GTH 15s MARK' : isBuy ? 'MID → ASK' : 'MID → BID'}
+                  {overnightStaleRth
+                    ? 'STALE RTH'
+                    : overnightMarkOnly
+                      ? 'GTH 15s MARK'
+                      : isBuy
+                        ? 'MID → ASK'
+                        : 'MID → BID'}
                 </span>
               </span>
             ) : isMarket ? (
@@ -561,7 +584,7 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
             type="button"
             aria-label="Snap to Mid"
             aria-pressed={midActive}
-            disabled={!isInteractive || midSubCents <= 0}
+            disabled={!canSnapMid}
             onClick={handleSnapMid}
             title={
               isInteractive

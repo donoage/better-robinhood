@@ -647,6 +647,9 @@ export function normalizeOptionPosition(
     ...((quoteOverride ? quoteOverride.overnightMarkOnly : Boolean(r['overnightMarkOnly']))
       ? { overnightMarkOnly: true }
       : {}),
+    ...((quoteOverride ? quoteOverride.overnightStaleRth : Boolean(r['overnightStaleRth']))
+      ? { overnightStaleRth: true }
+      : {}),
     dte: computeDte(expirationDate, nowMs),
     tradable: r['tradable'] === undefined ? true : Boolean(r['tradable']),
   };
@@ -792,6 +795,7 @@ export function normalizeOptionQuote(
     volume: r['volume'] !== undefined ? Math.max(0, toInt(r['volume'])) : null,
     quoteUpdatedAtMs,
     ...(r['overnightMarkOnly'] ? { overnightMarkOnly: true } : {}),
+    ...(r['overnightStaleRth'] ? { overnightStaleRth: true } : {}),
     // Always stamp MCP poll completion time for decoupled quote freshness gating
     quoteAsOfMs: nowMs,
   };

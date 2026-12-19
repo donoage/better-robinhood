@@ -197,11 +197,23 @@ export function computeMidSubCents(
   askSubCents: number,
   minTicks: MinTicks,
   side?: OptionSide,
+  fallbackMarkSubCents?: number,
 ): SubCents {
   if (side) {
-    return computeSideFavorableMidSubCents(side, bidSubCents, askSubCents, minTicks);
+    return computeSideFavorableMidSubCents(
+      side,
+      bidSubCents,
+      askSubCents,
+      minTicks,
+      fallbackMarkSubCents,
+    );
   }
-  if (bidSubCents <= 0 && askSubCents <= 0) return Math.max(100, minTicks.belowTickSubCents) as SubCents;
+  if (bidSubCents <= 0 && askSubCents <= 0) {
+    if (fallbackMarkSubCents !== undefined && Number.isFinite(fallbackMarkSubCents) && fallbackMarkSubCents > 0) {
+      return roundToTick(fallbackMarkSubCents, minTicks, 'nearest');
+    }
+    return Math.max(100, minTicks.belowTickSubCents) as SubCents;
+  }
   if (bidSubCents <= 0) return roundToTick(askSubCents, minTicks, 'nearest');
   if (askSubCents <= 0) return roundToTick(bidSubCents, minTicks, 'nearest');
   const rawMid = Math.round((bidSubCents + askSubCents) / 2);
@@ -237,9 +249,15 @@ export function computeSideFavorableMidSubCents(
   bidSubCents: number,
   askSubCents: number,
   minTicks: MinTicks,
+  fallbackMarkSubCents?: number,
 ): SubCents {
   const minFloor = Math.max(100, minTicks.belowTickSubCents);
-  if (bidSubCents <= 0 && askSubCents <= 0) return minFloor as SubCents;
+  if (bidSubCents <= 0 && askSubCents <= 0) {
+    if (fallbackMarkSubCents !== undefined && Number.isFinite(fallbackMarkSubCents) && fallbackMarkSubCents > 0) {
+      return roundToTick(fallbackMarkSubCents, minTicks, 'nearest');
+    }
+    return minFloor as SubCents;
+  }
   const safeBid = bidSubCents > 0 ? roundToTick(bidSubCents, minTicks, 'down') : 0;
   const safeAsk = askSubCents > 0 ? roundToTick(askSubCents, minTicks, 'up') : 0;
   if (safeBid <= 0) return (safeAsk || minFloor) as SubCents;

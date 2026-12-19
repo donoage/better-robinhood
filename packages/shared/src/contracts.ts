@@ -183,6 +183,7 @@ export const OptionPositionSchema = z.object({
   marketValueCents: z.number().int(),
   quoteAsOfMs: z.number().int(),
   overnightMarkOnly: z.boolean().optional(),
+  overnightStaleRth: z.boolean().optional(),
   dte: z.number().int(),
   tradable: z.boolean(),
 });
@@ -232,6 +233,7 @@ export const OptionContractQuoteSchema = z.object({
   volume: z.number().int().nonnegative().nullable().optional(),
   quoteUpdatedAtMs: z.number().int().nullable().optional(),
   overnightMarkOnly: z.boolean().optional(),
+  overnightStaleRth: z.boolean().optional(),
   quoteAsOfMs: z.number().int(),
 });
 export type OptionContractQuote = z.infer<typeof OptionContractQuoteSchema>;
@@ -254,6 +256,7 @@ export const ChainSnapshotSchema = z.object({
   expirations: z.array(z.string()),
   selectedExpiration: z.string(),
   strikes: z.array(StrikeRowSchema),
+  truncated: z.boolean().optional(),
   asOfMs: z.number().int(),
 });
 export type ChainSnapshot = z.infer<typeof ChainSnapshotSchema>;
@@ -525,6 +528,8 @@ export const GUARD_CHECK_CODES = {
   QUOTE_UNAVAILABLE: 'QUOTE_UNAVAILABLE',
   QUOTE_FROZEN: 'QUOTE_FROZEN',
   QUOTE_STALE: 'QUOTE_STALE',
+  CROSSED_QUOTE: 'CROSSED_QUOTE',
+  STALE_OVERNIGHT_RTH_QUOTE: 'STALE_OVERNIGHT_RTH_QUOTE',
   ZERO_BID_ILLIQUID: 'ZERO_BID_ILLIQUID',
   WIDE_SPREAD_ACK_REQUIRED: 'WIDE_SPREAD_ACK_REQUIRED',
   WIDE_SPREAD_ACKNOWLEDGED: 'WIDE_SPREAD_ACKNOWLEDGED',
@@ -678,6 +683,7 @@ export const CockpitSnapshotSchema = z.object({
   snapshotSeq: z.number().int(),
   serverNowMs: z.number().int(),
   lastPollSuccessMs: z.number().int(),
+  lastQuotePollSuccessMs: z.number().int().optional(),
   isSimServer: z.boolean(),
   transportState: TransportStateSchema,
   transportMessage: z.string().nullable(),
@@ -765,6 +771,7 @@ export type ChartsCandlesResponse = z.infer<typeof ChartsCandlesResponseSchema>;
 export const QuoteDeltaPayloadSchema = z.object({
   serverNowMs: z.number().int(),
   lastPollSuccessMs: z.number().int().nullable(),
+  lastQuotePollSuccessMs: z.number().int().nullable().optional(),
   activeAccountNumber: z.string().nullable().optional(),
   optionQuotes: z.array(OptionContractQuoteSchema),
   underlyingQuotes: z.record(z.number().int()),

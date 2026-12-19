@@ -1,6 +1,6 @@
 {
   "name": "@better-robinhood/desktop",
-  "version": "0.1.5",
+  "version": "0.2.0",
   "description": "Cross-platform desktop wrapper (macOS & Windows) for Better Robinhood",
   "author": "Better Robinhood Contributors",
   "main": "./dist/main.js",

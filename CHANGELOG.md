@@ -4,6 +4,8 @@ All notable changes to **Better Robinhood** are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-12-18
+
 - **Full Shares (Equities) Trading Support:** Buy/Sell Market, Limit, SMART Midpoint Chase, Stop, and Stop-Limit orders across the Desk `Options | Shares` blade, ToS Grid Stock Active Trader DOM, and Holdings `Equities` tab — including whole & fractional shares / `$` notional sizing, SEC Rule 612 sub-dollar `$0.0001` ticks, Regular + Extended (`07:00–20:00 ET`) + 24-Hour Market sessions, covered-call collateral protection, and local equity price triggers.
 - **Flatten All Confirmation Modal:** `Flatten All` now liquidates **all** open option AND stock positions (closing short options first to release covered-call collateral), gated behind an explicit confirmation warning modal summarizing every position.
 - **Apple Developer Signed & Notarized macOS Builds:** Signed macOS Apple Silicon & Intel `.dmg` installers with Apple Developer ID + stapled notarization tickets and automatic in-app updates, plus stable versionless download links (`Better-Robinhood-mac-Apple-Silicon.dmg`, `Better-Robinhood-mac-Intel.dmg`, `Better-Robinhood-Windows.exe`).

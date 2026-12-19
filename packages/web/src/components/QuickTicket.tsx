@@ -637,6 +637,7 @@ export const QuickTicket = React.memo(
       const spreadBps = quote ? computeSpreadBps(quote.bidSubCents, quote.askSubCents) : 0;
       const isWideSpread =
         !quote?.overnightStaleRth &&
+        !isCrossedQuote &&
         (Boolean(quote?.overnightMarkOnly) || spreadBps >= (policy?.spreadWarningBps ?? 500));
       const requiresWideSpreadAck = !isCloseAction && isWideSpread;
 

@@ -198,8 +198,11 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
       }
     };
 
+    const canSnapMid =
+      isInteractive && midSubCents > 0 && !(Boolean(overnightStaleRth) && !hasBid && !hasAsk);
+
     const handleSnapMid = () => {
-      if (!isInteractive || midSubCents <= 0) return;
+      if (!canSnapMid) return;
       if (onPegMid) {
         onPegMid();
       } else {
@@ -223,7 +226,7 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
       const clickX = ((e.clientX - rect.left) / rect.width) * W;
       const targets: Array<{ x: number; run: () => void }> = [];
       if (hasBid) targets.push({ x: bidX, run: handleSnapBid });
-      if (midSubCents > 0) targets.push({ x: midX, run: handleSnapMid });
+      if (canSnapMid) targets.push({ x: midX, run: handleSnapMid });
       if (hasAsk) targets.push({ x: askX, run: handleSnapAsk });
       if (targets.length === 0) return;
       let best = targets[0]!;
@@ -581,11 +584,7 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
             type="button"
             aria-label="Snap to Mid"
             aria-pressed={midActive}
-            disabled={
-              !isInteractive ||
-              midSubCents <= 0 ||
-              (Boolean(overnightStaleRth) && !hasBid && !hasAsk)
-            }
+            disabled={!canSnapMid}
             onClick={handleSnapMid}
             title={
               isInteractive

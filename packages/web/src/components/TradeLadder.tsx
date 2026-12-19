@@ -284,6 +284,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     const spreadBps = quote ? computeSpreadBps(quote.bidSubCents, quote.askSubCents) : 0;
     const isOvernightStaleRth = Boolean(quote?.overnightStaleRth);
     const isOvernightMarkOnly = Boolean(quote?.overnightMarkOnly && !isOvernightStaleRth);
+    const hasOvernightNbboPause = isOvernightMarkOnly || isOvernightStaleRth;
     const isWideSpread =
       !isOvernightStaleRth &&
       (isOvernightMarkOnly || spreadBps >= (policy?.spreadWarningBps ?? 500));
@@ -1232,6 +1233,9 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         if (!isAccountTradable) return 'Active account is read-only — switch to Agentic account';
         if (!isLiveMode) return 'READ-ONLY mode active — enable LIVE trading to execute';
         if (isFrozenQuotes) return 'Quotes are FROZEN — execution paused';
+        if (isOvernightStaleRth) {
+          return 'Stale RTH quote — execution blocked awaiting live 24/5 mark';
+        }
         if (resolved.blockedReason) return resolved.blockedReason;
         const isOpeningOrder =
           resolved.action === 'BTO' ||
@@ -1261,6 +1265,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         isAccountTradable,
         isLiveMode,
         isFrozenQuotes,
+        isOvernightStaleRth,
         requires0DteAckForOpen,
         ack0dte,
         isWideSpread,
@@ -2216,14 +2221,16 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
             <button
               type="button"
               disabled={
-                busy || !isLiveMode || !isAccountTradable || isFrozenQuotes || isOvernightMarkOnly || safeBidSubCents <= 0
+                busy || !isLiveMode || !isAccountTradable || isFrozenQuotes || hasOvernightNbboPause || safeBidSubCents <= 0
               }
               onPointerDown={handleIntentWarmQuote}
               onClick={handleJoinBid}
               title={
-                isOvernightMarkOnly
-                  ? 'NBBO paused overnight — click any price row to place a limit order'
-                  : `Join Bid @ $${formatSubCentsPlain(safeBidSubCents)}`
+                isOvernightStaleRth
+                  ? 'Stale RTH quote — execution blocked awaiting live 24/5 mark'
+                  : isOvernightMarkOnly
+                    ? 'NBBO paused overnight — click any price row to place a limit order'
+                    : `Join Bid @ $${formatSubCentsPlain(safeBidSubCents)}`
               }
               className="h-6 rounded-[4px] border font-medium text-data tracking-tight transition-colors bg-[#26A69A]/10 border-[#26A69A]/30 text-[#A7E6DF] hover:bg-[#163834] hover:border-[#26A69A]/50 disabled:opacity-40 disabled:cursor-not-allowed"
             >
@@ -2232,14 +2239,16 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
             <button
               type="button"
               disabled={
-                busy || !isLiveMode || !isAccountTradable || isFrozenQuotes || isOvernightMarkOnly || safeAskSubCents <= 0
+                busy || !isLiveMode || !isAccountTradable || isFrozenQuotes || hasOvernightNbboPause || safeAskSubCents <= 0
               }
               onPointerDown={handleIntentWarmQuote}
               onClick={handleJoinAsk}
               title={
-                isOvernightMarkOnly
-                  ? 'NBBO paused overnight — click any price row to place a limit order'
-                  : `Join Ask @ $${formatSubCentsPlain(safeAskSubCents)}`
+                isOvernightStaleRth
+                  ? 'Stale RTH quote — execution blocked awaiting live 24/5 mark'
+                  : isOvernightMarkOnly
+                    ? 'NBBO paused overnight — click any price row to place a limit order'
+                    : `Join Ask @ $${formatSubCentsPlain(safeAskSubCents)}`
               }
               className="h-6 rounded-[4px] border font-medium text-data tracking-tight transition-colors bg-[#D1594D]/10 border-[#D1594D]/30 text-[#F2BCB6] hover:bg-[#3B1E1C] hover:border-[#D1594D]/50 disabled:opacity-40 disabled:cursor-not-allowed"
             >
@@ -2829,8 +2838,8 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
             {priceRows.map((rowPrice) => {
               const isMarkRow = roundedMarkSubCents > 0 && rowPrice === roundedMarkSubCents;
               const isAnchorRow = effectiveAnchorSubCents > 0 && rowPrice === effectiveAnchorSubCents;
-              const isBidRow = !isOvernightMarkOnly && safeBidSubCents > 0 && rowPrice === safeBidSubCents;
-              const isAskRow = !isOvernightMarkOnly && safeAskSubCents > 0 && rowPrice === safeAskSubCents;
+              const isBidRow = !hasOvernightNbboPause && safeBidSubCents > 0 && rowPrice === safeBidSubCents;
+              const isAskRow = !hasOvernightNbboPause && safeAskSubCents > 0 && rowPrice === safeAskSubCents;
               const isLastRow = roundedLastSubCents > 0 && rowPrice === roundedLastSubCents;
               const isAvgRow = hasPosition && roundedAvgCostSubCents > 0 && rowPrice === roundedAvgCostSubCents;
 

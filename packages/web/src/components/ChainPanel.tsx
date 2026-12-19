@@ -467,27 +467,44 @@ export const ChainPanel = React.memo<ChainPanelProps>(
                           (row.put?.overnightMarkOnly && !row.put?.overnightStaleRth),
                       ),
                     );
+                    const hasOvernightStaleRth =
+                      !hasOvernightMarkOnly &&
+                      Boolean(
+                        chain?.strikes.some(
+                          (row) => row.call?.overnightStaleRth || row.put?.overnightStaleRth,
+                        ),
+                      );
                     const badgeText = hasOvernightMarkOnly
                       ? 'GTH 15s'
-                      : isCurb
-                        ? 'CURB LIVE'
-                        : 'GTH LIVE';
+                      : hasOvernightStaleRth
+                        ? 'STALE RTH'
+                        : isCurb
+                          ? 'CURB LIVE'
+                          : 'GTH LIVE';
                     return (
                       <span
                         title={
                           hasOvernightMarkOnly
                             ? `${snapshot.marketSessionLabel ?? 'Cboe GTH'} — Live 15s overnight mark (NBBO bid/ask paused outside RTH)`
-                            : snapshot.marketSessionLabel ?? 'Cboe GTH/Curb Extended Trading Hours'
+                            : hasOvernightStaleRth
+                              ? `${snapshot.marketSessionLabel ?? 'Cboe GTH'} — Stale RTH close quotes (awaiting live 24/5 mark; execution blocked)`
+                              : snapshot.marketSessionLabel ?? 'Cboe GTH/Curb Extended Trading Hours'
                         }
                         className={`h-[18px] px-1.5 rounded text-2xs font-mono-num font-bold tracking-wider uppercase inline-flex items-center gap-1 shrink-0 border whitespace-nowrap ${
-                          isCurb
-                            ? 'bg-[#D4A14B]/15 border-[#D4A14B]/40 text-[#E3BE78]'
-                            : 'bg-[#26A69A]/15 border-[#26A69A]/40 text-[#2EB5A8]'
+                          hasOvernightStaleRth
+                            ? 'bg-[#D1594D]/15 border-[#D1594D]/40 text-[#EDA199]'
+                            : isCurb
+                              ? 'bg-[#D4A14B]/15 border-[#D4A14B]/40 text-[#E3BE78]'
+                              : 'bg-[#26A69A]/15 border-[#26A69A]/40 text-[#2EB5A8]'
                         }`}
                       >
                         <span
-                          className={`w-1 h-1 rounded-full animate-pulse ${
-                            isCurb ? 'bg-[#D4A14B]' : 'bg-[#26A69A]'
+                          className={`w-1 h-1 rounded-full ${
+                            hasOvernightStaleRth
+                              ? 'bg-[#D1594D]'
+                              : isCurb
+                                ? 'animate-pulse bg-[#D4A14B]'
+                                : 'animate-pulse bg-[#26A69A]'
                           }`}
                         />
                         {badgeText}

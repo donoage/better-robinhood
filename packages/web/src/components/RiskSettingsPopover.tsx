@@ -6,7 +6,7 @@ import {
   type RiskPolicy,
 } from '@better-robinhood/shared';
 import { AlertTriangle, Check, ShieldAlert, SlidersHorizontal, X } from 'lucide-react';
-import { PRIVACY_MASK_AMOUNT, usePrivacyMode } from '../state/privacyMode';
+import { PRIVACY_MASK_AMOUNT, redactSensitiveMessage, usePrivacyMode } from '../state/privacyMode';
 
 interface RiskSettingsPopoverProps {
   policy: RiskPolicy;
@@ -452,7 +452,11 @@ export const RiskSettingsPopover: React.FC<RiskSettingsPopoverProps> = ({
           className="mb-3 rounded-[4px] bg-[#D1594D]/14 border border-[#D1594D]/35 px-2.5 py-2 text-data text-[#F0B4AE] flex items-start gap-2"
         >
           <AlertTriangle className="w-3.5 h-3.5 text-[#D1594D] shrink-0 mt-0.5" />
-          <span>{parsedValidation.firstError ?? saveError}</span>
+          <span>
+            {privacyMode
+              ? redactSensitiveMessage(parsedValidation.firstError ?? saveError ?? '')
+              : (parsedValidation.firstError ?? saveError)}
+          </span>
         </div>
       )}
 

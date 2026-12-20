@@ -42,7 +42,6 @@ npm run dev:desktop
 | `packages/server` | `@better-robinhood/server` | Loopback Fastify BFF, OAuth 2.1 + MCP client, `RateGovernor`, `ExecutionEngine`, `TriggerEngine`, SQLite WAL ledger |
 | `packages/web` | `@better-robinhood/web` | React 19 + Vite + Tailwind v4 workstation UI |
 | `packages/desktop` | `@better-robinhood/desktop` | Electron shell, tray persistence, OS `safeStorage`, auto-updater |
-| `packages/control-plane` | `@better-robinhood/control-plane` | Optional self-hosted Discord OAuth2 + Ed25519 JWKS entitlement server |
 | `packages/fake-robinhood-mcp` | `@better-robinhood/fake-mcp` | Deterministic in-process mock Robinhood MCP server |
 
 Before changing execution logic, rate limiting, or trust boundaries, please read:
@@ -60,16 +59,19 @@ npm run build
 # 2. Typecheck all workspaces
 npm run typecheck
 
-# 3. Run deterministic Vitest unit & integration tests
+# 3. Lint (Biome)
+npm run lint
+
+# 4. Run deterministic Vitest unit & integration tests
 npm test
 
-# 4. Run Playwright browser E2E suite (for UI / BFF / execution changes)
+# 5. Run Playwright browser E2E suite (for UI / BFF / execution changes)
 npm run test:e2e
 ```
 
 ### Coding & Safety Guidelines
 
-- **Preserve safety invariants:** Never bypass `READ-ONLY` default mode, press-and-hold confirmations on high-risk actions, or Exit-Only Recovery Mode protections.
+- **Preserve safety invariants:** Never bypass `READ-ONLY` default mode or press-and-hold confirmations on high-risk actions.
 - **Keep tests deterministic:** Avoid arbitrary sleeps in Vitest/Playwright tests; wait on explicit UI/state transitions or fake clocks.
 - **No secret leakage:** Never commit tokens, account IDs, `.env` files, or raw broker logs.
 - **Small, focused PRs:** Keep commits scoped and describe *why* the change was made plus how you verified it.

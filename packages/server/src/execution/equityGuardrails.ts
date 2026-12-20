@@ -56,7 +56,12 @@ export function equityInstrumentKey(symbol: string): string {
 }
 
 export function isEquityBrokerOrderOpen(order: EquityBrokerOrder): boolean {
-  return WORKING_ORDER_STATE_SET.has(order.state.trim().toLowerCase()) && order.remainingQuantity > 0;
+  const state = order.state.trim().toLowerCase();
+  return (
+    WORKING_ORDER_STATE_SET.has(state) &&
+    (order.remainingQuantity > 0 ||
+      (order.quantity === 0 && (order.notionalCents ?? 0) > 0 && order.processedQuantity === 0))
+  );
 }
 
 export function sumOpenWorkingEquitySellQty(

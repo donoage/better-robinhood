@@ -13,7 +13,6 @@ import {
   is24HourMarketOpen,
   isGthCurbEligibleSymbol,
   resolveIndexQuoteSymbol,
-  tryParseDecimalToCents,
   tryParseDecimalToSubCents,
   type Account,
   type BrokerOrder,

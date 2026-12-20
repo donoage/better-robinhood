@@ -514,17 +514,28 @@ export const TosLeftRail: React.FC<TosLeftRailProps> = React.memo(
     const activeEarnings = snapshot?.activeEarnings ?? null;
     const hasEarningsAlert = Boolean(activeEarnings && activeEarnings.nextReportDate);
 
+    const activeAccountNumber = snapshot?.activeAccountNumber ?? null;
+
     const armedTriggers = useMemo(() => {
       if (!snapshot?.priceTriggers) return [];
-      return snapshot.priceTriggers.filter((t) => t.status === 'ARMED');
-    }, [snapshot?.priceTriggers]);
+      return snapshot.priceTriggers.filter(
+        (t) =>
+          t.status === 'ARMED' &&
+          (!activeAccountNumber || !t.accountNumber || t.accountNumber === activeAccountNumber),
+      );
+    }, [snapshot?.priceTriggers, activeAccountNumber]);
 
     const recentLocalOrders = useMemo(() => {
       if (!snapshot?.localOrders || snapshot.localOrders.length === 0) return [];
-      return [...snapshot.localOrders]
+      const filtered = activeAccountNumber
+        ? snapshot.localOrders.filter(
+            (o) => !o.accountNumber || o.accountNumber === activeAccountNumber,
+          )
+        : snapshot.localOrders;
+      return [...filtered]
         .sort((a, b) => (b.updatedAtMs || b.createdAtMs) - (a.updatedAtMs || a.createdAtMs))
         .slice(0, 6);
-    }, [snapshot?.localOrders]);
+    }, [snapshot?.localOrders, activeAccountNumber]);
 
     // 2. Market Index & Watchlist Rows
     const pulseByNormSym = useMemo(() => {
@@ -693,7 +704,7 @@ export const TosLeftRail: React.FC<TosLeftRailProps> = React.memo(
                   className="px-2.5 py-1 flex items-center justify-between gap-1.5 min-w-0 hover:bg-white/[0.025]"
                 >
                   <span className="font-mono-num text-2xs text-[#D8DDE6] truncate">
-                    {trig.contractLabel}
+                    {privacyMode ? redactSensitiveMessage(trig.contractLabel) : trig.contractLabel}
                   </span>
                   <span className="px-1.5 py-px rounded-[4px] border border-[#D4A14B]/30 bg-[#D4A14B]/14 font-mono-num text-2xs font-semibold text-[#E6C27D] shrink-0 whitespace-nowrap tabular-nums">
                     ARMED {trig.condition === 'GTE' ? '≥' : '≤'}$
@@ -747,7 +758,9 @@ export const TosLeftRail: React.FC<TosLeftRailProps> = React.memo(
                           {ord.action}
                         </span>
                         {orderSym && <TickerLogo symbol={orderSym} size={12} />}
-                        <span className="text-[#C6CCD5] truncate">{ord.contractLabel}</span>
+                        <span className="text-[#C6CCD5] truncate">
+                          {privacyMode ? redactSensitiveMessage(ord.contractLabel) : ord.contractLabel}
+                        </span>
                       </div>
                       <span
                         className={`px-1 py-px rounded-[4px] border text-2xs font-semibold shrink-0 whitespace-nowrap ${st.cls}`}

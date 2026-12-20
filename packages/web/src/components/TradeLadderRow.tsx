@@ -48,13 +48,23 @@ export interface TradeLadderRowProps {
   movingItemId: string | null;
   isDraggingActive: boolean;
   isLiveMode: boolean;
+  isAccountTradable: boolean;
   isFrozenQuotes: boolean;
   busy: boolean;
+  holdingSide?: LadderSide | null;
+  holdingDurationMs?: number;
+  pendingConfirmSide?: LadderSide | null;
   onRowDragOver: (e: React.DragEvent<HTMLDivElement>, rowPrice: number) => void;
   onRowDragLeave: (e: React.DragEvent<HTMLDivElement>, rowPrice: number) => void;
   onRowDrop: (e: React.DragEvent<HTMLDivElement>, rowPrice: number) => void;
   onRowMoveClick: (rowPrice: number) => void;
   onCellClick: (e: React.MouseEvent<HTMLButtonElement>, rowPrice: number, side: LadderSide) => void;
+  onCellPointerDown?: (
+    e: React.PointerEvent<HTMLButtonElement>,
+    rowPrice: number,
+    side: LadderSide,
+  ) => void;
+  onCellPointerEnd?: () => void;
   onStartDragItem: (e: React.DragEvent<HTMLDivElement>, item: MovingLadderItem) => void;
   onEndDragItem: () => void;
   onToggleMoveItem: (e: React.MouseEvent<HTMLDivElement>, item: MovingLadderItem) => void;
@@ -90,13 +100,19 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
     isMovingActive,
     movingItemId,
     isLiveMode,
+    isAccountTradable,
     isFrozenQuotes,
     busy,
+    holdingSide = null,
+    holdingDurationMs = 160,
+    pendingConfirmSide = null,
     onRowDragOver,
     onRowDragLeave,
     onRowDrop,
     onRowMoveClick,
     onCellClick,
+    onCellPointerDown,
+    onCellPointerEnd,
     onStartDragItem,
     onEndDragItem,
     onToggleMoveItem,
@@ -156,7 +172,7 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
             return (
               <div
                 key={order.brokerOrderId}
-                draggable={isLiveMode && !isFrozenQuotes}
+                draggable={isLiveMode && isAccountTradable && !isFrozenQuotes}
                 onDragStart={(e) => onStartDragItem(e, item)}
                 onDragEnd={onEndDragItem}
                 onClick={(e) => onToggleMoveItem(e, item)}
@@ -198,7 +214,7 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
             return (
               <div
                 key={trigger.id}
-                draggable={isLiveMode && !isFrozenQuotes}
+                draggable={isLiveMode && isAccountTradable && !isFrozenQuotes}
                 onDragStart={(e) => onStartDragItem(e, item)}
                 onDragEnd={onEndDragItem}
                 onClick={(e) => onToggleMoveItem(e, item)}
@@ -231,15 +247,35 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
         <button
           type="button"
           disabled={busy}
-          onPointerDown={onIntentWarm}
+          onPointerDown={(e) => {
+            if (onCellPointerDown) {
+              onCellPointerDown(e, rowPrice, 'buy');
+            } else {
+              onIntentWarm?.();
+            }
+          }}
+          onPointerUp={onCellPointerEnd}
+          onPointerLeave={onCellPointerEnd}
+          onPointerCancel={onCellPointerEnd}
+          onBlur={onCellPointerEnd}
           onClick={(e) => onCellClick(e, rowPrice, 'buy')}
           aria-label={`Buy at $${priceText}`}
           className={`group/bid relative flex items-center justify-end pr-2 overflow-hidden border-r border-white/[0.06] transition-colors focus:outline-none ${
-            isBidRow
-              ? 'bg-[#26A69A]/[0.12] hover:bg-[#26A69A]/[0.18]'
-              : 'bg-transparent hover:bg-[#26A69A]/[0.12]'
+            pendingConfirmSide === 'buy'
+              ? 'bg-[#26A69A]/25 ring-1 ring-inset ring-[#26A69A]/70'
+              : isBidRow
+                ? 'bg-[#26A69A]/[0.12] hover:bg-[#26A69A]/[0.18]'
+                : 'bg-transparent hover:bg-[#26A69A]/[0.12]'
           }`}
         >
+          {holdingSide === 'buy' && (
+            <span
+              aria-hidden="true"
+              data-tone="emerald"
+              className="pointer-events-none absolute inset-0 hold-progress-fill hold-sweep-active"
+              style={{ ['--hold-ms' as string]: `${holdingDurationMs}ms` }}
+            />
+          )}
           {bidDepthPct > 0 && (
             <span
               aria-hidden="true"
@@ -335,15 +371,35 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
         <button
           type="button"
           disabled={busy}
-          onPointerDown={onIntentWarm}
+          onPointerDown={(e) => {
+            if (onCellPointerDown) {
+              onCellPointerDown(e, rowPrice, 'sell');
+            } else {
+              onIntentWarm?.();
+            }
+          }}
+          onPointerUp={onCellPointerEnd}
+          onPointerLeave={onCellPointerEnd}
+          onPointerCancel={onCellPointerEnd}
+          onBlur={onCellPointerEnd}
           onClick={(e) => onCellClick(e, rowPrice, 'sell')}
           aria-label={`Sell at $${priceText}`}
           className={`group/ask relative flex items-center justify-start pl-2 overflow-hidden border-r border-white/[0.05] transition-colors focus:outline-none ${
-            isAskRow
-              ? 'bg-[#D1594D]/[0.12] hover:bg-[#D1594D]/[0.18]'
-              : 'bg-transparent hover:bg-[#D1594D]/[0.12]'
+            pendingConfirmSide === 'sell'
+              ? 'bg-[#D1594D]/25 ring-1 ring-inset ring-[#D1594D]/70'
+              : isAskRow
+                ? 'bg-[#D1594D]/[0.12] hover:bg-[#D1594D]/[0.18]'
+                : 'bg-transparent hover:bg-[#D1594D]/[0.12]'
           }`}
         >
+          {holdingSide === 'sell' && (
+            <span
+              aria-hidden="true"
+              data-tone="crimson"
+              className="pointer-events-none absolute inset-0 hold-progress-fill hold-sweep-active"
+              style={{ ['--hold-ms' as string]: `${holdingDurationMs}ms` }}
+            />
+          )}
           {askDepthPct > 0 && (
             <span
               aria-hidden="true"
@@ -394,7 +450,7 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
             return (
               <div
                 key={order.brokerOrderId}
-                draggable={isLiveMode && !isFrozenQuotes}
+                draggable={isLiveMode && isAccountTradable && !isFrozenQuotes}
                 onDragStart={(e) => onStartDragItem(e, item)}
                 onDragEnd={onEndDragItem}
                 onClick={(e) => onToggleMoveItem(e, item)}
@@ -436,7 +492,7 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
             return (
               <div
                 key={trigger.id}
-                draggable={isLiveMode && !isFrozenQuotes}
+                draggable={isLiveMode && isAccountTradable && !isFrozenQuotes}
                 onDragStart={(e) => onStartDragItem(e, item)}
                 onDragEnd={onEndDragItem}
                 onClick={(e) => onToggleMoveItem(e, item)}

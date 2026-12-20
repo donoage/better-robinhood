@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, unlinkSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -34,7 +34,6 @@ import {
   type PortfolioSummary,
   type QuoteDeltaPayload,
   type RealizedPnlSummary,
-  type RiskPolicy,
   type ServerWatchdogGap,
   type StrikeRow,
   type SymbolCandles,
@@ -48,14 +47,20 @@ import Fastify, {
   type FastifyRequest,
 } from 'fastify';
 import { registerAuthRoutes } from './routes/authRoutes.js';
-import { registerEntitlementRoutes } from './routes/entitlementRoutes.js';
-import { registerLogoProxyRoutes } from './routes/logoProxyRoutes.js';
 import { registerMarketDataRoutes } from './routes/marketDataRoutes.js';
 import { registerOrderRoutes } from './routes/orderRoutes.js';
 import { registerPolicyRoutes } from './routes/policyRoutes.js';
 import { registerPreferencesRoutes } from './routes/preferencesRoutes.js';
 import { registerTriggerRoutes } from './routes/triggerRoutes.js';
 import { registerWatchlistRoutes } from './routes/watchlistRoutes.js';
+import {
+  createLoopbackSecurityValidators,
+  decodeRequestPath,
+  normalizeHttpHost,
+  parseCookieHeader,
+  redactRequestUrl,
+  safeEqual,
+} from './loopbackSecurity.js';
 interface WsSocketLike {
   readonly readyState: number;
   send(data: string): void;
@@ -64,11 +69,6 @@ interface WsSocketLike {
 }
 import { z } from 'zod';
 import { AuthRequiredError, OAuthFlowError, OAuthManager } from '../auth/oauthManager.js';
-import {
-  EntitlementError,
-  EntitlementManager,
-  type EntitlementManagerOptions,
-} from '../auth/entitlementManager.js';
 import {
   TemporaryTokenStoreError,
   createDefaultTokenStore,
@@ -90,7 +90,6 @@ import {
   McpSchemaMismatchError,
   McpToolError,
   OfficialRobinhoodMcpClient,
-  isConfirmedUnknownSymbolError,
   type EquityQuoteInfo,
   type OptionChainMetadata,
   type OptionInstrumentInfo,
@@ -121,10 +120,8 @@ export interface CreateAppOptions {
   allowedHosts?: string[];
   /** Optional public URL (e.g. http://better-rh.localhost) used for safe OAuth callback messaging */
   publicUrl?: string;
-  /** Optional open-core Discord membership entitlement configuration (disabled by default in source builds). */
-  entitlement?: EntitlementManagerOptions;
-  /** Optional random IPC secret passed by Electron main process for loopback auto-updater token lookup. */
-  desktopIpcSecret?: string;
+  /** When true (Electron desktop shell), preserve local browser session on broker disconnect. */
+  isDesktopApp?: boolean;
   /**
    * When true (used in sim mode or when explicitly opted-in via `RH_ALLOW_LOOPBACK_SESSION=1`
    * on a loopback bind), allows loopback browser sessions to auto-initialize on `GET /api/v1/session`
@@ -146,7 +143,6 @@ export interface CockpitAppContext {
   ledger: SqliteLedger;
   pgStore: PgSettingsStore;
   tokenStore: TokenStore;
-  entitlementManager: EntitlementManager;
   oauthManager: OAuthManager;
   rateGovernor: RateGovernor;
   mcpClient: OfficialRobinhoodMcpClient;
@@ -177,21 +173,6 @@ interface SessionRecord {
   createdAtMs: number;
 }
 
-function safeEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a, 'utf8');
-  const bufB = Buffer.from(b, 'utf8');
-  if (bufA.length !== bufB.length) return false;
-  return timingSafeEqual(bufA, bufB);
-}
-
-function startOfTodayEtMs(nowMs: number): number {
-  const { dateStr } = getEasternParts(nowMs);
-  const parts = dateStr.split('-').map(Number);
-  const utcBase = Date.UTC(parts[0] ?? 2026, (parts[1] ?? 1) - 1, parts[2] ?? 1, 5, 0, 0);
-  const check = getEasternParts(utcBase);
-  return utcBase - check.minutesFromMidnight * 60_000;
-}
-
 function lruSet<K, V>(map: Map<K, V>, key: K, value: V, maxSize: number): void {
   map.delete(key);
   map.set(key, value);
@@ -210,58 +191,6 @@ function safeUnlink(filePath: string | null): void {
     }
   } catch {
     // ignore ENOENT/permission races
-  }
-}
-
-function redactRequestUrl(rawUrl: string): string {
-  const qIdx = rawUrl.indexOf('?');
-  const pathOnly = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
-  const normalizedPath = pathOnly.replace(/\/+$/, '') || '/';
-  if (
-    normalizedPath === '/oauth/callback' ||
-    normalizedPath === '/auth/control-plane/callback' ||
-    normalizedPath === '/bootstrap'
-  ) {
-    return `${pathOnly}${qIdx >= 0 ? '?[REDACTED]' : ''}`;
-  }
-  if (qIdx < 0) return rawUrl;
-  const query = rawUrl.slice(qIdx + 1);
-  const redactedParts = query.split('&').map((segment) => {
-    const eqIdx = segment.indexOf('=');
-    const rawKey = eqIdx >= 0 ? segment.slice(0, eqIdx) : segment;
-    let decodedKey = rawKey;
-    try {
-      decodedKey = decodeURIComponent(rawKey);
-    } catch {
-      // keep rawKey
-    }
-    if (/^(code|token|state|access_token|refresh_token|csrf_token)$/i.test(decodedKey.trim())) {
-      return `${rawKey}=[REDACTED]`;
-    }
-    return segment;
-  });
-  return `${pathOnly}?${redactedParts.join('&')}`;
-}
-
-function normalizeHttpHost(hostHeader: string): string {
-  const trimmed = hostHeader.trim().toLowerCase();
-  if (trimmed.endsWith(':80')) {
-    return trimmed.slice(0, -3);
-  }
-  if (trimmed.endsWith(':443')) {
-    return trimmed.slice(0, -4);
-  }
-  return trimmed;
-}
-
-function decodeRequestPath(rawUrl: string): string | null {
-  const rawPath = rawUrl.split('?')[0] ?? '/';
-  try {
-    const decoded = decodeURIComponent(rawPath);
-    if (decoded.includes('\0')) return null;
-    return decoded.replace(/\/{2,}/g, '/');
-  } catch {
-    return null;
   }
 }
 
@@ -309,32 +238,17 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       .map((h) => normalizeHttpHost(h)),
   );
 
-  const mcpUrl = opts.mcpUrl ?? process.env['RH_MCP_URL'] ?? 'https://agent.robinhood.com/mcp/trading';
+  const mcpUrl = opts.mcpUrl ?? process.env.RH_MCP_URL ?? 'https://agent.robinhood.com/mcp/trading';
   const redirectUri = opts.redirectUri ?? `http://127.0.0.1:${configuredPort}/oauth/callback`;
 
   const ledger = new SqliteLedger(opts.dbPath);
   const tokenStore = opts.tokenStore ?? createDefaultTokenStore({ dataDir: opts.dataDir });
-  let triggerEngineRef: TriggerEngine | null = null;
-  const entitlementManager = new EntitlementManager({
-    ...(opts.entitlement ?? {
-      required: false,
-      dataDir: opts.dataDir,
-      clock,
-      fetchFn: opts.fetchFn,
-    }),
-    onStatusChanged: (status) => {
-      opts.entitlement?.onStatusChanged?.(status);
-      if (status.mode === 'exit_only' || status.mode === 'unauthenticated') {
-        triggerEngineRef?.disarmEntryTriggersOnRestriction();
-      }
-    },
-  });
 
   // Dynamic bound port tracking (especially when port === 0 in tests)
   let actualBoundPort = configuredPort;
 
   // Public URL for cross-host OAuth callback messaging (e.g. http://better-rh.localhost)
-  const configuredPublicUrl = (opts.publicUrl ?? process.env['RH_PUBLIC_URL'] ?? '').trim().replace(/\/+$/, '');
+  const configuredPublicUrl = (opts.publicUrl ?? process.env.RH_PUBLIC_URL ?? '').trim().replace(/\/+$/, '');
 
   // Session & single-use boot codes (10-minute TTL)
   const launchUrlFilePath =
@@ -483,7 +397,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     }
     return {
       ...fresh,
-      ...(needsPriorClose ? { priorCloseSubCents: prev!.priorCloseSubCents } : {}),
+      ...(needsPriorClose ? { priorCloseSubCents: prev?.priorCloseSubCents } : {}),
       ...(preservedSettle !== undefined ? { settleOnOpen: preservedSettle } : {}),
     };
   }
@@ -501,7 +415,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       (!incoming.overnightMarkOnly || Boolean(incoming.overnightStaleRth)) &&
       (prev?.quoteUpdatedAtMs ?? 0) > 0 &&
       (incoming.quoteUpdatedAtMs ?? 0) > 0 &&
-      prev!.quoteUpdatedAtMs! > incoming.quoteUpdatedAtMs!;
+      prev?.quoteUpdatedAtMs! > incoming.quoteUpdatedAtMs!;
 
     if (isStaleRthRegression && prev) {
       // Never clobber a fresher 24/5 overnight mark with a 7-hour-old RTH close quote on transient
@@ -921,7 +835,6 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     ledger,
     mcpClient,
     stateProvider,
-    entitlementManager,
     rateGovernor,
     clock,
     ignoreMarketClosed: opts.ignoreMarketClosed ?? isSimServer,
@@ -949,7 +862,6 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
   const equityExecutionEngine = new EquityExecutionEngine({
     mcpClient,
     ledger,
-    entitlementManager,
     clock,
     ignoreMarketClosed: opts.ignoreMarketClosed ?? isSimServer,
     getAccount: (accountNumber: string) =>
@@ -1000,16 +912,80 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       if (accountNumber === activeAccountNumber) {
         equityPositions = merged;
         saveActiveAccountCache();
+      } else {
+        const cached = accountDataCache.get(accountNumber);
+        if (cached) {
+          lruSet(
+            accountDataCache,
+            accountNumber,
+            { ...cached, equityPositions: [...merged] },
+            MAX_ACCOUNT_DATA_CACHE,
+          );
+        }
       }
       return merged;
     },
     getEquityPositions: () => equityPositions,
     getEquityOrders: () => equityOrders,
     setEquityOrders: (orders) => {
-      equityOrders = orders;
+      if (!activeAccountNumber) {
+        equityOrders = orders;
+        return;
+      }
+      const activeList: EquityBrokerOrder[] = [];
+      const foreignByAcct = new Map<string, EquityBrokerOrder[]>();
+      for (const ord of orders) {
+        if (!ord.accountNumber || ord.accountNumber === activeAccountNumber) {
+          activeList.push(ord);
+        } else {
+          const list = foreignByAcct.get(ord.accountNumber) ?? [];
+          list.push(ord);
+          foreignByAcct.set(ord.accountNumber, list);
+        }
+      }
+      equityOrders = activeList;
+      saveActiveAccountCache();
+      for (const [acct, foreignOrders] of foreignByAcct.entries()) {
+        const cached = accountDataCache.get(acct);
+        if (!cached) continue;
+        const merged = [...cached.equityOrders];
+        for (const fo of foreignOrders) {
+          const idx = merged.findIndex((x) => x.brokerOrderId === fo.brokerOrderId);
+          if (idx >= 0) merged[idx] = fo;
+          else merged.unshift(fo);
+        }
+        lruSet(accountDataCache, acct, { ...cached, equityOrders: merged }, MAX_ACCOUNT_DATA_CACHE);
+      }
     },
     setEquityPositions: (positions) => {
-      equityPositions = positions;
+      if (!activeAccountNumber) {
+        equityPositions = positions;
+        return;
+      }
+      const activeList: EquityPosition[] = [];
+      const foreignByAcct = new Map<string, EquityPosition[]>();
+      for (const pos of positions) {
+        if (!pos.accountNumber || pos.accountNumber === activeAccountNumber) {
+          activeList.push(pos);
+        } else {
+          const list = foreignByAcct.get(pos.accountNumber) ?? [];
+          list.push(pos);
+          foreignByAcct.set(pos.accountNumber, list);
+        }
+      }
+      equityPositions = activeList;
+      saveActiveAccountCache();
+      for (const [acct, foreignPositions] of foreignByAcct.entries()) {
+        const cached = accountDataCache.get(acct);
+        if (!cached) continue;
+        const merged = [...cached.equityPositions];
+        for (const fp of foreignPositions) {
+          const idx = merged.findIndex((x) => x.symbol === fp.symbol);
+          if (idx >= 0) merged[idx] = fp;
+          else merged.push(fp);
+        }
+        lruSet(accountDataCache, acct, { ...cached, equityPositions: merged }, MAX_ACCOUNT_DATA_CACHE);
+      }
     },
     onOrderUpdate: (order) => {
       broadcastWs({ type: 'ORDER_UPDATE', data: order });
@@ -1039,7 +1015,6 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     ledger,
     executionEngine,
     equityExecutionEngine,
-    entitlementManager,
     clock,
     ignoreMarketClosed: opts.ignoreMarketClosed ?? isSimServer,
     getPositions: (accountNumber?: string) => {
@@ -1070,7 +1045,6 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       broadcastSnapshot();
     },
   });
-  triggerEngineRef = triggerEngine;
 
   function buildSnapshot(): CockpitSnapshot {
     snapshotSeq += 1;
@@ -1185,7 +1159,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       if (seenOptionIds.has(id)) continue;
       seenOptionIds.add(id);
       const q = quoteCache.get(id);
-      if (q && q.symbol && q.symbol !== 'UNKNOWN' && q.strikeSubCents > 0) {
+      if (q?.symbol && q.symbol !== 'UNKNOWN' && q.strikeSubCents > 0) {
         latestOptionQuotes.push(q);
       }
     }
@@ -1560,9 +1534,8 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         }
       }
       if (merged.length > 0 && startEpoch === authSessionEpoch && !isClosing) {
-        const lastBaseStrike = baseList.length > 0 ? baseList[baseList.length - 1]!.strikeSubCents : 0;
-        const firstNewStrike =
-          pageState.instruments.length > 0 ? pageState.instruments[0]!.strikeSubCents : lastBaseStrike;
+        const lastBaseStrike = baseList[baseList.length - 1]?.strikeSubCents ?? 0;
+        const firstNewStrike = pageState.instruments[0]?.strikeSubCents ?? lastBaseStrike;
         const combinedAscending =
           baseAscendingOrdered &&
           pageState.ascendingOrdered &&
@@ -2319,7 +2292,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
    */
   let refreshAfterTradeInFlight: Promise<CockpitSnapshot> | null = null;
   let refreshAfterTradeTrailingPending = false;
-  let refreshAfterTradeTrailingAcct: string | undefined = undefined;
+  let refreshAfterTradeTrailingAcct: string | undefined ;
 
   async function executeRefreshAfterTradeOnce(targetAcct?: string): Promise<CockpitSnapshot> {
     const acct = targetAcct ?? activeAccountNumber;
@@ -2540,7 +2513,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       const orderedChainIds: string[] = [];
       if (activeChain && activeChain.strikes.length > 0) {
         const spot = activeChain.underlyingPriceSubCents;
-        const midStrike = activeChain.strikes[Math.floor(activeChain.strikes.length / 2)]!.strikeSubCents;
+        const midStrike = activeChain.strikes[Math.floor(activeChain.strikes.length / 2)]?.strikeSubCents ?? 0;
         const strikesOutward = [...activeChain.strikes].sort((a, b) => {
           const ref = spot > 0 ? spot : midStrike;
           return Math.abs(a.strikeSubCents - ref) - Math.abs(b.strikeSubCents - ref);
@@ -3322,16 +3295,6 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
   async function initializeConnection(): Promise<void> {
     if (reconnectInFlight) return reconnectInFlight;
     const run = (async () => {
-      if (entitlementManager.isRequired()) {
-        const entStatus = await entitlementManager.ensureFreshStatus();
-        if (entStatus.mode === 'exit_only' || entStatus.mode === 'unauthenticated') {
-          triggerEngine.disarmEntryTriggersOnRestriction();
-        }
-        if (entStatus.mode === 'unauthenticated') {
-          mcpClient.setTransportState('AUTH_REQUIRED', 'Sign in with Discord membership first');
-          return;
-        }
-      }
       let hasSession = false;
       try {
         hasSession = await oauthManager.hasValidOrRefreshableSession();
@@ -3342,7 +3305,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
             'Keychain temporarily unavailable — will retry loading session automatically',
           );
           degradedReconnectAttempts += 1;
-          const delayMs = Math.min(30_000, 5_000 * Math.pow(2, Math.min(3, degradedReconnectAttempts - 1)));
+          const delayMs = Math.min(30_000, 5_000 * 2 ** Math.min(3, degradedReconnectAttempts - 1));
           nextDegradedReconnectMs = clock.now() + delayMs;
           return;
         }
@@ -3366,7 +3329,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         }
       } catch {
         degradedReconnectAttempts += 1;
-        const delayMs = Math.min(30_000, 5_000 * Math.pow(2, Math.min(3, degradedReconnectAttempts - 1)));
+        const delayMs = Math.min(30_000, 5_000 * 2 ** Math.min(3, degradedReconnectAttempts - 1));
         nextDegradedReconnectMs = clock.now() + delayMs;
       }
     })().finally(() => {
@@ -3382,7 +3345,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
 
   const app = Fastify({
     logger: {
-      level: opts.logLevel ?? (process.env['NODE_ENV'] === 'test' ? 'silent' : 'info'),
+      level: opts.logLevel ?? (process.env.NODE_ENV === 'test' ? 'silent' : 'info'),
       serializers: {
         req(request) {
           const safeUrl = redactRequestUrl(request.url ?? '');
@@ -3426,7 +3389,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
   const isMemoryDb = opts.dbPath === ':memory:';
   const pgEnabled = opts.disablePg
     ? false
-    : Boolean(opts.pgUrl) || (!isSimServer && !isMemoryDb && process.env['RH_PG_DISABLED'] !== '1');
+    : Boolean(opts.pgUrl) || (!isSimServer && !isMemoryDb && process.env.RH_PG_DISABLED !== '1');
   const pgStore = new PgSettingsStore({
     connectionString: opts.pgUrl,
     enabled: pgEnabled,
@@ -3565,113 +3528,12 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
   // Security Helpers (Host, Origin, Sec-Fetch-Site, Session Cookie, CSRF)
   // -------------------------------------------------------------------------
 
-  function getAllowedPorts(): Set<number> {
-    const ports = new Set<number>([actualBoundPort, configuredPort]);
-    for (const p of allowedDevPorts) ports.add(p);
-    // Also allow Fastify inject default port 80 when host is localhost/127.0.0.1 in tests
-    return ports;
-  }
-
-  function isAllowedHostHeader(hostHeader: string | undefined): boolean {
-    if (!hostHeader) return false;
-    const trimmed = hostHeader.trim().toLowerCase();
-    if (allowedHostSet.has(normalizeHttpHost(trimmed))) {
-      return true;
-    }
-    // Fastify inject uses "localhost:80" by default when no Host header is explicitly set
-    if (trimmed === 'localhost:80' || trimmed === '127.0.0.1:80') {
-      return actualBoundPort === 0 || configuredPort === 0;
-    }
-    const match = /^(127\.0\.0\.1|localhost)(?::(\d+))?$/.exec(trimmed);
-    if (!match) return false;
-    const portNum = match[2] ? Number(match[2]) : 80;
-    if (actualBoundPort === 0 && configuredPort === 0) return true;
-    return getAllowedPorts().has(portNum);
-  }
-
-  function isAllowedOriginHeader(originHeader: string | undefined): boolean {
-    if (!originHeader) return true; // Non-CORS / same-origin GET or curl/inject without Origin
-    try {
-      const parsed = new URL(originHeader);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-      const hostWithPort = parsed.port
-        ? `${parsed.hostname.toLowerCase()}:${parsed.port}`
-        : parsed.hostname.toLowerCase();
-      if (allowedHostSet.has(normalizeHttpHost(hostWithPort))) return true;
-      if (parsed.protocol !== 'http:') return false;
-      const hostname = parsed.hostname.toLowerCase();
-      if (hostname !== '127.0.0.1' && hostname !== 'localhost') return false;
-      const portNum = parsed.port ? Number(parsed.port) : 80;
-      if (actualBoundPort === 0 && configuredPort === 0) return true;
-      return getAllowedPorts().has(portNum);
-    } catch {
-      return false;
-    }
-  }
-
-  function validateRequestOriginSecurity(
-    req: FastifyRequest,
-    optsCheck: { isExemptCrossSite: boolean; isWebSocket: boolean; isApiPath: boolean },
-  ): { ok: true } | { ok: false; reason: string } {
-    if (!isAllowedHostHeader(req.headers.host)) {
-      return { ok: false, reason: `Forbidden Host header: ${req.headers.host ?? 'missing'}` };
-    }
-
-    if (optsCheck.isExemptCrossSite) {
-      return { ok: true };
-    }
-
-    const origin = req.headers.origin;
-    const isMutating = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
-
-    if (optsCheck.isWebSocket) {
-      if (!origin) {
-        return { ok: false, reason: 'Missing Origin header on WebSocket upgrade' };
-      }
-      if (!isAllowedOriginHeader(origin)) {
-        return { ok: false, reason: `Forbidden WebSocket Origin header: ${origin}` };
-      }
-      try {
-        const originHost = normalizeHttpHost(new URL(origin).host);
-        const reqHost = normalizeHttpHost(req.headers.host ?? '');
-        if (originHost !== reqHost) {
-          return { ok: false, reason: `WebSocket Origin host (${originHost}) does not match Host (${reqHost})` };
-        }
-      } catch {
-        return { ok: false, reason: `Invalid WebSocket Origin header: ${origin}` };
-      }
-    } else if (origin) {
-      if (!isAllowedOriginHeader(origin)) {
-        return { ok: false, reason: `Forbidden Origin header: ${origin}` };
-      }
-      if (isMutating) {
-        try {
-          const originHost = normalizeHttpHost(new URL(origin).host);
-          const reqHost = normalizeHttpHost(req.headers.host ?? '');
-          if (originHost !== reqHost) {
-            return { ok: false, reason: `Origin host (${originHost}) does not match Host (${reqHost})` };
-          }
-        } catch {
-          return { ok: false, reason: `Invalid Origin header: ${origin}` };
-        }
-      }
-    }
-
-    const secFetchSite = req.headers['sec-fetch-site'];
-    if (typeof secFetchSite === 'string' && secFetchSite.length > 0) {
-      const normalized = secFetchSite.toLowerCase();
-      const allowedFetchSites = optsCheck.isWebSocket
-        ? new Set(['same-origin'])
-        : req.method === 'GET' && !optsCheck.isApiPath
-          ? new Set(['same-origin', 'none'])
-          : new Set(['same-origin']);
-      if (!allowedFetchSites.has(normalized)) {
-        return { ok: false, reason: `Forbidden Sec-Fetch-Site header: ${secFetchSite}` };
-      }
-    }
-
-    return { ok: true };
-  }
+  const { isAllowedHostHeader, validateRequestOriginSecurity } = createLoopbackSecurityValidators({
+    allowedHostSet,
+    allowedDevPorts,
+    getActualBoundPort: () => actualBoundPort,
+    configuredPort,
+  });
 
   function createSessionAndSetCookie(reply: FastifyReply): SessionRecord {
     const sid = randomBytes(24).toString('base64url');
@@ -3698,23 +3560,6 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       secure: false, // Local 127.0.0.1 HTTP loopback
     });
     return record;
-  }
-
-  function parseCookieHeader(header: string | undefined, name: string): string | null {
-    if (!header) return null;
-    for (const part of header.split(';')) {
-      const eq = part.indexOf('=');
-      if (eq < 0) continue;
-      const k = part.slice(0, eq).trim();
-      if (k === name) {
-        try {
-          return decodeURIComponent(part.slice(eq + 1).trim());
-        } catch {
-          return part.slice(eq + 1).trim();
-        }
-      }
-    }
-    return null;
   }
 
   function getRequestSession(req: FastifyRequest): SessionRecord | null {
@@ -3746,16 +3591,12 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     const isWsPath = normPath === '/ws' || routeUrl === '/ws';
     const isExempt =
       (path === '/oauth/callback' ||
-        path === '/auth/control-plane/callback' ||
         path === '/bootstrap' ||
-        path === '/healthz' ||
-        path === '/internal/entitlement-token') &&
+        path === '/healthz') &&
       (!routeUrl ||
         routeUrl === '/oauth/callback' ||
-        routeUrl === '/auth/control-plane/callback' ||
         routeUrl === '/bootstrap' ||
-        routeUrl === '/healthz' ||
-        routeUrl === '/internal/entitlement-token');
+        routeUrl === '/healthz');
     const isWs = isWsPath && Boolean((req as unknown as { ws?: boolean }).ws);
 
     const sec = validateRequestOriginSecurity(req, {
@@ -3788,13 +3629,9 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     }
 
     if (isApiPath) {
-      const isLogoGet =
-        req.method === 'GET' &&
-        (normPath.startsWith('/api/v1/logos/') || routeUrl === '/api/v1/logos/:symbol');
       const isSessionExemptApi =
-        isLogoGet ||
-        ((path === '/api/v1/bootstrap' || path === '/api/v1/session') &&
-          (!routeUrl || routeUrl === '/api/v1/bootstrap' || routeUrl === '/api/v1/session'));
+        (path === '/api/v1/bootstrap' || path === '/api/v1/session') &&
+        (!routeUrl || routeUrl === '/api/v1/bootstrap' || routeUrl === '/api/v1/session');
       if (isSessionExemptApi) {
         return;
       }
@@ -3824,20 +3661,18 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       const connectSrc = cspHost ? `'self' ws://${cspHost} wss://${cspHost}` : "'self'";
       reply.header(
         'Content-Security-Policy',
-        `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data:; connect-src ${connectSrc}; font-src 'self' data: https://fonts.gstatic.com; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
+        `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ${connectSrc}; font-src 'self' data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
       );
     }
-    const isLogoPath = path.startsWith('/api/v1/logos/') || routeUrl === '/api/v1/logos/:symbol';
     if (
-      !isLogoPath &&
-      (path.startsWith('/api/') ||
-        path.startsWith('/oauth/') ||
-        path.startsWith('/auth/') ||
-        path === '/bootstrap' ||
-        routeUrl.startsWith('/api/') ||
-        routeUrl.startsWith('/oauth/') ||
-        routeUrl.startsWith('/auth/') ||
-        routeUrl === '/bootstrap')
+      path.startsWith('/api/') ||
+      path.startsWith('/oauth/') ||
+      path.startsWith('/auth/') ||
+      path === '/bootstrap' ||
+      routeUrl.startsWith('/api/') ||
+      routeUrl.startsWith('/oauth/') ||
+      routeUrl.startsWith('/auth/') ||
+      routeUrl === '/bootstrap'
     ) {
       reply.header('Cache-Control', 'no-store');
     }
@@ -3873,9 +3708,6 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     if (err instanceof RateLimitError) {
       return reply.code(429).send({ error: err.message, code: 'RATE_LIMITED' });
     }
-    if (err instanceof EntitlementError) {
-      return reply.code(err.statusCode).send({ error: err.message, code: err.code });
-    }
     if (err instanceof OAuthFlowError) {
       return reply.code(err.statusCode).send({ error: err.message, code: err.code });
     }
@@ -3909,22 +3741,16 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     return reply.code(200).send({ ok: true, port: actualBoundPort });
   });
 
-  registerEntitlementRoutes(app, {
-    entitlementManager,
-    getBoundPort: () => actualBoundPort,
-    desktopIpcSecret: opts.desktopIpcSecret,
-    sendDomainError,
-  });
+  const isDesktopApp = Boolean(opts.isDesktopApp);
 
   registerAuthRoutes(app, {
-    entitlementManager,
     oauthManager,
     mcpClient,
     executionEngine,
     triggerEngine,
     clock,
     isSimServer,
-    keepLocalSessionOnBrokerLogout: Boolean(opts.desktopIpcSecret),
+    keepLocalSessionOnBrokerLogout: isDesktopApp,
     allowLoopbackAutoSession,
     configuredPublicUrl,
     sessionCookieName: SESSION_COOKIE_NAME,
@@ -3957,7 +3783,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       purgeSessionsOnDisk();
     },
     closeWsClientsAndClearCachesOnLogout: () => {
-      if (!opts.desktopIpcSecret) {
+      if (!isDesktopApp) {
         // Close and clear all WebSocket clients (4001 signals auth loss so open tabs stay logged out)
         for (const sock of [...wsClients]) {
           try {
@@ -4008,7 +3834,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       chartCandlesInFlight.clear();
       watchlistsEpoch += 1;
       clearEnrichmentCaches();
-      if (opts.desktopIpcSecret) {
+      if (isDesktopApp) {
         broadcastSnapshot();
       }
     },
@@ -4176,8 +4002,6 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     sendDomainError,
   });
 
-  registerLogoProxyRoutes(app, { clock, isSimServer });
-
   registerPolicyRoutes(app, {
     ledger,
     pgStore,
@@ -4208,7 +4032,6 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
 
   registerOrderRoutes(app, {
     ledger,
-    entitlementManager,
     executionEngine,
     equityExecutionEngine,
     triggerEngine,
@@ -4224,7 +4047,6 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
   registerTriggerRoutes(app, {
     ledger,
     clock,
-    entitlementManager,
     triggerEngine,
     mcpClient,
     instrumentCache,
@@ -4302,17 +4124,6 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
   let pollTimer: TimerHandle | null = null;
   let triggerTimer: TimerHandle | null = null;
   let heartbeatTimer: TimerHandle | null = null;
-  let entitlementRefreshTimer: TimerHandle | null = null;
-
-  if (!opts.disableBackgroundPolling && entitlementManager.isRequired()) {
-    entitlementRefreshTimer = clock.setInterval(() => {
-      if (entitlementManager.hasStoredBundle()) {
-        void entitlementManager.refresh({ force: true }).catch(() => {
-          // Best-effort periodic membership revalidation
-        });
-      }
-    }, 15 * 60_000);
-  }
 
   if (!opts.disableBackgroundPolling) {
     const pollMs = Math.max(1_200, opts.pollIntervalMs ?? 1_500);
@@ -4422,10 +4233,6 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       heartbeatTimer.cancel();
       heartbeatTimer = null;
     }
-    if (entitlementRefreshTimer) {
-      entitlementRefreshTimer.cancel();
-      entitlementRefreshTimer = null;
-    }
     equityExecutionEngine.close();
     for (const sock of [...wsClients]) {
       try {
@@ -4459,7 +4266,6 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     ledger,
     pgStore,
     tokenStore,
-    entitlementManager,
     oauthManager,
     rateGovernor,
     mcpClient,

@@ -1,4 +1,4 @@
-import { useCallback, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
+import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import {
   computeSideFavorableMidSubCents,
   computeSpreadBps,
@@ -144,6 +144,14 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
     pushToast,
   } = opts;
 
+  const flatteningEquitySymbolsRef = useRef<Set<string>>(new Set());
+
+  const formatErrorDetail = useCallback((err: unknown, fallback?: string): string | undefined => {
+    const raw = err instanceof Error ? err.message : fallback;
+    if (!raw) return undefined;
+    return privacyModeRef.current ? redactSensitiveMessage(raw) : raw;
+  }, []);
+
   const handleSubmitOrder = useCallback(
     async (refId: string, intent: SingleLegOrderIntent): Promise<boolean> => {
       const nowMs = Date.now();
@@ -273,7 +281,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         return;
       }
       const activeAcct = snap.accounts.find((a) => a.accountNumber === activeAccountNumber);
-      if (activeAcct && !activeAcct.agenticAllowed) {
+      if (!activeAcct || !activeAcct.agenticAllowed) {
         pushToast('warning', 'Read-Only Account', 'Switch to Agentic account to route orders.');
         return;
       }
@@ -286,6 +294,14 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
           'warning',
           'Chain Revalidating',
           'Wait for live option chain quotes to finish loading before Direct Fire.',
+        );
+        return;
+      }
+      if (quote.overnightStaleRth) {
+        pushToast(
+          'warning',
+          'Stale Overnight Quote',
+          'Overnight GTH quote is stale (awaiting live 24/5 mark) — Direct Fire blocked.',
         );
         return;
       }
@@ -379,7 +395,12 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         return;
       }
       const activeAcct = snap.accounts.find((a) => a.accountNumber === activeAccountNumber);
-      if ((activeAcct && !activeAcct.agenticAllowed) || !pos.tradable) {
+      if (
+        !activeAcct ||
+        !activeAcct.agenticAllowed ||
+        !pos.tradable ||
+        pos.accountNumber !== activeAccountNumber
+      ) {
         pushToast('warning', 'Read-Only Account', 'Switch to Agentic account to route orders.');
         return;
       }
@@ -472,6 +493,26 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
 
   const handleQuickExit = useCallback(
     async (pos: OptionPosition, qty: number, peg: ExitPeg) => {
+      const snap = snapshotRef.current;
+      const activeAccountNumber = snap?.activeAccountNumber;
+      if (!snap || !activeAccountNumber || snap.policy.mode !== 'LIVE') {
+        pushToast('warning', 'Quick Exit Blocked', 'Enable LIVE mode with an active account first.');
+        return;
+      }
+      if (isFrozenQuotes) {
+        pushToast('warning', 'Quotes Frozen', 'Refresh telemetry before routing exits.');
+        return;
+      }
+      const activeAcct = snap.accounts.find((a) => a.accountNumber === activeAccountNumber);
+      if (
+        !activeAcct ||
+        !activeAcct.agenticAllowed ||
+        !pos.tradable ||
+        pos.accountNumber !== activeAccountNumber
+      ) {
+        pushToast('warning', 'Read-Only Position', 'Switch to Agentic account to route exits.');
+        return;
+      }
       const action: OptionAction = pos.positionType === 'short' ? 'BTC' : 'STC';
       const isBuyExit = action === 'BTC';
       const exitOrderType: OrderExecutionType =
@@ -521,7 +562,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
       };
       await handleSubmitOrder(generateUuidV4(), intent);
     },
-    [handleSubmitOrder],
+    [handleSubmitOrder, isFrozenQuotes, pushToast],
   );
 
   const handleFlattenPosition = useCallback(
@@ -563,7 +604,12 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
           );
           return false;
         } else if (res.alreadyFlat) {
-          pushToast('info', `${pos.symbol} Already Flat`, res.reason ?? 'Position is already closed.');
+          const alreadyMsg = res.reason ?? 'Position is already closed.';
+          pushToast(
+            'info',
+            `${pos.symbol} Already Flat`,
+            privacyModeRef.current ? redactSensitiveMessage(alreadyMsg) : alreadyMsg,
+          );
           return true;
         } else {
           pushToast(
@@ -639,7 +685,12 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
             privacyModeRef.current ? redactSensitiveMessage(failReason) : failReason,
           );
         } else if (res.alreadyFlat) {
-          pushToast('info', `${label} Already Flat`, res.reason ?? 'Position is already closed.');
+          const alreadyMsg = res.reason ?? 'Position is already closed.';
+          pushToast(
+            'info',
+            `${label} Already Flat`,
+            privacyModeRef.current ? redactSensitiveMessage(alreadyMsg) : alreadyMsg,
+          );
         } else {
           pushToast(
             'warning',
@@ -934,7 +985,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         }
       } catch (err) {
         soundEngine.playReject();
-        pushToast('error', 'Cancel Failed', err instanceof Error ? err.message : undefined);
+        pushToast('error', 'Cancel Failed', formatErrorDetail(err));
       } finally {
         pendingCancelInFlightRef.current.delete(brokerOrderId);
         setPendingCancels((prev) => {
@@ -974,6 +1025,11 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
                 ? { ...o, state: 'cancelled', remainingQuantity: 0 }
                 : o,
             ),
+            equityOrders: (cur.equityOrders ?? []).map((o) =>
+              WORKING_STATES.has(o.state.toLowerCase()) && o.remainingQuantity > 0
+                ? { ...o, state: 'cancelled', remainingQuantity: 0 }
+                : o,
+            ),
           };
         });
         setPendingCancels(new Set());
@@ -987,7 +1043,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
       }
     } catch (err) {
       soundEngine.playReject();
-      pushToast('error', 'Cancel All Failed', err instanceof Error ? err.message : undefined);
+      pushToast('error', 'Cancel All Failed', formatErrorDetail(err));
     } finally {
       cancellingAllRef.current = false;
       setIsCancellingAll(false);
@@ -1002,7 +1058,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         pushToast('success', 'Contract Unlocked', 'Manual verification recorded in audit ledger.');
       } catch (err) {
         soundEngine.playReject();
-        pushToast('error', 'Unlock Failed', err instanceof Error ? err.message : undefined);
+        pushToast('error', 'Unlock Failed', formatErrorDetail(err));
       }
     },
     [pushToast],
@@ -1027,7 +1083,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         // Note: server broadcasts authoritative "Armed OCO Bracket / Price Trigger" WS toast — avoid duplicate toast!
       } catch (err) {
         soundEngine.playReject();
-        pushToast('error', 'Trigger Creation Failed', err instanceof Error ? err.message : undefined);
+        pushToast('error', 'Trigger Creation Failed', formatErrorDetail(err));
         throw err;
       }
     },
@@ -1054,7 +1110,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         pushToast('info', `Moved trigger to $${(newTargetSubCents / 10_000).toFixed(2)}`);
       } catch (err) {
         soundEngine.playReject();
-        pushToast('error', 'Failed to Move Trigger', err instanceof Error ? err.message : undefined);
+        pushToast('error', 'Failed to Move Trigger', formatErrorDetail(err));
         throw err;
       }
     },
@@ -1085,7 +1141,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         );
       } catch (err) {
         soundEngine.playReject();
-        pushToast('error', 'Cancel Trigger Failed', err instanceof Error ? err.message : undefined);
+        pushToast('error', 'Cancel Trigger Failed', formatErrorDetail(err));
       }
     },
     [pushToast],
@@ -1109,18 +1165,21 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
             ackCollarOverride: intent.ackCollarOverride ?? false,
           },
         });
+        const safeContractLabel = privacyModeRef.current
+          ? redactSensitiveMessage(res.order.contractLabel)
+          : res.order.contractLabel;
         if (res.order.state === 'FILLED') {
           soundEngine.playFill();
           pushToast(
             'success',
             `${intent.side.toUpperCase()} ${intent.symbol.toUpperCase()} Filled`,
-            res.order.contractLabel,
+            safeContractLabel,
           );
         } else {
           pushToast(
             'info',
             `${intent.side.toUpperCase()} ${intent.symbol.toUpperCase()} Submitted`,
-            `${res.order.contractLabel} (${res.order.state})`,
+            `${safeContractLabel} (${res.order.state})`,
           );
         }
         return true;
@@ -1147,7 +1206,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         pushToast('info', 'Equity Order Cancelled');
       } catch (err) {
         soundEngine.playReject();
-        pushToast('error', 'Cancel Equity Order Failed', err instanceof Error ? err.message : undefined);
+        pushToast('error', 'Cancel Equity Order Failed', formatErrorDetail(err));
       }
     },
     [pushToast],
@@ -1166,7 +1225,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         pushToast('info', `Replaced Equity Limit @ $${(newLimitPriceSubCents / 10_000).toFixed(2)}`);
       } catch (err) {
         soundEngine.playReject();
-        pushToast('error', 'Walk Equity Order Failed', err instanceof Error ? err.message : undefined);
+        pushToast('error', 'Walk Equity Order Failed', formatErrorDetail(err));
       }
     },
     [pushToast],
@@ -1183,10 +1242,15 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         pushToast('warning', 'Quotes Frozen', 'Refresh telemetry before selling shares.');
         return false;
       }
-      if (!pos.tradable) {
+      if (!pos.tradable || !snap.activeAccountNumber || pos.accountNumber !== snap.activeAccountNumber) {
         pushToast('warning', 'Read-Only Position', 'Switch to Agentic account to trade shares.');
         return false;
       }
+      const mutexKey = `${pos.accountNumber}:${pos.symbol.trim().toUpperCase()}`;
+      if (flatteningAllRef.current || flatteningEquitySymbolsRef.current.has(mutexKey)) {
+        return false;
+      }
+      flatteningEquitySymbolsRef.current.add(mutexKey);
       try {
         soundEngine.playSubmit();
         await cockpitApi.flattenEquityPosition({
@@ -1197,7 +1261,9 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         });
         pushToast(
           'warning',
-          maxQuantity !== undefined ? `Selling ${maxQuantity} ${pos.symbol}` : `Flattening ${pos.symbol} Shares`,
+          maxQuantity !== undefined
+            ? `Selling ${privacyModeRef.current ? PRIVACY_MASK_QTY : maxQuantity} ${pos.symbol}`
+            : `Flattening ${pos.symbol} Shares`,
           'Order routed to Robinhood MCP.',
         );
         return true;
@@ -1210,6 +1276,8 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
           privacyModeRef.current ? redactSensitiveMessage(errMsg) : errMsg,
         );
         return false;
+      } finally {
+        flatteningEquitySymbolsRef.current.delete(mutexKey);
       }
     },
     [isFrozenQuotes, pushToast],

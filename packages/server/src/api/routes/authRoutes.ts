@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { CockpitSnapshot } from '@better-robinhood/shared';
-import type { EntitlementManager } from '../../auth/entitlementManager.js';
 import type { OAuthManager } from '../../auth/oauthManager.js';
 import type { ExecutionEngine, ToastPayload } from '../../execution/executionEngine.js';
 import type { TriggerEngine } from '../../execution/triggerEngine.js';
@@ -15,7 +14,6 @@ export interface AuthSessionRecord {
 }
 
 export interface RegisterAuthRoutesDeps {
-  entitlementManager?: EntitlementManager;
   oauthManager: OAuthManager;
   mcpClient: OfficialRobinhoodMcpClient;
   executionEngine: ExecutionEngine;
@@ -53,7 +51,6 @@ export function registerAuthRoutes(
   deps: RegisterAuthRoutesDeps,
 ): void {
   const {
-    entitlementManager,
     oauthManager,
     mcpClient,
     executionEngine,
@@ -84,7 +81,7 @@ export function registerAuthRoutes(
 
   app.get('/bootstrap', async (req, reply) => {
     const query = req.query as Record<string, unknown>;
-    const code = typeof query['code'] === 'string' ? query['code'].trim() : '';
+    const code = typeof query.code === 'string' ? query.code.trim() : '';
     if (!consumeBootCode(code)) {
       return reply.code(401).send({ error: 'Invalid or expired bootstrap code', code: 'INVALID_BOOT_CODE' });
     }
@@ -95,7 +92,7 @@ export function registerAuthRoutes(
   app.post('/api/v1/bootstrap', async (req, reply) => {
     await initPersistence();
     const body = (req.body ?? {}) as Record<string, unknown>;
-    const code = typeof body['code'] === 'string' ? body['code'].trim() : '';
+    const code = typeof body.code === 'string' ? body.code.trim() : '';
     if (!consumeBootCode(code)) {
       return reply.code(401).send({ error: 'Invalid or expired bootstrap code', code: 'INVALID_BOOT_CODE' });
     }
@@ -139,7 +136,6 @@ export function registerAuthRoutes(
 
   const handleAuthStart = async (_req: FastifyRequest, reply: FastifyReply) => {
     try {
-      entitlementManager?.assertBrokerConnectAllowed();
       const result = await oauthManager.startAuth();
       return reply.code(200).send({
         ok: true,
@@ -157,12 +153,12 @@ export function registerAuthRoutes(
 
   app.get('/oauth/callback', async (req, reply) => {
     const query = req.query as Record<string, unknown>;
-    const error = typeof query['error'] === 'string' ? query['error'] : null;
-    const code = typeof query['code'] === 'string' ? query['code'] : '';
-    const state = typeof query['state'] === 'string' ? query['state'] : '';
+    const error = typeof query.error === 'string' ? query.error : null;
+    const code = typeof query.code === 'string' ? query.code : '';
+    const state = typeof query.state === 'string' ? query.state : '';
 
     if (error) {
-      const desc = typeof query['error_description'] === 'string' ? query['error_description'] : error;
+      const desc = typeof query.error_description === 'string' ? query.error_description : error;
       return reply
         .code(400)
         .header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
@@ -230,6 +226,7 @@ export function registerAuthRoutes(
       const msg = err instanceof Error ? err.message : 'OAuth callback failed';
       return reply
         .code(400)
+        .header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
         .type('text/html; charset=utf-8')
         .send(`<!doctype html><html><body><h2>OAuth Failed</h2><p>${escapeHtml(msg)}</p></body></html>`);
     }

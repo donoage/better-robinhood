@@ -684,6 +684,7 @@ export function createDefaultTokenStore(opts?: {
   dataDir?: string;
   preferFile?: boolean;
   masterKeyB64?: string;
+  sealedKeyLocked?: boolean;
 }): TokenStore {
   const envService = (process.env['RH_KEYCHAIN_SERVICE'] ?? '').trim();
   const resolvedOpts = envService && !opts?.service ? { ...opts, service: envService } : opts;
@@ -692,14 +693,18 @@ export function createDefaultTokenStore(opts?: {
   }
   const effectiveMasterB64 = opts?.masterKeyB64 ?? process.env['RH_SAFE_STORAGE_MASTER_KEY_B64'];
   const hasSafeStorageMaster = Boolean(deriveSafeStorageSubkey(effectiveMasterB64, 'probe'));
-  const sealedKeyLocked = process.env['RH_SAFE_STORAGE_SEALED_KEY_LOCKED'] === '1';
+  const sealedKeyLocked =
+    opts?.sealedKeyLocked === true || process.env['RH_SAFE_STORAGE_SEALED_KEY_LOCKED'] === '1';
   if (
     resolvedOpts?.preferFile ||
     process.env['RH_TOKEN_STORE'] === 'file' ||
     hasSafeStorageMaster ||
     sealedKeyLocked
   ) {
-    return new EncryptedFileTokenStore(resolvedOpts);
+    return new EncryptedFileTokenStore({
+      ...resolvedOpts,
+      sealedKeyLocked,
+    });
   }
   return new KeychainTokenStore(resolvedOpts);
 }

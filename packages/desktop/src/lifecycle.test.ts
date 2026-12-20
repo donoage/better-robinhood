@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  computeJitteredDelayMs,
   createBeforeQuitHandler,
   createBffStopController,
   focusWindowIfAlive,
@@ -175,5 +176,14 @@ describe('Desktop lifecycle guards', () => {
       exitApp: () => suppressedEvents.push('exitApp'),
     });
     expect(suppressedEvents).toEqual(['stopLocalBff']);
+  });
+
+  it('computes bounded symmetrical jitter for auto-updater polling intervals', () => {
+    expect(computeJitteredDelayMs(10_000, 0.2, () => 0)).toBe(8_000);
+    expect(computeJitteredDelayMs(10_000, 0.2, () => 0.5)).toBe(10_000);
+    expect(computeJitteredDelayMs(10_000, 0.2, () => 1)).toBe(12_000);
+    // Clamps extreme inputs safely
+    expect(computeJitteredDelayMs(0, 0.2, () => 0)).toBe(1);
+    expect(computeJitteredDelayMs(10_000, 0.9, () => 0)).toBe(5_000);
   });
 });

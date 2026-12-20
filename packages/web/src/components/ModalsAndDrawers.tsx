@@ -881,7 +881,9 @@ export const AuditLogDrawer: React.FC<AuditDrawerProps> = ({
             role="alert"
             className="mx-4 mt-2.5 rounded-[4px] bg-[#D1594D]/14 border border-[#D1594D]/35 px-3 py-2 text-data text-[#F0B4AE] flex items-center justify-between gap-2"
           >
-            <span className="truncate">{errorMsg}</span>
+            <span className="truncate">
+              {privacyMode ? redactSensitiveMessage(errorMsg) : errorMsg}
+            </span>
             <button
               type="button"
               onClick={() => void loadEvents()}

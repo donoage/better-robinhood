@@ -18,7 +18,7 @@ mkdirSync(join(stageDir, 'packages'), { recursive: true });
 // installs the exact locked dependency graph from package-lock.json (zero floating installs).
 cpSync(join(repoRoot, 'package.json'), join(stageDir, 'package.json'));
 cpSync(join(repoRoot, 'package-lock.json'), join(stageDir, 'package-lock.json'));
-for (const pkg of ['shared', 'fake-robinhood-mcp', 'server', 'web', 'control-plane', 'desktop']) {
+for (const pkg of ['shared', 'fake-robinhood-mcp', 'server', 'web', 'desktop']) {
   const dstPkg = join(stageDir, 'packages', pkg);
   mkdirSync(dstPkg, { recursive: true });
   cpSync(join(repoRoot, 'packages', pkg, 'package.json'), join(dstPkg, 'package.json'));
@@ -49,7 +49,6 @@ if (process.platform === 'win32') {
 
 // Remove lockfile and non-runtime workspace stubs now that locked node_modules are installed
 rmSync(join(stageDir, 'package-lock.json'), { force: true });
-rmSync(join(stageDir, 'packages', 'control-plane'), { recursive: true, force: true });
 rmSync(join(stageDir, 'packages', 'desktop'), { recursive: true, force: true });
 rmSync(join(stageDir, 'packages', 'fake-robinhood-mcp'), { recursive: true, force: true });
 rmSync(join(stageDir, 'packages', 'web', 'package.json'), { force: true });

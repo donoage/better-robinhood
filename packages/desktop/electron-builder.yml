@@ -3,6 +3,7 @@ productName: Better Robinhood
 copyright: Copyright © 2026 Better Robinhood Contributors
 electronVersion: 35.7.5
 generateUpdatesFilesForAllChannels: true
+afterPack: ./scripts/after-pack-fuses.cjs
 directories:
   output: release
 files:

@@ -212,10 +212,10 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       accessToken: 'tok-123',
       nested: { code_verifier: 'ver-456', auth: 'Bearer xyz999', safe: 'ok' },
     }) as Record<string, unknown>;
-    expect(sanitized['accessToken']).toBe('[REDACTED]');
-    expect((sanitized['nested'] as Record<string, unknown>)['code_verifier']).toBe('[REDACTED]');
-    expect((sanitized['nested'] as Record<string, unknown>)['auth']).toBe('[REDACTED_BEARER]');
-    expect((sanitized['nested'] as Record<string, unknown>)['safe']).toBe('ok');
+    expect(sanitized.accessToken).toBe('[REDACTED]');
+    expect((sanitized.nested as Record<string, unknown>).code_verifier).toBe('[REDACTED]');
+    expect((sanitized.nested as Record<string, unknown>).auth).toBe('[REDACTED_BEARER]');
+    expect((sanitized.nested as Record<string, unknown>).safe).toBe('ok');
 
     const ev = ledger.appendAuditEvent({
       tsMs: 1_776_000_000_000,
@@ -223,8 +223,8 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       correlationId: 'corr-1',
       payload: { refresh_token: 'secret', symbol: 'SPY' },
     });
-    expect(ev.payload['refresh_token']).toBe('[REDACTED]');
-    expect(ev.payload['symbol']).toBe('SPY');
+    expect(ev.payload.refresh_token).toBe('[REDACTED]');
+    expect(ev.payload.symbol).toBe('SPY');
   });
 
   it('OfficialRobinhoodMcpClient handles >20 quote chunking, negative short average_price, multi-leg orders, 404 session expiry, and fail-closed SchemaGuard', async () => {
@@ -265,18 +265,18 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     const positions = await client.getOptionPositions(acct.accountNumber, RequestLane.URGENT_TRADING);
     const shortPos = positions.find((p) => p.positionType === 'short');
     expect(shortPos).toBeDefined();
-    expect(shortPos!.averageCostPerShareSubCents).toBeGreaterThan(0);
+    expect(shortPos?.averageCostPerShareSubCents).toBeGreaterThan(0);
 
     // Verify multi-leg broker order parses cleanly with isMultiLeg = true
     const orders = await client.getOptionOrders(acct.accountNumber, RequestLane.URGENT_TRADING);
     const multiLeg = orders.find((o) => o.isMultiLeg);
     expect(multiLeg).toBeDefined();
-    expect(multiLeg!.legs.length).toBeGreaterThan(1);
+    expect(multiLeg?.legs.length).toBeGreaterThan(1);
 
     // Verify >20 quote IDs chunk cleanly (no closes_error; priorCloseSubCents present)
     const chain = await client.getOptionChains('SPY', RequestLane.URGENT_TRADING);
     const insts = await client.getOptionInstruments(
-      { symbol: 'SPY', chainId: chain!.chainId, expirationDate: chain!.expirations[0]! },
+      { symbol: 'SPY', chainId: chain?.chainId, expirationDate: chain?.expirations[0]! },
       RequestLane.URGENT_TRADING,
     );
     expect(insts.length).toBeGreaterThan(20);
@@ -298,7 +298,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
 
     // Verify SchemaGuard fails closed on schema drift
     sim.mutateToolSchema('place_option_order', (s) => {
-      delete s.inputSchema.properties['price'];
+      delete s.inputSchema.properties.price;
     });
     const driftRes = await client.reconnect();
     expect(driftRes.valid).toBe(false);
@@ -457,7 +457,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     // 3. Submit BTO order + verify write-ahead idempotency (200 replay, 409 mismatch)
     const snap = ctx.buildSnapshot();
     const activeAcct = snap.activeAccountNumber!;
-    const callQuote = snap.activeChain!.strikes.find((s) => s.call !== null)!.call!;
+    const callQuote = snap.activeChain?.strikes.find((s) => s.call !== null)?.call!;
     const refId = randomUUID();
     const intent = {
       accountNumber: activeAcct,
@@ -523,7 +523,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
         headers: authHeaders,
         payload: {
           accountNumber: activeAcct,
-          optionId: longPos!.optionId,
+          optionId: longPos?.optionId,
           aggressionTicks: 1,
         },
       }),
@@ -887,7 +887,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       expect(series.bars.length).toBeGreaterThanOrEqual(80);
       expect(series.bars.length).toBeLessThanOrEqual(240);
       for (let i = 1; i < series.bars.length; i++) {
-        expect(series.bars[i]!.timeSec).toBeGreaterThan(series.bars[i - 1]!.timeSec);
+        expect(series.bars[i]?.timeSec).toBeGreaterThan(series.bars[i - 1]?.timeSec);
       }
       for (const bar of series.bars) {
         expect(bar.high).toBeGreaterThanOrEqual(Math.max(bar.open, bar.close));
@@ -897,7 +897,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
 
     const histCallsAfterBatch = sim.getCallLog().filter((c) => c.toolName === 'get_equity_historicals');
     expect(histCallsAfterBatch).toHaveLength(1);
-    expect((histCallsAfterBatch[0]!.args['symbols'] as string[]).sort()).toEqual(['NVDA', 'QQQ', 'SPY', 'TSLA']);
+    expect([...((histCallsAfterBatch[0]?.args.symbols as string[] | undefined) ?? [])].sort()).toEqual(['NVDA', 'QQQ', 'SPY', 'TSLA']);
 
     // 3. Warm cache hit within TTL -> 0 additional MCP calls
     await clock.advance(5_000);
@@ -922,7 +922,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     expect(Object.keys(partialParsed.charts).sort()).toEqual(['AAPL', 'NVDA', 'QQQ', 'SPY']);
     const histCallsAfterPartial = sim.getCallLog().filter((c) => c.toolName === 'get_equity_historicals');
     expect(histCallsAfterPartial).toHaveLength(2);
-    expect(histCallsAfterPartial[1]!.args['symbols']).toEqual(['AAPL']);
+    expect(histCallsAfterPartial[1]?.args.symbols).toEqual(['AAPL']);
 
     // 5. Newer live quote in underlyingQuotesCache merges into latest bar cleanly
     await clock.advance(2_000);
@@ -938,7 +938,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     });
     expect(mergedRes.statusCode).toBe(200);
     const mergedParsed = ChartsCandlesResponseSchema.parse(mergedRes.json());
-    const latestSpyBar = mergedParsed.charts['SPY']!.bars.at(-1)!;
+    const latestSpyBar = mergedParsed.charts.SPY?.bars.at(-1)!;
     expect(latestSpyBar.close).toBeCloseTo(bumpedSpotSubCents / 10_000, 4);
     expect(latestSpyBar.high).toBeGreaterThanOrEqual(latestSpyBar.close);
     expect(latestSpyBar.low).toBeLessThanOrEqual(latestSpyBar.close);
@@ -1030,7 +1030,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
         };
       }
       if (toolName === 'get_index_quotes') {
-        const syms = (args['symbols'] as string[]) ?? [];
+        const syms = (args.symbols as string[]) ?? [];
         return {
           data: {
             quotes: syms.map((s) => ({
@@ -1042,7 +1042,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
         };
       }
       if (toolName === 'get_equity_quotes') {
-        const syms = (args['symbols'] as string[]) ?? [];
+        const syms = (args.symbols as string[]) ?? [];
         if (syms.includes('CUSTOMIDX')) {
           throw new Error(
             'API error 404: {"missing_instruments":["CUSTOMIDX"]}. CUSTOMIDX is a market index, not a stock; call get_index_quotes with symbols ["CUSTOMIDX"].',
@@ -1058,7 +1058,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
         };
       }
       if (toolName === 'get_option_instruments') {
-        if (!args['cursor']) {
+        if (!args.cursor) {
           return {
             data: {
               instruments: [
@@ -1083,11 +1083,11 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
         };
       }
       if (toolName === 'get_indexes') {
-        expect(typeof args['symbols']).toBe('string');
+        expect(typeof args.symbols).toBe('string');
         return { data: { indexes: [{ id: 'idx-uuid-SPX', symbol: 'SPX' }] } };
       }
       if (toolName === 'get_equity_historicals') {
-        if (args['interval'] === '15minute') {
+        if (args.interval === '15minute') {
           throw new Error('Upstream Robinhood MCP does not support native 15minute equity bars');
         }
         return {
@@ -1100,7 +1100,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
                   { begins_at: '2026-12-17T14:35:00Z', open_price: '601.00', high_price: '602.50', low_price: '600.50', close_price: '602.00', volume: 1500 },
                   { begins_at: '2026-12-17T14:40:00Z', open_price: '602.00', high_price: '602.10', low_price: '599.50', close_price: '601.75', volume: 1200 },
                   // Simulated inclusive boundary bar at 14:45:00Z when end_time === 14:45:00Z
-                  ...(args['end_time'] === '2026-12-17T14:45:00.000Z'
+                  ...(args.end_time === '2026-12-17T14:45:00.000Z'
                     ? [{ begins_at: '2026-12-17T14:45:00Z', open_price: '601.75', high_price: '602.00', low_price: '601.50', close_price: '601.90', volume: 500 }]
                     : []),
                 ],
@@ -1110,7 +1110,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
         };
       }
       if (toolName === 'get_index_historicals') {
-        if (args['interval'] === 'day') {
+        if (args.interval === 'day') {
           return {
             data: {
               results: [
@@ -1145,12 +1145,12 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     // 1. Multi-chain SPX merges SPXW (PM preferred) + SPX (AM LEAPS) and preserves symbol="SPX"
     const meta = await client.getOptionChains('SPX', RequestLane.INTERACTIVE);
     expect(meta).not.toBeNull();
-    expect(meta!.symbol).toBe('SPX');
-    expect(meta!.isIndex).toBe(true);
-    expect(meta!.expirations).toEqual(['2026-12-17', '2026-12-18', '2027-07-16']);
-    expect(meta!.chainIdByExpiration?.['2026-12-17']).toBe('chain-spxw-pm');
-    expect(meta!.chainIdByExpiration?.['2026-12-18']).toBe('chain-spxw-pm');
-    expect(meta!.chainIdByExpiration?.['2027-07-16']).toBe('chain-spx-am');
+    expect(meta?.symbol).toBe('SPX');
+    expect(meta?.isIndex).toBe(true);
+    expect(meta?.expirations).toEqual(['2026-12-17', '2026-12-18', '2027-07-16']);
+    expect(meta?.chainIdByExpiration?.['2026-12-17']).toBe('chain-spxw-pm');
+    expect(meta?.chainIdByExpiration?.['2026-12-18']).toBe('chain-spxw-pm');
+    expect(meta?.chainIdByExpiration?.['2027-07-16']).toBe('chain-spx-am');
 
     // 2. Mixed equity + index quote fetch routes SPX to get_index_quotes & discovers unknown index via error fallback
     const quotes = await client.getEquityQuotes(['SPY', 'SPX', 'CUSTOMIDX'], RequestLane.INTERACTIVE);
@@ -1171,8 +1171,8 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     expect(page1.nextCursor).toBe('page-2');
     expect(page1.instruments.every((i) => i.symbol === 'SPX')).toBe(true);
     const instCall = calls.find((c) => c.toolName === 'get_option_instruments')!;
-    expect(instCall.args['chain_id']).toBe('chain-spxw-pm');
-    expect(instCall.args['chain_symbol']).toBeUndefined();
+    expect(instCall.args.chain_id).toBe('chain-spxw-pm');
+    expect(instCall.args.chain_symbol).toBeUndefined();
 
     // Resuming from cursor completes the chain
     const page2 = await client.getOptionInstrumentsPaged({
@@ -1191,8 +1191,8 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     );
     const spxSeries = histMap.get('SPX');
     expect(spxSeries).toBeDefined();
-    expect(spxSeries!.bars).toHaveLength(1);
-    expect(spxSeries!.bars[0]).toMatchObject({ open: 6970, high: 6976, low: 6969, close: 6975 });
+    expect(spxSeries?.bars).toHaveLength(1);
+    expect(spxSeries?.bars[0]).toMatchObject({ open: 6970, high: 6976, low: 6969, close: 6975 });
 
     // 5. Equity (SPY) 15-minute chart translates to upstream 5minute, aligns start_time to 15m boundary, and aggregates 3:1 OHLCV
     const eqHistMap = await client.getEquityHistoricals(
@@ -1201,13 +1201,13 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     );
     const eqCall = calls.find((c) => c.toolName === 'get_equity_historicals');
     expect(eqCall).toBeDefined();
-    expect(eqCall!.args['interval']).toBe('5minute');
-    expect(Date.parse(String(eqCall!.args['start_time'])) % 900_000).toBe(0);
+    expect(eqCall?.args.interval).toBe('5minute');
+    expect(Date.parse(String(eqCall?.args.start_time)) % 900_000).toBe(0);
     const spySeries = eqHistMap.get('SPY');
     expect(spySeries).toBeDefined();
-    expect(spySeries!.interval).toBe('15minute');
-    expect(spySeries!.bars).toHaveLength(1);
-    expect(spySeries!.bars[0]).toMatchObject({
+    expect(spySeries?.interval).toBe('15minute');
+    expect(spySeries?.bars).toHaveLength(1);
+    expect(spySeries?.bars[0]).toMatchObject({
       timeSec: Math.floor(Date.parse('2026-12-17T14:30:00Z') / 1000),
       open: 600,
       high: 602.5,
@@ -1230,8 +1230,8 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     );
     const boundedCalls = calls.filter((c) => c.toolName === 'get_equity_historicals');
     const boundedCall = boundedCalls[boundedCalls.length - 1]!;
-    expect(boundedCall.args['start_time']).toBe('2026-12-17T14:30:00.000Z');
-    expect(boundedCall.args['end_time']).toBe('2026-12-17T14:45:00.000Z');
+    expect(boundedCall.args.start_time).toBe('2026-12-17T14:30:00.000Z');
+    expect(boundedCall.args.end_time).toBe('2026-12-17T14:45:00.000Z');
     expect(eqBoundedMap.get('SPY')?.bars).toHaveLength(1); // 14:45 inclusive bar excluded!
   });
 
@@ -1406,7 +1406,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     internal.callToolRaw = async (toolName, args, opts) => {
       calls.push({ toolName, args, lane: opts.lane });
       if (toolName === 'get_equity_quotes') {
-        const syms = (args['symbols'] as string[]) ?? [];
+        const syms = (args.symbols as string[]) ?? [];
         if (syms.includes('CUSTOMIDX')) {
           throw new Error(
             'API error 404: {"missing_instruments":["CUSTOMIDX"]}. CUSTOMIDX is a market index, not a stock; call get_index_quotes with symbols ["CUSTOMIDX"].',
@@ -1425,7 +1425,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
         if (failIndexQuotes) {
           throw new Error('Upstream index service temporarily unavailable');
         }
-        const syms = (args['symbols'] as string[]) ?? [];
+        const syms = (args.symbols as string[]) ?? [];
         return {
           data: {
             quotes: syms.map((s) => ({
@@ -1483,15 +1483,15 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     // Finding 4: Outside RTH (Sunday), getIndexHistoricals anchors end_time to Friday 16:00 ET (21:00Z)
     await client.getIndexHistoricals({ symbols: ['SPX'], interval: 'minute' }, RequestLane.INTERACTIVE);
     const idxHistCall = calls.find((c) => c.toolName === 'get_index_historicals')!;
-    expect(idxHistCall.args['end_time']).toBe('2026-12-18T21:00:00.000Z');
-    expect(Date.parse(String(idxHistCall.args['start_time']))).toBeLessThan(
-      Date.parse(String(idxHistCall.args['end_time'])),
+    expect(idxHistCall.args.end_time).toBe('2026-12-18T21:00:00.000Z');
+    expect(Date.parse(String(idxHistCall.args.start_time))).toBeLessThan(
+      Date.parse(String(idxHistCall.args.end_time)),
     );
 
     // Requirement 2c: getOptionPositions sends comma-separated option_ids string per MCP schema
     await client.getOptionPositions('ACCT-1', RequestLane.URGENT_TRADING, undefined, ['opt-1', 'opt-2']);
     const posCall = calls.find((c) => c.toolName === 'get_option_positions')!;
-    expect(posCall.args['option_ids']).toBe('opt-1,opt-2');
+    expect(posCall.args.option_ids).toBe('opt-1,opt-2');
 
     // Requirement 3: reviewOptionOrder schedules on RequestLane.INTERACTIVE (NOT URGENT_TRADING)
     await client.reviewOptionOrder({
@@ -1585,7 +1585,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     };
 
     const snap = ctx.buildSnapshot();
-    const targetOptId = snap.activeChain!.strikes.find((s) => s.call !== null)!.call!.optionId;
+    const targetOptId = snap.activeChain?.strikes.find((s) => s.call !== null)?.call?.optionId;
 
     // 1. POST /api/v1/quotes/focus pins optionId as slot #1 in fast background tick batch
     const focusRes = await ctx.app.inject({
@@ -1622,7 +1622,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     }
     const tickQuoteCall = sim.getCallLog().find((c) => c.toolName === 'get_option_quotes');
     expect(tickQuoteCall).toBeDefined();
-    const batchIds = (tickQuoteCall!.args['instrument_ids'] ?? tickQuoteCall!.args['option_ids']) as string[];
+    const batchIds = (tickQuoteCall?.args.instrument_ids ?? tickQuoteCall?.args.option_ids) as string[];
     expect(batchIds[0]).toBe(targetOptId);
 
     // 2. POST /api/v1/quotes/warm deduplicates concurrent fetches & serves fresh (<750ms) cache hits with 0 calls
@@ -1702,7 +1702,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     ctx.rateGovernor.endUrgentSaga();
 
     // Urgent saga ended -> next 750ms tick polls ONLY ['QQQ'] AND pre-warms its option contract NBBO in parallel!
-    const createdTrigId = (createTrigRes.json() as { triggers: Array<{ id: string }> }).triggers[0]!.id;
+    const createdTrigId = (createTrigRes.json() as { triggers: Array<{ id: string }> }).triggers[0]?.id;
     sim.clearCallLog();
     await clock.advance(750);
     for (
@@ -1717,10 +1717,10 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     }
     const trigEqCalls = sim.getCallLog().filter((c) => c.toolName === 'get_equity_quotes');
     expect(trigEqCalls.length).toBeGreaterThanOrEqual(1);
-    expect(trigEqCalls[0]!.args['symbols']).toEqual(['QQQ']);
+    expect(trigEqCalls[0]?.args.symbols).toEqual(['QQQ']);
     const trigOptCalls = sim.getCallLog().filter((c) => c.toolName === 'get_option_quotes');
     expect(trigOptCalls.length).toBeGreaterThanOrEqual(1);
-    expect(trigOptCalls[0]!.args['instrument_ids'] ?? trigOptCalls[0]!.args['option_ids']).toEqual([
+    expect(trigOptCalls[0]?.args.instrument_ids ?? trigOptCalls[0]?.args.option_ids).toEqual([
       longPos.optionId,
     ]);
 
@@ -1741,7 +1741,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     expect(badSettle.statusCode).toBe(400);
 
     // 5. getOptionQuotes maxChunkSize=50 fetches >20 IDs (up to 50) in ONE single MCP call!
-    const allChainIds = snap.activeChain!.strikes
+    const allChainIds = snap.activeChain?.strikes
       .flatMap((s) => [s.call?.optionId, s.put?.optionId])
       .filter((id): id is string => Boolean(id));
     expect(allChainIds.length).toBeGreaterThan(20);
@@ -1947,7 +1947,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     expect(allChainIds.length).toBe(50);
 
     // Seed priorCloseSubCents on an outer contract via /api/v1/quotes/warm (single-contract <=20 returns closes)
-    const outerContractId = initialChain.strikes[0]!.call!.optionId;
+    const outerContractId = initialChain.strikes[0]?.call?.optionId;
     await clock.advance(1_000);
     const warmRes = await settleClock(
       ctx.app.inject({
@@ -1982,19 +1982,19 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       q.askSubCents += 1_000;
       q.markSubCents += 1_000;
     }
-    const expectedOuterMark = seedState.quotes.get(outerContractId)!.markSubCents;
-    const lastContractId = initialChain.strikes[24]!.put!.optionId;
-    const expectedLastMark = seedState.quotes.get(lastContractId)!.markSubCents;
+    const expectedOuterMark = seedState.quotes.get(outerContractId)?.markSubCents;
+    const lastContractId = initialChain.strikes[24]?.put?.optionId;
+    const expectedLastMark = seedState.quotes.get(lastContractId)?.markSubCents;
 
     // Trigger 1 clean background tick and verify ALL 50 contracts updated in ONE single MCP call!
-    const beforeAsOfMs = ctx.buildSnapshot().activeChain!.asOfMs;
+    const beforeAsOfMs = ctx.buildSnapshot().activeChain?.asOfMs;
     sim.clearCallLog();
     await clock.advance(5_050);
     for (
       let i = 0;
       i < 80 &&
       (!sim.getCallLog().some((c) => c.toolName === 'get_option_quotes') ||
-        ctx.buildSnapshot().activeChain!.asOfMs === beforeAsOfMs);
+        ctx.buildSnapshot().activeChain?.asOfMs === beforeAsOfMs);
       i++
     ) {
       await new Promise<void>((r) => setImmediate(r));
@@ -2003,14 +2003,14 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
 
     const quoteCalls = sim.getCallLog().filter((c) => c.toolName === 'get_option_quotes');
     expect(quoteCalls).toHaveLength(1);
-    const sentIds = (quoteCalls[0]!.args['instrument_ids'] ?? quoteCalls[0]!.args['option_ids']) as string[];
+    const sentIds = (quoteCalls[0]?.args.instrument_ids ?? quoteCalls[0]?.args.option_ids) as string[];
     expect(sentIds).toHaveLength(50);
     expect(sentIds[0]).toBe(outerContractId);
     expect(new Set(sentIds).size).toBe(50);
 
     const updatedChain = ctx.buildSnapshot().activeChain!;
-    const updatedOuter = updatedChain.strikes[0]!.call!;
-    const updatedLast = updatedChain.strikes[24]!.put!;
+    const updatedOuter = updatedChain.strikes[0]?.call!;
+    const updatedLast = updatedChain.strikes[24]?.put!;
     expect(updatedOuter.markSubCents).toBe(expectedOuterMark);
     expect(updatedLast.markSubCents).toBe(expectedLastMark);
     // Critical: >20 batch omitted closes, yet cached priorCloseSubCents MUST be preserved!
@@ -2137,7 +2137,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     internal.callToolRaw = async (toolName, args) => {
       calls.push({ toolName, args });
       if (toolName === 'get_option_chains') {
-        if (args['underlying_symbol'] === 'SPXW') {
+        if (args.underlying_symbol === 'SPXW') {
           return { data: { chains: [] } };
         }
         return {
@@ -2149,8 +2149,8 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
         };
       }
       if (toolName === 'get_option_instruments') {
-        if (args['chain_id'] === 'desc-chain') {
-          if (!args['cursor']) {
+        if (args.chain_id === 'desc-chain') {
+          if (!args.cursor) {
             return {
               data: {
                 instruments: [
@@ -2171,11 +2171,11 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
             },
           };
         }
-        if (args['chain_id'] === 'loop-chain') {
-          if (!args['cursor']) {
+        if (args.chain_id === 'loop-chain') {
+          if (!args.cursor) {
             return { data: { instruments: [{ id: 'l-1', chain_id: 'loop-chain', chain_symbol: 'SPY', expiration_date: '2026-12-18', strike_price: '600', type: 'call', state: 'active' }], next: 'cur-A' } };
           }
-          if (args['cursor'] === 'cur-A') {
+          if (args.cursor === 'cur-A') {
             return { data: { instruments: [{ id: 'l-2', chain_id: 'loop-chain', chain_symbol: 'SPY', expiration_date: '2026-12-18', strike_price: '605', type: 'call', state: 'active' }], next: 'cur-B' } };
           }
           return { data: { instruments: [], next: 'cur-A' } }; // Cycle back to cur-A!
@@ -2248,7 +2248,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     // Outside RTH (Sunday), getIndexHistoricals with interval='day' MUST omit end_time so Friday's daily bar isn't truncated!
     await client.getIndexHistoricals({ symbols: ['SPX'], interval: 'day' }, RequestLane.INTERACTIVE);
     const dayCall = calls.find((c) => c.toolName === 'get_index_historicals')!;
-    expect(dayCall.args['end_time']).toBeUndefined();
+    expect(dayCall.args.end_time).toBeUndefined();
   });
 
   it('Round 2 audit: cursor pagination for option positions, option orders, and equity positions (dedup, cycle break, abort, single-page fast filters)', async () => {
@@ -2294,8 +2294,8 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       calls.push({ toolName, args });
 
       if (toolName === 'get_option_positions') {
-        if (args['account_number'] === 'ACCT-LOOP') {
-          if (!args['cursor']) {
+        if (args.account_number === 'ACCT-LOOP') {
+          if (!args.cursor) {
             return {
               data: {
                 positions: [{ option_id: 'opt-loop-1', chain_symbol: 'SPY', quantity: '1', type: 'long', average_price: '100' }],
@@ -2303,7 +2303,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
               },
             };
           }
-          if (args['cursor'] === 'cur-A') {
+          if (args.cursor === 'cur-A') {
             return {
               data: {
                 positions: [{ option_id: 'opt-loop-2', chain_symbol: 'SPY', quantity: '2', type: 'long', average_price: '120' }],
@@ -2319,7 +2319,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
           };
         }
         // Filtered option_ids MUST stay single-page fast even if next is returned
-        if (args['option_ids']) {
+        if (args.option_ids) {
           return {
             data: {
               positions: [{ option_id: 'opt-filtered', chain_symbol: 'SPY', quantity: '3', type: 'long', average_price: '150' }],
@@ -2328,7 +2328,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
           };
         }
         // Multi-page positions with overlap + outer { data: [...], next } envelope on page 2
-        if (!args['cursor']) {
+        if (!args.cursor) {
           return {
             data: {
               positions: [
@@ -2339,7 +2339,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
             },
           };
         }
-        if (args['cursor'] === 'pos-cur-2') {
+        if (args.cursor === 'pos-cur-2') {
           return {
             data: [
               { option_id: 'opt-dup', chain_symbol: 'QQQ', quantity: '1', type: 'short', average_price: '-150' },
@@ -2357,16 +2357,16 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       }
 
       if (toolName === 'get_option_orders') {
-        if (args['order_id']) {
+        if (args.order_id) {
           return {
             data: {
-              orders: [{ id: String(args['order_id']), account_number: 'ACCT-1', chain_symbol: 'SPY', quantity: '1', price: '1.50', state: 'confirmed', legs: [{ option_id: 'opt-1', side: 'buy', position_effect: 'open' }] }],
+              orders: [{ id: String(args.order_id), account_number: 'ACCT-1', chain_symbol: 'SPY', quantity: '1', price: '1.50', state: 'confirmed', legs: [{ option_id: 'opt-1', side: 'buy', position_effect: 'open' }] }],
               next: 'must-ignore-for-single-id',
             },
           };
         }
-        if (args['account_number'] === 'ACCT-ORD-LOOP') {
-          if (!args['cursor']) {
+        if (args.account_number === 'ACCT-ORD-LOOP') {
+          if (!args.cursor) {
             return {
               orders: [{ id: 'ord-l1', account_number: 'ACCT-ORD-LOOP', chain_symbol: 'SPY', quantity: '1', price: '1.00', state: 'filled', legs: [{ option_id: 'opt-1', side: 'buy', position_effect: 'open' }] }],
               next: 'ord-A',
@@ -2377,7 +2377,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
             next: 'ord-A', // Cycle!
           };
         }
-        if (!args['cursor']) {
+        if (!args.cursor) {
           return {
             data: {
               orders: [
@@ -2400,7 +2400,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       }
 
       if (toolName === 'get_equity_positions') {
-        if (!args['cursor']) {
+        if (!args.cursor) {
           return {
             data: {
               positions: [
@@ -2411,7 +2411,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
             },
           };
         }
-        if (args['cursor'] === 'eq-cur-2') {
+        if (args.cursor === 'eq-cur-2') {
           return {
             data: {
               positions: [
@@ -2659,23 +2659,23 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
 
     // 1. Verify marketPulse mirrored VIX, SPX, NDX into snapshot.underlyingQuotes!
     const snapAfterInit = ctx.buildSnapshot();
-    expect(snapAfterInit.underlyingQuotes['VIX']).toBe(185_000);
-    expect(snapAfterInit.underlyingQuotes['SPX']).toBe(60_100_000);
-    expect(snapAfterInit.underlyingQuotes['NDX']).toBe(215_000_000);
+    expect(snapAfterInit.underlyingQuotes.VIX).toBe(185_000);
+    expect(snapAfterInit.underlyingQuotes.SPX).toBe(60_100_000);
+    expect(snapAfterInit.underlyingQuotes.NDX).toBe(215_000_000);
 
     // 2. Verify ATM priorCloseSubCents cold-start backfill populated the closest 20 contracts via a single <=20 call!
     const quoteCallsInit = sim.getCallLog().filter((c) => c.toolName === 'get_option_quotes');
     const fiftyBatchCall = quoteCallsInit.find((c) => {
-      const ids = (c.args['instrument_ids'] ?? c.args['option_ids']) as string[];
+      const ids = (c.args.instrument_ids ?? c.args.option_ids) as string[];
       return ids.length === 50;
     });
     const atmBackfillCall = quoteCallsInit.find((c) => {
-      const ids = (c.args['instrument_ids'] ?? c.args['option_ids']) as string[];
+      const ids = (c.args.instrument_ids ?? c.args.option_ids) as string[];
       return ids.length > 0 && ids.length <= 20;
     });
     expect(fiftyBatchCall).toBeDefined();
     expect(atmBackfillCall).toBeDefined();
-    const backfilledIds = (atmBackfillCall!.args['instrument_ids'] ?? atmBackfillCall!.args['option_ids']) as string[];
+    const backfilledIds = (atmBackfillCall?.args.instrument_ids ?? atmBackfillCall?.args.option_ids) as string[];
     expect(backfilledIds).toHaveLength(20);
 
     const chainAfterBackfill = snapAfterInit.activeChain!;
@@ -2729,7 +2729,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     }
     const postReloadQuoteCalls = sim.getCallLog().filter((c) => c.toolName === 'get_option_quotes');
     expect(postReloadQuoteCalls).toHaveLength(1);
-    const postReloadIds = (postReloadQuoteCalls[0]!.args['instrument_ids'] ?? postReloadQuoteCalls[0]!.args['option_ids']) as string[];
+    const postReloadIds = (postReloadQuoteCalls[0]?.args.instrument_ids ?? postReloadQuoteCalls[0]?.args.option_ids) as string[];
     expect(postReloadIds).toHaveLength(50);
 
     // 4. Verify marketPulse does NOT clobber a fresher underlying quote when pulse broker timestamp is older
@@ -2743,7 +2743,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       await new Promise<void>((r) => setImmediate(r));
       await clock.advance(50);
     }
-    expect(ctx.buildSnapshot().underlyingQuotes['SPX']).toBe(newerSpxPrice);
+    expect(ctx.buildSnapshot().underlyingQuotes.SPX).toBe(newerSpxPrice);
 
     // Now advance 25s and return an OLDER broker updatedAtMs for SPX -> must NOT clobber newerSpxPrice!
     await clock.advance(25_000);
@@ -2754,7 +2754,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       await new Promise<void>((r) => setImmediate(r));
       await clock.advance(50);
     }
-    expect(ctx.buildSnapshot().underlyingQuotes['SPX']).toBe(newerSpxPrice);
+    expect(ctx.buildSnapshot().underlyingQuotes.SPX).toBe(newerSpxPrice);
 
     // 5. Cross ET midnight (+90s -> 2026-12-18 00:00:xx ET):
     //    First verify urgent saga pauses ATM backfill; then after urgent saga ends, next reload runs ATM backfill once for the new ET date!
@@ -2780,7 +2780,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     expect(
       sim.getCallLog().filter((c) => {
         if (c.toolName !== 'get_option_quotes') return false;
-        const ids = (c.args['instrument_ids'] ?? c.args['option_ids']) as string[];
+        const ids = (c.args.instrument_ids ?? c.args.option_ids) as string[];
         return ids.length <= 20;
       }),
     ).toHaveLength(0);
@@ -2806,7 +2806,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     }
     const nextDayQuoteCalls = sim.getCallLog().filter((c) => c.toolName === 'get_option_quotes');
     const nextDayBackfill = nextDayQuoteCalls.find((c) => {
-      const ids = (c.args['instrument_ids'] ?? c.args['option_ids']) as string[];
+      const ids = (c.args.instrument_ids ?? c.args.option_ids) as string[];
       return ids.length === 20;
     });
     expect(nextDayBackfill).toBeDefined();
@@ -2902,7 +2902,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     // Logout runs while refresh is awaiting /oauth/token
     await oauth.logout();
     holdTokenPost = false;
-    releaseTokenPost!();
+    releaseTokenPost?.();
 
     await expect(refreshPromise).rejects.toBeInstanceOf(AuthRequiredError);
     // Token store and cached status MUST stay logged out, and the newly minted refresh token MUST be revoked!
@@ -2926,7 +2926,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
 
     await oauth.logout();
     holdTokenPost = false;
-    releaseTokenPost!();
+    releaseTokenPost?.();
 
     await expect(cbPromise).rejects.toBeInstanceOf(AuthRequiredError);
     expect(await innerStore.load()).toBeNull();
@@ -2951,7 +2951,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     const logout3Promise = oauth.logout();
     await new Promise<void>((r) => setImmediate(r));
     holdSave = false;
-    releaseSave!();
+    releaseSave?.();
 
     await expect(cb3Promise).rejects.toBeInstanceOf(AuthRequiredError);
     await logout3Promise;
@@ -3403,13 +3403,13 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     expect(snap.activeChain?.symbol).toBe('SPY');
     const heldAm = snap.optionPositions.find((p) => p.optionId === amOptionId);
     expect(heldAm).toBeDefined();
-    expect(heldAm!.settleOnOpen).toBe(true);
+    expect(heldAm?.settleOnOpen).toBe(true);
     expect(
-      getMarketSessionStatus(friMorning, heldAm!.symbol, heldAm!.expirationDate, heldAm!.settleOnOpen).state,
+      getMarketSessionStatus(friMorning, heldAm?.symbol, heldAm?.expirationDate, heldAm?.settleOnOpen).state,
     ).toBe('CLOSED');
   });
 
-  it('Watchlist CRUD/cap/validation, unauthenticated SVG logos, and SPX GTH vs SPY closed order submit at 08:50 ET', async () => {
+  it('Watchlist CRUD/cap/validation, removed external logo proxy, and SPX GTH vs SPY closed order submit at 08:50 ET', async () => {
     // Wednesday 2026-06-17 08:50 ET (EDT = UTC-4 -> 12:50 UTC): Morning Cboe GTH live for SPX, closed for SPY
     const gthNow = Date.UTC(2026, 5, 17, 12, 50, 0);
     const sim = new FakeRobinhoodMcpServer({ port: 0, nowMs: gthNow, devBypassToken: 'gth-wl-tok' });
@@ -3615,16 +3615,13 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     expect(addOverflow.statusCode).toBe(409);
     expect((addOverflow.json() as { code: string }).code).toBe('WATCHLIST_FULL');
 
-    // 5. GET /api/v1/logos/NVDA works without auth cookie, returns image/svg+xml in sim mode, without no-store
+    // 5. External logo proxy route is completely removed (404)
     const logoRes = await ctx.app.inject({
       method: 'GET',
       url: '/api/v1/logos/NVDA',
+      headers: authHeaders,
     });
-    expect(logoRes.statusCode).toBe(200);
-    expect(String(logoRes.headers['content-type'] ?? '')).toContain('image/svg+xml');
-    const logoCacheControl = String(logoRes.headers['cache-control'] ?? '');
-    expect(logoCacheControl.length).toBeGreaterThan(0);
-    expect(logoCacheControl.toLowerCase()).not.toContain('no-store');
+    expect(logoRes.statusCode).toBe(404);
 
     // 6. Switch to LIVE mode, warm SPX quote, and submit SPX limit order during Morning GTH (08:50 ET)
     const liveRes = await ctx.app.inject({
@@ -3683,18 +3680,18 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       .filter((c) => c.toolName === 'place_option_order');
     const spxCall = spxPlaceCalls.find((c) => {
       const args = c.args as Record<string, unknown>;
-      const legs = args['legs'] as Array<Record<string, unknown>> | undefined;
-      return args['option_id'] === spxOptionId || legs?.[0]?.['option_id'] === spxOptionId;
+      const legs = args.legs as Array<Record<string, unknown>> | undefined;
+      return args.option_id === spxOptionId || legs?.[0]?.option_id === spxOptionId;
     });
     expect(spxCall).toBeDefined();
     expect(['regular_curb_overnight_hours', 'regular_curb_hours']).toContain(
-      (spxCall!.args as Record<string, unknown>)['market_hours'],
+      (spxCall?.args as Record<string, unknown> | undefined)?.market_hours,
     );
 
     // 7. SPY at 08:50 ET with ignoreMarketClosed: false returns 422 MARKET_CLOSED
     const spyRow = snap.activeChain?.strikes.find((s) => s.call != null);
     expect(spyRow?.call).toBeDefined();
-    const spyCallOpt = spyRow!.call!;
+    const spyCallOpt = spyRow?.call!;
     const spySubmit = await settleClock(
       ctx.app.inject({
         method: 'POST',
@@ -4075,14 +4072,14 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     });
 
     // 1. Initial SNAPSHOT frame arrives immediately upon /ws connect
-    const snapFrame = await waitForFrame((f) => f['type'] === 'SNAPSHOT');
-    const snapData = snapFrame['data'] as { activeAccountNumber?: string; activeChain?: { symbol: string } };
+    const snapFrame = await waitForFrame((f) => f.type === 'SNAPSHOT');
+    const snapData = snapFrame.data as { activeAccountNumber?: string; activeChain?: { symbol: string } };
     expect(snapData.activeAccountNumber).toBeTruthy();
     expect(snapData.activeChain?.symbol).toBeTruthy();
 
     // 2. Advance FakeClock deterministically until runFastBackgroundTick completes -> QUOTE_DELTA frame
-    const deltaFrame = await settleClock(waitForFrame((f) => f['type'] === 'QUOTE_DELTA'));
-    const deltaData = deltaFrame['data'] as {
+    const deltaFrame = await settleClock(waitForFrame((f) => f.type === 'QUOTE_DELTA'));
+    const deltaData = deltaFrame.data as {
       serverNowMs: number;
       activeAccountNumber?: string;
       optionQuotes: Array<{ optionId: string; symbol: string; strikeSubCents: number }>;
@@ -4514,8 +4511,8 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
 
     const optQuoteCalls = sim.getCallLog().filter((c) => c.toolName === 'get_option_quotes');
     expect(optQuoteCalls.length).toBeGreaterThanOrEqual(1);
-    const polledIds = (optQuoteCalls[0]!.args['instrument_ids'] ??
-      optQuoteCalls[0]!.args['option_ids']) as string[];
+    const polledIds = (optQuoteCalls[0]?.args.instrument_ids ??
+      optQuoteCalls[0]?.args.option_ids) as string[];
     expect(polledIds).toContain(spxOptId);
     expect(polledIds).not.toContain(spyOptId);
   });
@@ -4568,7 +4565,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     internal.callToolRaw = async (toolName, args) => {
       calls.push({ toolName, args });
       if (toolName === 'get_option_quotes') {
-        const ids = (args['instrument_ids'] as string[]) ?? [];
+        const ids = (args.instrument_ids as string[]) ?? [];
         return {
           data: {
             results: ids.map((id) =>
@@ -4678,9 +4675,9 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     const first = await client.getOptionQuotes([spxOptId, spyOptId], RequestLane.BACKGROUND, hints);
     const histCalls1 = calls.filter((c) => c.toolName === 'get_option_historicals');
     expect(histCalls1).toHaveLength(1);
-    expect(histCalls1[0]!.args['instrument_ids']).toEqual([spxOptId]);
-    expect(histCalls1[0]!.args['bounds']).toBe('24_5');
-    expect(histCalls1[0]!.args['interval']).toBe('15second');
+    expect(histCalls1[0]?.args.instrument_ids).toEqual([spxOptId]);
+    expect(histCalls1[0]?.args.bounds).toBe('24_5');
+    expect(histCalls1[0]?.args.interval).toBe('15second');
 
     const spxQuote = first.get(spxOptId)!;
     expect(spxQuote.markSubCents).toBe(30_000);
@@ -4702,15 +4699,15 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     await clock.advance(2_000);
     const second = await client.getOptionQuotes([spxOptId], RequestLane.BACKGROUND, hints);
     expect(calls.filter((c) => c.toolName === 'get_option_historicals')).toHaveLength(1);
-    expect(second.get(spxOptId)!.markSubCents).toBe(30_000);
-    expect(second.get(spxOptId)!.overnightMarkOnly).toBe(true);
+    expect(second.get(spxOptId)?.markSubCents).toBe(30_000);
+    expect(second.get(spxOptId)?.overnightMarkOnly).toBe(true);
 
     // 3. After 5s TTL expires, next poll refreshes live overnight mark ($3.10)
     await clock.advance(4_000);
     liveOvernightClose = '3.100000';
     const third = await client.getOptionQuotes([spxOptId], RequestLane.BACKGROUND, hints);
     expect(calls.filter((c) => c.toolName === 'get_option_historicals')).toHaveLength(2);
-    expect(third.get(spxOptId)!.markSubCents).toBe(31_000);
+    expect(third.get(spxOptId)?.markSubCents).toBe(31_000);
 
     // 4. When broker get_option_quotes updated_at is fresh (< 5m), enrichment steps aside cleanly with 0 historicals calls
     await clock.advance(6_000);
@@ -4739,7 +4736,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       if (toolName === 'get_option_quotes') {
         calls.push({ toolName, args });
         // Return broker array in REVERSE order so fillerIds appear before priority spxOptId
-        const reversed = [...((args['instrument_ids'] as string[]) ?? [])].reverse();
+        const reversed = [...((args.instrument_ids as string[]) ?? [])].reverse();
         return {
           data: {
             results: reversed.map((id) => ({
@@ -4760,14 +4757,14 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     const prioritizedBatch = [spxOptId, ...fillerIds];
     const reorderedRes = await client.getOptionQuotes(prioritizedBatch, RequestLane.BACKGROUND, hints);
     const lastHistCall = calls.filter((c) => c.toolName === 'get_option_historicals').at(-1)!;
-    const requestedHistIds = lastHistCall.args['instrument_ids'] as string[];
+    const requestedHistIds = lastHistCall.args.instrument_ids as string[];
     expect(requestedHistIds).toHaveLength(10);
     expect(requestedHistIds[0]).toBe(spxOptId);
-    expect(reorderedRes.get(spxOptId)!.overnightMarkOnly).toBe(true);
-    expect(reorderedRes.get(spxOptId)!.overnightStaleRth).toBeUndefined();
-    expect(reorderedRes.get(spxOptId)!.markSubCents).toBe(31_000);
-    expect(reorderedRes.get(spxOptId)!.bidSubCents).toBe(0);
-    expect(reorderedRes.get(spxOptId)!.askSubCents).toBe(0);
+    expect(reorderedRes.get(spxOptId)?.overnightMarkOnly).toBe(true);
+    expect(reorderedRes.get(spxOptId)?.overnightStaleRth).toBeUndefined();
+    expect(reorderedRes.get(spxOptId)?.markSubCents).toBe(31_000);
+    expect(reorderedRes.get(spxOptId)?.bidSubCents).toBe(0);
+    expect(reorderedRes.get(spxOptId)?.askSubCents).toBe(0);
     // Overflow contracts past the 10-ID cap are STILL marked overnightMarkOnly + overnightStaleRth with cleared NBBO
     const overflowQuote = reorderedRes.get(fillerIds[fillerIds.length - 1]!)!;
     expect(overflowQuote.overnightMarkOnly).toBe(true);
@@ -4986,14 +4983,14 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     // Tick 1: fresher SPY quote ($615.00 @ +20s) updates both underlyingQuotes and activeChain
     await advanceUntilEqCalls(1);
     expect(eqCallCount).toBe(1);
-    expect(ctx.buildSnapshot().underlyingQuotes['SPY']).toBe(6_150_000);
-    expect(ctx.buildSnapshot().activeChain!.underlyingPriceSubCents).toBe(6_150_000);
+    expect(ctx.buildSnapshot().underlyingQuotes.SPY).toBe(6_150_000);
+    expect(ctx.buildSnapshot().activeChain?.underlyingPriceSubCents).toBe(6_150_000);
 
     // Tick 2: older out-of-order SPY quote ($601.00 @ +10s) must NOT regress either field
     await advanceUntilEqCalls(2);
     expect(eqCallCount).toBe(2);
-    expect(ctx.buildSnapshot().underlyingQuotes['SPY']).toBe(6_150_000);
-    expect(ctx.buildSnapshot().activeChain!.underlyingPriceSubCents).toBe(6_150_000);
+    expect(ctx.buildSnapshot().underlyingQuotes.SPY).toBe(6_150_000);
+    expect(ctx.buildSnapshot().activeChain?.underlyingPriceSubCents).toBe(6_150_000);
   });
 
   it('Track 2: RateGovernor reserves baseInteractiveReserveMin=3 for cap>=6, exposes accurate getAvailableTotalTokens(), and Nyquist 500ms/350ms focused warming gates on >=3.5 tokens', async () => {
@@ -5159,7 +5156,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     );
     stopCallbacks.push(async () => ws.terminate());
 
-    const focusedQuote = ctx.buildSnapshot().activeChain!.strikes[0]!.call!;
+    const focusedQuote = ctx.buildSnapshot().activeChain?.strikes[0]?.call!;
     const focusedId = focusedQuote.optionId;
     const focusRes = await ctx.app.inject({
       method: 'POST',
@@ -5219,7 +5216,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       onOptimisticStateChanged?: () => void;
     };
     expect(typeof engineWithHook.onOptimisticStateChanged).toBe('function');
-    engineWithHook.onOptimisticStateChanged!();
+    engineWithHook.onOptimisticStateChanged?.();
     for (
       let i = 0;
       i < 6 && wsMessages.filter((m) => m.type === 'ORDER_STATE_DELTA').length === wsDeltaCountBefore;
@@ -5230,7 +5227,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     const orderStateDeltas = wsMessages.filter((m) => m.type === 'ORDER_STATE_DELTA');
     expect(orderStateDeltas.length).toBeGreaterThan(wsDeltaCountBefore);
     expect(wsMessages.filter((m) => m.type === 'SNAPSHOT').length).toBe(wsSnapshotCountBefore);
-    const lastDelta = orderStateDeltas[orderStateDeltas.length - 1]!.data as {
+    const lastDelta = orderStateDeltas[orderStateDeltas.length - 1]?.data as {
       activeAccountNumber: string | null;
       brokerOrders: unknown[];
       optionPositions: unknown[];
@@ -5241,9 +5238,9 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     expect(sim.getCallLog()).toHaveLength(0);
 
     // 3. Round-2 P0 #1: Multi-pod focus pinning via POST /api/v1/quotes/focus { optionIds } batches all pods in 1 call
-    const podId1 = ctx.buildSnapshot().activeChain!.strikes[0]!.call!.optionId;
-    const podId2 = ctx.buildSnapshot().activeChain!.strikes[1]!.put!.optionId;
-    const podId3 = ctx.buildSnapshot().activeChain!.strikes[2]!.call!.optionId;
+    const podId1 = ctx.buildSnapshot().activeChain?.strikes[0]?.call?.optionId;
+    const podId2 = ctx.buildSnapshot().activeChain?.strikes[1]?.put?.optionId;
+    const podId3 = ctx.buildSnapshot().activeChain?.strikes[2]?.call?.optionId;
     const multiFocusRes = await ctx.app.inject({
       method: 'POST',
       url: '/api/v1/quotes/focus',
@@ -5379,7 +5376,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
 
     const onStateMutatedHook = (ctx.executionEngine as unknown as { onStateMutated?: () => void }).onStateMutated;
     expect(typeof onStateMutatedHook).toBe('function');
-    onStateMutatedHook!();
+    onStateMutatedHook?.();
     for (let i = 0; i < 30 && observedGetOrdersOpts.length === 0; i += 1) {
       await new Promise<void>((r) => setImmediate(r));
       await appClock.advance(50);
@@ -5521,8 +5518,8 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       10,
     );
     expect(merged).toHaveLength(3);
-    expect(merged[1]!.close).toBe(12.2);
-    expect(merged[2]!.timeSec).toBe(1600);
+    expect(merged[1]?.close).toBe(12.2);
+    expect(merged[2]?.timeSec).toBe(1600);
 
     // PgCandleCache safely no-ops when PG store is disabled
     const disabledStore = new PgSettingsStore({ enabled: false });
@@ -5616,7 +5613,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     internalClient.callToolRaw = async (name, args, opts) => {
       if (name === 'get_option_historicals') {
         rawHistCalls.push({ ...args });
-        if (args['bounds'] === '24_5') {
+        if (args.bounds === '24_5') {
           return { results: [{ id: firstOpt.optionId, data_points: [] }] };
         }
         const bucketSec = Math.floor(Math.floor(fixedNow / 1000) / 300) * 300;
@@ -5666,10 +5663,10 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     expect(body.bounds).toBe('24_5');
     expect(body.bars).toHaveLength(2);
     // Verified fallback: first tried bounds='24_5', then retried bounds='regular'
-    expect(rawHistCalls.map((c) => c['bounds'])).toEqual(['24_5', 'regular']);
+    expect(rawHistCalls.map((c) => c.bounds)).toEqual(['24_5', 'regular']);
     // Latest bar close & high stitched from live quoteCache mark ($19.75)
-    expect(body.bars[1]!.close).toBeCloseTo(liveMarkDollars, 2);
-    expect(body.bars[1]!.high).toBeCloseTo(liveMarkDollars, 2);
+    expect(body.bars[1]?.close).toBeCloseTo(liveMarkDollars, 2);
+    expect(body.bars[1]?.high).toBeCloseTo(liveMarkDollars, 2);
   });
 
   it('Live Pricing Safety (CRITICAL #2, HIGH #4/#5/#6, MEDIUM #7/#8/#9/#10): overnight stale-RTH fallback, two-sided pagination + truncated flag, binary bisection, bounded caches, stale trigger quote re-fetch, lastQuotePollSuccessMs separation, and timestamp-bucketed synthetic candles', async () => {
@@ -5729,7 +5726,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     internal.callToolRaw = async (toolName, args) => {
       if (toolName === 'get_option_instruments') {
         instPageCalls += 1;
-        if (!args['cursor']) {
+        if (!args.cursor) {
           return {
             data: {
               instruments: [
@@ -5772,7 +5769,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
         throw new Error('Upstream 503 historicals unavailable');
       }
       if (toolName === 'get_equity_quotes') {
-        const syms = (args['symbols'] as string[]) ?? [];
+        const syms = (args.symbols as string[]) ?? [];
         eqCalls.push([...syms]);
         if (syms.includes('BADSYM')) {
           throw new Error('HTTP 400: unknown ticker symbol not found');
@@ -5920,7 +5917,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     // B1. ChainSnapshot propagates truncated=false when pagination complete (HIGH #4) and lastQuotePollSuccessMs is populated (HIGH #6)
     const snap1 = ctx.buildSnapshot();
     expect(snap1.activeChain).not.toBeNull();
-    expect(snap1.activeChain!.truncated).toBe(false);
+    expect(snap1.activeChain?.truncated).toBe(false);
     expect(snap1.lastQuotePollSuccessMs).toBeGreaterThan(0);
 
     // B2. Stale cached underlying quote on POST & PATCH /api/v1/triggers triggers live MCP getEquityQuotes fetch (HIGH #5)
@@ -5958,7 +5955,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     );
     expect(createTrigRes.statusCode).toBe(201);
     expect(liveEqFetchCount).toBe(1);
-    const createdTriggerId = (createTrigRes.json() as { triggers: Array<{ id: string }> }).triggers[0]!.id;
+    const createdTriggerId = (createTrigRes.json() as { triggers: Array<{ id: string }> }).triggers[0]?.id;
 
     // Advance another 8s -> PATCH /api/v1/triggers/:id MUST ALSO re-fetch live equity quote instead of trusting stale cache!
     await appClock.advance(8_000);
@@ -6068,11 +6065,11 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     expect(staleCandleRes.statusCode).toBe(200);
     const staleAaplBars = (
       staleCandleRes.json() as { charts: Record<string, { bars: Array<{ timeSec: number; close: number }> }> }
-    ).charts['AAPL']!.bars;
+    ).charts.AAPL?.bars;
     // Stale lastTradeAtMs (< prevBucketSec) MUST NOT append a synthetic bar in barBucketSec!
     expect(staleAaplBars).toHaveLength(1);
-    expect(staleAaplBars[0]!.timeSec).toBe(prevBucketSec);
-    expect(staleAaplBars[0]!.close).toBeCloseTo(220.5, 2);
+    expect(staleAaplBars[0]?.timeSec).toBe(prevBucketSec);
+    expect(staleAaplBars[0]?.close).toBeCloseTo(220.5, 2);
 
     // B5. Separate lastQuotePollSuccessMs: refreshAccountOnly (orders/positions only, quotes already cached)
     //     advances lastPollSuccessMs WITHOUT falsely advancing lastQuotePollSuccessMs (HIGH #6)

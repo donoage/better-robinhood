@@ -173,7 +173,7 @@ const StrikeFlattenButton = React.memo<StrikeFlattenButtonProps>(
       isStaleTransition ||
       isFlattening ||
       isLocked;
-    const requireHold = safetyMode !== 'ARMED_ONE_CLICK' || isShort;
+    const requireHold = true;
 
     const disabledTitle = isFlattening
       ? `Flattening ${contractText}…`
@@ -191,9 +191,7 @@ const StrikeFlattenButton = React.memo<StrikeFlattenButtonProps>(
 
     const holdHint = `Flatten ALL ${displayQty}× ${contractText} (${
       isShort ? 'SHORT' : 'LONG'
-    }) — cancels resting orders & closes full position (${
-      requireHold ? 'Hold 220ms' : '1-Click'
-    })`;
+    }) — cancels resting orders & closes full position (Hold 220ms)`;
 
     const handleHoverWarm = useCallback(() => {
       if (isLiveMode && quote.optionId) {
@@ -321,7 +319,11 @@ const TickCellButton = React.memo<TickCellButtonProps>(
     const displayPriceSubCents = priceSubCents > 0 ? priceSubCents : overnightLiveMarkSubCents;
     const flashRef = usePriceFlashRef(displayPriceSubCents, contractKey);
     const canDirectFire =
-      directFireActive && Boolean(quote) && priceSubCents > 0 && !quote?.overnightMarkOnly;
+      directFireActive &&
+      Boolean(quote) &&
+      priceSubCents > 0 &&
+      !quote?.overnightMarkOnly &&
+      !quote?.overnightStaleRth;
     const isShortEntry = action === 'STO';
     const isOpeningMarket = (action === 'BTO' || action === 'STO') && orderType === 'market';
 

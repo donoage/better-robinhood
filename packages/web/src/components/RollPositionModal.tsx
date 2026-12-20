@@ -12,9 +12,11 @@ import {
 } from '@better-robinhood/shared';
 import { ArrowRight, RefreshCw, Repeat, X } from 'lucide-react';
 import { cockpitApi } from '../api/client';
+import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
 import {
   PRIVACY_MASK_AMOUNT,
   PRIVACY_MASK_QTY,
+  redactSensitiveMessage,
   usePrivacyMode,
 } from '../state/privacyMode';
 import {
@@ -24,10 +26,12 @@ import {
   formatStrikeCompact,
   formatSubCentsPlain,
 } from '../utils/format';
+import { HoldConfirmButton } from './HoldConfirmButton';
 import { TickerLogo } from './TickerLogo';
 
 export interface RollPositionModalProps {
   position: OptionPosition;
+  safetyMode: ExecutionSafetyMode;
   isLiveMode: boolean;
   isFrozenQuotes: boolean;
   isAccountTradable: boolean;
@@ -49,6 +53,7 @@ function getEffectiveMid(q: OptionContractQuote): number {
 
 export const RollPositionModal: React.FC<RollPositionModalProps> = ({
   position,
+  safetyMode,
   isLiveMode,
   isFrozenQuotes,
   isAccountTradable,
@@ -61,6 +66,7 @@ export const RollPositionModal: React.FC<RollPositionModalProps> = ({
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const fetchAbortRef = useRef<AbortController | null>(null);
   const reqSeqRef = useRef<number>(0);
+  const executingRef = useRef<boolean>(false);
   const [chain, setChain] = useState<ChainSnapshot | null>(null);
   const [selectedExp, setSelectedExp] = useState<string>('');
   const [selectedTargetId, setSelectedTargetId] = useState<string>('');
@@ -218,7 +224,8 @@ export const RollPositionModal: React.FC<RollPositionModalProps> = ({
     !executing;
 
   const handleCloseAndStage = async () => {
-    if (!selectedTarget || !canExecuteLiveRoll) return;
+    if (!selectedTarget || !canExecuteLiveRoll || executingRef.current) return;
+    executingRef.current = true;
     setExecuting(true);
     try {
       const ok = await onFlattenAndStageRoll(position, selectedTarget);
@@ -226,6 +233,7 @@ export const RollPositionModal: React.FC<RollPositionModalProps> = ({
         onClose();
       }
     } finally {
+      executingRef.current = false;
       setExecuting(false);
     }
   };
@@ -322,7 +330,7 @@ export const RollPositionModal: React.FC<RollPositionModalProps> = ({
             </div>
             {errorMsg ? (
               <div className="rounded-[4px] bg-[#3B1E1C] border border-[#D1594D]/40 px-3 py-2 text-data text-[#F2BCB6]">
-                {errorMsg}
+                {privacyMode ? redactSensitiveMessage(errorMsg) : errorMsg}
               </div>
             ) : loading && candidateContracts.length === 0 ? (
               <div className="py-6 text-center font-mono-num text-data text-[#646A75]">
@@ -443,10 +451,15 @@ export const RollPositionModal: React.FC<RollPositionModalProps> = ({
             >
               Stage Target Only
             </button>
-            <button
-              type="button"
+            <HoldConfirmButton
+              key={`${position.accountNumber}:${position.optionId}:${selectedTarget?.optionId ?? ''}`}
+              mode={safetyMode}
+              tone="emerald"
+              size="md"
+              requireHoldEvenWhenOneClick={true}
+              holdDurationMs={220}
               disabled={!canExecuteLiveRoll}
-              title={
+              disabledTitle={
                 !isAccountTradable || !position.tradable
                   ? 'Switch to Agentic account to route live roll'
                   : !isLiveMode
@@ -455,13 +468,15 @@ export const RollPositionModal: React.FC<RollPositionModalProps> = ({
                       ? 'Quotes are frozen — refresh first'
                       : isContractLocked
                         ? 'Contract has an in-flight order or flatten'
-                        : 'Flatten current leg & load target roll contract into Quick Ticket'
+                        : 'Select a target roll contract first'
               }
-              onClick={() => void handleCloseAndStage()}
-              className="px-3.5 py-1.5 rounded-[4px] bg-[#26A69A] hover:bg-[#33B8AB] text-[#111214] font-display font-bold transition-colors disabled:opacity-40"
-            >
-              {executing ? 'Closing Leg…' : 'Close Current & Stage Roll →'}
-            </button>
+              idleTitle="Flatten current leg & load target roll contract into Quick Ticket"
+              label="Close Current & Stage Roll →"
+              confirmLabel="Confirm Close & Stage"
+              executingLabel="Closing Leg…"
+              onExecute={() => handleCloseAndStage()}
+              className="font-display font-bold"
+            />
           </div>
         </div>
       </div>

@@ -7,7 +7,6 @@ import {
   isAllHoursIndexOrderEligible,
   PENNY_MIN_TICKS,
   resolveIndexQuoteSymbol,
-  SUBCENTS_PER_DOLLAR,
   type BrokerOrder,
   type CockpitSnapshot,
   type CreatePriceTriggerRequest,
@@ -24,7 +23,6 @@ import {
   Pin,
   ShieldAlert,
   Unlock,
-  X,
 } from 'lucide-react';
 import { cockpitApi } from '../api/client';
 import {
@@ -36,7 +34,6 @@ import {
 import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
 import { TickerLogo } from './TickerLogo';
 import {
-  formatContractLabel,
   formatDteBadge,
   formatExpNumeric,
   formatPct,
@@ -298,7 +295,12 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
             <AlertTriangle className="w-3.5 h-3.5 text-[#D4A14B] shrink-0 mt-0.5" />
             <span className="leading-snug break-words">
               {showContractLabel && (
-                <strong className="mr-1 text-[#E8EAEE]">{lockedLocal.contractLabel} ·</strong>
+                <strong className="mr-1 text-[#E8EAEE]">
+                  {privacyMode
+                    ? redactSensitiveMessage(lockedLocal.contractLabel)
+                    : lockedLocal.contractLabel}{' '}
+                  ·
+                </strong>
               )}
               <strong className="text-[#D4A14B]">{lockedLocal.state.replace(/_/g, ' ')}:</strong>{' '}
               {lockedLocal.rejectReason
@@ -838,8 +840,8 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                                       ? 'Cancel working orders & armed TP/SL triggers, then close entire position'
                                       : `Cancel working orders & armed TP/SL triggers, then close all ${pos.quantity} contracts`
                                   }
-                                  holdDurationMs={isShort ? 220 : 160}
-                                  requireHoldEvenWhenOneClick={isShort}
+                                  holdDurationMs={220}
+                                  requireHoldEvenWhenOneClick={true}
                                   label="Flatten"
                                   confirmLabel={`FLATTEN ${privacyMode ? PRIVACY_MASK_QTY : pos.quantity}`}
                                   executingLabel="Flattening…"
@@ -954,8 +956,8 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                                         ? 'Cancel working orders & armed TP/SL triggers, then close entire position (1 tick past touch)'
                                         : `Cancel working orders & armed TP/SL triggers, then close all ${pos.quantity} contracts (1 tick past touch)`
                                     }
-                                    holdDurationMs={isShort ? 220 : 160}
-                                    requireHoldEvenWhenOneClick={isShort}
+                                    holdDurationMs={220}
+                                    requireHoldEvenWhenOneClick={true}
                                     label="Flatten"
                                     confirmLabel={`FLATTEN ${privacyMode ? PRIVACY_MASK_QTY : pos.quantity}`}
                                     executingLabel="Flattening…"
@@ -1222,7 +1224,7 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                             title="Shares locked as covered-call options collateral — close short calls first"
                             className="px-1 py-0.5 rounded bg-[#D4A14B]/15 border border-[#D4A14B]/35 font-mono-num text-2xs text-[#E5B869]"
                           >
-                            {collateralHeld} CC locked
+                            {privacyMode ? PRIVACY_MASK_QTY : collateralHeld} CC locked
                           </span>
                         )}
                         {!eq.tradable && (
@@ -1272,24 +1274,37 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                         </button>
                       )}
                       {onFlattenEquityPosition && halfShares >= 0.0001 && (
-                        <button
-                          type="button"
+                        <HoldConfirmButton
+                          key={`eq-sell-half:${eq.accountNumber}:${eq.symbol}:${halfShares}`}
+                          label="Sell 50%"
+                          confirmLabel={`Sell ${privacyMode ? '50%' : `${halfShares} sh`}`}
+                          executingLabel="Selling…"
+                          tone="slate"
+                          mode={safetyMode}
+                          size="xs"
                           disabled={!canSell}
-                          onClick={() => void onFlattenEquityPosition(eq, halfShares)}
-                          className="h-[20px] px-2 rounded bg-[#181A1E] hover:bg-[#262930] border border-white/[0.1] text-[#D1D5DB] font-mono-num text-2xs font-semibold disabled:opacity-40"
-                        >
-                          Sell 50%
-                        </button>
+                          onExecute={async () => {
+                            await onFlattenEquityPosition(eq, halfShares);
+                          }}
+                          onInteractionActiveChange={onInteractionActiveChange}
+                          className="!h-[20px] !px-2 rounded font-mono-num !text-2xs font-semibold"
+                        />
                       )}
                       {onFlattenEquityPosition && (
                         <HoldConfirmButton
+                          key={`eq-flatten:${eq.accountNumber}:${eq.symbol}:${eq.quantity}`}
                           label="Flatten"
                           tone="amber"
                           mode={safetyMode}
                           size="xs"
+                          holdDurationMs={220}
+                          requireHoldEvenWhenOneClick={true}
                           disabled={!canSell}
-                          onExecute={() => void onFlattenEquityPosition(eq)}
-                          className="h-[20px] px-2 rounded font-mono-num text-2xs font-semibold"
+                          onExecute={async () => {
+                            await onFlattenEquityPosition(eq);
+                          }}
+                          onInteractionActiveChange={onInteractionActiveChange}
+                          className="!h-[20px] !px-2 rounded font-mono-num !text-2xs font-semibold"
                         />
                       )}
                     </div>
@@ -1372,7 +1387,9 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                           {item.action}
                         </span>
                         <span className="font-display font-semibold text-[#F4F5F7] truncate">
-                          {item.contractLabel}
+                          {privacyMode
+                            ? redactSensitiveMessage(item.contractLabel)
+                            : item.contractLabel}
                         </span>
                       </div>
                       <span
@@ -1642,19 +1659,42 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
 
     const isOrderFrozen = (isHoveringZone && isDynamicSort) || activeInteractionCount > 0;
 
+    const activeAccountNumber = activeAccountNumberProp ?? snapshot?.activeAccountNumber ?? null;
     const optionPositions = snapshot?.optionPositions ?? EMPTY_OPTIONS;
     const equityPositions = snapshot?.equityPositions ?? EMPTY_EQUITIES;
     const brokerOrders = snapshot?.brokerOrders ?? EMPTY_ORDERS;
-    const equityOrders = snapshot?.equityOrders ?? EMPTY_EQ_ORDERS;
-    const localOrders = snapshot?.localOrders ?? EMPTY_LOCAL;
-    const priceTriggers = snapshot?.priceTriggers ?? EMPTY_TRIGGERS;
+    const rawEquityOrders = snapshot?.equityOrders ?? EMPTY_EQ_ORDERS;
+    const rawLocalOrders = snapshot?.localOrders ?? EMPTY_LOCAL;
+    const rawPriceTriggers = snapshot?.priceTriggers ?? EMPTY_TRIGGERS;
+    const equityOrders = useMemo(
+      () =>
+        activeAccountNumber
+          ? rawEquityOrders.filter((o) => o.accountNumber === activeAccountNumber)
+          : rawEquityOrders,
+      [rawEquityOrders, activeAccountNumber],
+    );
+    const localOrders = useMemo(
+      () =>
+        activeAccountNumber
+          ? rawLocalOrders.filter((o) => !o.accountNumber || o.accountNumber === activeAccountNumber)
+          : rawLocalOrders,
+      [rawLocalOrders, activeAccountNumber],
+    );
+    const priceTriggers = useMemo(
+      () =>
+        activeAccountNumber
+          ? rawPriceTriggers.filter(
+              (t) => !t.accountNumber || t.accountNumber === activeAccountNumber,
+            )
+          : rawPriceTriggers,
+      [rawPriceTriggers, activeAccountNumber],
+    );
     const underlyingQuotes = snapshot?.underlyingQuotes;
     const isSim = snapshot?.isSimServer ?? false;
-    const activeAccount =
-      snapshot?.accounts.find((a) => a.accountNumber === snapshot.activeAccountNumber) ??
-      snapshot?.accounts[0] ??
-      null;
-    const isAccountTradable = activeAccount ? activeAccount.agenticAllowed : true;
+    const activeAccount = snapshot?.activeAccountNumber
+      ? (snapshot.accounts.find((a) => a.accountNumber === snapshot.activeAccountNumber) ?? null)
+      : null;
+    const isAccountTradable = Boolean(activeAccount?.agenticAllowed);
 
     const watchlistSymbols = snapshot?.watchlistSymbols;
     const stableUnderlyingQuotes = useStableRecord(underlyingQuotes);
@@ -1957,7 +1997,6 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
     const resolvedActiveSymbol = resolveIndexQuoteSymbol(
       activeSymbol ?? snapshot?.activeChain?.symbol ?? '',
     );
-    const activeAccountNumber = activeAccountNumberProp ?? snapshot?.activeAccountNumber ?? null;
     const tradableOptionCount = useMemo(
       () =>
         optionPositions.filter(
@@ -2340,6 +2379,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
                   underlyingPriceSubCents={spot > 0 ? spot : null}
                   existingTriggers={triggerPopoverTriggers}
                   isLiveMode={isLiveMode}
+                  isFrozenQuotes={isFrozenQuotes}
                   onCreateTrigger={onCreatePriceTrigger}
                   onCancelTrigger={onCancelPriceTrigger}
                   onClose={() => setTriggerPopoverOptionId(null)}

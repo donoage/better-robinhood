@@ -46,6 +46,7 @@ import {
 import {
   PRIVACY_MASK_ACCOUNT,
   PRIVACY_MASK_AMOUNT,
+  redactSensitiveMessage,
 } from '../state/privacyMode';
 import {
   isDesktopAlertsDenied,
@@ -343,15 +344,14 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     const policy = snapshot?.policy;
     const portfolio = snapshot?.portfolio ?? null;
     const accounts = snapshot?.accounts ?? [];
-    const activeAccount =
-      accounts.find((a) => a.accountNumber === snapshot?.activeAccountNumber) ??
-      accounts[0] ??
-      null;
+    const activeAccount = snapshot?.activeAccountNumber
+      ? (accounts.find((a) => a.accountNumber === snapshot.activeAccountNumber) ?? null)
+      : null;
     const agenticAccount = accounts.find((a) => a.agenticAllowed) ?? null;
 
     const isSim = snapshot?.isSimServer ?? false;
     const isLivePolicy = policy?.mode === 'LIVE';
-    const isAccountTradable = activeAccount?.agenticAllowed ?? true;
+    const isAccountTradable = Boolean(activeAccount?.agenticAllowed);
     const canRouteLive = isLivePolicy && isAccountTradable;
     const isArmed = canRouteLive && safetyMode !== 'SAFE';
     const isOneClick = isArmed && safetyMode === 'ARMED_ONE_CLICK';
@@ -521,7 +521,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               className={`h-7 px-1.5 min-[1120px]:px-2 rounded-md flex items-center gap-1.5 text-data min-[1120px]:text-data font-medium tracking-tight transition-colors whitespace-nowrap ${
                 openMenu === 'mode'
                   ? 'bg-white/[0.1] text-[#F4F5F7]'
-                  : isLivePolicy && (activeAccount?.agenticAllowed ?? true)
+                  : canRouteLive
                     ? 'bg-[#26A69A]/[0.1] hover:bg-[#26A69A]/[0.16] text-[#F4F5F7]'
                     : 'hover:bg-white/[0.06] text-[#F4F5F7]'
               }`}
@@ -529,7 +529,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               <span
                 aria-hidden="true"
                 className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                  isLivePolicy && (activeAccount?.agenticAllowed ?? true)
+                  canRouteLive
                     ? 'bg-[#26A69A]'
                     : isSim
                       ? 'bg-[#D4A14B]'
@@ -538,7 +538,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               />
               <span
                 className={`font-display font-semibold uppercase tracking-wide ${
-                  isLivePolicy && (activeAccount?.agenticAllowed ?? true)
+                  canRouteLive
                     ? 'text-[#33B8AB]'
                     : isSim
                       ? 'text-[#D4A14B]'
@@ -1238,7 +1238,9 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
 
                   {snapshot?.transportMessage && (
                     <div className="text-data font-mono-num text-[#9BA1AE] leading-snug break-words">
-                      {snapshot.transportMessage}
+                      {privacyMode
+                        ? redactSensitiveMessage(snapshot.transportMessage)
+                        : snapshot.transportMessage}
                     </div>
                   )}
 

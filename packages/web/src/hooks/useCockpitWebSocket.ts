@@ -336,7 +336,10 @@ export function useCockpitWebSocket(
                   recordFillToastKey(contractKey, nowMs);
                   const isPrivate = Boolean(privacyModeRef?.current);
                   const qtyText = isPrivate ? PRIVACY_MASK_QTY : String(rec.quantity);
-                  const fillHeadline = `Filled: ${rec.action} ${qtyText}× ${rec.contractLabel}`;
+                  const safeLabel = isPrivate
+                    ? redactSensitiveMessage(rec.contractLabel)
+                    : rec.contractLabel;
+                  const fillHeadline = `Filled: ${rec.action} ${qtyText}× ${safeLabel}`;
                   pushToast('success', fillHeadline);
                   sendDesktopAlert(fillHeadline, undefined, {
                     privacyMode: isPrivate,
@@ -356,8 +359,11 @@ export function useCockpitWebSocket(
             const isPrivate = Boolean(privacyModeRef?.current);
             const rawReason = rec.rejectReason ?? 'Rejected by broker or risk guard.';
             const displayReason = isPrivate ? redactSensitiveMessage(rawReason) : rawReason;
-            pushToast('error', `Order Rejected: ${rec.contractLabel}`, displayReason);
-            sendDesktopAlert(`Order Rejected: ${rec.contractLabel}`, displayReason, {
+            const safeLabel = isPrivate
+              ? redactSensitiveMessage(rec.contractLabel)
+              : rec.contractLabel;
+            pushToast('error', `Order Rejected: ${safeLabel}`, displayReason);
+            sendDesktopAlert(`Order Rejected: ${safeLabel}`, displayReason, {
               privacyMode: isPrivate,
               tag: `rej-${rec.id}`,
             });

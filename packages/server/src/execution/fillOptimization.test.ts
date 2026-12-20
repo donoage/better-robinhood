@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  EQUITY_MIN_TICKS,
   PENNY_MIN_TICKS,
   type Account,
   type EquityBrokerOrder,
@@ -20,6 +21,8 @@ import {
   buildSmartChaseLadder,
   computeAdaptiveSmartDwellMs,
   computeLiveSmartChaseTarget,
+  computeQuoteSpreadTicks,
+  countSpreadTicks,
 } from './smartChasePricing.js';
 
 const tempDirs: string[] = [];
@@ -187,6 +190,60 @@ describe('Round 1: Options SMART Chase pricing, imbalance calibration & stall el
     });
     expect(postTouchDwell).toBeLessThanOrEqual(110);
     expect(postTouchDwell).toBeGreaterThanOrEqual(90);
+  });
+
+  it('handles sub-$1.00 / sub-penny equities accurately with EQUITY_MIN_TICKS (belowTickSubCents=1)', () => {
+    // Sub-$1.00 stock: $0.4500 x $0.4506 = 6 sub-penny ticks ($0.0001 each)
+    expect(countSpreadTicks(4_500, 4_506, EQUITY_MIN_TICKS)).toBe(6);
+
+    const buyLadder = buildSmartChaseLadder('buy', 4_500, 4_506, EQUITY_MIN_TICKS, 3, {
+      positionEffect: 'open',
+    });
+    expect(buyLadder[0]).toBe(4_503);
+    expect(buyLadder[buyLadder.length - 1]).toBe(4_506);
+    expect(buyLadder.length).toBe(3);
+
+    // Tight 1 sub-penny tick spread ($0.4500 x $0.4501) -> direct touch [$0.4501]
+    const tightSubPenny = buildSmartChaseLadder('buy', 4_500, 4_501, EQUITY_MIN_TICKS, 3);
+    expect(tightSubPenny).toEqual([4_501]);
+
+    // Sub-penny live chase target stays below $1.00 and respects 1 sub-cent floor
+    const target = computeLiveSmartChaseTarget({
+      side: 'buy',
+      positionEffect: 'open',
+      liveBidSubCents: 4_500,
+      liveAskSubCents: 4_506,
+      minTicks: EQUITY_MIN_TICKS,
+      initialTouchSubCents: 4_506,
+      stepIndex: 0,
+      totalSteps: 2,
+      currentRestingPriceSubCents: 4_503,
+    });
+    expect(target).toBeGreaterThan(4_503);
+    expect(target).toBeLessThanOrEqual(4_506);
+
+    // Very low sub-penny price ($0.0050 x $0.0054) is NOT floored up to $0.01 (100 sub-cents)
+    expect(countSpreadTicks(50, 54, EQUITY_MIN_TICKS)).toBe(4);
+    const lowLadder = buildSmartChaseLadder('buy', 50, 54, EQUITY_MIN_TICKS, 2);
+    expect(lowLadder).toEqual([52, 54]);
+    expect(
+      computeQuoteSpreadTicks({
+        optionId: 'sub-penny',
+        chainId: 'c',
+        symbol: 'PENNY',
+        expirationDate: '2026-12-18',
+        strikeSubCents: 10_000,
+        optionType: 'call',
+        multiplier: 1,
+        minTicks: EQUITY_MIN_TICKS,
+        bidSubCents: 50,
+        askSubCents: 54,
+        markSubCents: 52,
+        lastTradeSubCents: 52,
+        priorCloseSubCents: 50,
+        quoteAsOfMs: 1_700_000_000_000,
+      }),
+    ).toBe(4);
   });
 });
 

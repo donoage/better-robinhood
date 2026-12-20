@@ -9,6 +9,8 @@
   },
   "dependencies": {
     "@better-robinhood/shared": "0.1.0",
+    "@fontsource/azeret-mono": "5.3.1",
+    "@fontsource/geist": "5.3.1",
     "lightweight-charts": "^5.4.0",
     "lucide-react": "^0.511.0",
     "react": "^19.1.0",

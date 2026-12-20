@@ -1,13 +1,13 @@
 ---
 name: verify-better-robinhood
-description: Verify Better Robinhood (local Fastify BFF, node:sqlite WAL ledger, execution guardrails, price triggers, React Desk/ToS Grid UI, Discord entitlement control plane, and Electron desktop shell guards) end-to-end against isolated local RH_SIM_MODE=1 instances with captured evidence and exact-PID cleanup.
+description: Verify Better Robinhood (local Fastify BFF, node:sqlite WAL ledger, execution guardrails, price triggers, React Desk/ToS Grid UI, and Electron desktop shell guards) end-to-end against isolated local RH_SIM_MODE=1 instances with captured evidence and exact-PID cleanup.
 ---
 
 # Verify `better-robinhood`
 
-Prove changes to `better-robinhood` against the real compiled Fastify BFF (`packages/server/dist/index.js`), real React production bundle (`packages/web/dist/`), real `node:sqlite` ledger, real local `FakeRobinhoodMcpServer` (`RH_SIM_MODE=1`), and the compiled Discord entitlement control plane (`packages/control-plane/dist/index.js`) — **never pointing at live `https://agent.robinhood.com/mcp/trading`, never touching production Discord/R2/Postgres, and never touching `~/.better-robinhood` or OS Keychain credentials.**
+Prove changes to `better-robinhood` against the real compiled Fastify BFF (`packages/server/dist/index.js`), real React production bundle (`packages/web/dist/`), real `node:sqlite` ledger, and real local `FakeRobinhoodMcpServer` (`RH_SIM_MODE=1`) — **never pointing at live `https://agent.robinhood.com/mcp/trading` and never touching `~/.better-robinhood` or OS Keychain credentials.**
 
-Multiple verification runs can execute side by side because each run allocates free ephemeral loopback ports (`RH_PORT`, `CP_PORT`), uses an isolated SQLite data directory (`RH_DATA_DIR`, `RH_DB_PATH`), spawns its own ephemeral `FakeRobinhoodMcpServer` on port `0`, and uses an `InMemoryTokenStore`.
+Multiple verification runs can execute side by side because each run allocates a free ephemeral loopback port (`RH_PORT`), uses an isolated SQLite data directory (`RH_DATA_DIR`, `RH_DB_PATH`), spawns its own ephemeral `FakeRobinhoodMcpServer` on port `0`, and uses an `InMemoryTokenStore`.
 
 ## 1. Launch
 
@@ -118,7 +118,7 @@ node -e '
 PID="$(cat "$RUN_DIR/server.pid")"
 kill -0 "$PID"
 
-# 3. Verify simulation-only safety boundary, /healthz, READY transport, session/CSRF, entitlement mode, and SQLite tables
+# 3. Verify simulation-only safety boundary, /healthz, READY transport, session/CSRF, and SQLite tables
 node --input-type=module -e '
   import { DatabaseSync } from "node:sqlite";
   import { writeFileSync } from "node:fs";
@@ -149,12 +149,6 @@ node --input-type=module -e '
     throw new Error("Missing session cookie or CSRF token");
   }
 
-  const entRes = await fetch(`${baseUrl}/api/v1/entitlement`, {
-    headers: { Origin: baseUrl, "Sec-Fetch-Site": "same-origin", Cookie: cookie },
-  });
-  if (!entRes.ok) throw new Error(`entitlement HTTP ${entRes.status}`);
-  const entBody = await entRes.json();
-
   const db = new DatabaseSync(process.env.RH_DB_PATH, { readOnly: true });
   const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = '\''table'\''").all().map((r) => r.name);
   db.close();
@@ -169,7 +163,6 @@ node --input-type=module -e '
     isSimServer: true,
     transportState: snap.transportState,
     policyMode: snap.policy.mode,
-    entitlementMode: entBody.entitlement?.mode,
     accounts: snap.accounts.length,
     tables,
   };
@@ -181,9 +174,9 @@ node --input-type=module -e '
 ## 3. Drive
 
 Pick the check matching the change:
-- **All workspaces build, typecheck, and deterministic Vitest suite (server, shared, control-plane, desktop, integration):**
+- **All workspaces build, typecheck, lint, and deterministic Vitest suite (server, shared, desktop, integration):**
   ```bash
-  cd "$REPO_ROOT" && npm run build && npm run typecheck && npm test
+  cd "$REPO_ROOT" && npm run build && npm run typecheck && npm run lint && npm test
   ```
 - **Real Chromium Playwright E2E suite (Sim Mode):**
   ```bash
@@ -194,7 +187,7 @@ Pick the check matching the change:
 ## 4. Evidence
 
 Store all captured artifacts in `$EVIDENCE_DIR` (never inside `$RUN_DIR`):
-- `doctor.json` — read-only doctor output proving `isSimServer: true`, `READY` transport, `/healthz`, entitlement status, and SQLite schema.
+- `doctor.json` — read-only doctor output proving `isSimServer: true`, `READY` transport, `/healthz`, and SQLite schema.
 - `<feature>-before.json` & `<feature>-after.json` — API snapshots before and after the real action.
 - `<feature>-action.json` — exact HTTP status and response payload from the user-triggered route.
 - `<feature>-sqlite.json` — side-effect verification read directly from `$RH_DB_PATH` (`orders`, `audit_events`, `price_triggers`).
@@ -230,6 +223,5 @@ ls -la "$EVIDENCE_DIR"
 | Live Holdings, Account Switch & Instant Exit / Cancel All | [01-holdings-and-instant-exit.md](features/01-holdings-and-instant-exit.md) |
 | Options Chain, Desk/ToS Grid & SMART Order Execution | [02-options-chain-and-smart-order.md](features/02-options-chain-and-smart-order.md) |
 | Underlying & Option-Mark Price Triggers & OCO Brackets | [03-price-triggers-and-oco.md](features/03-price-triggers-and-oco.md) |
-| Discord Entitlement Control Plane, R2 Downloads & Exit-Only Mode | [04-discord-entitlement-and-exit-only.md](features/04-discord-entitlement-and-exit-only.md) |
 | Security Boundaries, Desktop URL Guards & Cross-Platform Boot | [05-security-and-desktop-guards.md](features/05-security-and-desktop-guards.md) |
 | Equities (Shares) Trading, Flatten All Modal & Audit Log | [06-equities-trading-and-flatten-all.md](features/06-equities-trading-and-flatten-all.md) |

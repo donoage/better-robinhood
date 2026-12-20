@@ -15,7 +15,7 @@ import {
 } from '@better-robinhood/shared';
 import { AlertTriangle, Crosshair, Minus, Plus, ShieldAlert, Trash2, X, Zap } from 'lucide-react';
 import { formatContractLabel, formatSubCentsPlain } from '../utils/format';
-import { PRIVACY_MASK_QTY, usePrivacyMode } from '../state/privacyMode';
+import { PRIVACY_MASK_QTY, redactSensitiveMessage, usePrivacyMode } from '../state/privacyMode';
 import { TickerLogo } from './TickerLogo';
 import {
   formatTrailBps,
@@ -29,6 +29,7 @@ export interface PriceTriggerPopoverProps {
   underlyingPriceSubCents: number | null;
   existingTriggers: PriceTrigger[];
   isLiveMode: boolean;
+  isFrozenQuotes?: boolean;
   initialTargetSubCents?: number | null;
   onCreateTrigger: (req: CreatePriceTriggerRequest) => Promise<void>;
   onCancelTrigger: (triggerId: string, cancelGroup?: boolean) => Promise<void>;
@@ -83,6 +84,7 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
   underlyingPriceSubCents,
   existingTriggers,
   isLiveMode,
+  isFrozenQuotes = false,
   initialTargetSubCents = null,
   onCreateTrigger,
   onCancelTrigger,
@@ -139,6 +141,7 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
   const [trailDollarInput, setTrailDollarInput] = useState<string>('0.15');
   const [trailTpStr, setTrailTpStr] = useState<string>('');
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef<boolean>(false);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -382,6 +385,7 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
 
   const canSubmit =
     position.tradable &&
+    !isFrozenQuotes &&
     !submitting &&
     !validationWarning &&
     (triggerMode === 'trail'
@@ -391,9 +395,14 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
         : tpSubCents !== null || slSubCents !== null);
 
   const handleArm = async () => {
+    if (submittingRef.current) return;
     setErrorMsg(null);
     if (!position.tradable) {
       setErrorMsg('Read-only position cannot arm automated exit triggers.');
+      return;
+    }
+    if (isFrozenQuotes) {
+      setErrorMsg('Quotes are frozen — refresh telemetry before arming triggers.');
       return;
     }
 
@@ -443,6 +452,7 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
               allowImmediateTrigger: false,
             };
 
+    submittingRef.current = true;
     setSubmitting(true);
     try {
       await onCreateTrigger(req);
@@ -450,6 +460,7 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to arm automated exit trigger');
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -555,6 +566,13 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
             <div className="rounded-[4px] bg-[#3B1E1C] border border-[#D1594D]/40 px-3 py-2 flex items-start gap-2 text-data text-[#F2BCB6]">
               <ShieldAlert className="w-3.5 h-3.5 text-[#DE6E62] shrink-0 mt-0.5" />
               <span>Primary account position is read-only and cannot arm automated exits.</span>
+            </div>
+          )}
+
+          {isFrozenQuotes && (
+            <div className="rounded-[4px] bg-[#3B1E1C] border border-[#D1594D]/40 px-3 py-2 flex items-start gap-2 text-data text-[#F2BCB6]">
+              <ShieldAlert className="w-3.5 h-3.5 text-[#DE6E62] shrink-0 mt-0.5" />
+              <span>Quotes are FROZEN — refresh telemetry before arming automated exits.</span>
             </div>
           )}
 
@@ -1129,7 +1147,11 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
           {(validationWarning || errorMsg) && (
             <div className="rounded-[4px] bg-[#3B1E1C] border border-[#D1594D]/40 px-3 py-2 text-data text-[#F2BCB6] flex items-start gap-2">
               <AlertTriangle className="w-3.5 h-3.5 text-[#DE6E62] shrink-0 mt-0.5" />
-              <span>{validationWarning ?? errorMsg}</span>
+              <span>
+                {privacyMode
+                  ? redactSensitiveMessage(validationWarning ?? errorMsg ?? '')
+                  : (validationWarning ?? errorMsg)}
+              </span>
             </div>
           )}
 

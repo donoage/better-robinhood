@@ -278,7 +278,7 @@ Every critical action in Better Robinhood is reachable from the keyboard (suppre
 
 ## Architecture
 
-Better Robinhood splits cleanly into a **100% local Execution Plane** running on your computer and an **optional Open-Core Control Plane** for communities distributing signed builds.
+Better Robinhood runs **100% locally** on your computer — there is no backend server, cloud proxy, or third-party credential custody.
 
 ```mermaid
 flowchart LR
@@ -294,21 +294,18 @@ flowchart LR
   end
 
   RH["Official Robinhood MCP<br/>agent.robinhood.com/mcp/trading"]
-  CP["Optional Control Plane<br/>(Discord OAuth2 · Ed25519 JWKS<br/>R2/S3 Installers)"]
 
   BFF <-->|"Direct Residential IP<br/>User OAuth Token"| RH
-  BFF -.->|"Optional Signed<br/>Entitlement Check"| CP
 ```
 
 ### Monorepo Workspaces
 
 | Package | Scope | Role |
 | :--- | :--- | :--- |
-| [`packages/shared`](packages/shared) | `@better-robinhood/shared` | Zod contracts, WebSocket schemas, sub-cent money math, tick rounding, US market-hours logic, and entitlement types. |
-| [`packages/server`](packages/server) | `@better-robinhood/server` | Loopback Fastify BFF, OAuth 2.1 + MCP client, 3-lane `RateGovernor`, `ExecutionEngine`, `TriggerEngine`, `node:sqlite` WAL ledger, and optional Ed25519 gate. |
+| [`packages/shared`](packages/shared) | `@better-robinhood/shared` | Zod contracts, WebSocket schemas, sub-cent money math, tick rounding, and US market-hours logic. |
+| [`packages/server`](packages/server) | `@better-robinhood/server` | Loopback Fastify BFF, OAuth 2.1 + MCP client, 3-lane `RateGovernor`, `ExecutionEngine`, `TriggerEngine`, and `node:sqlite` WAL ledger. |
 | [`packages/web`](packages/web) | `@better-robinhood/web` | React 19 + Vite + Tailwind v4 workstation UI (Dark Matte Charcoal & Warm Paper themes). |
-| [`packages/desktop`](packages/desktop) | `@better-robinhood/desktop` | Cross-platform Electron shell (`.dmg` & `.exe`), OS `safeStorage`, tray persistence, auto-updater, and strict external-URL allowlisting. |
-| [`packages/control-plane`](packages/control-plane) | `@better-robinhood/control-plane` | Optional self-hosted Discord OAuth2 + guild role entitlement server, Ed25519 JWT/JWKS issuer, and presigned R2/S3 release feed. |
+| [`packages/desktop`](packages/desktop) | `@better-robinhood/desktop` | Cross-platform Electron shell (`.dmg`, `.exe`, `.AppImage`, `.deb`), OS `safeStorage`, tray persistence, GitHub Releases auto-updater, and strict external-URL allowlisting. |
 | [`packages/fake-robinhood-mcp`](packages/fake-robinhood-mcp) | `@better-robinhood/fake-mcp` | Deterministic in-process mock Robinhood MCP server powering Simulation Mode, integration tests, and Playwright E2E. |
 
 Deep-dive technical references:
@@ -319,26 +316,11 @@ Deep-dive technical references:
 
 ## Security & Trust Model
 
-- **Zero third-party broker custody:** OAuth tokens are negotiated locally on `127.0.0.1` and stored encrypted via Electron `safeStorage` / OS Keychain. The optional control plane never receives Robinhood tokens, account numbers, positions, or orders.
-- **Strict loopback binding:** The BFF listens exclusively on `127.0.0.1` with a one-time `#code=...` bootstrap session handshake.
-- **Exit-Only Recovery Mode:** Even if an operator uses the optional Discord entitlement plane and a member's role lapses mid-trade, closing orders (`STC`/`BTC`), Flatten, Cancel, armed `EXIT` triggers, and Disconnect remain unlocked so no trader is ever trapped in live risk.
+- **Zero third-party broker custody:** OAuth tokens are negotiated locally on `127.0.0.1` and stored encrypted via Electron `safeStorage` / OS Keychain. There is no third-party server in the loop.
+- **Strict loopback binding:** The BFF listens exclusively on `127.0.0.1` with a one-time `#code=...` bootstrap session handshake, `Host`/`Origin`/`Sec-Fetch-Site` enforcement, and `X-CSRF-Token` validation on mutations.
+- **Defense-in-depth execution guardrails:** Launches in `READ-ONLY` mode by default and enforces explicit hold confirmations on high-risk actions (`STO`, opening `MKT`, Snap BID/ASK, short `Flat`, `Flatten All`).
 
 Read the full policy and vulnerability reporting process in **[SECURITY.md](SECURITY.md)**.
-
-<details>
-<summary><strong>Optional Self-Hosted Open-Core Control Plane (Discord Role Gate & Signed Updates)</strong></summary>
-
-<br />
-
-Operators distributing signed macOS/Windows builds to a Discord community can self-host `packages/control-plane` behind HTTPS (e.g., Caddy + PostgreSQL + Cloudflare R2):
-
-- **Discord OAuth2 (`identify` scope only)** + Bot API guild role verification (`DISCORD_GUILD_ID`, `DISCORD_ALLOWED_ROLE_IDS`)
-- **Offline-verifiable Ed25519 JWTs** (`/.well-known/jwks.json`) with atomic refresh token rotation and 15-minute Discord 5xx grace window
-- **Member-gated presigned R2/S3 downloads** & `electron-updater` feed
-
-See [packages/control-plane/.env.example](packages/control-plane/.env.example) and [docs/architecture.md](docs/architecture.md) for deployment instructions.
-
-</details>
 
 ---
 
@@ -358,7 +340,7 @@ Robinhood's official MCP trading endpoint (`https://agent.robinhood.com/mcp/trad
 
 <br />
 
-**No.** Authentication uses official Robinhood OAuth 2.1 + PKCE directly between your computer (`127.0.0.1`) and Robinhood's servers. Tokens are stored strictly on your machine via OS Keychain / Windows Credential Manager (`safeStorage`). Even if you use a build connected to the optional open-core Discord control plane, broker credentials, account numbers, positions, and orders never leave your device.
+**No.** Authentication uses official Robinhood OAuth 2.1 + PKCE directly between your computer (`127.0.0.1`) and Robinhood's servers. Tokens are stored strictly on your machine via OS Keychain / Windows Credential Manager (`safeStorage`), and your broker credentials, account numbers, positions, and orders never leave your device.
 
 </details>
 

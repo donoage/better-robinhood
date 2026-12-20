@@ -107,6 +107,22 @@ export function createBeforeQuitHandler(opts: {
 }
 
 /**
+ * Computes a symmetrically jittered delay (`baseMs * (1 +/- jitterFraction)`) so desktop
+ * auto-update checks do not synchronize into fleet-wide thundering herds.
+ */
+export function computeJitteredDelayMs(
+  baseMs: number,
+  jitterFraction = 0.2,
+  randomFn: () => number = Math.random,
+): number {
+  const safeBase = Math.max(1, Math.round(baseMs));
+  const clampedFraction = Math.max(0, Math.min(0.5, jitterFraction));
+  const sample = Math.max(0, Math.min(1, randomFn()));
+  const multiplier = 1 + (sample * 2 - 1) * clampedFraction;
+  return Math.max(1, Math.round(safeBase * multiplier));
+}
+
+/**
  * Handles fatal BFF startup failures by terminating any wedged child process
  * BEFORE displaying the blocking error dialog.
  */

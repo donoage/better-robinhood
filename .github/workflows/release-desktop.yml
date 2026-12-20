@@ -43,14 +43,11 @@ jobs:
       - name: Write public desktop build-config.json
         env:
           GITHUB_UPDATE_REPO: ${{ github.repository }}
-          LOGO_API_URL: ${{ secrets.BRH_LOGO_API_URL }}
         run: |
           node -e '
             const fs = require("fs");
             fs.writeFileSync("packages/desktop/build-config.json", JSON.stringify({
-              entitlementRequired: false,
-              githubUpdateRepo: process.env.GITHUB_UPDATE_REPO || null,
-              logoApiUrl: process.env.LOGO_API_URL || null
+              githubUpdateRepo: process.env.GITHUB_UPDATE_REPO || null
             }, null, 2));
           '
 
@@ -112,14 +109,11 @@ jobs:
         shell: bash
         env:
           GITHUB_UPDATE_REPO: ${{ github.repository }}
-          LOGO_API_URL: ${{ secrets.BRH_LOGO_API_URL }}
         run: |
           node -e '
             const fs = require("fs");
             fs.writeFileSync("packages/desktop/build-config.json", JSON.stringify({
-              entitlementRequired: false,
-              githubUpdateRepo: process.env.GITHUB_UPDATE_REPO || null,
-              logoApiUrl: process.env.LOGO_API_URL || null
+              githubUpdateRepo: process.env.GITHUB_UPDATE_REPO || null
             }, null, 2));
           '
 
@@ -207,14 +201,11 @@ jobs:
       - name: Write public desktop build-config.json
         env:
           GITHUB_UPDATE_REPO: ${{ github.repository }}
-          LOGO_API_URL: ${{ secrets.BRH_LOGO_API_URL }}
         run: |
           node -e '
             const fs = require("fs");
             fs.writeFileSync("packages/desktop/build-config.json", JSON.stringify({
-              entitlementRequired: false,
-              githubUpdateRepo: process.env.GITHUB_UPDATE_REPO || null,
-              logoApiUrl: process.env.LOGO_API_URL || null
+              githubUpdateRepo: process.env.GITHUB_UPDATE_REPO || null
             }, null, 2));
           '
 

@@ -186,14 +186,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   const activeAccount = useMemo(() => {
     const accounts = snapshot?.accounts ?? [];
-    return (
-      accounts.find((a) => a.accountNumber === snapshot?.activeAccountNumber) ??
-      accounts[0] ??
-      null
-    );
+    return snapshot?.activeAccountNumber
+      ? (accounts.find((a) => a.accountNumber === snapshot.activeAccountNumber) ?? null)
+      : null;
   }, [snapshot?.accounts, snapshot?.activeAccountNumber]);
   const isLivePolicy = snapshot?.policy.mode === 'LIVE';
-  const canTradeActiveAccount = isLivePolicy && (activeAccount?.agenticAllowed ?? true);
+  const isAccountTradable = Boolean(activeAccount?.agenticAllowed);
+  const canTradeActiveAccount = isLivePolicy && isAccountTradable;
   const isArmed = canTradeActiveAccount && safetyMode !== 'SAFE';
   const activeSymbol = snapshot?.activeChain?.symbol
     ? resolveIndexQuoteSymbol(snapshot.activeChain.symbol)
@@ -201,9 +200,20 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   const workingOrderCount = useMemo(() => {
     if (!snapshot) return 0;
-    return snapshot.brokerOrders.filter(
-      (o) => WORKING_ORDER_STATES.has(o.state.toLowerCase()) && o.remainingQuantity > 0,
+    const acct = snapshot.activeAccountNumber;
+    const optCount = snapshot.brokerOrders.filter(
+      (o) =>
+        (!acct || o.accountNumber === acct) &&
+        WORKING_ORDER_STATES.has(o.state.toLowerCase()) &&
+        o.remainingQuantity > 0,
     ).length;
+    const eqCount = (snapshot.equityOrders ?? []).filter(
+      (o) =>
+        (!acct || o.accountNumber === acct) &&
+        WORKING_ORDER_STATES.has(o.state.toLowerCase()) &&
+        o.remainingQuantity > 0,
+    ).length;
+    return optCount + eqCount;
   }, [snapshot]);
 
   const { groupedSections, flatItems } = useMemo(() => {

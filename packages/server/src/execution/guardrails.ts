@@ -110,8 +110,6 @@ export function sumUnmatchedLocalCloseQty(
   const targetOptLower = optionId.trim().toLowerCase();
   const seenIds = new Set<string>();
   for (const lo of localOrders) {
-    if (seenIds.has(lo.id)) continue;
-    seenIds.add(lo.id);
     if (accountNumber && lo.accountNumber !== accountNumber) continue;
     if (TERMINAL_ORDER_STATES.has(lo.state)) continue;
     if (
@@ -121,6 +119,8 @@ export function sumUnmatchedLocalCloseQty(
     ) {
       continue;
     }
+    if (seenIds.has(lo.id)) continue;
+    seenIds.add(lo.id);
     if (excludeBrokerOrderId && lo.brokerOrderId === excludeBrokerOrderId) continue;
     if (lo.brokerOrderId && brokerIds.has(lo.brokerOrderId)) continue;
     if (brokerRefIds.has(lo.refId)) continue;
@@ -193,7 +193,6 @@ export function evaluateOrderGuards(input: GuardrailInput): GuardEvaluation {
     localClosingOrders = [],
     replacingCloseQty = 0,
     replacingBrokerOrderId,
-    dailyOpenNotionalUsedCents,
     nowMs,
     ignoreMarketClosed = false,
   } = input;
@@ -561,7 +560,7 @@ export function evaluateOrderGuards(input: GuardrailInput): GuardEvaluation {
       localClosingOrders: combinedLocalClosingOrders,
     };
     const availableLongQty = computeAvailableCloseQty(position, 'long', brokerOrders, closeOpts);
-    if (!position || position.positionType !== 'long') {
+    if (position?.positionType !== 'long') {
       checks.push({
         allowed: false,
         code: GUARD_CHECK_CODES.NO_LONG_POSITION_TO_CLOSE,
@@ -595,7 +594,7 @@ export function evaluateOrderGuards(input: GuardrailInput): GuardEvaluation {
       localClosingOrders: combinedLocalClosingOrders,
     };
     const availableShortQty = computeAvailableCloseQty(position, 'short', brokerOrders, closeOpts);
-    if (!position || position.positionType !== 'short') {
+    if (position?.positionType !== 'short') {
       checks.push({
         allowed: false,
         code: GUARD_CHECK_CODES.NO_SHORT_POSITION_TO_CLOSE,

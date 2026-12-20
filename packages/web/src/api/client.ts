@@ -3,7 +3,6 @@ import {
   CandleBarSchema,
   ChainSnapshotSchema,
   CockpitSnapshotSchema,
-  EntitlementStatusSchema,
   EquityPriceBookSnapshotSchema,
   GuardEvaluationSchema,
   PriceTriggerSchema,
@@ -12,7 +11,6 @@ import {
   type ChainSnapshot,
   type CockpitSnapshot,
   type CreatePriceTriggerRequest,
-  type EntitlementStatus,
   type EquityBrokerOrder,
   type EquityFlattenRequest,
   type EquityOrderIntentInput,
@@ -21,6 +19,7 @@ import {
   type EquityPriceBookSnapshot,
   type GuardEvaluation,
   type LocalOrderRecord,
+  type MultiLegOrderSubmitRequestInput,
   type OptionContractQuote,
   type OrderFlattenRequest,
   type OrderSubmitRequest,
@@ -29,6 +28,7 @@ import {
   type RiskPolicy,
   type SingleLegOrderIntent,
   type WsServerMessage,
+  type BrokerOrder,
 } from '@better-robinhood/shared';
 import type {
   ChartBounds,
@@ -384,41 +384,6 @@ class CockpitApiClient {
 
   public async startOAuth(): Promise<{ authUrl?: string; ok?: boolean }> {
     return this.request<{ authUrl?: string; ok?: boolean }>('/api/v1/oauth/start', {
-      method: 'POST',
-      body: {},
-    });
-  }
-
-  public async getEntitlement(): Promise<EntitlementStatus | null> {
-    try {
-      const raw = await this.request<{ ok?: boolean; entitlement?: unknown }>('/api/v1/entitlement', {
-        method: 'GET',
-      });
-      const parsed = EntitlementStatusSchema.safeParse(raw?.entitlement);
-      return parsed.success ? parsed.data : null;
-    } catch {
-      return null;
-    }
-  }
-
-  public async startEntitlementLogin(): Promise<{ authorizeUrl: string; state: string }> {
-    return this.request<{ authorizeUrl: string; state: string }>('/api/v1/entitlement/start', {
-      method: 'POST',
-      body: {},
-    });
-  }
-
-  public async refreshEntitlement(): Promise<EntitlementStatus | null> {
-    const raw = await this.request<{ ok?: boolean; entitlement?: unknown }>('/api/v1/entitlement/refresh', {
-      method: 'POST',
-      body: {},
-    });
-    const parsed = EntitlementStatusSchema.safeParse(raw?.entitlement);
-    return parsed.success ? parsed.data : null;
-  }
-
-  public async logoutEntitlement(): Promise<void> {
-    await this.request('/api/v1/entitlement/logout', {
       method: 'POST',
       body: {},
     });
@@ -802,6 +767,21 @@ class CockpitApiClient {
     });
   }
 
+  public async submitMultiLegOrder(req: MultiLegOrderSubmitRequestInput): Promise<{
+    ok?: boolean;
+    error?: string;
+    message?: string;
+    order?: LocalOrderRecord;
+    brokerOrder?: BrokerOrder | null;
+    idempotentReplay?: boolean;
+    evaluation?: GuardEvaluation;
+  }> {
+    return this.request('/api/v1/orders/multi-leg', {
+      method: 'POST',
+      body: req,
+    });
+  }
+
   public async walkOrder(req: OrderWalkRequest): Promise<{
     ok?: boolean;
     sagaId?: string;
@@ -1155,7 +1135,7 @@ class CockpitApiClient {
     const scheduleReconnect = () => {
       if (disposed) return;
       handlers.onStatusChange('reconnecting');
-      const delayMs = Math.min(8_000, 500 * Math.pow(2, reconnectAttempt));
+      const delayMs = Math.min(8_000, 500 * 2 ** reconnectAttempt);
       reconnectAttempt += 1;
       if (reconnectTimer) clearTimeout(reconnectTimer);
       reconnectTimer = setTimeout(() => {

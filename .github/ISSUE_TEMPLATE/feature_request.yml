@@ -30,7 +30,6 @@ body:
         - Price Triggers / Trailing Stop / OCO Brackets
         - Desktop App / Installers / OS Integration
         - Keyboard Shortcuts / Command Palette
-        - Open-Core Control Plane
     validations:
       required: true
 

@@ -23,7 +23,6 @@ import {
   type CreatePriceTriggerRequest,
   type EquityOrderIntentInput,
   type EquityPosition,
-  type EquityPriceBookLevel,
   type EquityPriceBookSnapshot,
   type OptionAction,
   type OptionContractQuote,
@@ -42,6 +41,7 @@ import { cockpitApi } from '../api/client';
 import {
   PRIVACY_MASK_COMPACT,
   PRIVACY_MASK_QTY,
+  redactSensitiveMessage,
   usePrivacyMode,
 } from '../state/privacyMode';
 import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
@@ -166,6 +166,8 @@ const EQUITY_L2_MAX_LEVELS = 40; // Keep L2 depth-bar normalization & imbalance 
 const DEFAULT_DOM_SPLIT_PCT = 62;
 const MIN_DOM_SPLIT_PCT = 35;
 const MAX_DOM_SPLIT_PCT = 80;
+const CONFIRM_TIMEOUT_MS = 10_000;
+const CONFIRM_ANTIBOUNCE_MS = 180;
 
 function readSession0DteAck(todayDate: string): boolean {
   try {
@@ -259,6 +261,10 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
     const [domSplitPct, setDomSplitPct] = useState<number>(DEFAULT_DOM_SPLIT_PCT);
     const [isDraggingSplit, setIsDraggingSplit] = useState<boolean>(false);
     const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
+    const [confirmLocked, setConfirmLocked] = useState<boolean>(false);
+    const [confirmRemainingSec, setConfirmRemainingSec] = useState<number>(
+      Math.ceil(CONFIRM_TIMEOUT_MS / 1000),
+    );
     const [statusPill, setStatusPill] = useState<StatusPill | null>(null);
     const [busy, setBusy] = useState<boolean>(false);
 
@@ -279,6 +285,9 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
     const statusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const busyRef = useRef<boolean>(false);
     const dragCleanupRef = useRef<(() => void) | null>(null);
+    const pendingConfirmCreatedAtRef = useRef<number>(0);
+    const confirmLockedRef = useRef<boolean>(false);
+    confirmLockedRef.current = confirmLocked;
 
     const flashStatus = useCallback(
       (
@@ -356,6 +365,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       setPendingConfirm(null);
     }, [
       quote?.optionId,
+      equitySymbol,
       mode,
       safetyMode,
       isLiveMode,
@@ -367,18 +377,49 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       position?.positionType,
       position?.quantity,
       position?.availableQty,
+      equityPosition?.symbol,
+      equityPosition?.accountNumber,
+      equityPosition?.quantity,
+      equityPosition?.availableQty,
     ]);
 
-    // Escape key dismisses staged confirmation
+    // Inline 2-step confirmation anti-bounce (180ms), 10s auto-timeout, and Escape dismiss
     useEffect(() => {
-      if (!pendingConfirm) return;
+      if (!pendingConfirm) {
+        pendingConfirmCreatedAtRef.current = 0;
+        setConfirmLocked(false);
+        setConfirmRemainingSec(Math.ceil(CONFIRM_TIMEOUT_MS / 1000));
+        return;
+      }
+      const createdAtMs = Date.now();
+      pendingConfirmCreatedAtRef.current = createdAtMs;
+      setConfirmLocked(true);
+      setConfirmRemainingSec(Math.ceil(CONFIRM_TIMEOUT_MS / 1000));
+
+      const antiBounceTimer = setTimeout(() => {
+        setConfirmLocked(false);
+      }, CONFIRM_ANTIBOUNCE_MS);
+
+      const countdownInterval = setInterval(() => {
+        const remMs = CONFIRM_TIMEOUT_MS - (Date.now() - createdAtMs);
+        if (remMs <= 0) {
+          setPendingConfirm(null);
+        } else {
+          setConfirmRemainingSec(Math.ceil(remMs / 1000));
+        }
+      }, 1_000);
+
       const onKeyDown = (e: KeyboardEvent) => {
         if (e.key === 'Escape') {
           setPendingConfirm(null);
         }
       };
       window.addEventListener('keydown', onKeyDown);
-      return () => window.removeEventListener('keydown', onKeyDown);
+      return () => {
+        clearTimeout(antiBounceTimer);
+        clearInterval(countdownInterval);
+        window.removeEventListener('keydown', onKeyDown);
+      };
     }, [pendingConfirm]);
 
     // Option pricing math
@@ -941,7 +982,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       [position?.positionType, qty, heldShortQty, heldLongQty, allowShortOptions, privacyMode],
     );
 
-    const hasPlaceEquityCap = snapshot?.equityCapabilities?.hasPlaceEquityOrder ?? Boolean(onSubmitEquityOrder);
+    const hasPlaceEquityCap = snapshot?.equityCapabilities?.hasPlaceEquityOrder ?? false;
 
     const checkLiveOrderGates = useCallback((): string | null => {
       if (mode === 'equity') {
@@ -1037,7 +1078,9 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
               ? 'SMART'
               : `@ $${formatSubCentsPlain(roundedLimit)}`;
         const label = `${params.side.toUpperCase()} ${intent.quantity} ${sym} ${typeTag}`;
-        const mustConfirm = params.side === 'buy' && effectiveOrderType === 'market';
+        const mustConfirm =
+          params.side === 'buy' &&
+          (params.orderType === 'market' || effectiveOrderType === 'market');
         if (canDirectFire && !mustConfirm) {
           void executeEquityIntentNow(intent, label);
         } else {
@@ -1277,6 +1320,9 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         mode,
         flashStatus,
         checkLiveOrderGates,
+        equityPriceSubCents,
+        equityPosition,
+        stageOrSendEquityOrder,
         template,
         allowMarketOrders,
         isExtendedCurb,
@@ -1331,6 +1377,8 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       mode,
       flashStatus,
       isAccountTradable,
+      equityWorkingOrders,
+      onCancelEquityOrder,
       contractWorkingOrders,
       onCancelOrder,
     ]);
@@ -1406,16 +1454,20 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         flashStatus('warn', 'Position is not tradable');
         return;
       }
-      if (canDirectFire) {
-        void executeFlattenNow(position);
-      } else {
-        setPendingConfirm({
-          kind: 'FLATTEN',
-          position,
-          label: `FLATTEN ${position.positionType.toUpperCase()} ${privacyMode ? PRIVACY_MASK_QTY : position.quantity}×`,
-        });
-      }
-    }, [checkLiveOrderGates, flashStatus, mode, position, canDirectFire, executeFlattenNow, privacyMode]);
+      setPendingConfirm({
+        kind: 'FLATTEN',
+        position,
+        label: `FLATTEN ${position.positionType.toUpperCase()} ${privacyMode ? PRIVACY_MASK_QTY : position.quantity}×`,
+      });
+    }, [
+      checkLiveOrderGates,
+      flashStatus,
+      mode,
+      equityPosition,
+      onFlattenEquityPosition,
+      position,
+      privacyMode,
+    ]);
 
     const handleDomCellClick = useCallback(
       (e: React.MouseEvent, rowPriceSubCents: number, side: 'buy' | 'sell') => {
@@ -1469,6 +1521,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       },
       [
         mode,
+        stageOrSendEquityOrder,
         flashStatus,
         onCreatePriceTrigger,
         position,
@@ -1484,6 +1537,12 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
 
     const handleConfirmPending = useCallback(async () => {
       if (!pendingConfirm) return;
+      if (
+        confirmLockedRef.current ||
+        Date.now() - pendingConfirmCreatedAtRef.current < CONFIRM_ANTIBOUNCE_MS
+      ) {
+        return;
+      }
       const item = pendingConfirm;
       setPendingConfirm(null);
       const gateErr = checkLiveOrderGates();
@@ -1492,16 +1551,35 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         return;
       }
       if (item.kind === 'EQUITY_ORDER') {
+        if (
+          item.intent.accountNumber !== activeAccountNumber ||
+          item.intent.symbol.trim().toUpperCase() !== equitySymbol.trim().toUpperCase()
+        ) {
+          flashStatus('warn', 'Equity order context changed — re-stage');
+          return;
+        }
         await executeEquityIntentNow(item.intent, item.label);
         return;
       }
       if (item.kind === 'EQUITY_FLATTEN') {
+        if (
+          !equityPosition ||
+          item.position.symbol.trim().toUpperCase() !== equityPosition.symbol.trim().toUpperCase() ||
+          item.position.accountNumber !== activeAccountNumber ||
+          item.position.quantity !== equityPosition.quantity ||
+          !equityPosition.tradable
+        ) {
+          flashStatus('warn', 'Equity position changed or not tradable');
+          return;
+        }
         if (onFlattenEquityPosition && !busyRef.current) {
           busyRef.current = true;
           setBusy(true);
           try {
-            await onFlattenEquityPosition(item.position);
-            flashStatus('ok', `Flatten sent (${item.position.symbol})`);
+            await onFlattenEquityPosition(equityPosition);
+            flashStatus('ok', `Flatten sent (${equityPosition.symbol})`);
+          } catch {
+            flashStatus('error', 'Flatten failed');
           } finally {
             busyRef.current = false;
             setBusy(false);
@@ -1561,6 +1639,10 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       checkLiveOrderGates,
       flashStatus,
       activeAccountNumber,
+      equitySymbol,
+      equityPosition,
+      executeEquityIntentNow,
+      onFlattenEquityPosition,
       quote?.optionId,
       position,
       executeIntentNow,
@@ -2068,20 +2150,25 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
               className="mt-0.5 px-1.5 py-1 rounded-[4px] bg-[#1E2025] border border-[#D4A14B]/45 flex items-center justify-between gap-1.5"
             >
               <span className="font-mono-num text-compact font-semibold text-[#E6C27D] truncate">
-                Confirm {pendingConfirm.label}
+                Confirm{' '}
+                {privacyMode ? redactSensitiveMessage(pendingConfirm.label) : pendingConfirm.label}
               </span>
               <div className="flex items-center gap-1 shrink-0">
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busy || confirmLocked}
                   onClick={() => void handleConfirmPending()}
-                  className={`h-[19px] px-2 rounded-[4px] font-display text-compact font-semibold border transition-colors ${
-                    pendingConfirm.kind === 'ORDER' && pendingConfirm.tone === 'buy'
+                  className={`h-[19px] px-2 rounded-[4px] font-display text-compact font-semibold border transition-colors disabled:opacity-60 ${
+                    (pendingConfirm.kind === 'ORDER' || pendingConfirm.kind === 'EQUITY_ORDER') &&
+                    pendingConfirm.tone === 'buy'
                       ? 'bg-[#163834] hover:bg-[#1D4943] border-[#26A69A]/45 text-[#A7E6DF]'
                       : 'bg-[#3B1E1C] hover:bg-[#4C2623] border-[#D1594D]/45 text-[#F2BCB6]'
                   }`}
                 >
-                  Confirm
+                  Confirm{' '}
+                  <span className={`font-mono-num ${confirmLocked ? 'opacity-60' : 'opacity-100'}`}>
+                    {confirmRemainingSec}s
+                  </span>
                 </button>
                 <button
                   type="button"
@@ -2109,7 +2196,9 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                       : 'bg-white/[0.06] border-white/[0.12] text-[#CFD4DC]'
               }`}
             >
-              <span className="truncate">{statusPill.text}</span>
+              <span className="truncate">
+                {privacyMode ? redactSensitiveMessage(statusPill.text) : statusPill.text}
+              </span>
               <div className="flex items-center gap-1 shrink-0">
                 {statusPill.offer0dteAck && (
                   <button
@@ -3014,6 +3103,9 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       prev.onSubmitOrder !== next.onSubmitOrder ||
       prev.onCancelOrder !== next.onCancelOrder ||
       prev.onFlattenPosition !== next.onFlattenPosition ||
+      prev.onSubmitEquityOrder !== next.onSubmitEquityOrder ||
+      prev.onCancelEquityOrder !== next.onCancelEquityOrder ||
+      prev.onFlattenEquityPosition !== next.onFlattenEquityPosition ||
       prev.onCreatePriceTrigger !== next.onCreatePriceTrigger ||
       prev.onLinkSymbol !== next.onLinkSymbol
     ) {
@@ -3027,6 +3119,8 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       prev.snapshot.activeAccountNumber === next.snapshot.activeAccountNumber &&
       prev.snapshot.accounts === next.snapshot.accounts &&
       prev.snapshot.brokerOrders === next.snapshot.brokerOrders &&
+      prev.snapshot.equityOrders === next.snapshot.equityOrders &&
+      prev.snapshot.equityCapabilities === next.snapshot.equityCapabilities &&
       Math.floor((prev.snapshot.serverNowMs ?? 0) / 60_000) ===
         Math.floor((next.snapshot.serverNowMs ?? 0) / 60_000)
     );

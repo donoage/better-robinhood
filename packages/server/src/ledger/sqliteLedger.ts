@@ -26,6 +26,16 @@ import {
   type TriggerStatus,
 } from '@better-robinhood/shared';
 
+export interface PersistedMultiLegLeg {
+  optionId: string;
+  symbol?: string;
+  strikeSubCents?: number;
+  expirationDate?: string;
+  optionType?: 'call' | 'put';
+  action?: OptionAction;
+  ratioQuantity?: number;
+}
+
 export interface SagaRecord {
   id: string;
   sagaType: 'REPLACE' | 'FLATTEN';
@@ -82,6 +92,49 @@ export function sanitizeAuditPayload(value: unknown, depth = 0): unknown {
     }
   }
   return out;
+}
+
+function parsePersistedMultiLegLegs(raw: unknown): PersistedMultiLegLeg[] {
+  if (raw === null || raw === undefined || raw === '') return [];
+  try {
+    const parsed: unknown = JSON.parse(String(raw));
+    if (!Array.isArray(parsed)) return [];
+    const legs: PersistedMultiLegLeg[] = [];
+    for (const item of parsed) {
+      if (typeof item === 'string') {
+        const trimmed = item.trim();
+        if (trimmed) legs.push({ optionId: trimmed });
+      } else if (item && typeof item === 'object') {
+        const rec = item as Record<string, unknown>;
+        const optId = typeof rec['optionId'] === 'string' ? rec['optionId'].trim() : '';
+        if (!optId) continue;
+        legs.push({
+          optionId: optId,
+          symbol: typeof rec['symbol'] === 'string' ? rec['symbol'] : undefined,
+          strikeSubCents: typeof rec['strikeSubCents'] === 'number' ? rec['strikeSubCents'] : undefined,
+          expirationDate: typeof rec['expirationDate'] === 'string' ? rec['expirationDate'] : undefined,
+          optionType:
+            rec['optionType'] === 'call' || rec['optionType'] === 'put'
+              ? rec['optionType']
+              : undefined,
+          action:
+            rec['action'] === 'BTO' ||
+            rec['action'] === 'STC' ||
+            rec['action'] === 'STO' ||
+            rec['action'] === 'BTC'
+              ? rec['action']
+              : undefined,
+          ratioQuantity:
+            typeof rec['ratioQuantity'] === 'number' && Number.isFinite(rec['ratioQuantity'])
+              ? rec['ratioQuantity']
+              : undefined,
+        });
+      }
+    }
+    return legs;
+  } catch {
+    return [];
+  }
 }
 
 function rowToOrder(row: Record<string, unknown>): LocalOrderRecord {
@@ -222,6 +275,7 @@ export class SqliteLedger {
         limit_price_sub_cents INTEGER NOT NULL,
         multiplier INTEGER NOT NULL DEFAULT 100,
         opening_exposure_cents INTEGER NOT NULL DEFAULT 0,
+        leg_option_ids_json TEXT,
         state TEXT NOT NULL,
         reject_reason TEXT,
         created_at_ms INTEGER NOT NULL,
@@ -339,6 +393,9 @@ export class SqliteLedger {
     if (!orderColNames.has('market_hours')) {
       this.db.exec('ALTER TABLE orders ADD COLUMN market_hours TEXT');
     }
+    if (!orderColNames.has('leg_option_ids_json')) {
+      this.db.exec('ALTER TABLE orders ADD COLUMN leg_option_ids_json TEXT');
+    }
 
     const triggerCols = this.db
       .prepare('PRAGMA table_info(price_triggers)')
@@ -453,7 +510,11 @@ export class SqliteLedger {
 
   insertOrder(
     order: LocalOrderRecord,
-    meta?: { orderType?: OrderExecutionType | EquityOrderType; openingExposureCents?: number },
+    meta?: {
+      orderType?: OrderExecutionType | EquityOrderType;
+      openingExposureCents?: number;
+      multiLegLegs?: ReadonlyArray<PersistedMultiLegLeg | string>;
+    },
   ): LocalOrderRecord {
     const orderType: LocalOrderRecord['orderType'] = order.orderType ?? meta?.orderType ?? 'limit';
     const assetClass: AssetClass = order.assetClass ?? 'option';
@@ -463,13 +524,17 @@ export class SqliteLedger {
         : order.positionEffect === 'open'
           ? order.notionalCents ?? Math.round((order.limitPriceSubCents * order.quantity * order.multiplier) / 100)
           : 0;
+    const legOptionIdsJson =
+      meta?.multiLegLegs && meta.multiLegLegs.length > 0
+        ? JSON.stringify(meta.multiLegLegs)
+        : null;
     const stmt = this.db.prepare(`
       INSERT INTO orders (
         id, ref_id, payload_hash, broker_order_id, parent_order_id, saga_id,
         account_number, asset_class, symbol, option_id, contract_label, action, order_type, side, position_effect,
         quantity, filled_quantity, limit_price_sub_cents, stop_price_sub_cents, notional_cents, market_hours,
-        multiplier, opening_exposure_cents, state, reject_reason, created_at_ms, updated_at_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        multiplier, opening_exposure_cents, leg_option_ids_json, state, reject_reason, created_at_ms, updated_at_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     stmt.run(
       order.id,
@@ -495,6 +560,7 @@ export class SqliteLedger {
       order.marketHours ?? null,
       order.multiplier,
       openingExposureCents,
+      legOptionIdsJson,
       order.state,
       order.rejectReason ? sanitizeSensitiveText(order.rejectReason) : null,
       order.createdAtMs,
@@ -619,20 +685,70 @@ export class SqliteLedger {
     const lockingList = [...CONTRACT_LOCKING_STATES];
     const placeholders = lockingList.map(() => '?').join(', ');
     const trimmedOptId = optionId.trim();
+    const targetLower = trimmedOptId.toLowerCase();
     const rows = accountNumber
       ? (this.db
           .prepare(
-            `SELECT * FROM orders WHERE LOWER(TRIM(option_id)) = LOWER(?) AND account_number = ? AND state IN (${placeholders}) ORDER BY created_at_ms ASC`,
+            `SELECT * FROM orders
+             WHERE (LOWER(TRIM(option_id)) = LOWER(?) OR leg_option_ids_json IS NOT NULL)
+               AND account_number = ?
+               AND state IN (${placeholders})
+             ORDER BY created_at_ms ASC`,
           )
           .all(trimmedOptId, accountNumber, ...lockingList) as Record<string, unknown>[])
       : (this.db
           .prepare(
-            `SELECT * FROM orders WHERE LOWER(TRIM(option_id)) = LOWER(?) AND state IN (${placeholders}) ORDER BY created_at_ms ASC`,
+            `SELECT * FROM orders
+             WHERE (LOWER(TRIM(option_id)) = LOWER(?) OR leg_option_ids_json IS NOT NULL)
+               AND state IN (${placeholders})
+             ORDER BY created_at_ms ASC`,
           )
           .all(trimmedOptId, ...lockingList) as Record<string, unknown>[]);
-    const records = rows.map(rowToOrder);
-    if (!excludeOrderIds || excludeOrderIds.size === 0) return records;
-    return records.filter((r) => !excludeOrderIds.has(r.id));
+    const records: LocalOrderRecord[] = [];
+    for (const row of rows) {
+      const rowOptLower = String(row['option_id'] ?? '').trim().toLowerCase();
+      if (rowOptLower !== targetLower) {
+        const legs = parsePersistedMultiLegLegs(row['leg_option_ids_json']);
+        if (!legs.some((l) => l.optionId.trim().toLowerCase() === targetLower)) {
+          continue;
+        }
+      }
+      const order = rowToOrder(row);
+      if (excludeOrderIds?.has(order.id)) continue;
+      records.push(order);
+    }
+    return records;
+  }
+
+  getOrderMultiLegLegs(orderId: string): PersistedMultiLegLeg[] {
+    const row = this.db
+      .prepare('SELECT leg_option_ids_json FROM orders WHERE id = ?')
+      .get(orderId) as Record<string, unknown> | undefined;
+    if (!row) return [];
+    return parsePersistedMultiLegLegs(row['leg_option_ids_json']);
+  }
+
+  findNonTerminalMultiLegOrders(): Array<{
+    order: LocalOrderRecord;
+    legs: PersistedMultiLegLeg[];
+  }> {
+    const terminals = [...TERMINAL_ORDER_STATES];
+    const placeholders = terminals.map(() => '?').join(', ');
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM orders
+         WHERE leg_option_ids_json IS NOT NULL AND state NOT IN (${placeholders})
+         ORDER BY created_at_ms ASC`,
+      )
+      .all(...terminals) as Record<string, unknown>[];
+    const out: Array<{ order: LocalOrderRecord; legs: PersistedMultiLegLeg[] }> = [];
+    for (const row of rows) {
+      const legs = parsePersistedMultiLegLegs(row['leg_option_ids_json']);
+      if (legs.length > 0) {
+        out.push({ order: rowToOrder(row), legs });
+      }
+    }
+    return out;
   }
 
   findReconcilingOrSubmittingOrders(): LocalOrderRecord[] {
@@ -721,10 +837,10 @@ export class SqliteLedger {
     const query = accountNumber
       ? `SELECT id, action, quantity, filled_quantity, limit_price_sub_cents, multiplier, opening_exposure_cents, state
          FROM orders
-         WHERE created_at_ms >= ? AND account_number = ? AND position_effect = 'open'`
+         WHERE created_at_ms >= ? AND account_number = ? AND (position_effect = 'open' OR opening_exposure_cents > 0)`
       : `SELECT id, action, quantity, filled_quantity, limit_price_sub_cents, multiplier, opening_exposure_cents, state
          FROM orders
-         WHERE created_at_ms >= ? AND position_effect = 'open'`;
+         WHERE created_at_ms >= ? AND (position_effect = 'open' OR opening_exposure_cents > 0)`;
     const rows = (accountNumber
       ? this.db.prepare(query).all(sinceMs, accountNumber)
       : this.db.prepare(query).all(sinceMs)) as Record<string, unknown>[];

@@ -14,7 +14,8 @@ import {
   type SpreadStrategyTemplateId,
 } from '@better-robinhood/shared';
 import { AlertTriangle, CheckCircle2, Layers, Minus, Plus, Trash2, X } from 'lucide-react';
-import { cockpitApi } from '../api/client';
+import { ApiError, cockpitApi } from '../api/client';
+import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
 import {
   buildStrategyPresetLegs,
   computeComboGreeks,
@@ -24,15 +25,23 @@ import {
   type SpreadLegInput,
 } from '../lib/spreadAnalytics';
 import { useIsPaperTheme } from '../hooks/useIsPaperTheme';
-import { PRIVACY_MASK_AMOUNT, usePrivacyMode } from '../state/privacyMode';
+import {
+  PRIVACY_MASK_ACCOUNT,
+  PRIVACY_MASK_AMOUNT,
+  PRIVACY_MASK_QTY,
+  redactSensitiveMessage,
+  usePrivacyMode,
+} from '../state/privacyMode';
 import {
   formatDteBadge,
   formatExpNumeric,
   formatStrikeCompact,
   formatSubCentsPlain,
   generateUuidV4,
+  maskAccountNumber,
 } from '../utils/format';
 import { ComboPayoffChart } from './ComboPayoffChart';
+import { HoldConfirmButton } from './HoldConfirmButton';
 import { TickerLogo } from './TickerLogo';
 
 export interface MultiLegOrderSubmittedPayload {
@@ -52,6 +61,10 @@ export interface SpreadBuilderModalProps {
   selectedExpiration?: string;
   /** Active brokerage account number */
   accountNumber: string;
+  /** Execution safety mode (SAFE / ARMED_HOLD / ARMED_ONE_CLICK) */
+  safetyMode: ExecutionSafetyMode;
+  /** Whether quotes are currently frozen */
+  isFrozenQuotes: boolean;
   /** Whether LIVE trading mode is armed */
   isLiveMode: boolean;
   /** Whether the selected account is agentic-tradable */
@@ -73,6 +86,8 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
   quotes,
   selectedExpiration,
   accountNumber,
+  safetyMode,
+  isFrozenQuotes,
   isLiveMode,
   isAccountTradable,
   initialStrategy = 'bull_call_spread',
@@ -103,6 +118,8 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
   );
   const [ack0dte, setAck0dte] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState<boolean>(false);
+  const submittingRef = useRef<boolean>(false);
+  const refIdRef = useRef<{ key: string; refId: string } | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [submittedResult, setSubmittedResult] = useState<MultiLegOrderSubmittedPayload | null>(null);
 
@@ -302,8 +319,19 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
     }
   };
 
+  const legsKey = useMemo(
+    () => liveLegs.map((l) => `${l.optionId}:${l.action}:${l.ratio}`).join('|'),
+    [liveLegs],
+  );
+  const spreadPayloadKey = `${accountNumber}:${symbol.trim().toUpperCase()}:${strategy}:${effectiveDirection}:${quantity}:${limitPriceSubCents}:${timeInForce}:${legsKey}`;
+  const hasShortOpenLeg = useMemo(
+    () => liveLegs.some((l) => l.action === 'STO'),
+    [liveLegs],
+  );
+
   const canSubmit =
     !submitting &&
+    !isFrozenQuotes &&
     isLiveMode &&
     isAccountTradable &&
     Boolean(accountNumber) &&
@@ -315,23 +343,20 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
     (!has0dteLeg || ack0dte);
 
   const handleSubmit = async () => {
-    if (!canSubmit) return;
+    if (!canSubmit || submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting(true);
     setErrorMsg(null);
     setSubmittedResult(null);
 
-    try {
-      const csrf = cockpitApi.getCsrfToken();
-      const headers: Record<string, string> = {
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-      };
-      if (csrf) {
-        headers['X-CSRF-Token'] = csrf;
-      }
+    if (!refIdRef.current || refIdRef.current.key !== spreadPayloadKey) {
+      refIdRef.current = { key: spreadPayloadKey, refId: generateUuidV4() };
+    }
+    const refId = refIdRef.current.refId;
 
-      const payload = {
-        refId: generateUuidV4(),
+    try {
+      const body = await cockpitApi.submitMultiLegOrder({
+        refId,
         intent: {
           accountNumber,
           symbol: symbol.trim().toUpperCase(),
@@ -340,7 +365,7 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
           quantity,
           limitPriceSubCents,
           timeInForce,
-          marketHours: 'regular_hours' as const,
+          marketHours: 'regular_hours',
           ack0dte,
           ackWideSpread: false,
           legs: liveLegs.map((l) => ({
@@ -353,37 +378,17 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
             ratioQuantity: l.ratio,
           })),
         },
-      };
-
-      const res = await fetch('/api/v1/orders/multi-leg', {
-        method: 'POST',
-        credentials: 'include',
-        headers,
-        body: JSON.stringify(payload),
       });
 
-      const body = (await res.json().catch(() => null)) as
-        | ({
-            ok?: boolean;
-            error?: string;
-            message?: string;
-            order?: LocalOrderRecord;
-            brokerOrder?: BrokerOrder | null;
-            idempotentReplay?: boolean;
-            evaluation?: { checks?: Array<{ allowed: boolean; message: string }> };
-          })
-        | null;
-
-      if (!res.ok || !body?.ok || !body.order) {
+      if (!body?.ok || !body.order) {
         const blockedChecks = body?.evaluation?.checks
           ?.filter((c) => !c.allowed)
           .map((c) => c.message)
           .join(' · ');
-        throw new Error(
-          blockedChecks || body?.error || body?.message || `Spread order failed (${res.status})`,
-        );
+        throw new Error(blockedChecks || body?.error || body?.message || 'Spread order failed');
       }
 
+      refIdRef.current = null;
       const result: MultiLegOrderSubmittedPayload = {
         order: body.order,
         brokerOrder: body.brokerOrder ?? null,
@@ -392,8 +397,22 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
       setSubmittedResult(result);
       onOrderSubmitted?.(result);
     } catch (err) {
+      if (err instanceof ApiError && err.details && typeof err.details === 'object') {
+        const details = err.details as {
+          evaluation?: { checks?: Array<{ allowed: boolean; message: string }> };
+        };
+        const blockedChecks = details.evaluation?.checks
+          ?.filter((c) => !c.allowed)
+          .map((c) => c.message)
+          .join(' · ');
+        if (blockedChecks) {
+          setErrorMsg(blockedChecks);
+          return;
+        }
+      }
       setErrorMsg(err instanceof Error ? err.message : 'Failed to submit multi-leg order');
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -860,13 +879,23 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
           </div>
 
           {/* Feedback Banners */}
+          {isFrozenQuotes && (
+            <div
+              role="alert"
+              className="rounded-[6px] bg-[#3B1E1C] border border-[#D1594D]/45 px-3 py-2 text-data text-[#F2BCB6] flex items-center gap-2"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>Quotes are FROZEN — refresh live telemetry before submitting multi-leg orders.</span>
+            </div>
+          )}
+
           {errorMsg && (
             <div
               role="alert"
               className="rounded-[6px] bg-[#3B1E1C] border border-[#D1594D]/45 px-3 py-2 text-data text-[#F2BCB6] flex items-center gap-2"
             >
               <AlertTriangle className="w-4 h-4 shrink-0" />
-              <span>{errorMsg}</span>
+              <span>{privacyMode ? redactSensitiveMessage(errorMsg) : errorMsg}</span>
             </div>
           )}
 
@@ -908,7 +937,9 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
               ? 'Switch to an Agentic account to submit'
               : !isLiveMode
                 ? 'Arm LIVE mode to submit multi-leg orders'
-                : `${accountNumber} · ${liveLegs.length} legs · ${timeInForce.toUpperCase()}`}
+                : isFrozenQuotes
+                  ? 'Quotes FROZEN — refresh telemetry to submit'
+                  : `${privacyMode ? PRIVACY_MASK_ACCOUNT : maskAccountNumber(accountNumber)} · ${liveLegs.length} legs · ${timeInForce.toUpperCase()}`}
           </span>
           <div className="flex items-center gap-2">
             <button
@@ -918,16 +949,30 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
             >
               Cancel
             </button>
-            <button
-              type="button"
+            <HoldConfirmButton
+              key={spreadPayloadKey}
+              mode={safetyMode}
+              tone={hasShortOpenLeg ? 'orange' : 'emerald'}
+              size="md"
+              holdDurationMs={hasShortOpenLeg ? 220 : 160}
+              requireHoldEvenWhenOneClick={hasShortOpenLeg}
               disabled={!canSubmit}
-              onClick={() => void handleSubmit()}
-              className="px-4 py-1.5 rounded-[4px] bg-[#26A69A] hover:bg-[#33B8AB] text-[#111214] font-display font-bold transition-colors disabled:opacity-40"
-            >
-              {submitting
-                ? 'Submitting Spread…'
-                : `Submit ${quantity}× ${effectiveDirection === 'credit' ? 'Credit' : 'Debit'} @ $${formatSubCentsPlain(limitPriceSubCents)}`}
-            </button>
+              disabledTitle={
+                isFrozenQuotes
+                  ? 'Quotes are frozen — refresh telemetry first'
+                  : !isAccountTradable
+                    ? 'Switch to an Agentic account to submit'
+                    : !isLiveMode
+                      ? 'Enable LIVE mode to submit'
+                      : undefined
+              }
+              label={`Submit ${privacyMode ? PRIVACY_MASK_QTY : quantity}× ${effectiveDirection === 'credit' ? 'Credit' : 'Debit'} @ $${formatSubCentsPlain(limitPriceSubCents)}`}
+              confirmLabel={`Confirm ${privacyMode ? PRIVACY_MASK_QTY : quantity}× ${effectiveDirection === 'credit' ? 'Credit' : 'Debit'}`}
+              executingLabel="Submitting Spread…"
+              onExecute={handleSubmit}
+              dataTestId="spread-submit-btn"
+              className="px-4 font-display font-bold"
+            />
           </div>
         </div>
       </div>

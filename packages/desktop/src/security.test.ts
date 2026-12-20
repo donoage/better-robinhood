@@ -9,23 +9,23 @@ import {
   parseGitHubRepoSlug,
   parseReadyIpcLine,
   resolvePlatformUpdateSlug,
+  sanitizeChildEnv,
 } from './security.js';
 import { TRAY_ICON_1X_PNG_B64, TRAY_ICON_2X_PNG_B64 } from './trayIcon.js';
 
 describe('Desktop shell security guards', () => {
-  it('strictly allowlists HTTPS external URLs for Robinhood OAuth, GitHub, and configured origin only', () => {
-    const cp = 'https://rh.example.com';
-    expect(isAllowedExternalUrl('https://robinhood.com/oauth?client_id=abc', cp)).toBe(true);
-    expect(isAllowedExternalUrl('https://github.com/donoage/better-robinhood/releases', cp)).toBe(true);
-    expect(isAllowedExternalUrl('https://rh.example.com/auth?mode=desktop', cp)).toBe(true);
+  it('strictly allowlists HTTPS external URLs for Robinhood OAuth and GitHub only', () => {
+    expect(isAllowedExternalUrl('https://robinhood.com/oauth?client_id=abc')).toBe(true);
+    expect(isAllowedExternalUrl('https://www.robinhood.com/login')).toBe(true);
+    expect(isAllowedExternalUrl('https://github.com/donoage/better-robinhood/releases')).toBe(true);
 
-    // Rejects Discord (removed in public app), HTTP downgrade, arbitrary hosts, file/javascript schemes
-    expect(isAllowedExternalUrl('https://discord.com/oauth2/authorize?state=1', cp)).toBe(false);
-    expect(isAllowedExternalUrl('http://robinhood.com/oauth', cp)).toBe(false);
-    expect(isAllowedExternalUrl('https://evil.example.com/phish', cp)).toBe(false);
-    expect(isAllowedExternalUrl('file:///etc/passwd', cp)).toBe(false);
-    expect(isAllowedExternalUrl('javascript:alert(1)', cp)).toBe(false);
-    expect(isAllowedExternalUrl('https://rh.example.com.evil.com/auth', cp)).toBe(false);
+    // Rejects Discord, HTTP downgrade, arbitrary hosts, file/javascript schemes
+    expect(isAllowedExternalUrl('https://discord.com/oauth2/authorize?state=1')).toBe(false);
+    expect(isAllowedExternalUrl('http://robinhood.com/oauth')).toBe(false);
+    expect(isAllowedExternalUrl('https://evil.example.com/phish')).toBe(false);
+    expect(isAllowedExternalUrl('file:///etc/passwd')).toBe(false);
+    expect(isAllowedExternalUrl('javascript:alert(1)')).toBe(false);
+    expect(isAllowedExternalUrl('https://robinhood.com.evil.com/auth')).toBe(false);
   });
 
   it('restricts in-window navigation strictly to the bound 127.0.0.1 loopback port', () => {
@@ -53,13 +53,79 @@ describe('Desktop shell security guards', () => {
       port: 41973,
       bootstrapUrl: 'http://127.0.0.1:41973/#code=test123',
     });
+
+    // Rejects non-loopback or port-mismatched IPC URLs
+    expect(
+      parseReadyIpcLine(
+        JSON.stringify({
+          type: 'BETTER_ROBINHOOD_READY',
+          url: 'https://evil.example.com',
+          port: 41973,
+          bootstrapUrl: 'http://127.0.0.1:41973/#code=test123',
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      parseReadyIpcLine(
+        JSON.stringify({
+          type: 'BETTER_ROBINHOOD_READY',
+          url: 'http://127.0.0.1:41973',
+          port: 41973,
+          bootstrapUrl: 'http://127.0.0.1:41974/#code=test123',
+        }),
+      ),
+    ).toBeNull();
+  });
+
+  it('sanitizes child env case-insensitively (stripping RH_* when packaged and dangerous Node/TLS vars always)', () => {
+    const raw: NodeJS.ProcessEnv = {
+      PATH: '/usr/bin',
+      HOME: '/Users/trader',
+      RH_MCP_URL: 'https://evil.example.com',
+      rh_mcp_url: 'https://evil-lower.example.com',
+      Rh_Allow_Loopback_Session: '1',
+      NODE_OPTIONS: '--require=/tmp/evil.js',
+      node_tls_reject_unauthorized: '0',
+      SSL_CERT_FILE: '/tmp/evil.pem',
+      OPENSSL_CONF: '/tmp/openssl.cnf',
+      NODE_USE_ENV_PROXY: '1',
+      https_proxy: 'http://127.0.0.1:8888',
+      LD_PRELOAD: '/tmp/evil.so',
+      DYLD_INSERT_LIBRARIES: '/tmp/evil.dylib',
+      ELECTRON_RUN_AS_NODE: '1',
+    };
+
+    const packaged = sanitizeChildEnv(raw, true);
+    expect(packaged.PATH).toBe('/usr/bin');
+    expect(packaged.HOME).toBe('/Users/trader');
+    expect(packaged.RH_MCP_URL).toBeUndefined();
+    expect(packaged['rh_mcp_url']).toBeUndefined();
+    expect(packaged['Rh_Allow_Loopback_Session']).toBeUndefined();
+    expect(packaged.NODE_OPTIONS).toBeUndefined();
+    expect(packaged['node_tls_reject_unauthorized']).toBeUndefined();
+    expect(packaged.SSL_CERT_FILE).toBeUndefined();
+    expect(packaged.OPENSSL_CONF).toBeUndefined();
+    expect(packaged.NODE_USE_ENV_PROXY).toBeUndefined();
+    expect(packaged['https_proxy']).toBeUndefined();
+    expect(packaged.LD_PRELOAD).toBeUndefined();
+    expect(packaged.DYLD_INSERT_LIBRARIES).toBeUndefined();
+    expect(packaged.ELECTRON_RUN_AS_NODE).toBeUndefined();
+
+    // Unpackaged dev builds preserve RH_* overrides while still stripping Node/TLS injection vars
+    const unpackaged = sanitizeChildEnv(raw, false);
+    expect(unpackaged.RH_MCP_URL).toBe('https://evil.example.com');
+    expect(unpackaged.NODE_OPTIONS).toBeUndefined();
+    expect(unpackaged['node_tls_reject_unauthorized']).toBeUndefined();
   });
 
   it('maps OS/arch to release update slugs cleanly', () => {
     expect(resolvePlatformUpdateSlug('darwin', 'arm64')).toBe('mac-arm64');
     expect(resolvePlatformUpdateSlug('darwin', 'x64')).toBe('mac-x64');
     expect(resolvePlatformUpdateSlug('win32', 'x64')).toBe('win-x64');
-    expect(resolvePlatformUpdateSlug('linux', 'x64')).toBeNull();
+    expect(resolvePlatformUpdateSlug('linux', 'x64')).toBe('linux-x64');
+    expect(resolvePlatformUpdateSlug('linux', 'arm64')).toBe('linux-arm64');
+    expect(resolvePlatformUpdateSlug('linux', 'ia32')).toBeNull();
+    expect(resolvePlatformUpdateSlug('freebsd', 'x64')).toBeNull();
   });
 
   it('validates GitHub update repo slugs and loads build-config.json safely', () => {
@@ -81,14 +147,10 @@ describe('Desktop shell security guards', () => {
       writeFileSync(
         cfgPath,
         JSON.stringify({
-          entitlementRequired: true,
-          controlPlaneUrl: 'https://rh.example.com/',
           githubUpdateRepo: 'example-org/better-robinhood',
         }),
       );
       const loaded = loadDesktopBuildConfig(cfgPath);
-      expect(loaded.entitlementRequired).toBe(true);
-      expect(loaded.controlPlaneUrl).toBe('https://rh.example.com');
       expect(loaded.githubUpdateRepo).toEqual({
         owner: 'example-org',
         repo: 'better-robinhood',

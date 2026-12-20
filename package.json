@@ -8,12 +8,12 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "npm run build -w @better-robinhood/shared && npm run build -w @better-robinhood/fake-mcp && npm run build -w @better-robinhood/server && npm run build -w @better-robinhood/web && npm run build -w @better-robinhood/control-plane && npm run build -w @better-robinhood/desktop",
+    "build": "npm run build -w @better-robinhood/shared && npm run build -w @better-robinhood/fake-mcp && npm run build -w @better-robinhood/server && npm run build -w @better-robinhood/web && npm run build -w @better-robinhood/desktop",
     "build:desktop-runtime": "npm run build -w @better-robinhood/shared && npm run build -w @better-robinhood/fake-mcp && npm run build -w @better-robinhood/server && npm run build -w @better-robinhood/web && npm run build -w @better-robinhood/desktop",
-    "typecheck": "npm run typecheck -w @better-robinhood/shared && npm run typecheck -w @better-robinhood/fake-mcp && npm run typecheck -w @better-robinhood/server && npm run typecheck -w @better-robinhood/web && npm run typecheck -w @better-robinhood/control-plane && npm run typecheck -w @better-robinhood/desktop",
+    "typecheck": "npm run typecheck -w @better-robinhood/shared && npm run typecheck -w @better-robinhood/fake-mcp && npm run typecheck -w @better-robinhood/server && npm run typecheck -w @better-robinhood/web && npm run typecheck -w @better-robinhood/desktop",
+    "lint": "biome lint packages tests",
     "dev": "concurrently -k -n bff,web -c cyan,magenta \"npm run dev -w @better-robinhood/server\" \"npm run dev -w @better-robinhood/web\"",
     "dev:sim": "RH_SIM_MODE=1 concurrently -k -n bff,web -c cyan,magenta \"npm run dev -w @better-robinhood/server\" \"npm run dev -w @better-robinhood/web\"",
-    "dev:control-plane": "npm run dev -w @better-robinhood/control-plane",
     "dev:desktop": "npm run dev -w @better-robinhood/desktop",
     "start": "npm run start -w @better-robinhood/server",
     "m0:probe": "npm run m0:probe -w @better-robinhood/server",
@@ -23,11 +23,15 @@
     "test:e2e": "playwright test"
   },
   "devDependencies": {
+    "@biomejs/biome": "2.6.11",
     "@playwright/test": "^1.52.0",
     "@types/node": "^22.15.0",
     "concurrently": "^9.1.2",
     "tsx": "^4.19.4",
     "typescript": "^5.8.3",
     "vitest": "^3.1.3"
+  },
+  "overrides": {
+    "semver@^7": "^7.8.6"
   }
 }

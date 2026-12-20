@@ -27,6 +27,7 @@ import {
   type GuardCheckResult,
   type GuardEvaluation,
   type LocalOrderRecord,
+  type MinTicks,
   type MultiLegOrderIntent,
   type MultiLegOrderSubmitRequest,
   type OptionAction,
@@ -42,7 +43,6 @@ import {
   type SingleLegOrderIntent,
 } from '@better-robinhood/shared';
 import { AbortError, defaultClock, type Clock } from '../clock.js';
-import type { EntitlementManager } from '../auth/entitlementManager.js';
 import type { SqliteLedger } from '../ledger/sqliteLedger.js';
 import {
   McpSchemaMismatchError,
@@ -51,7 +51,7 @@ import {
   type OptionInstrumentInfo,
 } from '../mcp/officialMcpClient.js';
 import { RequestLane, type RateGovernor } from '../mcp/rateGovernor.js';
-import { evaluateOrderGuards, isBrokerOrderOpen } from './guardrails.js';
+import { computeAvailableCloseQty, evaluateOrderGuards, isBrokerOrderOpen } from './guardrails.js';
 import {
   buildSmartChaseLadder,
   computeAdaptiveSmartDwellMs,
@@ -321,7 +321,6 @@ export interface ExecutionEngineOptions {
   ledger: SqliteLedger;
   mcpClient: OfficialRobinhoodMcpClient;
   stateProvider: BrokerStateProvider;
-  entitlementManager?: EntitlementManager;
   rateGovernor?: Pick<RateGovernor, 'beginUrgentSaga' | 'endUrgentSaga'> & {
     getAvailableTotalTokens?: () => number;
   };
@@ -393,7 +392,6 @@ export class ExecutionEngine {
   private readonly ledger: SqliteLedger;
   private readonly mcpClient: OfficialRobinhoodMcpClient;
   private readonly stateProvider: BrokerStateProvider;
-  private readonly entitlementManager: EntitlementManager | undefined;
   private readonly rateGovernor:
     | (Pick<RateGovernor, 'beginUrgentSaga' | 'endUrgentSaga'> & {
         getAvailableTotalTokens?: () => number;
@@ -421,6 +419,11 @@ export class ExecutionEngine {
   private readonly activeReplaceControllers = new Map<string, Set<AbortController>>();
   private readonly activeCancelWatchers = new Map<string, AbortController>();
   private readonly activeReconciles = new Set<string>();
+  private readonly multiLegLegsByOrderId = new Map<string, MultiLegOrderIntent['legs']>();
+  private readonly multiLegSubmitEpochs = new Map<
+    string,
+    { globalEpoch: number; legEpochs: Map<string, number> }
+  >();
   private startupReconciling = false;
   private brokerRttEwmaMs = 0;
 
@@ -435,7 +438,6 @@ export class ExecutionEngine {
     this.ledger = opts.ledger;
     this.mcpClient = opts.mcpClient;
     this.stateProvider = opts.stateProvider;
-    this.entitlementManager = opts.entitlementManager;
     this.rateGovernor =
       opts.rateGovernor ??
       (
@@ -453,6 +455,7 @@ export class ExecutionEngine {
     this.onToast = opts.onToast;
     this.onStateMutated = opts.onStateMutated;
     this.onOptimisticStateChanged = opts.onOptimisticStateChanged;
+    this.rehydrateMultiLegOrdersFromLedger();
   }
 
   private getSagaPollDelayMs(attempt: number): number {
@@ -664,7 +667,115 @@ export class ExecutionEngine {
     if (order && TERMINAL_ORDER_STATES.has(order.state)) {
       this.orderSubmitCancelEpoch.delete(order.id);
       this.orderTelemetry.delete(order.id);
+      this.multiLegLegsByOrderId.delete(order.id);
+      this.multiLegSubmitEpochs.delete(order.id);
     }
+  }
+
+  private rehydrateMultiLegOrdersFromLedger(): void {
+    if (typeof this.ledger?.findNonTerminalMultiLegOrders !== 'function') return;
+    const rows = this.ledger.findNonTerminalMultiLegOrders();
+    for (const { order, legs } of rows) {
+      if (this.multiLegLegsByOrderId.has(order.id)) continue;
+      const hydrated: MultiLegOrderIntent['legs'] = legs.map((l) => ({
+        optionId: l.optionId,
+        symbol: l.symbol ?? order.symbol ?? '',
+        strikeSubCents: l.strikeSubCents ?? 0,
+        expirationDate: l.expirationDate ?? '1970-01-01',
+        optionType: l.optionType ?? 'call',
+        action: l.action ?? order.action,
+        ratioQuantity: l.ratioQuantity ?? 1,
+      }));
+      this.multiLegLegsByOrderId.set(order.id, hydrated);
+    }
+  }
+
+  private findLockingMultiLegOrdersForOption(
+    optionId: string,
+    accountNumber: string,
+    excludeOrderIds?: ReadonlySet<string>,
+  ): LocalOrderRecord[] {
+    if (this.multiLegLegsByOrderId.size === 0) return [];
+    const targetLower = optionId.trim().toLowerCase();
+    const matches: LocalOrderRecord[] = [];
+    for (const [orderId, legs] of this.multiLegLegsByOrderId.entries()) {
+      const ord = this.ledger.findOrderById(orderId);
+      if (!ord || TERMINAL_ORDER_STATES.has(ord.state)) {
+        this.multiLegLegsByOrderId.delete(orderId);
+        continue;
+      }
+      if (!CONTRACT_LOCKING_STATES.has(ord.state)) continue;
+      if (ord.accountNumber !== accountNumber) continue;
+      if (excludeOrderIds?.has(ord.id)) continue;
+      if (legs.some((l) => l.optionId.trim().toLowerCase() === targetLower)) {
+        matches.push(ord);
+      }
+    }
+    return matches;
+  }
+
+  private findNonTerminalMultiLegClosingOrdersForOption(
+    optionId: string,
+    accountNumber: string,
+    excludeOrderIds?: ReadonlySet<string>,
+  ): LocalOrderRecord[] {
+    if (this.multiLegLegsByOrderId.size === 0) return [];
+    const targetLower = optionId.trim().toLowerCase();
+    const matches: LocalOrderRecord[] = [];
+    for (const [orderId, legs] of this.multiLegLegsByOrderId.entries()) {
+      const ord = this.ledger.findOrderById(orderId);
+      if (!ord || TERMINAL_ORDER_STATES.has(ord.state)) {
+        this.multiLegLegsByOrderId.delete(orderId);
+        continue;
+      }
+      if (ord.accountNumber !== accountNumber) continue;
+      if (excludeOrderIds?.has(ord.id)) continue;
+      for (const leg of legs) {
+        if (leg.optionId.trim().toLowerCase() !== targetLower) continue;
+        const se = actionToSideEffect(leg.action);
+        if (se.positionEffect !== 'close') continue;
+        matches.push({
+          ...ord,
+          optionId: leg.optionId,
+          side: se.side,
+          positionEffect: 'close',
+          quantity: ord.quantity * leg.ratioQuantity,
+          filledQuantity: ord.filledQuantity * leg.ratioQuantity,
+        });
+      }
+    }
+    return matches;
+  }
+
+  private resolveMultiLegMinTicks(intent: MultiLegOrderIntent): MinTicks {
+    const positions = this.stateProvider.getOptionPositions(intent.accountNumber);
+    const collected: MinTicks[] = [];
+    for (const leg of intent.legs) {
+      const legOptLower = leg.optionId.trim().toLowerCase();
+      const quote = this.stateProvider.getQuote(leg.optionId);
+      const hint = this.stateProvider.getInstrumentHint?.(leg.optionId);
+      const pos = positions.find(
+        (p) => p.optionId.trim().toLowerCase() === legOptLower && p.accountNumber === intent.accountNumber,
+      );
+      const mt = quote?.minTicks ?? hint?.minTicks ?? pos?.minTicks;
+      if (mt) collected.push(mt);
+    }
+    if (collected.length === 0) return PENNY_MIN_TICKS;
+    let belowTickSubCents = collected[0]!.belowTickSubCents;
+    let aboveTickSubCents = collected[0]!.aboveTickSubCents;
+    let cutoffPriceSubCents = collected[0]!.cutoffPriceSubCents;
+    for (let i = 1; i < collected.length; i++) {
+      const mt = collected[i]!;
+      belowTickSubCents = Math.max(belowTickSubCents, mt.belowTickSubCents);
+      aboveTickSubCents = Math.max(aboveTickSubCents, mt.aboveTickSubCents);
+      if (mt.cutoffPriceSubCents > 0) {
+        cutoffPriceSubCents =
+          cutoffPriceSubCents > 0
+            ? Math.min(cutoffPriceSubCents, mt.cutoffPriceSubCents)
+            : mt.cutoffPriceSubCents;
+      }
+    }
+    return { belowTickSubCents, aboveTickSubCents, cutoffPriceSubCents };
   }
 
   abortAllActiveChases(): void {
@@ -1014,16 +1125,42 @@ export class ExecutionEngine {
         ) ??
       null;
     const brokerOrders = this.stateProvider.getBrokerOrders(intent.accountNumber);
-    const lockingLocalOrders = this.ledger.findLockingOrdersByOptionId(
+    const lockingLocalOrdersRaw = this.ledger.findLockingOrdersByOptionId(
       intent.optionId,
       excludeOrderIds,
       intent.accountNumber,
     );
-    const localClosingOrders = this.ledger.findNonTerminalClosingOrdersByOptionId(
+    const lockingMultiLegOrders = this.findLockingMultiLegOrdersForOption(
       intent.optionId,
       intent.accountNumber,
       excludeOrderIds,
     );
+    const seenLockIds = new Set(lockingLocalOrdersRaw.map((o) => o.id));
+    const remapLockingRow = (o: LocalOrderRecord): LocalOrderRecord =>
+      this.multiLegLegsByOrderId.has(o.id) || o.optionId.trim().toLowerCase() !== intentOptLower
+        ? { ...o, optionId: intent.optionId, positionEffect: 'open' }
+        : o;
+    const lockingLocalOrders: LocalOrderRecord[] = [
+      ...lockingLocalOrdersRaw.map(remapLockingRow),
+      ...lockingMultiLegOrders
+        .filter((o) => !seenLockIds.has(o.id))
+        .map((o) => ({ ...o, optionId: intent.optionId, positionEffect: 'open' as const })),
+    ];
+    const localClosingOrdersRaw = this.ledger.findNonTerminalClosingOrdersByOptionId(
+      intent.optionId,
+      intent.accountNumber,
+      excludeOrderIds,
+    );
+    const multiLegClosingOrders = this.findNonTerminalMultiLegClosingOrdersForOption(
+      intent.optionId,
+      intent.accountNumber,
+      excludeOrderIds,
+    );
+    const multiLegCloseIds = new Set(multiLegClosingOrders.map((o) => o.id));
+    const localClosingOrders: LocalOrderRecord[] = [
+      ...multiLegClosingOrders,
+      ...localClosingOrdersRaw.filter((o) => !multiLegCloseIds.has(o.id)),
+    ];
 
     return evaluateOrderGuards({
       intent,
@@ -1384,11 +1521,6 @@ export class ExecutionEngine {
       );
     }
 
-    const preValidatedReq = OrderSubmitRequestSchema.parse(rawReq);
-    this.entitlementManager?.assertOrderAllowed(
-      actionToSideEffect(preValidatedReq.intent.action).positionEffect,
-    );
-
     if (this.mcpClient.getTransportState() === 'SCHEMA_MISMATCH') {
       throw new McpSchemaMismatchError(
         this.mcpClient.getTransportMessage() ?? 'Trading locked due to MCP schema mismatch',
@@ -1725,25 +1857,30 @@ export class ExecutionEngine {
             preemptBrokerOrderId,
             intent.accountNumber,
           );
+          let cancelSettledTerminal = false;
           if ('state' in cancelResp) {
             this.upsertBrokerOrderInCache(cancelResp, intent.accountNumber);
-          }
-          if ('state' in cancelResp && !TERMINAL_ORDER_STATES.has(updated.state)) {
             const postCancelState = OrderFSM.mapBrokerOrderState(cancelResp);
-            if (
-              TERMINAL_ORDER_STATES.has(postCancelState) &&
-              OrderFSM.canTransition(updated.state, postCancelState)
-            ) {
-              const postCancel = this.ledger.updateOrder(updated.id, {
-                state: postCancelState,
-                filledQuantity: Math.max(updated.filledQuantity, cancelResp.processedQuantity),
-                updatedAtMs: this.clock.now(),
-              });
-              if (postCancel) {
-                updated = postCancel;
-                this.onOrderUpdate?.(updated);
+            if (TERMINAL_ORDER_STATES.has(postCancelState)) {
+              cancelSettledTerminal = true;
+              if (
+                !TERMINAL_ORDER_STATES.has(updated.state) &&
+                OrderFSM.canTransition(updated.state, postCancelState)
+              ) {
+                const postCancel = this.ledger.updateOrder(updated.id, {
+                  state: postCancelState,
+                  filledQuantity: Math.max(updated.filledQuantity, cancelResp.processedQuantity),
+                  updatedAtMs: this.clock.now(),
+                });
+                if (postCancel) {
+                  updated = postCancel;
+                  this.onOrderUpdate?.(updated);
+                }
               }
             }
+          }
+          if (!cancelSettledTerminal) {
+            this.watchPendingCancelSettlement(preemptBrokerOrderId, intent.accountNumber);
           }
         } catch (cancelErr) {
           const msg = cancelErr instanceof Error ? cancelErr.message : String(cancelErr);
@@ -1958,6 +2095,7 @@ export class ExecutionEngine {
   // -------------------------------------------------------------------------
 
   async reconcileOnStartup(): Promise<void> {
+    this.rehydrateMultiLegOrdersFromLedger();
     const activeSagas = this.ledger.listActiveSagas();
     const pending = this.ledger
       .findReconcilingOrSubmittingOrders()
@@ -2041,8 +2179,7 @@ export class ExecutionEngine {
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
         const order = this.ledger.findOrderById(orderId);
         if (
-          !order ||
-          order.state !== 'RECONCILING' ||
+          order?.state !== 'RECONCILING' ||
           order.assetClass === 'equity' ||
           order.optionId.startsWith('eq:')
         ) {
@@ -2099,20 +2236,54 @@ export class ExecutionEngine {
           matches = byRef;
           matchStrategy = 'ref_id';
         } else {
-          // 2. Fallback: unbound single-leg orders matching tuple + clock-skew-calibrated ±60s window
+          // 2. Fallback: unbound orders matching tuple + clock-skew-calibrated ±60s window
           const calibratedLocalCreatedMs = order.createdAtMs + clockOffsetMs;
+          const isMultiLegLocal =
+            order.id.startsWith('ml-') || this.multiLegLegsByOrderId.has(order.id);
+          const expectedMultiLegLegs = this.multiLegLegsByOrderId.get(order.id);
           matches = brokerOrders.filter((bo) => {
             if (boundBrokerIds.has(bo.brokerOrderId)) return false;
-            if (bo.isMultiLeg || bo.legs.length !== 1) return false;
-            const leg = bo.legs[0]!;
             if (bo.accountNumber !== order.accountNumber) return false;
-            if (leg.optionId !== order.optionId) return false;
-            if (leg.side !== order.side || leg.positionEffect !== order.positionEffect) return false;
             if (bo.quantity !== order.quantity) return false;
             if (order.orderType !== 'market' && bo.limitPriceSubCents !== order.limitPriceSubCents) {
               return false;
             }
-            return Math.abs(bo.createdAtMs - calibratedLocalCreatedMs) <= 60_000;
+            if (Math.abs(bo.createdAtMs - calibratedLocalCreatedMs) > 60_000) {
+              return false;
+            }
+            if (isMultiLegLocal) {
+              if (!bo.isMultiLeg || bo.legs.length < 2) return false;
+              if (expectedMultiLegLegs) {
+                if (bo.legs.length !== expectedMultiLegLegs.length) return false;
+                return expectedMultiLegLegs.every((expLeg) => {
+                  const se = actionToSideEffect(expLeg.action);
+                  const expOptLower = expLeg.optionId.trim().toLowerCase();
+                  return bo.legs.some(
+                    (bl) =>
+                      bl.optionId.trim().toLowerCase() === expOptLower &&
+                      bl.side === se.side &&
+                      bl.positionEffect === se.positionEffect &&
+                      bl.ratioQuantity === expLeg.ratioQuantity,
+                  );
+                });
+              }
+              const orderOptLower = order.optionId.trim().toLowerCase();
+              return (
+                (!order.symbol ||
+                  bo.chainSymbol.trim().toUpperCase() === order.symbol.trim().toUpperCase()) &&
+                bo.legs.some(
+                  (bl) =>
+                    bl.optionId.trim().toLowerCase() === orderOptLower &&
+                    bl.side === order.side &&
+                    bl.positionEffect === order.positionEffect,
+                )
+              );
+            }
+            if (bo.isMultiLeg || bo.legs.length !== 1) return false;
+            const leg = bo.legs[0]!;
+            if (leg.optionId !== order.optionId) return false;
+            if (leg.side !== order.side || leg.positionEffect !== order.positionEffect) return false;
+            return true;
           });
           matchStrategy = 'fallback_tuple';
         }
@@ -2123,9 +2294,17 @@ export class ExecutionEngine {
           const matched = matches[0]!;
           const nextState = OrderFSM.mapBrokerOrderState(matched);
           const recordedSubmitEpoch = this.orderSubmitCancelEpoch.get(order.id);
+          const recordedMlEpochs = this.multiLegSubmitEpochs.get(order.id);
+          const multiLegPreempted =
+            recordedMlEpochs !== undefined &&
+            (this.globalCancelEpoch !== recordedMlEpochs.globalEpoch ||
+              [...recordedMlEpochs.legEpochs.entries()].some(
+                ([normId, ep]) => this.getEffectiveCancelEpoch(normId) !== ep,
+              ));
           const preemptedByCancel =
-            recordedSubmitEpoch !== undefined &&
-            this.getEffectiveCancelEpoch(order.optionId) !== recordedSubmitEpoch;
+            multiLegPreempted ||
+            (recordedSubmitEpoch !== undefined &&
+              this.getEffectiveCancelEpoch(order.optionId) !== recordedSubmitEpoch);
           const isOpenNextState =
             nextState === 'ACCEPTED_WORKING' ||
             nextState === 'PARTIALLY_FILLED' ||
@@ -2163,25 +2342,30 @@ export class ExecutionEngine {
                 matched.brokerOrderId,
                 order.accountNumber,
               );
+              let cancelSettledTerminal = false;
               if ('state' in cancelResp) {
                 this.upsertBrokerOrderInCache(cancelResp, order.accountNumber);
-              }
-              if ('state' in cancelResp && !TERMINAL_ORDER_STATES.has(updated.state)) {
                 const postCancelState = OrderFSM.mapBrokerOrderState(cancelResp);
-                if (
-                  TERMINAL_ORDER_STATES.has(postCancelState) &&
-                  OrderFSM.canTransition(updated.state, postCancelState)
-                ) {
-                  const postCancel = this.ledger.updateOrder(updated.id, {
-                    state: postCancelState,
-                    filledQuantity: Math.max(updated.filledQuantity, cancelResp.processedQuantity),
-                    updatedAtMs: this.clock.now(),
-                  });
-                  if (postCancel) {
-                    updated = postCancel;
-                    this.onOrderUpdate?.(updated);
+                if (TERMINAL_ORDER_STATES.has(postCancelState)) {
+                  cancelSettledTerminal = true;
+                  if (
+                    !TERMINAL_ORDER_STATES.has(updated.state) &&
+                    OrderFSM.canTransition(updated.state, postCancelState)
+                  ) {
+                    const postCancel = this.ledger.updateOrder(updated.id, {
+                      state: postCancelState,
+                      filledQuantity: Math.max(updated.filledQuantity, cancelResp.processedQuantity),
+                      updatedAtMs: this.clock.now(),
+                    });
+                    if (postCancel) {
+                      updated = postCancel;
+                      this.onOrderUpdate?.(updated);
+                    }
                   }
                 }
+              }
+              if (!cancelSettledTerminal) {
+                this.watchPendingCancelSettlement(matched.brokerOrderId, order.accountNumber);
               }
             } catch (cancelErr) {
               const msg = cancelErr instanceof Error ? cancelErr.message : String(cancelErr);
@@ -2456,6 +2640,151 @@ export class ExecutionEngine {
         }
         if (bo) {
           const mapped = OrderFSM.mapBrokerOrderState(bo);
+          // Native replace timeout/5xx safety (H-4): when recovering a REPLACING order whose old
+          // brokerOrderId shows CANCELLED, the broker may have atomically created brk-new before the
+          // timeout/5xx. ALWAYS inspect open broker orders for this contract before unlocking!
+          if (current.state === 'REPLACING' && mapped === 'CANCELLED') {
+            let openOrders: BrokerOrder[];
+            try {
+              openOrders = await this.mcpClient.getOptionOrders(
+                accountNumber,
+                RequestLane.URGENT_TRADING,
+                { stateGroup: 'open', maxPages: 2 },
+              );
+            } catch (openErr) {
+              const openErrMsg = openErr instanceof Error ? openErr.message : String(openErr);
+              const manualReason = `Native replace recovery failed to verify open orders after ${bo.brokerOrderId} cancelled: ${openErrMsg}`;
+              if (OrderFSM.canTransition(current.state, 'NEEDS_MANUAL_INTERVENTION')) {
+                const manual = this.ledger.updateOrder(current.id, {
+                  state: 'NEEDS_MANUAL_INTERVENTION',
+                  rejectReason: manualReason,
+                  updatedAtMs: this.clock.now(),
+                });
+                if (manual) {
+                  this.onOrderUpdate?.(manual);
+                  this.emitToast('error', `Manual Intervention Needed: ${manual.contractLabel}`, manualReason);
+                }
+                return manual;
+              }
+              return current;
+            }
+
+            this.mergeOpenBrokerOrdersIntoCache(openOrders, accountNumber);
+            const saga = current.sagaId ? this.ledger.getSaga(current.sagaId) : null;
+            const replaceAnchorMs = saga?.createdAtMs ?? current.updatedAtMs;
+            const clockOffsetMs = this.mcpClient.getServerClockOffsetMs();
+            const calibratedAnchorMs = replaceAnchorMs + clockOffsetMs;
+            const boundBrokerIds = this.ledger.getBoundBrokerOrderIds(current.id);
+            const targetOptLower = current.optionId.trim().toLowerCase();
+
+            const boCumulativeFilled =
+              bo.quantity > 0 && bo.quantity < current.quantity
+                ? Math.min(current.quantity, current.quantity - bo.quantity + bo.processedQuantity)
+                : bo.processedQuantity;
+            const expectedRemainingQty = Math.max(
+              0,
+              current.quantity - Math.max(current.filledQuantity, boCumulativeFilled),
+            );
+            let candidates = openOrders.filter((cand) => {
+              if (cand.brokerOrderId === bo.brokerOrderId) return false;
+              if (boundBrokerIds.has(cand.brokerOrderId)) return false;
+              if (cand.accountNumber !== current.accountNumber) return false;
+              if (!isBrokerOrderOpen(cand)) return false;
+              if (cand.isMultiLeg || cand.legs.length !== 1) return false;
+              const candLeg = cand.legs[0]!;
+              if (candLeg.optionId.trim().toLowerCase() !== targetOptLower) return false;
+              if (candLeg.side !== current.side || candLeg.positionEffect !== current.positionEffect) {
+                return false;
+              }
+              const matchesTotal = cand.quantity === current.quantity;
+              const matchesRemaining =
+                expectedRemainingQty > 0 && cand.quantity === expectedRemainingQty;
+              if (!matchesTotal && !matchesRemaining) {
+                return false;
+              }
+              if (
+                cand.createdAtMs < calibratedAnchorMs - 15_000 ||
+                cand.createdAtMs > calibratedAnchorMs + 60_000
+              ) {
+                return false;
+              }
+              return true;
+            });
+
+            if (candidates.length > 1 && typeof saga?.context?.['newLimitPriceSubCents'] === 'number') {
+              const targetPx = saga.context['newLimitPriceSubCents'] as number;
+              const byPrice = candidates.filter((c) => c.limitPriceSubCents === targetPx);
+              if (byPrice.length === 1) {
+                candidates = byPrice;
+              }
+            }
+
+            if (candidates.length === 1) {
+              const brkNew = candidates[0]!;
+              const candMapped = OrderFSM.mapBrokerOrderState(brkNew);
+              const reboundState: OrderState =
+                candMapped === 'PARTIALLY_FILLED' ? 'PARTIALLY_FILLED' : 'ACCEPTED_WORKING';
+              const priorFilled = Math.max(current.filledQuantity, bo.processedQuantity);
+              const reboundFilled =
+                brkNew.quantity > 0 && brkNew.quantity < current.quantity
+                  ? Math.max(
+                      priorFilled,
+                      Math.min(
+                        current.quantity,
+                        current.quantity - brkNew.quantity + brkNew.processedQuantity,
+                      ),
+                    )
+                  : Math.max(priorFilled, brkNew.processedQuantity);
+              const nowMs = this.clock.now();
+              const rebound = this.ledger.updateOrderWithAudit(
+                current.id,
+                {
+                  brokerOrderId: brkNew.brokerOrderId,
+                  state: reboundState,
+                  filledQuantity: reboundFilled,
+                  limitPriceSubCents:
+                    brkNew.limitPriceSubCents > 0
+                      ? brkNew.limitPriceSubCents
+                      : current.limitPriceSubCents,
+                  rejectReason: null,
+                  updatedAtMs: nowMs,
+                },
+                {
+                  tsMs: nowMs,
+                  eventType: 'ORDER_REPLACE_REBOUND',
+                  correlationId: randomUUID(),
+                  refId: current.refId,
+                  orderId: current.id,
+                  payload: {
+                    oldBrokerOrderId: bo.brokerOrderId,
+                    newBrokerOrderId: brkNew.brokerOrderId,
+                    state: reboundState,
+                    filledQuantity: reboundFilled,
+                  },
+                },
+              ).order;
+              if (rebound) this.onOrderUpdate?.(rebound);
+              return rebound;
+            }
+
+            if (candidates.length > 1) {
+              const manualReason = `Native replace recovery found ${candidates.length} open replacement candidates (${candidates.map((c) => c.brokerOrderId).join(', ')}) after ${bo.brokerOrderId} cancelled`;
+              if (OrderFSM.canTransition(current.state, 'NEEDS_MANUAL_INTERVENTION')) {
+                const manual = this.ledger.updateOrder(current.id, {
+                  state: 'NEEDS_MANUAL_INTERVENTION',
+                  rejectReason: manualReason,
+                  updatedAtMs: this.clock.now(),
+                });
+                if (manual) {
+                  this.onOrderUpdate?.(manual);
+                  this.emitToast('error', `Manual Intervention Needed: ${manual.contractLabel}`, manualReason);
+                }
+                return manual;
+              }
+              return current;
+            }
+          }
+
           // Keep explicit broker pending_cancel / cancelling in CANCEL_REQUESTED (do NOT escalate
           // to NEEDS_MANUAL_INTERVENTION) so flattenPosition's wait loop polls until terminal.
           const targetState: OrderState =
@@ -2836,7 +3165,6 @@ export class ExecutionEngine {
     }
 
     const leg = brokerOrder.legs[0]!;
-    this.entitlementManager?.assertOrderAllowed(leg.positionEffect);
     const optionId = leg.optionId;
     const action: OptionAction = sideEffectToAction(leg.side, leg.positionEffect);
 
@@ -2952,6 +3280,19 @@ export class ExecutionEngine {
       if (this.mcpClient.getCapabilities()?.hasReplaceOptionOrder && brokerOrder.isReplaceable) {
         if (controller.signal.aborted || this.getEffectiveCancelEpoch(optionId) !== startEpoch) {
           throw new AbortError('ReplaceSaga aborted by CancelEpoch before native replace');
+        }
+
+        if (localParent && !TERMINAL_ORDER_STATES.has(localParent.state)) {
+          OrderFSM.assertTransition(localParent.state, 'REPLACING');
+          const marking = this.ledger.updateOrder(localParent.id, {
+            state: 'REPLACING',
+            sagaId,
+            updatedAtMs: this.clock.now(),
+          });
+          if (marking) {
+            localParent = marking;
+            this.onOrderUpdate?.(marking);
+          }
         }
 
         const replaceStartMs = performance.now();
@@ -3091,47 +3432,47 @@ export class ExecutionEngine {
 
             if (isBrokerOrderOpen(replaced)) {
               try {
+                const cancelAccountNumber = localParent?.accountNumber ?? brokerOrder.accountNumber;
                 const cancelResp = await this.mcpClient.cancelOptionOrder(
                   replaced.brokerOrderId,
-                  localParent?.accountNumber ?? brokerOrder.accountNumber,
+                  cancelAccountNumber,
                 );
+                let cancelSettledTerminal = false;
                 if ('state' in cancelResp) {
-                  this.upsertBrokerOrderInCache(
-                    cancelResp,
-                    localParent?.accountNumber ?? brokerOrder.accountNumber,
-                  );
-                }
-                if (
-                  'state' in cancelResp &&
-                  updatedLocal &&
-                  !TERMINAL_ORDER_STATES.has(updatedLocal.state)
-                ) {
+                  this.upsertBrokerOrderInCache(cancelResp, cancelAccountNumber);
                   const postCancelState = OrderFSM.mapBrokerOrderState(cancelResp);
-                  if (
-                    TERMINAL_ORDER_STATES.has(postCancelState) &&
-                    OrderFSM.canTransition(updatedLocal.state, postCancelState)
-                  ) {
-                    const postCancelProcessed =
-                      postCancelState === 'FILLED'
-                        ? Math.max(cancelResp.processedQuantity, cancelResp.quantity)
-                        : cancelResp.processedQuantity;
-                    const postCancelFilledQty =
-                      isRemainingOnlyReplace && localParent
-                        ? Math.max(
-                            updatedLocal.filledQuantity,
-                            Math.min(
-                              localParent.quantity,
-                              localParent.quantity - replaced.quantity + postCancelProcessed,
-                            ),
-                          )
-                        : Math.max(updatedLocal.filledQuantity, postCancelProcessed);
-                    updatedLocal = this.ledger.updateOrder(updatedLocal.id, {
-                      state: postCancelState,
-                      filledQuantity: postCancelFilledQty,
-                      updatedAtMs: this.clock.now(),
-                    });
-                    if (updatedLocal) this.onOrderUpdate?.(updatedLocal);
+                  if (TERMINAL_ORDER_STATES.has(postCancelState)) {
+                    cancelSettledTerminal = true;
+                    if (
+                      updatedLocal &&
+                      !TERMINAL_ORDER_STATES.has(updatedLocal.state) &&
+                      OrderFSM.canTransition(updatedLocal.state, postCancelState)
+                    ) {
+                      const postCancelProcessed =
+                        postCancelState === 'FILLED'
+                          ? Math.max(cancelResp.processedQuantity, cancelResp.quantity)
+                          : cancelResp.processedQuantity;
+                      const postCancelFilledQty =
+                        isRemainingOnlyReplace && localParent
+                          ? Math.max(
+                              updatedLocal.filledQuantity,
+                              Math.min(
+                                localParent.quantity,
+                                localParent.quantity - replaced.quantity + postCancelProcessed,
+                              ),
+                            )
+                          : Math.max(updatedLocal.filledQuantity, postCancelProcessed);
+                      updatedLocal = this.ledger.updateOrder(updatedLocal.id, {
+                        state: postCancelState,
+                        filledQuantity: postCancelFilledQty,
+                        updatedAtMs: this.clock.now(),
+                      });
+                      if (updatedLocal) this.onOrderUpdate?.(updatedLocal);
+                    }
                   }
+                }
+                if (!cancelSettledTerminal) {
+                  this.watchPendingCancelSettlement(replaced.brokerOrderId, cancelAccountNumber);
                 }
               } catch (cancelErr) {
                 if (updatedLocal) {
@@ -3581,14 +3922,14 @@ export class ExecutionEngine {
 
   async flattenPosition(
     rawReq: OrderFlattenRequest & { refId?: string },
-    internalOpts?: { refId?: string; onBeforeCancelOrders?: () => number | void },
+    internalOpts?: { refId?: string; onBeforeCancelOrders?: () => number | undefined },
   ): Promise<FlattenResult> {
     return this.withUrgentSaga(() => this.flattenPositionInternal(rawReq, internalOpts));
   }
 
   private async flattenPositionInternal(
     rawReq: OrderFlattenRequest & { refId?: string },
-    internalOpts?: { refId?: string; onBeforeCancelOrders?: () => number | void },
+    internalOpts?: { refId?: string; onBeforeCancelOrders?: () => number | undefined },
   ): Promise<FlattenResult> {
     const req = OrderFlattenRequestSchema.parse(rawReq);
     const explicitRefId = internalOpts?.refId ?? rawReq.refId;
@@ -4046,7 +4387,8 @@ export class ExecutionEngine {
         );
         for (let i = 0; i < openTouchingOrders.length; i++) {
           const outcome = cancelResults[i];
-          const targetId = openTouchingOrders[i]!.brokerOrderId;
+          const targetId = openTouchingOrders[i]?.brokerOrderId;
+          if (!targetId) continue;
           if (outcome && outcome.status === 'fulfilled') {
             cancelSucceededIds.add(targetId);
             const terminal = this.extractTerminalCancelOrder(outcome.value, req.accountNumber);
@@ -4774,6 +5116,7 @@ export class ExecutionEngine {
     });
 
     for (const updated of unlocked) {
+      this.clearOrderSubmitEpochIfTerminal(updated);
       this.onOrderUpdate?.(updated);
     }
 
@@ -5172,7 +5515,7 @@ export class ExecutionEngine {
             const replacedBroker = walkRes.order.brokerOrderId
               ? this.stateProvider
                   .getBrokerOrders(params.accountNumber)
-                  .find((o) => o.brokerOrderId === walkRes.order!.brokerOrderId)
+                  .find((o) => o.brokerOrderId === walkRes.order?.brokerOrderId)
               : undefined;
             const isRemainingOnlyReplace =
               replacedBroker !== undefined &&
@@ -5916,10 +6259,15 @@ export class ExecutionEngine {
   /**
    * Evaluates risk guardrails for a 2–4 leg option spread order.
    */
-  public evaluateMultiLegGuards(intent: MultiLegOrderIntent): GuardEvaluation {
+  public evaluateMultiLegGuards(
+    intent: MultiLegOrderIntent,
+    excludeOrderIds?: ReadonlySet<string>,
+  ): GuardEvaluation {
     const nowMs = this.clock.now();
     const policy = this.ledger.getRiskPolicy();
-    const portfolio = this.stateProvider.getPortfolio();
+    const rawPortfolio = this.stateProvider.getPortfolio();
+    const portfolio =
+      rawPortfolio && rawPortfolio.accountNumber === intent.accountNumber ? rawPortfolio : null;
     const effectiveCaps = resolveEffectiveRiskCaps(policy, portfolio);
     const checks: GuardCheckResult[] = [];
 
@@ -5933,7 +6281,14 @@ export class ExecutionEngine {
     }
 
     const transport = this.mcpClient.getTransportState();
-    if (transport !== 'READY') {
+    if (transport === 'SCHEMA_MISMATCH') {
+      checks.push({
+        allowed: false,
+        code: GUARD_CHECK_CODES.SCHEMA_MISMATCH,
+        severity: 'BLOCK',
+        message: 'Order mutations are hard-locked due to Robinhood MCP schema drift/mismatch.',
+      });
+    } else if (transport !== 'READY') {
       checks.push({
         allowed: false,
         code: GUARD_CHECK_CODES.TRANSPORT_NOT_READY,
@@ -5971,14 +6326,146 @@ export class ExecutionEngine {
       });
     }
 
+    // Per-leg contract locks (both direct single-leg locks and overlapping multi-leg locks) & active sagas
+    for (const leg of intent.legs) {
+      const directLocks = this.ledger.findLockingOrdersByOptionId(
+        leg.optionId,
+        excludeOrderIds,
+        intent.accountNumber,
+      );
+      const multiLegLocks = this.findLockingMultiLegOrdersForOption(
+        leg.optionId,
+        intent.accountNumber,
+        excludeOrderIds,
+      );
+      const hasActiveSaga = this.ledger.hasRunningSaga(leg.optionId, undefined, intent.accountNumber);
+      if (directLocks.length > 0 || multiLegLocks.length > 0 || hasActiveSaga) {
+        const states = [
+          ...new Set([
+            ...directLocks.map((o) => o.state),
+            ...multiLegLocks.map((o) => o.state),
+            ...(hasActiveSaga ? ['ACTIVE_SAGA'] : []),
+          ]),
+        ].join(', ');
+        checks.push({
+          allowed: false,
+          code: GUARD_CHECK_CODES.CONTRACT_LOCKED,
+          severity: 'BLOCK',
+          message: `Leg ${leg.optionId} is locked by an in-flight order or active saga (${states}).`,
+        });
+      }
+    }
+
+    // Enforce expiration (dte < 0) on every leg
+    for (const leg of intent.legs) {
+      const legDte = computeDte(leg.expirationDate, nowMs);
+      if (legDte < 0) {
+        checks.push({
+          allowed: false,
+          code: GUARD_CHECK_CODES.CONTRACT_EXPIRED,
+          severity: 'BLOCK',
+          message: `Option leg ${leg.optionId} expired on ${leg.expirationDate} (DTE=${legDte}).`,
+        });
+      }
+    }
+
+    // Symbol-aware market session check across legs
     if (!this.ignoreMarketClosed) {
-      const marketStatus = getMarketSessionStatus(nowMs);
-      if (marketStatus.state === 'CLOSED') {
+      let closedMessage: string | null = null;
+      for (const leg of intent.legs) {
+        const legQuote = this.stateProvider.getQuote(leg.optionId);
+        const legHint = this.stateProvider.getInstrumentHint?.(leg.optionId);
+        const settleOnOpen = legQuote?.settleOnOpen ?? legHint?.settleOnOpen;
+        const marketStatus = getMarketSessionStatus(
+          nowMs,
+          intent.symbol,
+          leg.expirationDate,
+          settleOnOpen,
+        );
+        if (marketStatus.state === 'CLOSED') {
+          closedMessage = marketStatus.label || 'Options market is currently closed.';
+          break;
+        }
+      }
+      if (closedMessage) {
         checks.push({
           allowed: false,
           code: GUARD_CHECK_CODES.MARKET_CLOSED,
           severity: 'BLOCK',
-          message: marketStatus.label || 'Options market is currently closed.',
+          message: closedMessage,
+        });
+      }
+    }
+
+    // Tick increment validation derived from leg quotes / instruments / positions
+    const spreadMinTicks = this.resolveMultiLegMinTicks(intent);
+    if (!isValidTickPrice(intent.limitPriceSubCents, spreadMinTicks)) {
+      const tick = getTickForPrice(intent.limitPriceSubCents, spreadMinTicks);
+      checks.push({
+        allowed: false,
+        code: GUARD_CHECK_CODES.INVALID_TICK_INCREMENT,
+        severity: 'BLOCK',
+        message: `Spread limit price $${formatSubCentsToBrokerPrice(intent.limitPriceSubCents)} violates required tick increment ($${(tick / 10_000).toFixed(2)}).`,
+      });
+    }
+
+    // Enforce available closeable inventory on EVERY STC / BTC closing leg
+    const positions = this.stateProvider.getOptionPositions(intent.accountNumber);
+    const brokerOrders = this.stateProvider.getBrokerOrders(intent.accountNumber);
+    for (const leg of intent.legs) {
+      if (leg.action !== 'STC' && leg.action !== 'BTC') continue;
+      const expectedType: 'long' | 'short' = leg.action === 'STC' ? 'long' : 'short';
+      const legOptLower = leg.optionId.trim().toLowerCase();
+      const pos =
+        positions.find(
+          (p) =>
+            p.optionId.trim().toLowerCase() === legOptLower &&
+            p.accountNumber === intent.accountNumber,
+        ) ?? null;
+      const requiredCloseQty = intent.quantity * leg.ratioQuantity;
+
+      if (!pos || pos.positionType !== expectedType) {
+        checks.push({
+          allowed: false,
+          code:
+            expectedType === 'long'
+              ? GUARD_CHECK_CODES.NO_LONG_POSITION_TO_CLOSE
+              : GUARD_CHECK_CODES.NO_SHORT_POSITION_TO_CLOSE,
+          severity: 'BLOCK',
+          message: `Cannot ${leg.action} ${requiredCloseQty}x ${leg.optionId}: no ${expectedType} position held in account ${intent.accountNumber}.`,
+        });
+        continue;
+      }
+
+      const multiLegClosing = this.findNonTerminalMultiLegClosingOrdersForOption(
+        leg.optionId,
+        intent.accountNumber,
+        excludeOrderIds,
+      );
+      const multiLegCloseIds = new Set(multiLegClosing.map((o) => o.id));
+      const localClosing = this.ledger
+        .findNonTerminalClosingOrdersByOptionId(leg.optionId, intent.accountNumber, excludeOrderIds)
+        .filter((o) => !multiLegCloseIds.has(o.id));
+      const localLocking = this.ledger
+        .findLockingOrdersByOptionId(leg.optionId, excludeOrderIds, intent.accountNumber)
+        .filter(
+          (o) =>
+            o.positionEffect === 'close' &&
+            !multiLegCloseIds.has(o.id) &&
+            !this.multiLegLegsByOrderId.has(o.id),
+        );
+      const availableCloseQty = computeAvailableCloseQty(pos, expectedType, brokerOrders, {
+        localClosingOrders: [...multiLegClosing, ...localClosing, ...localLocking],
+      });
+      if (requiredCloseQty > availableCloseQty) {
+        checks.push({
+          allowed: false,
+          code:
+            expectedType === 'long'
+              ? GUARD_CHECK_CODES.EXCEEDS_AVAILABLE_LONG_QTY
+              : GUARD_CHECK_CODES.EXCEEDS_AVAILABLE_SHORT_QTY,
+          severity: 'BLOCK',
+          message: `Cannot ${leg.action} ${requiredCloseQty}x ${leg.optionId}: only ${availableCloseQty} available to close (held=${pos.quantity}, workingClose=${pos.workingCloseQty}, collateral=${pos.collateralHeldQty}).`,
         });
       }
     }
@@ -6024,53 +6511,149 @@ export class ExecutionEngine {
     }
 
     // Estimate max capital at risk in cents:
-    // - Debit spread: net debit * qty * 100
-    // - Credit spread: defined-risk vertical/condor width scaled by short ratio minus credit,
-    //   plus uncovered short collateral when an STO leg has no covering same-type long wing.
+    // - ONLY count BTO legs of matching optionType with expirationDate >= shortLeg.expirationDate
+    //   and valid wing strike orientation as defined-risk wings; NEVER count BTC as covering STO!
+    // - For calls: BTO call covers STO call (width = max(0, longStrike - shortStrike); bull call debit has width 0).
+    // - For puts: BTO put covers STO put (width = max(0, shortStrike - longStrike); bear put debit has width 0).
+    // - Any STO unit without an eligible BTO wing requires full naked short collateral via computeEstimatedShortCollateralCents.
     const baseNotionalCents = computeNotionalCents(intent.limitPriceSubCents, intent.quantity, 100) as number;
     let estimatedRiskCents = baseNotionalCents;
     let estimatedCollateralCents = 0;
     if (intent.direction === 'credit' || hasShortOpen) {
-      let definedSideRiskCents = 0;
-      let uncoveredCollateralCents = 0;
+      let callGrossDefinedRiskCents = 0;
+      let putGrossDefinedRiskCents = 0;
+      const callCoveredExps = new Set<string>();
+      const putCoveredExps = new Set<string>();
+      let uncoveredCallCollateralCents = 0;
+      let uncoveredPutCollateralCents = 0;
+
       for (const optType of ['call', 'put'] as const) {
         const sideLegs = intent.legs.filter((l) => l.optionType === optType);
         const shortOpenLegs = sideLegs.filter((l) => l.action === 'STO');
         if (shortOpenLegs.length === 0) continue;
-        const longLegs = sideLegs.filter((l) => l.action === 'BTO' || l.action === 'BTC');
-        const shortRatioTotal = shortOpenLegs.reduce((s, l) => s + l.ratioQuantity, 0);
-        const longRatioTotal = longLegs.reduce((s, l) => s + l.ratioQuantity, 0);
 
-        if (longRatioTotal >= shortRatioTotal && sideLegs.length >= 2) {
-          const strikes = sideLegs.map((l) => l.strikeSubCents);
-          const widthSubCents = Math.max(...strikes) - Math.min(...strikes);
-          const netRiskPerShare = Math.max(
-            100,
-            widthSubCents * shortRatioTotal - (intent.direction === 'credit' ? intent.limitPriceSubCents : 0),
-          );
-          const sideRisk = computeNotionalCents(netRiskPerShare, intent.quantity, 100) as number;
-          definedSideRiskCents = Math.max(definedSideRiskCents, sideRisk);
-        } else {
-          // Uncovered short leg(s) (e.g. short straddle/strangle or ratio short)
-          let remainingCovered = longRatioTotal;
-          for (const sl of shortOpenLegs) {
-            const uncoveredRatio = Math.max(0, sl.ratioQuantity - remainingCovered);
-            remainingCovered = Math.max(0, remainingCovered - sl.ratioQuantity);
-            if (uncoveredRatio > 0) {
-              uncoveredCollateralCents += computeEstimatedShortCollateralCents({
-                optionType: optType,
-                strikeSubCents: sl.strikeSubCents,
-                limitPriceSubCents: intent.direction === 'credit' ? intent.limitPriceSubCents : 0,
-                quantity: intent.quantity * uncoveredRatio,
-                multiplier: 100,
-              }) as number;
+        const shortUnits: Array<{ strikeSubCents: number; expirationDate: string }> = [];
+        for (const sl of shortOpenLegs) {
+          const exp = sl.expirationDate.trim().slice(0, 10);
+          for (let i = 0; i < sl.ratioQuantity; i++) {
+            shortUnits.push({ strikeSubCents: sl.strikeSubCents, expirationDate: exp });
+          }
+        }
+        const longUnits: Array<{ strikeSubCents: number; expirationDate: string; used: boolean }> = [];
+        for (const ll of sideLegs) {
+          if (ll.action !== 'BTO') continue;
+          const exp = ll.expirationDate.trim().slice(0, 10);
+          for (let i = 0; i < ll.ratioQuantity; i++) {
+            longUnits.push({ strikeSubCents: ll.strikeSubCents, expirationDate: exp, used: false });
+          }
+        }
+
+        // Pair farthest-expiring shorts first so shorter-dated longs are never misallocated
+        shortUnits.sort((a, b) =>
+          b.expirationDate !== a.expirationDate
+            ? b.expirationDate.localeCompare(a.expirationDate)
+            : optType === 'call'
+              ? a.strikeSubCents - b.strikeSubCents
+              : b.strikeSubCents - a.strikeSubCents,
+        );
+
+        let sideCoveredWidthSubCents = 0;
+        let coveredCount = 0;
+        const sideExps = optType === 'call' ? callCoveredExps : putCoveredExps;
+        for (const su of shortUnits) {
+          let bestIdx = -1;
+          let bestWidth = Number.POSITIVE_INFINITY;
+          let bestExp = '';
+          for (let i = 0; i < longUnits.length; i++) {
+            const lu = longUnits[i]!;
+            if (lu.used) continue;
+            if (lu.expirationDate < su.expirationDate) continue;
+            const width =
+              optType === 'call'
+                ? Math.max(0, lu.strikeSubCents - su.strikeSubCents)
+                : Math.max(0, su.strikeSubCents - lu.strikeSubCents);
+            if (
+              bestIdx === -1 ||
+              width < bestWidth ||
+              (width === bestWidth && lu.expirationDate < bestExp)
+            ) {
+              bestIdx = i;
+              bestWidth = width;
+              bestExp = lu.expirationDate;
+            }
+          }
+
+          if (bestIdx >= 0) {
+            const matchedLong = longUnits[bestIdx]!;
+            matchedLong.used = true;
+            coveredCount += 1;
+            sideCoveredWidthSubCents += bestWidth;
+            if (bestWidth > 0) {
+              sideExps.add(su.expirationDate);
+              sideExps.add(matchedLong.expirationDate);
+            }
+          } else {
+            // Compute gross per-unit short collateral with limitPriceSubCents: 0 so package credit
+            // is NEVER subtracted multiple times across uncovered units and covered wings.
+            const unitGross = computeEstimatedShortCollateralCents({
+              optionType: optType,
+              strikeSubCents: su.strikeSubCents,
+              limitPriceSubCents: 0,
+              quantity: intent.quantity,
+              multiplier: 100,
+            }) as number;
+            if (optType === 'call') {
+              uncoveredCallCollateralCents += unitGross;
+            } else {
+              uncoveredPutCollateralCents += unitGross;
             }
           }
         }
+
+        if (coveredCount > 0 && sideCoveredWidthSubCents > 0) {
+          const grossSideRisk = computeNotionalCents(
+            sideCoveredWidthSubCents,
+            intent.quantity,
+            100,
+          ) as number;
+          if (optType === 'call') {
+            callGrossDefinedRiskCents = grossSideRisk;
+          } else {
+            putGrossDefinedRiskCents = grossSideRisk;
+          }
+        }
       }
+
+      // Only combine call & put defined-risk sides via Math.max when both sides share the SAME
+      // expirationDate (e.g., same-expiry iron condor); if expirations differ, sum them!
+      const sharesSameExpiration =
+        callGrossDefinedRiskCents > 0 &&
+        putGrossDefinedRiskCents > 0 &&
+        callCoveredExps.size === 1 &&
+        putCoveredExps.size === 1 &&
+        [...callCoveredExps][0] === [...putCoveredExps][0];
+      const definedSideGrossRiskCents = sharesSameExpiration
+        ? Math.max(callGrossDefinedRiskCents, putGrossDefinedRiskCents)
+        : callGrossDefinedRiskCents + putGrossDefinedRiskCents;
+
+      // Subtract single package net credit ONCE from total creditable gross risk
+      // (defined-risk spreads + uncovered cash-secured puts), floored at $1/ct;
+      // uncovered short call margin (20% strike) is added without credit reduction.
+      const minFloorCents = intent.quantity * 100;
+      const packageCreditCents = intent.direction === 'credit' ? baseNotionalCents : 0;
+      const packageDebitCents = intent.direction === 'debit' ? baseNotionalCents : 0;
+      const creditableGrossCents = definedSideGrossRiskCents + uncoveredPutCollateralCents;
+      let netCreditableRiskCents = 0;
+      if (creditableGrossCents > 0) {
+        netCreditableRiskCents =
+          intent.direction === 'credit'
+            ? Math.max(minFloorCents, creditableGrossCents - packageCreditCents)
+            : creditableGrossCents + (definedSideGrossRiskCents > 0 ? packageDebitCents : 0);
+      }
+
       estimatedCollateralCents = Math.max(
         intent.direction === 'credit' ? baseNotionalCents : 0,
-        definedSideRiskCents + uncoveredCollateralCents,
+        netCreditableRiskCents + uncoveredCallCollateralCents,
       );
       estimatedRiskCents = Math.max(baseNotionalCents, estimatedCollateralCents);
     }
@@ -6114,17 +6697,47 @@ export class ExecutionEngine {
   }
 
   /**
-   * Submits a 2–4 leg option spread order with idempotency, risk guardrails, and ledger auditing.
+   * Submits a 2–4 leg option spread order with atomic idempotency, per-leg contract locks,
+   * risk guardrails, cache updates, and ambiguous-submit reconciliation.
    */
   public async submitMultiLegOrder(
     req: MultiLegOrderSubmitRequest,
   ): Promise<SubmitMultiLegOrderResult> {
+    if (this.startupReconciling) {
+      throw new ExecutionError(
+        'Startup reconciliation in progress; trading temporarily locked until complete',
+        'STARTUP_RECONCILING',
+        503,
+      );
+    }
+
+    if (this.mcpClient.getTransportState() === 'SCHEMA_MISMATCH') {
+      throw new McpSchemaMismatchError(
+        this.mcpClient.getTransportMessage() ?? 'Trading locked due to MCP schema mismatch',
+      );
+    }
+
     const startMs = this.clock.now();
     const parsed = MultiLegOrderSubmitRequestSchema.parse(req);
     const { refId, intent } = parsed;
-
+    const correlationId = randomUUID();
     const hasOpeningLeg = intent.legs.some((l) => l.action === 'BTO' || l.action === 'STO');
-    this.entitlementManager?.assertOrderAllowed(hasOpeningLeg ? 'open' : 'close');
+
+    const entryGlobalEpoch = this.globalCancelEpoch;
+    const entryLegEpochs = new Map<string, number>();
+    for (const leg of intent.legs) {
+      const normOptId = leg.optionId.trim().toLowerCase();
+      if (!entryLegEpochs.has(normOptId)) {
+        entryLegEpochs.set(normOptId, this.getEffectiveCancelEpoch(leg.optionId));
+      }
+    }
+    const isPreemptedByCancel = (): boolean => {
+      if (this.globalCancelEpoch !== entryGlobalEpoch) return true;
+      for (const [normOptId, ep] of entryLegEpochs.entries()) {
+        if (this.getEffectiveCancelEpoch(normOptId) !== ep) return true;
+      }
+      return false;
+    };
 
     const payloadHash = createHash('sha256')
       .update(
@@ -6146,82 +6759,182 @@ export class ExecutionEngine {
       )
       .digest('hex');
 
-    // 1. Idempotency check BEFORE risk checks / broker calls
-    const existing = this.ledger.findOrderByRefId(refId);
-    if (existing) {
-      if (existing.payloadHash !== payloadHash) {
-        throw new IdempotencyConflictError(
-          `refId ${refId} already used for a different multi-leg order payload`,
-        );
+    const firstLeg = intent.legs[0]!;
+    const firstSideEffect = actionToSideEffect(firstLeg.action);
+    const strikesSummary = intent.legs
+      .map(
+        (l) =>
+          `${(l.strikeSubCents / 10_000).toFixed(l.strikeSubCents % 10_000 === 0 ? 0 : 1)}${l.optionType === 'call' ? 'C' : 'P'}`,
+      )
+      .join('/');
+    const contractLabel = `${intent.symbol} ${intent.strategy.replace(/_/g, ' ')} (${strikesSummary})`;
+    const spreadMinTicks = this.resolveMultiLegMinTicks(intent);
+
+    type MultiLegTxOutcome =
+      | { kind: 'replay'; order: LocalOrderRecord; evaluation: GuardEvaluation }
+      | { kind: 'created'; order: LocalOrderRecord; evaluation: GuardEvaluation };
+
+    // Atomic idempotency + per-leg contract lock + active-saga + guardrail check + write-ahead SUBMITTING insert
+    const txOutcome: MultiLegTxOutcome = this.ledger.runImmediateTransaction(() => {
+      const existing = this.ledger.findOrderByRefId(refId);
+      if (existing) {
+        if (existing.payloadHash !== payloadHash) {
+          this.ledger.appendAuditEvent({
+            tsMs: this.clock.now(),
+            eventType: 'ORDER_IDEMPOTENCY_CONFLICT',
+            correlationId,
+            refId,
+            orderId: existing.id,
+            payload: {
+              symbol: intent.symbol,
+              existingHash: existing.payloadHash,
+              incomingHash: payloadHash,
+            },
+          });
+          throw new IdempotencyConflictError(refId);
+        }
+        return {
+          kind: 'replay',
+          order: existing,
+          evaluation: this.evaluateMultiLegGuards(intent, new Set([existing.id])),
+        };
       }
-      return {
-        order: existing,
-        brokerOrder: null,
-        evaluation: {
-          allowed: true,
-          checks: [],
-          estimatedNotionalCents: computeNotionalCents(intent.limitPriceSubCents, intent.quantity, 100) as number,
-          estimatedCollateralCents: 0,
-          spreadBps: 0,
-          quoteAgeMs: 0,
-          effectiveMaxOrderNotionalCents: 0,
+
+      if (isPreemptedByCancel()) {
+        throw new AbortError('Multi-leg order cancelled before submission');
+      }
+
+      for (const leg of intent.legs) {
+        const directLocks = this.ledger.findLockingOrdersByOptionId(
+          leg.optionId,
+          undefined,
+          intent.accountNumber,
+        );
+        const multiLegLocks = this.findLockingMultiLegOrdersForOption(
+          leg.optionId,
+          intent.accountNumber,
+        );
+        if (
+          directLocks.length > 0 ||
+          multiLegLocks.length > 0 ||
+          this.ledger.hasRunningSaga(leg.optionId, undefined, intent.accountNumber)
+        ) {
+          throw new ExecutionError(
+            `Contract ${leg.optionId} is locked by an in-flight order or active saga`,
+            'CONTRACT_LOCKED',
+            409,
+          );
+        }
+      }
+
+      const evaluation = this.evaluateMultiLegGuards(intent);
+      if (!evaluation.allowed) {
+        this.ledger.appendAuditEvent({
+          tsMs: this.clock.now(),
+          eventType: 'MULTI_LEG_ORDER_GUARD_REJECTED',
+          correlationId,
+          refId,
+          orderId: null,
+          payload: {
+            symbol: intent.symbol,
+            strategy: intent.strategy,
+            checks: evaluation.checks,
+          },
+        });
+        throw new GuardRejectedError(evaluation);
+      }
+
+      const localId = `ml-${randomUUID()}`;
+      const nowMs = this.clock.now();
+      const submittingOrder: LocalOrderRecord = {
+        id: localId,
+        refId,
+        payloadHash,
+        brokerOrderId: null,
+        parentOrderId: null,
+        sagaId: null,
+        accountNumber: intent.accountNumber,
+        assetClass: 'option',
+        symbol: intent.symbol,
+        optionId: firstLeg.optionId,
+        contractLabel,
+        action: firstLeg.action,
+        orderType: 'limit',
+        side: firstSideEffect.side,
+        positionEffect: firstSideEffect.positionEffect,
+        quantity: intent.quantity,
+        filledQuantity: 0,
+        limitPriceSubCents: intent.limitPriceSubCents,
+        multiplier: 100,
+        state: 'SUBMITTING',
+        rejectReason: null,
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
+      };
+
+      this.ledger.insertOrder(submittingOrder, {
+        orderType: 'limit',
+        openingExposureCents: hasOpeningLeg
+          ? Math.max(evaluation.estimatedNotionalCents, evaluation.estimatedCollateralCents)
+          : 0,
+        multiLegLegs: intent.legs,
+      });
+      this.ledger.appendAuditEvent({
+        tsMs: nowMs,
+        eventType: 'MULTI_LEG_ORDER_SUBMITTING',
+        correlationId,
+        refId,
+        orderId: localId,
+        payload: {
+          symbol: intent.symbol,
+          strategy: intent.strategy,
+          direction: intent.direction,
+          quantity: intent.quantity,
+          limitPriceSubCents: intent.limitPriceSubCents,
+          legs: intent.legs.map((l) => ({
+            optionId: l.optionId,
+            action: l.action,
+            ratioQuantity: l.ratioQuantity,
+          })),
         },
+      });
+      return { kind: 'created', order: submittingOrder, evaluation };
+    });
+
+    if (txOutcome.kind === 'replay') {
+      const cachedBroker =
+        this.stateProvider
+          .getBrokerOrders(intent.accountNumber)
+          .find(
+            (b) =>
+              (txOutcome.order.brokerOrderId && b.brokerOrderId === txOutcome.order.brokerOrderId) ||
+              (b.refId && b.refId === refId),
+          ) ?? null;
+      return {
+        order: txOutcome.order,
+        brokerOrder: cachedBroker,
+        evaluation: txOutcome.evaluation,
         idempotentReplay: true,
         latencyMs: this.clock.now() - startMs,
       };
     }
 
-    // 2. Risk & safety guardrails
-    const evaluation = this.evaluateMultiLegGuards(intent);
-    if (!evaluation.allowed) {
-      throw new GuardRejectedError(evaluation);
-    }
-
-    const firstLeg = intent.legs[0]!;
-    const firstSideEffect = actionToSideEffect(firstLeg.action);
-    const strikesSummary = intent.legs
-      .map((l) => `${(l.strikeSubCents / 10_000).toFixed(l.strikeSubCents % 10_000 === 0 ? 0 : 1)}${l.optionType === 'call' ? 'C' : 'P'}`)
-      .join('/');
-    const contractLabel = `${intent.symbol} ${intent.strategy.replace(/_/g, ' ')} (${strikesSummary})`;
-
-    const localId = `ml-${randomUUID()}`;
-    const nowMs = this.clock.now();
-    const submittingOrder: LocalOrderRecord = {
-      id: localId,
-      refId,
-      payloadHash,
-      brokerOrderId: null,
-      parentOrderId: null,
-      sagaId: null,
-      accountNumber: intent.accountNumber,
-      assetClass: 'option',
-      symbol: intent.symbol,
-      optionId: firstLeg.optionId,
-      contractLabel,
-      action: firstLeg.action,
-      orderType: 'limit',
-      side: firstSideEffect.side,
-      positionEffect: firstSideEffect.positionEffect,
-      quantity: intent.quantity,
-      filledQuantity: 0,
-      limitPriceSubCents: intent.limitPriceSubCents,
-      multiplier: 100,
-      state: 'SUBMITTING',
-      rejectReason: null,
-      createdAtMs: nowMs,
-      updatedAtMs: nowMs,
-    };
-
-    this.ledger.insertOrder(submittingOrder, {
-      orderType: 'limit',
-      openingExposureCents: hasOpeningLeg
-        ? Math.max(evaluation.estimatedNotionalCents, evaluation.estimatedCollateralCents)
-        : 0,
+    const submittingOrder = txOutcome.order;
+    const evaluation = txOutcome.evaluation;
+    this.multiLegLegsByOrderId.set(submittingOrder.id, intent.legs);
+    this.multiLegSubmitEpochs.set(submittingOrder.id, {
+      globalEpoch: entryGlobalEpoch,
+      legEpochs: new Map(entryLegEpochs),
     });
+    this.orderSubmitCancelEpoch.set(
+      submittingOrder.id,
+      entryLegEpochs.get(firstLeg.optionId.trim().toLowerCase()) ??
+        this.getEffectiveCancelEpoch(firstLeg.optionId),
+    );
     this.onOrderUpdate?.(submittingOrder);
 
     try {
-      const limitPriceDecimal = formatSubCentsToBrokerPrice(intent.limitPriceSubCents, PENNY_MIN_TICKS);
+      const limitPriceDecimal = formatSubCentsToBrokerPrice(intent.limitPriceSubCents, spreadMinTicks);
       const brokerOrder = await this.mcpClient.placeMultiLegOptionOrder({
         accountNumber: intent.accountNumber,
         refId,
@@ -6243,25 +6956,8 @@ export class ExecutionEngine {
         }),
       });
 
-      const brokerStateLower = brokerOrder.state.toLowerCase();
-      let mappedState: OrderState = 'ACCEPTED_WORKING';
-      if (brokerStateLower === 'filled') {
-        mappedState = 'FILLED';
-      } else if (brokerStateLower === 'partially_filled') {
-        mappedState = 'PARTIALLY_FILLED';
-      } else if (brokerStateLower === 'cancelled' || brokerStateLower === 'canceled') {
-        mappedState = 'CANCELLED';
-      } else if (brokerStateLower === 'rejected' || brokerStateLower === 'failed') {
-        mappedState = 'REJECTED';
-      } else if (
-        brokerStateLower === 'pending_approval' ||
-        brokerStateLower === 'awaiting_approval' ||
-        brokerStateLower === 'awaiting_broker_approval'
-      ) {
-        mappedState = 'AWAITING_BROKER_APPROVAL';
-      }
-
-      const updated: LocalOrderRecord =
+      const mappedState = OrderFSM.mapBrokerOrderState(brokerOrder);
+      let updated: LocalOrderRecord =
         this.ledger.updateOrder(submittingOrder.id, {
           brokerOrderId: brokerOrder.brokerOrderId,
           filledQuantity: brokerOrder.processedQuantity,
@@ -6276,12 +6972,13 @@ export class ExecutionEngine {
           rejectReason: brokerOrder.rejectReason ?? null,
           updatedAtMs: this.clock.now(),
         };
+      this.upsertBrokerOrderInCache(brokerOrder, intent.accountNumber);
       this.ledger.appendAuditEvent({
         tsMs: this.clock.now(),
         eventType: 'MULTI_LEG_ORDER_SUBMITTED',
-        correlationId: randomUUID(),
+        correlationId,
         refId,
-        orderId: localId,
+        orderId: submittingOrder.id,
         payload: {
           brokerOrderId: brokerOrder.brokerOrderId,
           symbol: intent.symbol,
@@ -6294,16 +6991,82 @@ export class ExecutionEngine {
         },
       });
       this.onOrderUpdate?.(updated);
+
+      // Kill-switch / CancelEpoch preemption (H-2 & M-3): if any leg's or global cancelEpoch
+      // bumped while placeMultiLegOptionOrder was in flight, immediately best-effort cancel!
+      const preemptedByCancel = isPreemptedByCancel();
+      const preemptBrokerOrderId = updated.brokerOrderId;
+      let finalBrokerOrder = brokerOrder;
+      if (preemptedByCancel && preemptBrokerOrderId && isBrokerOrderOpen(brokerOrder)) {
+        try {
+          if (OrderFSM.canTransition(updated.state, 'CANCEL_REQUESTED')) {
+            const cancelling = this.ledger.updateOrder(updated.id, {
+              state: 'CANCEL_REQUESTED',
+              updatedAtMs: this.clock.now(),
+            });
+            if (cancelling) {
+              updated = cancelling;
+              this.onOrderUpdate?.(updated);
+            }
+          }
+          const cancelResp = await this.mcpClient.cancelOptionOrder(
+            preemptBrokerOrderId,
+            intent.accountNumber,
+          );
+          let cancelSettledTerminal = false;
+          if ('state' in cancelResp) {
+            finalBrokerOrder = cancelResp;
+            this.upsertBrokerOrderInCache(cancelResp, intent.accountNumber);
+            const postCancelState = OrderFSM.mapBrokerOrderState(cancelResp);
+            if (TERMINAL_ORDER_STATES.has(postCancelState)) {
+              cancelSettledTerminal = true;
+              if (
+                !TERMINAL_ORDER_STATES.has(updated.state) &&
+                OrderFSM.canTransition(updated.state, postCancelState)
+              ) {
+                const postCancel = this.ledger.updateOrder(updated.id, {
+                  state: postCancelState,
+                  filledQuantity: Math.max(updated.filledQuantity, cancelResp.processedQuantity),
+                  updatedAtMs: this.clock.now(),
+                });
+                if (postCancel) {
+                  updated = postCancel;
+                  this.onOrderUpdate?.(updated);
+                }
+              }
+            }
+          }
+          if (!cancelSettledTerminal) {
+            this.watchPendingCancelSettlement(preemptBrokerOrderId, intent.accountNumber);
+          }
+        } catch (cancelErr) {
+          const cancelMsg = cancelErr instanceof Error ? cancelErr.message : String(cancelErr);
+          const recovered = await this.recoverOrderAfterFailedCancelOrReplace(
+            updated.id,
+            preemptBrokerOrderId,
+            intent.accountNumber,
+            `Multi-leg preemption cancel failed: ${cancelMsg}`,
+          );
+          if (recovered) {
+            updated = recovered;
+          }
+        }
+      }
+
+      this.clearOrderSubmitEpochIfTerminal(updated);
+      this.notifyOptimisticStateChanged();
       this.emitToast(
-        mappedState === 'FILLED' ? 'success' : 'info',
-        mappedState === 'FILLED' ? `Spread Filled · ${intent.symbol}` : `Spread Working · ${intent.symbol}`,
-        `${intent.quantity}× ${strikesSummary} @ $${limitPriceDecimal} ${intent.direction}`,
+        updated.state === 'FILLED' ? 'success' : 'info',
+        updated.state === 'FILLED' ? `Spread Filled · ${intent.symbol}` : `Spread Working · ${intent.symbol}`,
+        preemptedByCancel
+          ? `${intent.quantity}× ${strikesSummary} @ $${limitPriceDecimal} ${intent.direction} · Preempted by Cancel`
+          : `${intent.quantity}× ${strikesSummary} @ $${limitPriceDecimal} ${intent.direction}`,
       );
       this.onStateMutated?.();
 
       return {
         order: updated,
-        brokerOrder,
+        brokerOrder: finalBrokerOrder,
         evaluation,
         idempotentReplay: false,
         latencyMs: this.clock.now() - startMs,
@@ -6311,20 +7074,80 @@ export class ExecutionEngine {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const isDeterministic = err instanceof McpToolError && err.isDeterministicReject;
-      const failedState: OrderState = isDeterministic ? 'REJECTED' : 'RECONCILING';
-      const failedOrder: LocalOrderRecord =
-        this.ledger.updateOrder(submittingOrder.id, {
-          state: failedState,
-          rejectReason: msg,
-          updatedAtMs: this.clock.now(),
-        }) ?? {
+      const now = this.clock.now();
+
+      if (isDeterministic) {
+        const failedOrder: LocalOrderRecord =
+          this.ledger.updateOrderWithAudit(
+            submittingOrder.id,
+            {
+              state: 'REJECTED',
+              rejectReason: msg,
+              updatedAtMs: now,
+            },
+            {
+              tsMs: now,
+              eventType: 'MULTI_LEG_ORDER_REJECTED',
+              correlationId,
+              refId,
+              orderId: submittingOrder.id,
+              payload: { symbol: intent.symbol, strategy: intent.strategy, error: msg },
+            },
+          ).order ?? {
+            ...submittingOrder,
+            state: 'REJECTED',
+            rejectReason: msg,
+            updatedAtMs: now,
+          };
+        this.onOrderUpdate?.(failedOrder);
+        this.clearOrderSubmitEpochIfTerminal(failedOrder);
+        this.onStateMutated?.();
+        throw err;
+      }
+
+      // Ambiguous error (timeout, 5xx, network drop): mark RECONCILING and reconcile immediately
+      const reconcilingOrder: LocalOrderRecord =
+        this.ledger.updateOrderWithAudit(
+          submittingOrder.id,
+          {
+            state: 'RECONCILING',
+            rejectReason: msg,
+            updatedAtMs: now,
+          },
+          {
+            tsMs: now,
+            eventType: 'MULTI_LEG_ORDER_RECONCILING',
+            correlationId,
+            refId,
+            orderId: submittingOrder.id,
+            payload: { symbol: intent.symbol, strategy: intent.strategy, error: msg },
+          },
+        ).order ?? {
           ...submittingOrder,
-          state: failedState,
+          state: 'RECONCILING',
           rejectReason: msg,
-          updatedAtMs: this.clock.now(),
+          updatedAtMs: now,
         };
-      this.onOrderUpdate?.(failedOrder);
-      throw err;
+      this.onOrderUpdate?.(reconcilingOrder);
+      this.emitToast(
+        'warning',
+        `Reconciling Spread: ${contractLabel}`,
+        'Submit response was ambiguous; reconciling broker orders before unlocking legs.',
+      );
+
+      const reconciled = (await this.reconcileOrder(reconcilingOrder.id)) ?? reconcilingOrder;
+      const matchedBrokerOrder = reconciled.brokerOrderId
+        ? (this.stateProvider
+            .getBrokerOrders(intent.accountNumber)
+            .find((b) => b.brokerOrderId === reconciled.brokerOrderId) ?? null)
+        : null;
+      return {
+        order: reconciled,
+        brokerOrder: matchedBrokerOrder,
+        evaluation,
+        idempotentReplay: false,
+        latencyMs: this.clock.now() - startMs,
+      };
     }
   }
 }

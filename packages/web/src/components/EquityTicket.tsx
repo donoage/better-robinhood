@@ -106,10 +106,34 @@ export const EquityTicket: React.FC<EquityTicketProps> = ({
   const [marketHours, setMarketHours] = useState<EquityMarketHours>('regular_hours');
   const [ackWideSpread, setAckWideSpread] = useState(false);
   const [ackCollarOverride, setAckCollarOverride] = useState(false);
+  const [confirmEnableLive, setConfirmEnableLive] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef<boolean>(false);
+  const refIdRef = useRef<{ key: string; refId: string } | null>(null);
   const [previewEval, setPreviewEval] = useState<GuardEvaluation | null>(null);
   const [showL2, setShowL2] = useState(false);
   const [l2Book, setL2Book] = useState<EquityPriceBookSnapshot | null>(null);
+
+  const isSim = Boolean(snapshot?.isSimServer);
+
+  useEffect(() => {
+    if (isLiveMode) setConfirmEnableLive(false);
+  }, [isLiveMode]);
+
+  useEffect(() => {
+    if (!confirmEnableLive) return;
+    const t = window.setTimeout(() => setConfirmEnableLive(false), 6_000);
+    return () => window.clearTimeout(t);
+  }, [confirmEnableLive]);
+
+  const handleEnableLiveClick = () => {
+    if (isSim || confirmEnableLive) {
+      setConfirmEnableLive(false);
+      void onToggleTradingMode('LIVE');
+    } else {
+      setConfirmEnableLive(true);
+    }
+  };
 
   const session = useMemo(
     () => getEquityMarketSessionStatus(snapshot?.serverNowMs ?? Date.now()),
@@ -199,6 +223,11 @@ export const EquityTicket: React.FC<EquityTicketProps> = ({
   }, [showL2, sym]);
 
   const activeAccountNumber = snapshot?.activeAccountNumber ?? '';
+  const activeAccount = useMemo(
+    () => snapshot?.accounts.find((a) => a.accountNumber === activeAccountNumber) ?? null,
+    [snapshot?.accounts, activeAccountNumber],
+  );
+  const isAccountTradable = Boolean(activeAccount?.agenticAllowed);
   const eqBpCents = snapshot?.portfolio?.buyingPowerCents ?? 0;
   const availableShares = useMemo(() => {
     if (!position) return 0;
@@ -279,19 +308,27 @@ export const EquityTicket: React.FC<EquityTicketProps> = ({
     ackCollarOverride,
   ]);
 
-  // Debounced preview check
+  // Debounced preview check — clear stale preview immediately on input changes or error
   useEffect(() => {
+    setPreviewEval(null);
     const intent = buildIntent();
     if (!intent || !snapshot || snapshot.transportState !== 'READY') {
-      setPreviewEval(null);
       return;
     }
     const ctrl = new AbortController();
     const timer = window.setTimeout(() => {
       void cockpitApi
         .previewEquityOrder(intent, ctrl.signal)
-        .then((res) => setPreviewEval(res.evaluation))
-        .catch(() => {});
+        .then((res) => {
+          if (!ctrl.signal.aborted) {
+            setPreviewEval(res.evaluation);
+          }
+        })
+        .catch(() => {
+          if (!ctrl.signal.aborted) {
+            setPreviewEval(null);
+          }
+        });
     }, 180);
     return () => {
       window.clearTimeout(timer);
@@ -316,15 +353,27 @@ export const EquityTicket: React.FC<EquityTicketProps> = ({
   // Fail-closed until broker equity capabilities confirm place_equity_order is available
   const hasPlaceEquityCap = snapshot?.equityCapabilities?.hasPlaceEquityOrder ?? false;
 
+  const sizingInputKey = sizingMode === 'dollars' ? dollarText : qtyText;
+  const equitySubmitKey = `${activeAccountNumber}:${sym}:${side}:${orderType}:${sizingMode}:${sizingInputKey}:${limitPriceSubCents}:${stopPriceSubCents}:${marketHours}:${timeInForce}:${ackWideSpread ? 1 : 0}:${ackCollarOverride ? 1 : 0}`;
+
   const handleSubmit = async () => {
     const intent = buildIntent();
-    if (!intent || submitting) return;
+    if (!intent || submittingRef.current) return;
+    submittingRef.current = true;
     setSubmitting(true);
+    if (!refIdRef.current || refIdRef.current.key !== equitySubmitKey) {
+      refIdRef.current = { key: equitySubmitKey, refId: generateUuidV4() };
+    }
+    const refId = refIdRef.current.refId;
     try {
-      await onSubmitEquityOrder(generateUuidV4(), intent);
-      setAckWideSpread(false);
-      setAckCollarOverride(false);
+      const ok = await onSubmitEquityOrder(refId, intent);
+      if (ok) {
+        refIdRef.current = null;
+        setAckWideSpread(false);
+        setAckCollarOverride(false);
+      }
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   };
@@ -348,8 +397,8 @@ export const EquityTicket: React.FC<EquityTicketProps> = ({
 
   const submitLabel =
     sizingMode === 'dollars'
-      ? `${side === 'buy' ? 'BUY' : 'SELL'} $${(parsedNotionalCents / 100).toFixed(0)} ${sym} MKT`
-      : `${orderType === 'smart_chase' ? 'SMART ' : ''}${side === 'buy' ? 'BUY' : 'SELL'} ${estShares} ${sym}${
+      ? `${side === 'buy' ? 'BUY' : 'SELL'} ${privacyMode ? PRIVACY_MASK_AMOUNT : `$${(parsedNotionalCents / 100).toFixed(0)}`} ${sym} MKT`
+      : `${orderType === 'smart_chase' ? 'SMART ' : ''}${side === 'buy' ? 'BUY' : 'SELL'} ${privacyMode ? PRIVACY_MASK_QTY : estShares} ${sym}${
           orderType === 'limit' || orderType === 'stop_limit'
             ? ` @ ${formatSubCentsDisplay(limitPriceSubCents)}`
             : orderType === 'stop'
@@ -379,7 +428,7 @@ export const EquityTicket: React.FC<EquityTicketProps> = ({
                   </span>
                   {(position.collateralHeldQty ?? 0) > 0 && (
                     <span className="ml-1 text-[#E5B869]">
-                      ({position.collateralHeldQty} CC locked)
+                      ({privacyMode ? PRIVACY_MASK_QTY : position.collateralHeldQty} CC locked)
                     </span>
                   )}
                 </>
@@ -554,7 +603,9 @@ export const EquityTicket: React.FC<EquityTicketProps> = ({
                 onChange={(e) => setDollarText(e.target.value)}
                 className="flex-1 min-w-0 bg-transparent font-mono-num text-xs text-[#E8EAEE] focus:outline-none"
               />
-              <span className="font-mono-num text-2xs text-[#8F95A0]">≈ {estShares} sh</span>
+              <span className="font-mono-num text-2xs text-[#8F95A0]">
+                ≈ {privacyMode ? PRIVACY_MASK_QTY : estShares} sh
+              </span>
             </div>
           )}
         </div>
@@ -846,28 +897,51 @@ export const EquityTicket: React.FC<EquityTicketProps> = ({
           </span>
           <button
             type="button"
-            onClick={() => void onToggleTradingMode('LIVE')}
-            className="px-2.5 py-1 rounded bg-[#26A69A] text-[#0B1211] font-semibold text-2xs hover:bg-[#33B8AB]"
+            onClick={handleEnableLiveClick}
+            className={`px-2.5 py-1 rounded font-semibold text-2xs transition-colors ${
+              confirmEnableLive
+                ? 'bg-[#D4A14B] text-[#111214] font-bold'
+                : 'bg-[#26A69A] text-[#0B1211] hover:bg-[#33B8AB]'
+            }`}
           >
-            Enable LIVE
+            {confirmEnableLive ? 'Confirm LIVE?' : 'Enable LIVE'}
           </button>
         </div>
       )}
 
       {/* Primary Submit */}
       <HoldConfirmButton
+        key={equitySubmitKey}
         label={submitLabel}
         tone={side === 'buy' ? 'emerald' : 'crimson'}
         mode={safetyMode}
+        requireHoldEvenWhenOneClick={
+          side === 'buy' && (orderType === 'market' || sizingMode === 'dollars')
+        }
+        holdDurationMs={
+          side === 'buy' && (orderType === 'market' || sizingMode === 'dollars') ? 220 : 160
+        }
         disabled={
           !isLiveMode ||
+          !isAccountTradable ||
           !hasPlaceEquityCap ||
           isFrozenQuotes ||
           submitting ||
           estShares <= 0 ||
           blockingChecks.length > 0
         }
-        onExecute={() => void handleSubmit()}
+        disabledTitle={
+          !isAccountTradable
+            ? 'Switch to an Agentic account to route equity orders'
+            : !isLiveMode
+              ? 'Enable LIVE mode to route orders'
+              : !hasPlaceEquityCap
+                ? 'Equity orders not supported on this MCP server'
+                : isFrozenQuotes
+                  ? 'Quotes are frozen — refresh telemetry first'
+                  : undefined
+        }
+        onExecute={() => handleSubmit()}
         dataTestId="equity-ticket-submit"
         className="w-full py-2.5 rounded font-display font-bold text-xs tracking-wide"
       />

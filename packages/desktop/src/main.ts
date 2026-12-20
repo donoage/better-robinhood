@@ -11,8 +11,9 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, dialog, Menu, nativeImage, safeStorage, shell, Tray } from 'electron';
+import { app, BrowserWindow, dialog, Menu, nativeImage, safeStorage, session, shell, Tray } from 'electron';
 import {
+  computeJitteredDelayMs,
   createBeforeQuitHandler,
   createBffStopController,
   focusWindowIfAlive,
@@ -24,6 +25,7 @@ import {
   loadDesktopBuildConfig,
   parseReadyIpcLine,
   resolvePlatformUpdateSlug,
+  sanitizeChildEnv,
   type DesktopBuildConfig,
   type ReadyIpcMessage,
 } from './security.js';
@@ -31,7 +33,6 @@ import { buildDesktopSplashDataUrl } from './splashHtml.js';
 import { TRAY_ICON_1X_PNG_B64, TRAY_ICON_2X_PNG_B64 } from './trayIcon.js';
 
 const currentDir = dirname(fileURLToPath(import.meta.url));
-const desktopIpcSecret = randomBytes(24).toString('base64url');
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let bffChild: ChildProcess | null = null;
@@ -104,19 +105,11 @@ function loadOrCreateSafeStorageMasterKey(userDataDir: string): {
   }
 }
 
-function buildSanitizedChildEnv(config: DesktopBuildConfig): {
+function buildSanitizedChildEnv(): {
   env: NodeJS.ProcessEnv;
   safeMasterKeyB64: string | null;
 } {
-  const baseEnv: NodeJS.ProcessEnv = { ...process.env };
-  if (app.isPackaged) {
-    // Strip user-supplied RH_* overrides in packaged builds so build-config.json security invariants cannot be bypassed
-    for (const key of Object.keys(baseEnv)) {
-      if (key.startsWith('RH_')) {
-        delete baseEnv[key];
-      }
-    }
-  }
+  const baseEnv = sanitizeChildEnv(process.env, app.isPackaged);
 
   const userDataDir = app.getPath('userData');
   const { masterKeyB64: safeMasterKeyB64, sealedKeyLocked } =
@@ -127,9 +120,8 @@ function buildSanitizedChildEnv(config: DesktopBuildConfig): {
     NODE_ENV: 'production',
     RH_START_SERVER: '1',
     RH_DESKTOP_IPC: '1',
-    RH_DESKTOP_IPC_SECRET: desktopIpcSecret,
     RH_HOST: '127.0.0.1',
-    RH_PORT: app.isPackaged ? '41973' : (process.env['RH_PORT'] ?? '41973'),
+    RH_PORT: app.isPackaged ? '41973' : (process.env.RH_PORT ?? '41973'),
     RH_DATA_DIR: userDataDir,
     RH_PG_DISABLED: '1',
     // Deliver master key over private stdin pipe instead of child env (not exposed to `ps eww`)
@@ -137,13 +129,10 @@ function buildSanitizedChildEnv(config: DesktopBuildConfig): {
     ...(sealedKeyLocked ? { RH_SAFE_STORAGE_SEALED_KEY_LOCKED: '1' } : {}),
   };
 
-  if (config.logoApiUrl) {
-    childEnv['RH_LOGO_API_URL'] = config.logoApiUrl;
-  }
   return { env: childEnv, safeMasterKeyB64 };
 }
 
-function spawnLocalBff(config: DesktopBuildConfig): Promise<ReadyIpcMessage> {
+function spawnLocalBff(): Promise<ReadyIpcMessage> {
   return new Promise((resolveReady, rejectReady) => {
     const serverEntry = resolveServerEntryPath();
     if (!existsSync(serverEntry)) {
@@ -151,7 +140,7 @@ function spawnLocalBff(config: DesktopBuildConfig): Promise<ReadyIpcMessage> {
       return;
     }
 
-    const { env: childEnv, safeMasterKeyB64 } = buildSanitizedChildEnv(config);
+    const { env: childEnv, safeMasterKeyB64 } = buildSanitizedChildEnv();
     const child = spawn(process.execPath, [serverEntry], {
       env: childEnv,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -241,32 +230,20 @@ const stopLocalBff = createBffStopController({
   },
 });
 
-async function tryCheckForUpdates(
-  ready: ReadyIpcMessage,
-  config: DesktopBuildConfig,
-): Promise<boolean> {
-  if (!app.isPackaged || (!config.githubUpdateRepo && !config.updateFeedUrl)) return true;
+async function tryCheckForUpdates(config: DesktopBuildConfig): Promise<boolean> {
+  if (!app.isPackaged || !config.githubUpdateRepo) return true;
   const slug = resolvePlatformUpdateSlug();
   if (!slug) return true;
   try {
     const { autoUpdater } = await import('electron-updater');
     autoUpdater.autoDownload = true;
     autoUpdater.autoInstallOnAppQuit = true;
-
-    if (config.githubUpdateRepo) {
-      autoUpdater.requestHeaders = null;
-      autoUpdater.setFeedURL({
-        provider: 'github',
-        owner: config.githubUpdateRepo.owner,
-        repo: config.githubUpdateRepo.repo,
-      });
-    } else if (config.updateFeedUrl) {
-      autoUpdater.requestHeaders = null;
-      autoUpdater.setFeedURL({
-        provider: 'generic',
-        url: `${config.updateFeedUrl}/api/v1/updates/${slug}`,
-      });
-    }
+    autoUpdater.requestHeaders = null;
+    autoUpdater.setFeedURL({
+      provider: 'github',
+      owner: config.githubUpdateRepo.owner,
+      repo: config.githubUpdateRepo.repo,
+    });
     await autoUpdater.checkForUpdates();
     return true;
   } catch {
@@ -277,13 +254,14 @@ async function tryCheckForUpdates(
 const UPDATE_RETRY_DELAY_MS = 5 * 60_000;
 const UPDATE_POLL_INTERVAL_MS = 60 * 60_000;
 
-function scheduleAutoUpdater(ready: ReadyIpcMessage, config: DesktopBuildConfig): void {
-  if (!app.isPackaged || (!config.githubUpdateRepo && !config.updateFeedUrl)) return;
+function scheduleAutoUpdater(config: DesktopBuildConfig): void {
+  if (!app.isPackaged || !config.githubUpdateRepo) return;
   const runCheck = () => {
     if (isQuitting) return;
-    void tryCheckForUpdates(ready, config).then((checked) => {
+    void tryCheckForUpdates(config).then((checked) => {
       if (isQuitting) return;
-      const nextDelayMs = checked ? UPDATE_POLL_INTERVAL_MS : UPDATE_RETRY_DELAY_MS;
+      const baseDelayMs = checked ? UPDATE_POLL_INTERVAL_MS : UPDATE_RETRY_DELAY_MS;
+      const nextDelayMs = computeJitteredDelayMs(baseDelayMs, 0.2);
       updateRetryTimer = setTimeout(runCheck, nextDelayMs);
       updateRetryTimer.unref();
     });
@@ -291,7 +269,7 @@ function scheduleAutoUpdater(ready: ReadyIpcMessage, config: DesktopBuildConfig)
   runCheck();
 }
 
-function createMainWindow(config: DesktopBuildConfig): BrowserWindow {
+function createMainWindow(): BrowserWindow {
   const win = new BrowserWindow({
     width: 1480,
     height: 920,
@@ -309,21 +287,24 @@ function createMainWindow(config: DesktopBuildConfig): BrowserWindow {
   });
 
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (isAllowedExternalUrl(url, config.controlPlaneUrl)) {
+    if (isAllowedExternalUrl(url)) {
       void shell.openExternal(url);
     }
     return { action: 'deny' };
   });
 
-  win.webContents.on('will-navigate', (event, url) => {
+  const handleNavigationGuard = (event: Electron.Event, url: string) => {
     if (bffReady && isLocalAppUrl(url, bffReady.port)) {
       return;
     }
     event.preventDefault();
-    if (isAllowedExternalUrl(url, config.controlPlaneUrl)) {
+    if (isAllowedExternalUrl(url)) {
       void shell.openExternal(url);
     }
-  });
+  };
+
+  win.webContents.on('will-navigate', handleNavigationGuard);
+  win.webContents.on('will-redirect', handleNavigationGuard);
 
   win.on('close', (event) => {
     if (!isQuitting && tray) {
@@ -396,16 +377,26 @@ if (!gotSingleInstanceLock) {
   app
     .whenReady()
     .then(async () => {
+      // Default-deny Electron renderer permissions except native fill notifications from our loopback origin
+      const isAllowedPermission = (permission: string, requestingOrigin: string): boolean =>
+        permission === 'notifications' && Boolean(bffReady && isLocalAppUrl(requestingOrigin, bffReady.port));
+      session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+        callback(isAllowedPermission(permission, webContents.getURL()));
+      });
+      session.defaultSession.setPermissionCheckHandler((_webContents, permission, requestingOrigin) =>
+        isAllowedPermission(permission, requestingOrigin),
+      );
+
       const config = loadDesktopBuildConfig();
       setupTray();
       // Open animated splash window immediately while local BFF boots in parallel
-      mainWindow = createMainWindow(config);
-      bffReady = await spawnLocalBff(config);
+      mainWindow = createMainWindow();
+      bffReady = await spawnLocalBff();
       if (isQuitting) return;
       if (mainWindow && !mainWindow.isDestroyed()) {
         void mainWindow.loadURL(bffReady.bootstrapUrl);
       }
-      scheduleAutoUpdater(bffReady, config);
+      scheduleAutoUpdater(config);
     })
     .catch((err: unknown) => {
       void handleStartupFailure({

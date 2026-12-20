@@ -4,6 +4,24 @@ All notable changes to **Better Robinhood** are documented in this file.
 
 ## [Unreleased]
 
+### Removed
+- **Discord membership control plane:** Deleted `packages/control-plane` (Discord OAuth2, Ed25519 entitlement JWTs, R2 release feed), the local `EntitlementManager`, `/api/v1/entitlement/*` routes, `/internal/entitlement-token`, and Exit-Only membership gating. Better Robinhood is now a fully local app with no backend.
+- **External logo proxy:** Removed `/api/v1/logos/:symbol`, `RH_LOGO_API_URL`, and the `logoApiUrl` build-config field. Ticker badges render as local monograms with zero network requests.
+
+### Security
+- Packaged desktop builds strip `RH_*` overrides case-insensitively (Windows) and always strip Node/TLS/proxy/loader injection variables (`NODE_OPTIONS`, `NODE_TLS_REJECT_UNAUTHORIZED`, `NODE_EXTRA_CA_CERTS`, `OPENSSL_CONF`, `HTTP(S)_PROXY`, `LD_PRELOAD`, `DYLD_*`, …) from the local BFF child.
+- Removed the macOS `disable-library-validation` entitlement; added `will-redirect` navigation guard, loopback-validated READY IPC URLs, and a default-deny Electron permission handler (notifications only).
+- `safeStorage` stdin hand-off now fails closed (sealed key lock) instead of downgrading token custody.
+
+### Fixed (trading safety)
+- Multi-leg spreads: close-quantity, expiry, contract/saga lock, kill-switch and collateral checks across every leg; `BTC` no longer counts as covering `STO`.
+- Equities: duplicate-order race in limit walks, OCO double execution on ambiguous submits, kill-switch preemption, `expired`/`voided` state mapping, sub-penny tick math, and READ-ONLY flatten safety.
+- UI: Price Ladder, Spread Builder, Roll, Quick Ticket, Equity Ticket, Holdings and ToS Grid now honor `SAFE` / `ARMED_HOLD` modes, with mandatory holds on `STO`, opening `MKT`, and Flatten; cross-account state is cleared on account switch; Privacy Mode masks quantities, notionals and account numbers in modals, toasts and desktop alerts.
+
+### Tooling
+- Added Biome lint (`npm run lint`) as a required CI step.
+- Linux auto-update slugs (`linux-x64`, `linux-arm64`) and ±20% jitter on update checks.
+
 ## [0.2.3] — 2026-12-19
 
 - **Options SMART Chase Pricing & Fill Speed:** Eliminated intermediate tick-rounding stalls in `computeLiveSmartChaseTarget` so resting orders inside live touch always step forward instead of idling for a dwell cycle; calibrated order-book imbalance nudges (2-tick advance on extreme `>0.70` adverse imbalance on wide `>=6`-tick spreads; tighter `55%` Step-1 HFR cap on strongly favorable wide opens for deeper midpoint price improvement); switched post-touch market-fallback dwell to the fast `<=110ms` touch-verify schedule.

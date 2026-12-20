@@ -1,19 +1,15 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   computeSideFavorableMidSubCents,
-  computeSpreadBps,
   CONTRACT_LOCKING_STATES,
-  getEasternParts,
   isTightOneTickSpread,
   resolveIndexQuoteSymbol,
   roundToTick,
   SUBCENTS_PER_DOLLAR,
-  TERMINAL_ORDER_STATES,
   WORKING_ORDER_STATE_SET,
   type BrokerOrder,
   type ChainSnapshot,
   type CockpitSnapshot,
-  type CreatePriceTriggerRequest,
   type LocalOrderRecord,
   type OptionAction,
   type OptionContractQuote,
@@ -22,7 +18,6 @@ import {
   type OrderState,
   type PriceTrigger,
   type RiskPolicy,
-  type SingleLegOrderIntent,
 } from '@better-robinhood/shared';
 import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { BetterRobinhoodMark } from './components/BrandMark';
@@ -33,7 +28,6 @@ import { EquityTicket } from './components/EquityTicket';
 import { FlattenAllModal } from './components/FlattenAllModal';
 import {
   HoldingsPanel,
-  type ExitPeg,
   type HoldingsTab,
   type RowFlashEntry,
   type RowFlashKind,
@@ -76,9 +70,7 @@ import {
   PRIVACY_MASK_QTY,
   PRIVACY_MODE_STORAGE_KEY,
   PrivacyModeProvider,
-  redactSensitiveMessage,
 } from './state/privacyMode';
-import { formatActionableError } from './utils/errorCopy';
 import { formatStrikeCompact, generateUuidV4 } from './utils/format';
 import { soundEngine } from './utils/soundEngine';
 
@@ -443,6 +435,7 @@ export const App: React.FC = () => {
   const [auditDrawerOpen, setAuditDrawerOpen] = useState(false);
   const [helpModalOpen, setHelpModalOpen] = useState(false);
   const [spreadBuilderOpen, setSpreadBuilderOpen] = useState(false);
+  const [flattenAllModalOpen, setFlattenAllModalOpen] = useState(false);
   const [hotkeyOverrides, setHotkeyOverrides] = useState<HotkeyOverrides>(() =>
     loadHotkeyOverrides(),
   );
@@ -873,6 +866,10 @@ export const App: React.FC = () => {
             optionPositions: [],
             equityPositions: [],
             brokerOrders: [],
+            equityOrders: [],
+            localOrders: [],
+            priceTriggers: [],
+            realizedPnl: undefined,
           };
         }
       }
@@ -1258,12 +1255,21 @@ export const App: React.FC = () => {
   const isRateLimited = useDeadlineActive(snapshot?.rateLimitedUntilMs);
 
   const workingOrderCount = useMemo(() => {
-    const orders = snapshot?.brokerOrders;
-    if (!orders) return 0;
-    return orders.filter(
-      (o) => WORKING_STATES.has(o.state.toLowerCase()) && o.remainingQuantity > 0,
+    const acct = snapshot?.activeAccountNumber;
+    const optCount = (snapshot?.brokerOrders ?? []).filter(
+      (o) =>
+        (!acct || o.accountNumber === acct) &&
+        WORKING_STATES.has(o.state.toLowerCase()) &&
+        o.remainingQuantity > 0,
     ).length;
-  }, [snapshot?.brokerOrders]);
+    const eqCount = (snapshot?.equityOrders ?? []).filter(
+      (o) =>
+        (!acct || o.accountNumber === acct) &&
+        WORKING_STATES.has(o.state.toLowerCase()) &&
+        o.remainingQuantity > 0,
+    ).length;
+    return optCount + eqCount;
+  }, [snapshot?.brokerOrders, snapshot?.equityOrders, snapshot?.activeAccountNumber]);
 
   const armedTriggerCount = useMemo(() => {
     if (!snapshot?.priceTriggers) return 0;
@@ -1496,6 +1502,9 @@ export const App: React.FC = () => {
       if (prevAccount === accountNumber) return;
       const reqSeq = ++accountSelectSeqRef.current;
       soundEngine.playGlassyTick();
+      setFlattenAllModalOpen(false);
+      setSpreadBuilderOpen(false);
+      setChartTriggerTarget(null);
       pendingAccountOverrideRef.current = { accountNumber, untilMs: Date.now() + 8_000 };
       setSwitchingAccountNumber(accountNumber);
       // Optimistically update account header while showing "Switching account…" instead of stale positions
@@ -1508,6 +1517,10 @@ export const App: React.FC = () => {
               optionPositions: [],
               equityPositions: [],
               brokerOrders: [],
+              equityOrders: [],
+              localOrders: [],
+              priceTriggers: [],
+              realizedPnl: undefined,
             }
           : cur,
       );
@@ -2341,7 +2354,6 @@ export const App: React.FC = () => {
   }, [rollTargetKey, rollTargetPosition]);
 
   const [deskTicketMode, setDeskTicketMode] = useState<'option' | 'equity'>('option');
-  const [flattenAllModalOpen, setFlattenAllModalOpen] = useState(false);
   const [requestedHoldingsTab, setRequestedHoldingsTab] = useState<{
     tab: HoldingsTab;
     nonce: number;
@@ -3384,6 +3396,8 @@ export const App: React.FC = () => {
               ) ?? []
             }
             isFlattening={isFlatteningAll}
+            isLiveMode={isLiveMode}
+            isFrozenQuotes={isFrozenQuotes}
             serverNowMs={snapshot?.serverNowMs}
             onCancel={() => setFlattenAllModalOpen(false)}
             onConfirm={handleConfirmFlattenAll}
@@ -3426,6 +3440,7 @@ export const App: React.FC = () => {
                 underlyingPriceSubCents={spot > 0 ? spot : null}
                 existingTriggers={existing}
                 isLiveMode={isLiveMode}
+                isFrozenQuotes={isFrozenQuotes}
                 initialTargetSubCents={chartTriggerTarget.targetSubCents}
                 onCreateTrigger={handleCreatePriceTrigger}
                 onCancelTrigger={handleCancelPriceTrigger}
@@ -3440,6 +3455,7 @@ export const App: React.FC = () => {
         <Suspense fallback={null}>
           <RollPositionModal
             position={rollTargetPosition}
+            safetyMode={safetyMode}
             isLiveMode={isLiveMode}
             isFrozenQuotes={isFrozenQuotes}
             isAccountTradable={Boolean(
@@ -3467,6 +3483,8 @@ export const App: React.FC = () => {
             quotes={activeChainQuotes}
             selectedExpiration={liveActiveChain?.selectedExpiration}
             accountNumber={snapshot?.activeAccountNumber ?? ''}
+            safetyMode={safetyMode}
+            isFrozenQuotes={isFrozenQuotes}
             isLiveMode={isLiveMode}
             isAccountTradable={Boolean(
               snapshot?.accounts.find((a) => a.accountNumber === snapshot.activeAccountNumber)
@@ -3481,7 +3499,7 @@ export const App: React.FC = () => {
               pushToast(
                 'success',
                 'Multi-Leg Spread Submitted',
-                `${res.order.symbol} ${res.order.quantity}× (${res.order.state})`,
+                `${res.order.symbol} ${privacyModeRef.current ? PRIVACY_MASK_QTY : res.order.quantity}× (${res.order.state})`,
               );
               void handleRefresh();
             }}

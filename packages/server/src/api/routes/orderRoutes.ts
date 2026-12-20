@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import {
-  actionToSideEffect,
   EquityFlattenRequestSchema,
   EquityOrderIntentSchema,
   EquityOrderSubmitRequestSchema,
@@ -13,7 +12,6 @@ import {
   SingleLegOrderIntentSchema,
 } from '@better-robinhood/shared';
 import { z } from 'zod';
-import type { EntitlementManager } from '../../auth/entitlementManager.js';
 import type { EquityExecutionEngine } from '../../execution/equityExecutionEngine.js';
 import type { ExecutionEngine } from '../../execution/executionEngine.js';
 import type { TriggerEngine } from '../../execution/triggerEngine.js';
@@ -21,7 +19,6 @@ import type { SqliteLedger } from '../../ledger/sqliteLedger.js';
 
 export interface RegisterOrderRoutesDeps {
   ledger: SqliteLedger;
-  entitlementManager?: EntitlementManager;
   executionEngine: ExecutionEngine;
   equityExecutionEngine?: EquityExecutionEngine;
   triggerEngine: TriggerEngine;
@@ -36,7 +33,6 @@ export function registerOrderRoutes(
 ): void {
   const {
     ledger,
-    entitlementManager,
     executionEngine,
     equityExecutionEngine,
     triggerEngine,
@@ -47,11 +43,10 @@ export function registerOrderRoutes(
 
   app.post('/api/v1/orders/preview', async (req, reply) => {
     try {
-      entitlementManager?.assertAuthenticatedSessionAllowed();
       const rawBody = req.body as Record<string, unknown>;
       const intentRaw =
         rawBody && typeof rawBody === 'object' && 'intent' in rawBody
-          ? rawBody['intent']
+          ? rawBody.intent
           : rawBody;
       const intent = SingleLegOrderIntentSchema.parse(intentRaw);
       const activeAccountNumber = getActiveAccountNumber();
@@ -71,8 +66,6 @@ export function registerOrderRoutes(
   const handleOrderSubmit = async (req: FastifyRequest, reply: FastifyReply) => {
     try {
       const parsed = OrderSubmitRequestSchema.parse(req.body);
-      const { positionEffect } = actionToSideEffect(parsed.intent.action);
-      entitlementManager?.assertOrderAllowed(positionEffect);
       const activeAccountNumber = getActiveAccountNumber();
       if (activeAccountNumber && parsed.intent.accountNumber !== activeAccountNumber) {
         return reply.code(409).send({
@@ -104,16 +97,12 @@ export function registerOrderRoutes(
           ? rawBody
           : {
               refId:
-                rawBody && typeof rawBody['refId'] === 'string' && rawBody['refId'].length > 0
-                  ? rawBody['refId']
+                rawBody && typeof rawBody.refId === 'string' && rawBody.refId.length > 0
+                  ? rawBody.refId
                   : randomUUID(),
               intent: rawBody,
             };
       const parsed = MultiLegOrderSubmitRequestSchema.parse(normalizedBody);
-      const hasOpeningLeg = parsed.intent.legs.some(
-        (leg) => actionToSideEffect(leg.action).positionEffect === 'open',
-      );
-      entitlementManager?.assertOrderAllowed(hasOpeningLeg ? 'open' : 'close');
       const activeAccountNumber = getActiveAccountNumber();
       if (activeAccountNumber && parsed.intent.accountNumber !== activeAccountNumber) {
         return reply.code(409).send({
@@ -140,7 +129,6 @@ export function registerOrderRoutes(
 
   app.post('/api/v1/orders/cancel', async (req, reply) => {
     try {
-      entitlementManager?.assertAuthenticatedSessionAllowed();
       const body = z.object({ brokerOrderId: z.string().min(1) }).parse(req.body);
       const res = await executionEngine.cancelOrder(body.brokerOrderId, {
         enforceAccountNumber: getActiveAccountNumber() ?? undefined,
@@ -155,7 +143,6 @@ export function registerOrderRoutes(
     '/api/v1/orders/:brokerOrderId/cancel',
     async (req, reply) => {
       try {
-        entitlementManager?.assertAuthenticatedSessionAllowed();
         const brokerOrderId = req.params.brokerOrderId;
         if (!brokerOrderId) {
           return reply.code(400).send({ error: 'Missing brokerOrderId', code: 'VALIDATION_ERROR' });
@@ -172,7 +159,6 @@ export function registerOrderRoutes(
 
   app.post('/api/v1/orders/cancel-all', async (req, reply) => {
     try {
-      entitlementManager?.assertAuthenticatedSessionAllowed();
       const body = z
         .object({ accountNumber: z.string().min(1).max(64).optional() })
         .parse(req.body ?? {});
@@ -206,7 +192,6 @@ export function registerOrderRoutes(
 
   app.post('/api/v1/orders/walk', async (req, reply) => {
     try {
-      entitlementManager?.assertAuthenticatedSessionAllowed();
       const parsed = OrderWalkRequestSchema.parse(req.body);
       const res = await executionEngine.walkOrder(parsed, {
         enforceAccountNumber: getActiveAccountNumber() ?? undefined,
@@ -219,7 +204,6 @@ export function registerOrderRoutes(
 
   app.post('/api/v1/orders/flatten', async (req, reply) => {
     try {
-      entitlementManager?.assertAuthenticatedSessionAllowed();
       const parsed = OrderFlattenRequestSchema.parse(req.body);
       const activeAccountNumber = getActiveAccountNumber();
       if (activeAccountNumber && parsed.accountNumber !== activeAccountNumber) {
@@ -316,11 +300,10 @@ export function registerOrderRoutes(
   if (equityExecutionEngine) {
     app.post('/api/v1/equity-orders/preview', async (req, reply) => {
       try {
-        entitlementManager?.assertAuthenticatedSessionAllowed();
         const rawBody = req.body as Record<string, unknown>;
         const intentRaw =
           rawBody && typeof rawBody === 'object' && 'intent' in rawBody
-            ? rawBody['intent']
+            ? rawBody.intent
             : rawBody;
         const intent = EquityOrderIntentSchema.parse(intentRaw);
         const activeAccountNumber = getActiveAccountNumber();
@@ -340,8 +323,6 @@ export function registerOrderRoutes(
     const handleEquitySubmit = async (req: FastifyRequest, reply: FastifyReply) => {
       try {
         const parsed = EquityOrderSubmitRequestSchema.parse(req.body);
-        // Exit-Only Recovery Mode: Buy = open (blocked when lapsed), Sell = close (always allowed)
-        entitlementManager?.assertOrderAllowed(parsed.intent.side === 'buy' ? 'open' : 'close');
         const activeAccountNumber = getActiveAccountNumber();
         if (activeAccountNumber && parsed.intent.accountNumber !== activeAccountNumber) {
           return reply.code(409).send({
@@ -368,7 +349,6 @@ export function registerOrderRoutes(
 
     app.post('/api/v1/equity-orders/cancel', async (req, reply) => {
       try {
-        entitlementManager?.assertAuthenticatedSessionAllowed();
         const body = z.object({ brokerOrderId: z.string().min(1) }).parse(req.body);
         const res = await equityExecutionEngine.cancelEquityOrder(
           body.brokerOrderId,
@@ -383,7 +363,6 @@ export function registerOrderRoutes(
 
     app.post('/api/v1/equity-orders/walk', async (req, reply) => {
       try {
-        entitlementManager?.assertAuthenticatedSessionAllowed();
         const parsed = EquityOrderWalkRequestSchema.parse(req.body);
         const res = await equityExecutionEngine.walkEquityOrder(
           parsed,
@@ -397,7 +376,6 @@ export function registerOrderRoutes(
 
     app.post('/api/v1/equity-orders/flatten', async (req, reply) => {
       try {
-        entitlementManager?.assertAuthenticatedSessionAllowed();
         const parsed = EquityFlattenRequestSchema.parse(req.body);
         const activeAccountNumber = getActiveAccountNumber();
         if (activeAccountNumber && parsed.accountNumber !== activeAccountNumber) {
@@ -447,8 +425,8 @@ export function registerOrderRoutes(
 
   app.get('/api/v1/audit', async (req, reply) => {
     const q = req.query as Record<string, unknown>;
-    const rawLimit = q['limit'] !== undefined ? Number(q['limit']) : 120;
-    const rawOffset = q['offset'] !== undefined ? Number(q['offset']) : 0;
+    const rawLimit = q.limit !== undefined ? Number(q.limit) : 120;
+    const rawOffset = q.offset !== undefined ? Number(q.offset) : 0;
     const limit = Number.isFinite(rawLimit)
       ? Math.max(1, Math.min(500, Math.floor(rawLimit)))
       : 120;

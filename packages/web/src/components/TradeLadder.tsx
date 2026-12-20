@@ -35,6 +35,7 @@ import { cockpitApi } from '../api/client';
 import {
   PRIVACY_MASK_AMOUNT,
   PRIVACY_MASK_QTY,
+  redactSensitiveMessage,
   usePrivacyMode,
 } from '../state/privacyMode';
 import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
@@ -46,6 +47,7 @@ import {
   formatSubCentsPlain,
   generateUuidV4,
 } from '../utils/format';
+import { HoldConfirmButton } from './HoldConfirmButton';
 import { TickerLogo } from './TickerLogo';
 import {
   buildLadderPriceRows,
@@ -66,7 +68,6 @@ import {
   type ExtendedPriceTrigger,
   type LadderClickMode,
   type LadderSide,
-  type LadderTriggerRole,
   type MovingLadderItem,
   type ResolvedLadderClick,
   type TrailUnit,
@@ -118,6 +119,22 @@ function writeSession0DteAck(todayDate: string, value: boolean): void {
   }
 }
 
+const LADDER_CONFIRM_TIMEOUT_MS = 10_000;
+const LADDER_CONFIRM_ANTIBOUNCE_MS = 180;
+
+interface PendingLadderConfirm {
+  resolved: ResolvedLadderClick;
+  createdAtMs: number;
+}
+
+function isHighRiskLadderAction(resolved: ResolvedLadderClick): boolean {
+  if (resolved.action === 'STO' || resolved.triggerRole === 'ENTRY_SELL') return true;
+  if (resolved.kind === 'MARKET' && resolved.action === 'BTO') {
+    return true;
+  }
+  return false;
+}
+
 export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
   ({
     snapshot,
@@ -125,7 +142,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     siblingQuote = null,
     position,
     quantity,
-    safetyMode,
+    safetyMode = 'SAFE',
     isFrozenQuotes,
     isLiveMode,
     smartFastPace = false,
@@ -177,16 +194,35 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     const [extraTicksBelow, setExtraTicksBelow] = useState<number>(0);
     const [isHoveringLadder, setIsHoveringLadder] = useState<boolean>(false);
 
-    // Move mode, Drag-and-Drop, and busy/notice states
+    // Move mode, Drag-and-Drop, safety confirmation/hold, and busy/notice states
     const [movingItem, setMovingItem] = useState<MovingLadderItem | null>(null);
     const [draggingItem, setDraggingItem] = useState<MovingLadderItem | null>(null);
     const [dragOverPrice, setDragOverPrice] = useState<number | null>(null);
+    const [pendingConfirm, setPendingConfirm] = useState<PendingLadderConfirm | null>(null);
+    const [confirmRemainingSec, setConfirmRemainingSec] = useState<number>(
+      Math.ceil(LADDER_CONFIRM_TIMEOUT_MS / 1000),
+    );
+    const [confirmLocked, setConfirmLocked] = useState<boolean>(false);
+    const [holdingCell, setHoldingCell] = useState<{
+      rowPrice: number;
+      side: LadderSide;
+      durationMs: number;
+    } | null>(null);
     const [busy, setBusy] = useState<boolean>(false);
     const [notice, setNotice] = useState<{ tone: 'warn' | 'info' | 'error'; text: string } | null>(
       null,
     );
 
     const busyRef = useRef(false);
+    const safetyModeRef = useRef<ExecutionSafetyMode>(safetyMode);
+    safetyModeRef.current = safetyMode;
+    const pendingConfirmRef = useRef<PendingLadderConfirm | null>(null);
+    pendingConfirmRef.current = pendingConfirm;
+    const confirmLockedRef = useRef<boolean>(false);
+    confirmLockedRef.current = confirmLocked;
+    const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const holdFiredRef = useRef<boolean>(false);
+    const holdFiredResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const movingItemRef = useRef<MovingLadderItem | null>(null);
     movingItemRef.current = movingItem;
     const draggingItemRef = useRef<MovingLadderItem | null>(null);
@@ -214,13 +250,116 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       }, 3600);
     }, []);
 
+    const clearCellHold = useCallback(() => {
+      if (holdTimerRef.current !== null) {
+        clearTimeout(holdTimerRef.current);
+        holdTimerRef.current = null;
+      }
+      if (holdFiredResetTimerRef.current !== null) {
+        clearTimeout(holdFiredResetTimerRef.current);
+        holdFiredResetTimerRef.current = null;
+      }
+      setHoldingCell(null);
+    }, []);
+
     useEffect(() => {
       return () => {
         if (noticeTimerRef.current !== null) {
           clearTimeout(noticeTimerRef.current);
         }
+        if (holdTimerRef.current !== null) {
+          clearTimeout(holdTimerRef.current);
+        }
+        if (holdFiredResetTimerRef.current !== null) {
+          clearTimeout(holdFiredResetTimerRef.current);
+        }
       };
     }, []);
+
+    // Reset staged inline confirmation & any active cell hold whenever contract, account, mode, or position changes
+    useEffect(() => {
+      setPendingConfirm(null);
+      setConfirmLocked(false);
+      setConfirmRemainingSec(Math.ceil(LADDER_CONFIRM_TIMEOUT_MS / 1000));
+      clearCellHold();
+      holdFiredRef.current = false;
+    }, [
+      quote?.optionId,
+      activeAccountNumber,
+      safetyMode,
+      isLiveMode,
+      isFrozenQuotes,
+      quantity,
+      clickMode,
+      position?.optionId,
+      position?.positionType,
+      position?.quantity,
+      position?.availableQty,
+      clearCellHold,
+    ]);
+
+    // Inline 2-step confirmation anti-bounce (180ms), 10s auto-reset, and Escape dismiss
+    useEffect(() => {
+      if (!pendingConfirm) {
+        setConfirmLocked(false);
+        setConfirmRemainingSec(Math.ceil(LADDER_CONFIRM_TIMEOUT_MS / 1000));
+        return;
+      }
+      setConfirmLocked(true);
+      setConfirmRemainingSec(Math.ceil(LADDER_CONFIRM_TIMEOUT_MS / 1000));
+
+      const antiBounceTimer = setTimeout(() => {
+        setConfirmLocked(false);
+      }, LADDER_CONFIRM_ANTIBOUNCE_MS);
+
+      const countdownInterval = setInterval(() => {
+        const remMs = LADDER_CONFIRM_TIMEOUT_MS - (Date.now() - pendingConfirm.createdAtMs);
+        if (remMs <= 0) {
+          setPendingConfirm(null);
+        } else {
+          setConfirmRemainingSec(Math.ceil(remMs / 1000));
+        }
+      }, 1_000);
+
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          setPendingConfirm(null);
+        }
+      };
+      window.addEventListener('keydown', onKeyDown);
+      return () => {
+        clearTimeout(antiBounceTimer);
+        clearInterval(countdownInterval);
+        window.removeEventListener('keydown', onKeyDown);
+      };
+    }, [pendingConfirm]);
+
+    // Cancel active cell hold on Escape, blur, or modifier release
+    useEffect(() => {
+      if (!holdingCell) return;
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') {
+          clearCellHold();
+        }
+      };
+      const onModKeyUp = (e: KeyboardEvent) => {
+        if (e.key === 'Meta' || e.key === 'Control') {
+          clearCellHold();
+        }
+      };
+      const onWindowBlur = () => {
+        clearCellHold();
+      };
+      window.addEventListener('keydown', onKeyDown);
+      window.addEventListener('keyup', onModKeyUp);
+      window.addEventListener('blur', onWindowBlur);
+      return () => {
+        window.removeEventListener('keydown', onKeyDown);
+        window.removeEventListener('keyup', onModKeyUp);
+        window.removeEventListener('blur', onWindowBlur);
+      };
+    }, [holdingCell, clearCellHold]);
 
     // Keep qty text synced when external quantity changes
     useEffect(() => {
@@ -754,7 +893,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
           quantity: effectiveQty,
           limitPriceSubCents: Math.max(minTickFloor, params.limitPriceSubCents),
           timeInForce: 'gfd',
-          marketHours: 'regular_hours',
+          marketHours: isExtendedCurb ? 'regular_curb_hours' : 'regular_hours',
           skipBrokerReview: true,
           ack0dte: isClose ? true : ack0dte,
           ackWideSpread: isClose ? true : ackWideSpread,
@@ -768,6 +907,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         activeAccountNumber,
         quantity,
         minTickFloor,
+        isExtendedCurb,
         ack0dte,
         ackWideSpread,
         smartFastPace,
@@ -1412,6 +1552,21 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       ],
     );
 
+    // Direct execution after a HoldConfirmButton has already satisfied safetyMode
+    const executeDirectAction = useCallback(
+      async (resolved: ResolvedLadderClick) => {
+        const gateErr = checkExecutionGate(resolved);
+        if (gateErr) {
+          showNotice('warn', gateErr);
+          return;
+        }
+        setMovingItem(null);
+        setPendingConfirm(null);
+        await executeResolvedAction(resolved);
+      },
+      [checkExecutionGate, showNotice, executeResolvedAction],
+    );
+
     const dispatchWithSafety = useCallback(
       (resolved: ResolvedLadderClick) => {
         const gateErr = checkExecutionGate(resolved);
@@ -1419,17 +1574,72 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
           showNotice('warn', gateErr);
           return;
         }
-        // Thinkorswim Active Trader 1-Click Auto-Send: execute directly on 1 click with no confirm gate
         setMovingItem(null);
-        void executeResolvedAction(resolved);
+        const highRisk = isHighRiskLadderAction(resolved);
+        const effectiveMode: ExecutionSafetyMode =
+          safetyMode === 'ARMED_ONE_CLICK' && highRisk ? 'ARMED_HOLD' : safetyMode;
+
+        if (effectiveMode === 'ARMED_ONE_CLICK') {
+          setPendingConfirm(null);
+          void executeResolvedAction(resolved);
+          return;
+        }
+
+        // SAFE (or keyboard/fallback invocation when hold is required): stage 2-step inline confirm
+        const cur = pendingConfirmRef.current;
+        if (
+          cur &&
+          cur.resolved.kind === resolved.kind &&
+          cur.resolved.side === resolved.side &&
+          cur.resolved.action === resolved.action &&
+          cur.resolved.priceSubCents === resolved.priceSubCents &&
+          cur.resolved.quantity === resolved.quantity &&
+          cur.resolved.optionId === resolved.optionId &&
+          cur.resolved.accountNumber === resolved.accountNumber
+        ) {
+          if (
+            !confirmLockedRef.current &&
+            Date.now() - cur.createdAtMs >= LADDER_CONFIRM_ANTIBOUNCE_MS
+          ) {
+            setPendingConfirm(null);
+            void executeResolvedAction(cur.resolved);
+          }
+          return;
+        }
+
+        setPendingConfirm({ resolved, createdAtMs: Date.now() });
       },
-      [checkExecutionGate, showNotice, executeResolvedAction],
+      [checkExecutionGate, showNotice, safetyMode, executeResolvedAction],
     );
+
+    const handleConfirmPending = useCallback(() => {
+      const cur = pendingConfirmRef.current;
+      if (!cur) return;
+      if (
+        confirmLockedRef.current ||
+        Date.now() - cur.createdAtMs < LADDER_CONFIRM_ANTIBOUNCE_MS
+      ) {
+        return;
+      }
+      setPendingConfirm(null);
+      if (cur.resolved.kind === 'TRAIL' && cur.resolved.trailOffsetSubCents != null) {
+        setTrailUnit('dollar');
+        setTrailDollarSubCents(cur.resolved.trailOffsetSubCents);
+      }
+      void executeResolvedAction(cur.resolved);
+    }, [executeResolvedAction]);
 
     // Move an existing working order or armed option trigger to a new tick price
     const executeMoveToPrice = useCallback(
       async (item: MovingLadderItem, targetPriceSubCents: number) => {
         if (!quote || !activeAccountNumber || busyRef.current) return;
+        if (!isAccountTradable) {
+          showNotice(
+            'warn',
+            'Active account is read-only — switch to Agentic account to modify orders',
+          );
+          return;
+        }
         if (!isLiveMode || isFrozenQuotes) {
           showNotice('warn', !isLiveMode ? 'Enable LIVE mode to modify orders' : 'Quotes FROZEN');
           return;
@@ -1489,6 +1699,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       [
         quote,
         activeAccountNumber,
+        isAccountTradable,
         isLiveMode,
         isFrozenQuotes,
         showNotice,
@@ -1500,12 +1711,12 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       ],
     );
 
-    // Quick Action Strip Handlers
-    const handleBuyMkt = useCallback(() => {
+    // Quick Action Strip Handlers (invoked by HoldConfirmButton after safetyMode confirmation/hold)
+    const handleBuyMkt = useCallback(async () => {
       if (!quote || !activeAccountNumber) return;
       const { action, blockedReason } = resolveLimitAction('buy');
       const price = safeAskSubCents > 0 ? safeAskSubCents : roundedMarkSubCents || minTickFloor;
-      dispatchWithSafety({
+      await executeDirectAction({
         kind: 'MARKET',
         side: 'buy',
         action,
@@ -1525,15 +1736,15 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       safeAskSubCents,
       roundedMarkSubCents,
       minTickFloor,
-      dispatchWithSafety,
+      executeDirectAction,
       quantity,
     ]);
 
-    const handleSellMkt = useCallback(() => {
+    const handleSellMkt = useCallback(async () => {
       if (!quote || !activeAccountNumber) return;
       const { action, blockedReason } = resolveLimitAction('sell');
       const price = safeBidSubCents > 0 ? safeBidSubCents : roundedMarkSubCents || minTickFloor;
-      dispatchWithSafety({
+      await executeDirectAction({
         kind: 'MARKET',
         side: 'sell',
         action,
@@ -1553,17 +1764,17 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       safeBidSubCents,
       roundedMarkSubCents,
       minTickFloor,
-      dispatchWithSafety,
+      executeDirectAction,
       quantity,
     ]);
 
-    const handleJoinBid = useCallback(() => {
+    const handleJoinBid = useCallback(async () => {
       if (!quote || !activeAccountNumber || safeBidSubCents <= 0) {
         showNotice('warn', 'No live Bid price to join');
         return;
       }
       const { action, blockedReason } = resolveLimitAction('buy');
-      dispatchWithSafety({
+      await executeDirectAction({
         kind: 'LIMIT',
         side: 'buy',
         action,
@@ -1582,17 +1793,17 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       safeBidSubCents,
       showNotice,
       resolveLimitAction,
-      dispatchWithSafety,
+      executeDirectAction,
       quantity,
     ]);
 
-    const handleJoinAsk = useCallback(() => {
+    const handleJoinAsk = useCallback(async () => {
       if (!quote || !activeAccountNumber || safeAskSubCents <= 0) {
         showNotice('warn', 'No live Ask price to join');
         return;
       }
       const { action, blockedReason } = resolveLimitAction('sell');
-      dispatchWithSafety({
+      await executeDirectAction({
         kind: 'LIMIT',
         side: 'sell',
         action,
@@ -1611,7 +1822,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       safeAskSubCents,
       showNotice,
       resolveLimitAction,
-      dispatchWithSafety,
+      executeDirectAction,
       quantity,
     ]);
 
@@ -1749,7 +1960,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       }
     }, [isSim, confirmEnableLive, onToggleTradingMode]);
 
-    const handleArmConfiguredTrail = useCallback(() => {
+    const handleArmConfiguredTrail = useCallback(async () => {
       if (!quote || !position || position.quantity <= 0) {
         showNotice('warn', 'Open a position to arm a trailing stop');
         return;
@@ -1778,7 +1989,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
           ? `${isLong ? '-' : '+'}$${formatSubCentsPlain(trailDollarSubCents)}`
           : formatTrailBps(trailPercentBps);
 
-      dispatchWithSafety({
+      await executeDirectAction({
         kind: 'TRAIL',
         side: isLong ? 'sell' : 'buy',
         priceSubCents: targetSubCents,
@@ -1809,7 +2020,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       trailDollarSubCents,
       trailPercentBps,
       minTickFloor,
-      dispatchWithSafety,
+      executeDirectAction,
       quantity,
       privacyMode,
     ]);
@@ -1819,8 +2030,16 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     executeMoveToPriceRef.current = executeMoveToPrice;
     const resolveLadderClickRef = useRef(resolveLadderClick);
     resolveLadderClickRef.current = resolveLadderClick;
+    const checkExecutionGateRef = useRef(checkExecutionGate);
+    checkExecutionGateRef.current = checkExecutionGate;
+    const executeResolvedActionRef = useRef(executeResolvedAction);
+    executeResolvedActionRef.current = executeResolvedAction;
     const dispatchWithSafetyRef = useRef(dispatchWithSafety);
     dispatchWithSafetyRef.current = dispatchWithSafety;
+    const handleIntentWarmQuoteRef = useRef(handleIntentWarmQuote);
+    handleIntentWarmQuoteRef.current = handleIntentWarmQuote;
+    const showNoticeRef = useRef(showNotice);
+    showNoticeRef.current = showNotice;
     const cancelSingleOrderRef = useRef(handleCancelSingleOrder);
     cancelSingleOrderRef.current = handleCancelSingleOrder;
     const cancelSingleTriggerRef = useRef(handleCancelSingleTrigger);
@@ -1861,16 +2080,91 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       }
     }, []);
 
+    const handleRowCellPointerDown = useCallback(
+      (e: React.PointerEvent<HTMLButtonElement>, rowPrice: number, side: LadderSide) => {
+        handleIntentWarmQuoteRef.current();
+        holdFiredRef.current = false;
+        if (e.button !== 0 || busyRef.current || movingItemRef.current) return;
+        const resolved = resolveLadderClickRef.current(rowPrice, side);
+        const highRisk = isHighRiskLadderAction(resolved);
+        const curSafetyMode = safetyModeRef.current;
+        const effectiveCellMode: ExecutionSafetyMode =
+          curSafetyMode === 'ARMED_ONE_CLICK' && highRisk ? 'ARMED_HOLD' : curSafetyMode;
+        if (effectiveCellMode !== 'ARMED_HOLD') return;
+
+        const gateErr = checkExecutionGateRef.current(resolved);
+        if (gateErr) {
+          showNoticeRef.current('warn', gateErr);
+          return;
+        }
+
+        e.preventDefault();
+        clearCellHold();
+        const durationMs = highRisk ? 220 : 160;
+        setHoldingCell({ rowPrice, side, durationMs });
+        holdTimerRef.current = setTimeout(() => {
+          holdTimerRef.current = null;
+          holdFiredRef.current = true;
+          setHoldingCell(null);
+          setPendingConfirm(null);
+          if (resolved.kind === 'TRAIL' && resolved.trailOffsetSubCents != null) {
+            setTrailUnit('dollar');
+            setTrailDollarSubCents(resolved.trailOffsetSubCents);
+          }
+          void executeResolvedActionRef.current(resolved);
+        }, durationMs);
+      },
+      [clearCellHold],
+    );
+
+    const handleRowCellPointerEnd = useCallback(() => {
+      if (holdTimerRef.current !== null) {
+        clearCellHold();
+      }
+      if (holdFiredRef.current) {
+        if (holdFiredResetTimerRef.current !== null) {
+          clearTimeout(holdFiredResetTimerRef.current);
+        }
+        holdFiredResetTimerRef.current = setTimeout(() => {
+          holdFiredResetTimerRef.current = null;
+          holdFiredRef.current = false;
+        }, 0);
+      }
+    }, [clearCellHold]);
+
     const handleRowCellClick = useCallback(
       (e: React.MouseEvent<HTMLButtonElement>, rowPrice: number, side: LadderSide) => {
         e.stopPropagation();
+        if (holdFiredRef.current) {
+          if (holdFiredResetTimerRef.current !== null) {
+            clearTimeout(holdFiredResetTimerRef.current);
+            holdFiredResetTimerRef.current = null;
+          }
+          holdFiredRef.current = false;
+          return;
+        }
         const item = movingItemRef.current;
         if (item) {
           void executeMoveToPriceRef.current(item, rowPrice);
           return;
         }
         const resolved = resolveLadderClickRef.current(rowPrice, side);
-        if (resolved.kind === 'TRAIL' && resolved.trailOffsetSubCents != null) {
+        const highRisk = isHighRiskLadderAction(resolved);
+        const curSafetyMode = safetyModeRef.current;
+        const effectiveCellMode: ExecutionSafetyMode =
+          curSafetyMode === 'ARMED_ONE_CLICK' && highRisk ? 'ARMED_HOLD' : curSafetyMode;
+
+        // In ARMED_HOLD (or high-risk STO/opening MKT in ARMED_ONE_CLICK), pointer clicks must hold to fire;
+        // keyboard activations (detail === 0) fall back to 2-step inline confirmation.
+        if (effectiveCellMode === 'ARMED_HOLD' && e.detail > 0) {
+          return;
+        }
+
+        if (
+          effectiveCellMode === 'ARMED_ONE_CLICK' &&
+          resolved.kind === 'TRAIL' &&
+          resolved.trailOffsetSubCents != null
+        ) {
           setTrailUnit('dollar');
           setTrailDollarSubCents(resolved.trailOffsetSubCents);
         }
@@ -2026,6 +2320,11 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       !allowMarketOrders ||
       isExtendedCurb;
 
+    const buySideAction = resolveLimitAction('buy').action;
+    const sellSideAction = resolveLimitAction('sell').action;
+    const isBuyMktHighRisk = buySideAction === 'BTO';
+    const isSellSideHighRisk = sellSideAction === 'STO';
+
     const isLadderLockedRo = !isLiveMode || !isAccountTradable;
     const executionBadge = isLadderLockedRo
       ? {
@@ -2033,7 +2332,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
           className: 'text-[#D4A14B]',
           title: !isAccountTradable
             ? 'Active account is read-only — switch to Agentic account to trade'
-            : 'READ-ONLY mode active — enable LIVE trading for 1-Click Auto',
+            : 'READ-ONLY mode active — enable LIVE trading to execute',
         }
       : isFrozenQuotes
         ? {
@@ -2041,11 +2340,23 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
             className: 'text-[#DE6E62]',
             title: 'Quotes are frozen — execution paused until live quotes resume',
           }
-        : {
-            label: '1-Click Auto',
-            className: 'text-[#33B8AB]',
-            title: 'LIVE 1-Click Auto-Send armed on ladder rows',
-          };
+        : safetyMode === 'SAFE'
+          ? {
+              label: 'SAFE · 2-Step',
+              className: 'text-[#9AA1AC]',
+              title: 'SAFE mode: inline 2-step confirmation required on ladder actions',
+            }
+          : safetyMode === 'ARMED_HOLD'
+            ? {
+                label: 'Hold 160ms',
+                className: 'text-[#D4A14B]',
+                title: 'ARMED Hold: press & hold 160ms (220ms on STO, opening MKT, or Flatten)',
+              }
+            : {
+                label: '1-Click Auto',
+                className: 'text-[#33B8AB]',
+                title: 'ARMED 1-Click Direct (STO, opening MKT, and Flatten still require 220ms hold)',
+              };
     const showTopFloatingGates =
       !isLadderLockedRo && (show0DteAckGate || (isWideSpread && !ackWideSpread));
 
@@ -2214,62 +2525,88 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         >
           {/* Row 1: Buy MKT | Sell MKT | Join Bid | Join Ask */}
           <div className="grid grid-cols-4 gap-1">
-            <button
-              type="button"
+            <HoldConfirmButton
+              key={`buy-mkt:${activeAccountNumber}:${quote.optionId}:${buySideAction}:${quantity}:${safetyMode}`}
+              mode={safetyMode}
+              tone="emerald"
+              size="xs"
+              holdDurationMs={isBuyMktHighRisk ? 220 : 160}
+              requireHoldEvenWhenOneClick={isBuyMktHighRisk}
               disabled={marketButtonsDisabled || quote.askSubCents <= 0}
-              onPointerDown={handleIntentWarmQuote}
-              onClick={handleBuyMkt}
-              title="Market Buy (uses Ask/Mark touch)"
-              className="h-6 rounded-[4px] border font-semibold text-data tracking-tight transition-colors bg-[#163834] border-[#26A69A]/45 text-[#A7E6DF] hover:bg-[#1D4943] hover:border-[#26A69A]/65 disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              Buy MKT
-            </button>
-            <button
-              type="button"
+              idleTitle="Market Buy (uses Ask/Mark touch)"
+              label="Buy MKT"
+              confirmLabel={`MKT ${buySideAction}`}
+              executingLabel="Sending…"
+              onWarmStart={handleIntentWarmQuote}
+              onExecute={handleBuyMkt}
+              className="w-full !h-6 !px-1 !text-data font-semibold tracking-tight"
+            />
+            <HoldConfirmButton
+              key={`sell-mkt:${activeAccountNumber}:${quote.optionId}:${sellSideAction}:${quantity}:${safetyMode}`}
+              mode={safetyMode}
+              tone={isSellSideHighRisk ? 'orange' : 'crimson'}
+              size="xs"
+              holdDurationMs={isSellSideHighRisk ? 220 : 160}
+              requireHoldEvenWhenOneClick={isSellSideHighRisk}
               disabled={marketButtonsDisabled || quote.bidSubCents <= 0}
-              onPointerDown={handleIntentWarmQuote}
-              onClick={handleSellMkt}
-              title="Market Sell (uses Bid/Mark touch)"
-              className="h-6 rounded-[4px] border font-semibold text-data tracking-tight transition-colors bg-[#3B1E1C] border-[#D1594D]/45 text-[#F2BCB6] hover:bg-[#4C2623] hover:border-[#D1594D]/65 disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              Sell MKT
-            </button>
-            <button
-              type="button"
+              idleTitle="Market Sell (uses Bid/Mark touch)"
+              label="Sell MKT"
+              confirmLabel={`MKT ${sellSideAction}`}
+              executingLabel="Sending…"
+              onWarmStart={handleIntentWarmQuote}
+              onExecute={handleSellMkt}
+              className="w-full !h-6 !px-1 !text-data font-semibold tracking-tight"
+            />
+            <HoldConfirmButton
+              key={`join-bid:${activeAccountNumber}:${quote.optionId}:${buySideAction}:${quantity}:${safetyMode}`}
+              mode={safetyMode}
+              tone="emerald"
+              size="xs"
+              holdDurationMs={160}
+              requireHoldEvenWhenOneClick={false}
               disabled={
                 busy || !isLiveMode || !isAccountTradable || isFrozenQuotes || hasOvernightNbboPause || safeBidSubCents <= 0
               }
-              onPointerDown={handleIntentWarmQuote}
-              onClick={handleJoinBid}
-              title={
+              disabledTitle={
                 isOvernightStaleRth
                   ? 'Stale RTH quote — execution blocked awaiting live 24/5 mark'
                   : isOvernightMarkOnly
                     ? 'NBBO paused overnight — click any price row to place a limit order'
-                    : `Join Bid @ $${formatSubCentsPlain(safeBidSubCents)}`
+                    : undefined
               }
-              className="h-6 rounded-[4px] border font-medium text-data tracking-tight transition-colors bg-[#26A69A]/10 border-[#26A69A]/30 text-[#A7E6DF] hover:bg-[#163834] hover:border-[#26A69A]/50 disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              Join Bid
-            </button>
-            <button
-              type="button"
+              idleTitle={`Join Bid @ $${formatSubCentsPlain(safeBidSubCents)}`}
+              label="Join Bid"
+              confirmLabel={`Bid ${buySideAction}`}
+              executingLabel="Sending…"
+              onWarmStart={handleIntentWarmQuote}
+              onExecute={handleJoinBid}
+              className="w-full !h-6 !px-1 !text-data font-medium tracking-tight"
+            />
+            <HoldConfirmButton
+              key={`join-ask:${activeAccountNumber}:${quote.optionId}:${sellSideAction}:${quantity}:${safetyMode}`}
+              mode={safetyMode}
+              tone={isSellSideHighRisk ? 'orange' : 'crimson'}
+              size="xs"
+              holdDurationMs={isSellSideHighRisk ? 220 : 160}
+              requireHoldEvenWhenOneClick={isSellSideHighRisk}
               disabled={
                 busy || !isLiveMode || !isAccountTradable || isFrozenQuotes || hasOvernightNbboPause || safeAskSubCents <= 0
               }
-              onPointerDown={handleIntentWarmQuote}
-              onClick={handleJoinAsk}
-              title={
+              disabledTitle={
                 isOvernightStaleRth
                   ? 'Stale RTH quote — execution blocked awaiting live 24/5 mark'
                   : isOvernightMarkOnly
                     ? 'NBBO paused overnight — click any price row to place a limit order'
-                    : `Join Ask @ $${formatSubCentsPlain(safeAskSubCents)}`
+                    : undefined
               }
-              className="h-6 rounded-[4px] border font-medium text-data tracking-tight transition-colors bg-[#D1594D]/10 border-[#D1594D]/30 text-[#F2BCB6] hover:bg-[#3B1E1C] hover:border-[#D1594D]/50 disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              Join Ask
-            </button>
+              idleTitle={`Join Ask @ $${formatSubCentsPlain(safeAskSubCents)}`}
+              label="Join Ask"
+              confirmLabel={`Ask ${sellSideAction}`}
+              executingLabel="Sending…"
+              onWarmStart={handleIntentWarmQuote}
+              onExecute={handleJoinAsk}
+              className="w-full !h-6 !px-1 !text-data font-medium tracking-tight"
+            />
           </div>
 
           {/* Row 2: Cancel (with badge) | Flatten | Center */}
@@ -2289,25 +2626,32 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
               )}
             </button>
 
-            <button
-              type="button"
-              data-testid="ladder-flatten-btn"
+            <HoldConfirmButton
+              key={`flatten:${activeAccountNumber}:${quote.optionId}:${position?.positionType ?? 'none'}:${position?.quantity ?? 0}:${safetyMode}`}
+              dataTestId="ladder-flatten-btn"
+              mode={safetyMode}
+              tone="amber"
+              size="xs"
+              holdDurationMs={220}
+              requireHoldEvenWhenOneClick={true}
               disabled={busy || !hasPosition || !isLiveMode || !isAccountTradable || isFrozenQuotes}
-              onPointerDown={handleIntentWarmQuote}
-              onClick={() => void handleFlatten()}
-              title={
+              disabledTitle={
                 !hasPosition
                   ? 'No open position to flatten'
                   : !isLiveMode
                     ? 'Enable LIVE mode to flatten'
                     : isFrozenQuotes
                       ? 'Unavailable while quotes are frozen'
-                      : '1-Click Flatten full position & disarm open orders'
+                      : undefined
               }
-              className="h-6 w-full rounded-[4px] border font-semibold text-data tracking-tight inline-flex items-center justify-center transition-colors bg-[#352814] border-[#D4A14B]/40 text-[#E8C684] hover:bg-[#43331A] hover:border-[#D4A14B]/60 disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              {busy ? 'Closing…' : 'Flatten'}
-            </button>
+              idleTitle="Flatten full position & disarm open orders"
+              label="Flatten"
+              confirmLabel={`FLATTEN ${privacyMode ? PRIVACY_MASK_QTY : position?.quantity ?? ''}`}
+              executingLabel="Closing…"
+              onWarmStart={handleIntentWarmQuote}
+              onExecute={handleFlatten}
+              className="w-full !h-6 !px-1 !text-data font-semibold tracking-tight"
+            />
 
             <button
               type="button"
@@ -2501,26 +2845,29 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                   </button>
                 </div>
 
-                {/* One-click Arm Trail button */}
-                <button
-                  type="button"
+                {/* Arm Trail button (respects safetyMode) */}
+                <HoldConfirmButton
+                  key={`arm-trail:${activeAccountNumber}:${quote.optionId}:${quantity}:${trailUnit}:${trailDollarSubCents}:${trailPercentBps}:${safetyMode}`}
+                  mode={safetyMode}
+                  tone="amber"
+                  size="xs"
+                  holdDurationMs={160}
+                  requireHoldEvenWhenOneClick={false}
                   disabled={
                     busy || !hasPosition || !isLiveMode || !isAccountTradable || isFrozenQuotes
                   }
-                  onClick={handleArmConfiguredTrail}
-                  title={
-                    hasPosition
-                      ? `Arm server-side OPTION_MARK trailing stop (${
-                          trailUnit === 'dollar'
-                            ? `$${formatSubCentsPlain(trailDollarSubCents)}`
-                            : formatTrailBps(trailPercentBps)
-                        })`
-                      : 'Open a position to arm a trailing stop'
-                  }
-                  className="h-6 px-2 rounded-[4px] border font-semibold text-compact tracking-tight shrink-0 transition-colors bg-[#352814] border-[#D4A14B]/45 text-[#E8C684] hover:bg-[#43331A] hover:border-[#D4A14B]/65 disabled:opacity-40 disabled:cursor-not-allowed"
-                >
-                  Arm Trail
-                </button>
+                  disabledTitle="Open a position to arm a trailing stop"
+                  idleTitle={`Arm server-side OPTION_MARK trailing stop (${
+                    trailUnit === 'dollar'
+                      ? `$${formatSubCentsPlain(trailDollarSubCents)}`
+                      : formatTrailBps(trailPercentBps)
+                  })`}
+                  label="Arm Trail"
+                  confirmLabel="Confirm Trail"
+                  executingLabel="Arming…"
+                  onExecute={handleArmConfiguredTrail}
+                  className="!h-6 !px-2 !text-compact font-semibold tracking-tight shrink-0"
+                />
               </div>
 
               {/* Quick trail presets */}
@@ -2681,8 +3028,8 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                 Frozen
               </span>
             ) : (
-              <span className="font-mono-num text-compact text-[#33B8AB] font-medium">
-                1-Click Auto-Send
+              <span className={`font-mono-num text-compact font-medium ${executionBadge.className}`}>
+                {executionBadge.label}
               </span>
             )}
           </div>
@@ -2738,7 +3085,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
 
         {/* ZERO-SHIFT LADDER STAGE: transient banners/gates/offscreen indicators float as absolute overlays so price rows NEVER shift under a stationary cursor */}
         <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
-          {(showTopFloatingGates || movingItem || notice || offscreenAboveCount > 0) && (
+          {(showTopFloatingGates || pendingConfirm || movingItem || notice || offscreenAboveCount > 0) && (
             <div className="pointer-events-none absolute top-0 inset-x-0 z-20 flex flex-col">
               {showTopFloatingGates &&
                 (show0DteAckGate ? (
@@ -2771,7 +3118,52 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                   </div>
                 ) : null)}
 
-              {movingItem ? (
+              {pendingConfirm ? (
+                <div
+                  role="status"
+                  data-testid="ladder-confirm-bar"
+                  className={`pointer-events-auto px-2.5 py-1.5 border-b backdrop-blur-sm flex items-center justify-between gap-2 ${
+                    pendingConfirm.resolved.tone === 'emerald'
+                      ? 'bg-[#132C29]/95 border-[#26A69A]/50 text-[#A7E6DF]'
+                      : pendingConfirm.resolved.tone === 'crimson'
+                        ? 'bg-[#321917]/95 border-[#D1594D]/50 text-[#F2BCB6]'
+                        : 'bg-[#2B2214]/95 border-[#D4A14B]/50 text-[#E8C684]'
+                  }`}
+                >
+                  <span className="font-mono-num text-compact font-bold truncate">
+                    {privacyMode
+                      ? redactSensitiveMessage(pendingConfirm.resolved.summary)
+                      : pendingConfirm.resolved.summary}
+                  </span>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      disabled={confirmLocked || busy}
+                      onClick={handleConfirmPending}
+                      data-testid="ladder-confirm-send-btn"
+                      className={`px-2 py-0.5 rounded-[4px] font-mono-num text-compact font-bold transition-colors disabled:opacity-60 ${
+                        pendingConfirm.resolved.tone === 'emerald'
+                          ? 'bg-[#26A69A] text-[#111214] hover:bg-[#33B8AB]'
+                          : pendingConfirm.resolved.tone === 'crimson'
+                            ? 'bg-[#D1594D] text-[#FAF0EF] hover:bg-[#DE6E62]'
+                            : 'bg-[#D4A14B] text-[#111214] hover:bg-[#E0B366]'
+                      }`}
+                    >
+                      Confirm{' '}
+                      <span className={confirmLocked ? 'opacity-60' : 'opacity-100'}>
+                        {confirmRemainingSec}s
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPendingConfirm(null)}
+                      className="px-1.5 py-0.5 rounded-[4px] bg-[#1E2025] border border-white/[0.12] text-compact font-semibold text-[#E8EAEE] hover:bg-[#262930]"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              ) : movingItem ? (
                 <div
                   role="status"
                   className="pointer-events-auto px-2.5 py-1.5 border-b border-[#D4A14B]/40 bg-[#241E14]/95 backdrop-blur-sm flex items-center justify-between gap-2"
@@ -2803,7 +3195,9 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                       : 'bg-[#241E14]/95 border-[#D4A14B]/35 text-[#E8C684]'
                   }`}
                 >
-                  <span className="truncate">{notice.text}</span>
+                  <span className="truncate">
+                    {privacyMode ? redactSensitiveMessage(notice.text) : notice.text}
+                  </span>
                   <button
                     type="button"
                     onClick={() => setNotice(null)}
@@ -2913,13 +3307,23 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                   movingItemId={movingItem?.id ?? null}
                   isDraggingActive={draggingItem !== null}
                   isLiveMode={isLiveMode}
+                  isAccountTradable={isAccountTradable}
                   isFrozenQuotes={isFrozenQuotes}
                   busy={busy}
+                  holdingSide={holdingCell?.rowPrice === rowPrice ? holdingCell.side : null}
+                  holdingDurationMs={holdingCell?.rowPrice === rowPrice ? holdingCell.durationMs : 160}
+                  pendingConfirmSide={
+                    pendingConfirm?.resolved.priceSubCents === rowPrice
+                      ? pendingConfirm.resolved.side
+                      : null
+                  }
                   onRowDragOver={handleRowDragOver}
                   onRowDragLeave={handleRowDragLeave}
                   onRowDrop={handleRowDrop}
                   onRowMoveClick={handleRowMoveClick}
                   onCellClick={handleRowCellClick}
+                  onCellPointerDown={handleRowCellPointerDown}
+                  onCellPointerEnd={handleRowCellPointerEnd}
                   onStartDragItem={handleStartDragItem}
                   onEndDragItem={handleEndDragItem}
                   onToggleMoveItem={handleToggleMoveItem}

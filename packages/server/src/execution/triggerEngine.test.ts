@@ -2909,4 +2909,526 @@ describe('TriggerEngine (Underlying Price Exits & OCO Brackets)', () => {
       ledger.close();
     });
   });
+
+  describe('Equity Trigger OCO Safety & Parity (Round-1 audit fixes)', () => {
+    const makeEqPos = (overrides: Record<string, unknown> = {}) => ({
+      accountNumber: 'RH-AG-4821',
+      symbol: 'AAPL',
+      quantity: 10,
+      availableQty: 10,
+      workingCloseQty: 0,
+      collateralHeldQty: 0,
+      pendingOptionsEventsQty: 0,
+      averageCostSubCents: 2_000_000,
+      lastPriceSubCents: 2_050_000,
+      bidSubCents: 2_049_500,
+      askSubCents: 2_050_500,
+      dayPnlCents: 0,
+      totalPnlCents: 50_000,
+      totalPnlPct: 2.5,
+      marketValueCents: 205_000,
+      tradable: true,
+      ...overrides,
+    });
+
+    it('keeps equity OCO trigger TRIGGERED (and NEVER restores cancelled sibling) when submitEquityOrder throws with RECONCILING order or resolves in CONTRACT_LOCKING_STATES', async () => {
+      const clock = new FakeClock(Date.UTC(2026, 5, 16, 15, 0, 0)); // Tue 11:00 ET
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+      const eqPos = makeEqPos();
+
+      const submitEquityOrder = vi.fn(async (req: { refId: string }) => {
+        // Simulate EquityExecutionEngine inserting a RECONCILING order on ambiguous timeout then throwing!
+        ledger.insertOrder({
+          id: 'eq-ord-rec-1',
+          refId: req.refId,
+          payloadHash: 'hash-eq-1',
+          brokerOrderId: null,
+          parentOrderId: null,
+          sagaId: null,
+          accountNumber: 'RH-AG-4821',
+          assetClass: 'equity',
+          symbol: 'AAPL',
+          optionId: 'eq:AAPL',
+          contractLabel: 'AAPL 10sh',
+          action: 'STC',
+          orderType: 'smart_chase',
+          side: 'sell',
+          positionEffect: 'close',
+          quantity: 10,
+          filledQuantity: 0,
+          limitPriceSubCents: 2_050_000,
+          multiplier: 1,
+          state: 'RECONCILING',
+          rejectReason: '504 timeout',
+          createdAtMs: clock.now(),
+          updatedAtMs: clock.now(),
+        });
+        throw new ExecutionError('504 timeout', 'BROKER_RECONCILING', 502);
+      });
+      const flattenEquityPosition = vi.fn();
+
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: makeMockExec().engine,
+        equityExecutionEngine: { submitEquityOrder, flattenEquityPosition } as never,
+        clock,
+        ignoreMarketClosed: true,
+        getEquityPositions: () => [eqPos],
+      });
+
+      const [tp, sl] = te.createTriggers(
+        {
+          accountNumber: 'RH-AG-4821',
+          assetClass: 'equity',
+          symbol: 'AAPL',
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          confirmTicks: 1,
+          takeProfitUnderlyingSubCents: 2_100_000,
+          stopLossUnderlyingSubCents: 1_950_000,
+        },
+        [],
+        2_050_000,
+      );
+      expect(tp!.ocoGroupId).toBe(sl!.ocoGroupId);
+
+      await te.evaluateTick(new Map([['AAPL', 2_110_000]]), [], livePolicy, 'RH-AG-4821', 'tick-1');
+      const tpAfter = ledger.findPriceTriggerById(tp!.id);
+      const slAfter = ledger.findPriceTriggerById(sl!.id);
+      expect(tpAfter?.status).toBe('TRIGGERED');
+      expect(tpAfter?.firedOrderId).toBe('eq-ord-rec-1');
+      // Sibling MUST stay CANCELLED_OCO so it can NEVER double-sell!
+      expect(slAfter?.status).toBe('CANCELLED_OCO');
+
+      // Case 2: Deterministic rejection (order state REJECTED) DOES mark FAILED and restores OCO sibling!
+      const [tp2, sl2] = te.createTriggers(
+        {
+          accountNumber: 'RH-AG-4821',
+          assetClass: 'equity',
+          symbol: 'AAPL',
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          confirmTicks: 1,
+          takeProfitUnderlyingSubCents: 2_200_000,
+          stopLossUnderlyingSubCents: 1_900_000,
+        },
+        [],
+        2_050_000,
+      );
+      submitEquityOrder.mockResolvedValueOnce({
+        order: {
+          id: 'eq-ord-rej-2',
+          state: 'REJECTED',
+          filledQuantity: 0,
+          rejectReason: 'Insufficient shares',
+        },
+      } as never);
+
+      await te.evaluateTick(new Map([['AAPL', 2_210_000]]), [], livePolicy, 'RH-AG-4821', 'tick-2');
+      expect(ledger.findPriceTriggerById(tp2!.id)?.status).toBe('FAILED');
+      expect(ledger.findPriceTriggerById(sl2!.id)?.status).toBe('ARMED');
+
+      ledger.close();
+    });
+
+    it('enforces equity trigger parity: pollToken dedup, READ_ONLY/agenticAllowed pre-ratchet guard, MKT pause, and flatten routing when targetQty > availableQty', async () => {
+      const clock = new FakeClock(Date.UTC(2026, 5, 16, 15, 0, 0));
+      const ledger = new SqliteLedger(':memory:');
+      const readOnlyPolicy: RiskPolicy = { ...DEFAULT_RISK_POLICY, mode: 'READ_ONLY' };
+      ledger.saveRiskPolicy(readOnlyPolicy, clock.now());
+
+      let eqPos = makeEqPos({ quantity: 10, availableQty: 10 });
+      let agenticAllowed = true;
+      const submitEquityOrder = vi.fn(async () => ({
+        order: { id: 'eq-sub-1', state: 'ACCEPTED_WORKING', filledQuantity: 0 },
+      }));
+      const flattenEquityPosition = vi.fn(async () => ({
+        order: { id: 'eq-flat-1', state: 'FILLED', filledQuantity: 10 },
+      }));
+
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: makeMockExec().engine,
+        equityExecutionEngine: { submitEquityOrder, flattenEquityPosition } as never,
+        clock,
+        ignoreMarketClosed: true,
+        getEquityPositions: () => [eqPos],
+        getAccount: () => ({
+          accountNumber: 'RH-AG-4821',
+          type: 'margin',
+          brokerageAccountType: 'individual',
+          agenticAllowed,
+          optionLevel: 'level_3',
+          state: 'active',
+        }),
+      });
+
+      // 1. Trailing stop MUST NOT ratchet in READ_ONLY mode or when agenticAllowed=false
+      const [trail] = te.createTriggers(
+        {
+          accountNumber: 'RH-AG-4821',
+          assetClass: 'equity',
+          symbol: 'AAPL',
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          trailOffsetSubCents: 50_000, // $5 trail
+          confirmTicks: 2,
+        },
+        [],
+        2_050_000, // initial stop = $200.00
+      );
+      await te.evaluateTick(new Map([['AAPL', 2_200_000]]), [], readOnlyPolicy, 'RH-AG-4821', 'ro-1');
+      expect(ledger.findPriceTriggerById(trail!.id)?.targetUnderlyingSubCents).toBe(2_000_000);
+
+      // Switch to LIVE with agenticAllowed=false -> still must NOT ratchet or increment consecutiveHits
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+      agenticAllowed = false;
+      await te.evaluateTick(new Map([['AAPL', 2_250_000]]), [], livePolicy, 'RH-AG-4821', 'no-agent-1');
+      expect(ledger.findPriceTriggerById(trail!.id)?.targetUnderlyingSubCents).toBe(2_000_000);
+      await te.evaluateTick(new Map([['AAPL', 1_990_000]]), [], livePolicy, 'RH-AG-4821', 'no-agent-2');
+      expect(ledger.findPriceTriggerById(trail!.id)?.consecutiveHits).toBe(0);
+
+      // 2. Re-enable agenticAllowed -> pollToken deduplicates duplicate ticks so confirmTicks=2 requires 2 distinct polls
+      agenticAllowed = true;
+      await te.evaluateTick(new Map([['AAPL', 1_990_000]]), [], livePolicy, 'RH-AG-4821', 'dup-tok');
+      expect(ledger.findPriceTriggerById(trail!.id)?.consecutiveHits).toBe(1);
+      await te.evaluateTick(new Map([['AAPL', 1_990_000]]), [], livePolicy, 'RH-AG-4821', 'dup-tok');
+      expect(ledger.findPriceTriggerById(trail!.id)?.consecutiveHits).toBe(1);
+      expect(submitEquityOrder).not.toHaveBeenCalled();
+
+      // 3. MKT trigger with allowMarketOrders=false pauses (remains ARMED, does NOT fail)
+      const [mktTrig] = te.createTriggers(
+        {
+          accountNumber: 'RH-AG-4821',
+          assetClass: 'equity',
+          symbol: 'AAPL',
+          exitPercent: 100,
+          exitStyle: 'MKT',
+          condition: 'GTE',
+          targetUnderlyingSubCents: 2_300_000,
+          confirmTicks: 1,
+        },
+        [],
+        2_050_000,
+      );
+      const noMktPolicy: RiskPolicy = { ...livePolicy, allowMarketOrders: false };
+      ledger.saveRiskPolicy(noMktPolicy, clock.now());
+      await te.evaluateTick(new Map([['AAPL', 2_310_000]]), [], noMktPolicy, 'RH-AG-4821', 'mkt-pause-1');
+      expect(ledger.findPriceTriggerById(mktTrig!.id)?.status).toBe('ARMED');
+      expect(submitEquityOrder).not.toHaveBeenCalled();
+
+      // 4. targetQty > availableQty routes through flattenEquityPosition instead of submitEquityOrder
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+      te.cancelTrigger(mktTrig!.id);
+      eqPos = makeEqPos({ quantity: 10, availableQty: 4, workingCloseQty: 6 });
+      // Note: step 3's $231 tick ratcheted trail stop & reset consecutiveHits=0, so confirmTicks=2 needs 2 distinct breach ticks
+      await te.evaluateTick(new Map([['AAPL', 1_980_000]]), [], livePolicy, 'RH-AG-4821', 'distinct-tok-2');
+      await te.evaluateTick(new Map([['AAPL', 1_975_000]]), [], livePolicy, 'RH-AG-4821', 'distinct-tok-3');
+      expect(flattenEquityPosition).toHaveBeenCalledTimes(1);
+      expect(submitEquityOrder).not.toHaveBeenCalled();
+      expect(ledger.findPriceTriggerById(trail!.id)?.status).toBe('EXECUTED');
+
+      ledger.close();
+    });
+
+    it('Round-2 M-1 & M-4: re-arms equity triggers on transient pre-submit errors, floors fractional qty outside RTH, uses regular_hours under ignoreMarketClosed, matches option catch OCO/RECONCILING rules, and supports sub-$1 equity trailing stops', async () => {
+      // Wed Dec 16 2026 17:30 ET (After-Hours)
+      const AFTER_HOURS_MS = Date.UTC(2026, 11, 16, 22, 30, 0);
+      const clock = new FakeClock(AFTER_HOURS_MS);
+      const ledger = new SqliteLedger(':memory:');
+      const extLivePolicy: RiskPolicy = {
+        ...livePolicy,
+        allowMarketOrders: true,
+        allowEquityExtendedHours: true,
+      };
+      ledger.saveRiskPolicy(extLivePolicy, clock.now());
+
+      // 1. M-4: Sub-$1.00 equity trailing stop uses minFloor=1 (not 100!) in createTriggers & updateTriggerTarget
+      const subDollarPos = makeEqPos({
+        symbol: 'PENNY',
+        quantity: 100,
+        availableQty: 100,
+        lastPriceSubCents: 5_000, // $0.5000
+      });
+      const submitEq = vi.fn(async () => ({
+        order: { id: 'eq-ok-1', state: 'ACCEPTED_WORKING', filledQuantity: 0 },
+      }));
+      const flattenEq = vi.fn();
+      const teSub = new TriggerEngine({
+        ledger,
+        executionEngine: makeMockExec().engine,
+        equityExecutionEngine: { submitEquityOrder: submitEq, flattenEquityPosition: flattenEq } as never,
+        clock,
+        ignoreMarketClosed: true,
+        getEquityPositions: () => [subDollarPos],
+      });
+      // $0.50 with 1% (100 bps) trail -> offset = 50 sub-cents ($0.0050), target = 4_950 ($0.4950), NOT floored to 100!
+      const [subTrail] = teSub.createTriggers(
+        {
+          accountNumber: 'RH-AG-4821',
+          assetClass: 'equity',
+          symbol: 'PENNY',
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          trailPercentBps: 100, // 1% of $0.50 = $0.0050 = 50 sub-cents
+          confirmTicks: 1,
+        },
+        [],
+        5_000,
+      );
+      expect(subTrail?.targetUnderlyingSubCents).toBe(4_950);
+
+      // Explicit $0.0025 (25 sub-cent) offset & updateTriggerTarget preserves <100 offset
+      const [subTrailOffset] = teSub.createTriggers(
+        {
+          accountNumber: 'RH-AG-4821',
+          assetClass: 'equity',
+          symbol: 'PENNY',
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          trailOffsetSubCents: 25,
+          confirmTicks: 1,
+        },
+        [],
+        5_000,
+      );
+      expect(subTrailOffset?.targetUnderlyingSubCents).toBe(4_975);
+      const patchedSub = teSub.updateTriggerTarget(subTrailOffset!.id, 4_980, false, 5_000);
+      expect(patchedSub.trailOffsetSubCents).toBe(20); // NOT clamped to 100!
+
+      // 2. M-1: ignoreMarketClosed=true sends marketHours='regular_hours' even during after-hours clock for MKT trigger
+      const [mktSimTrig] = teSub.createTriggers(
+        {
+          accountNumber: 'RH-AG-4821',
+          assetClass: 'equity',
+          symbol: 'PENNY',
+          exitPercent: 100,
+          exitStyle: 'MKT',
+          condition: 'GTE',
+          targetUnderlyingSubCents: 6_000,
+          confirmTicks: 1,
+        },
+        [],
+        5_000,
+      );
+      await teSub.evaluateTick(new Map([['PENNY', 6_100]]), [], extLivePolicy, 'RH-AG-4821', 'sim-mkt-1');
+      expect(submitEq).toHaveBeenCalledTimes(1);
+      expect((submitEq.mock.calls[0]![0] as { intent: { marketHours: string; orderType: string } }).intent).toMatchObject({
+        marketHours: 'regular_hours',
+        orderType: 'market',
+      });
+      expect(ledger.findPriceTriggerById(mktSimTrig!.id)?.status).toBe('EXECUTED');
+
+      // 3. M-1: Transient pre-submit error (CONTRACT_LOCKED) re-arms equity trigger & restores OCO sibling
+      submitEq.mockClear();
+      submitEq.mockRejectedValueOnce(new ExecutionError('Symbol locked', 'CONTRACT_LOCKED', 409));
+      const [eqTp, eqSl] = teSub.createTriggers(
+        {
+          accountNumber: 'RH-AG-4821',
+          assetClass: 'equity',
+          symbol: 'PENNY',
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          confirmTicks: 1,
+          takeProfitUnderlyingSubCents: 7_000,
+          stopLossUnderlyingSubCents: 4_000,
+        },
+        [],
+        5_000,
+      );
+      await teSub.evaluateTick(new Map([['PENNY', 7_100]]), [], extLivePolicy, 'RH-AG-4821', 'transient-1');
+      expect(ledger.findPriceTriggerById(eqTp!.id)?.status).toBe('ARMED');
+      expect(ledger.findPriceTriggerById(eqSl!.id)?.status).toBe('ARMED');
+
+      // 4. M-1: Outside RTH (ignoreMarketClosed=false), fractional qty floors to whole shares, and < 1 pauses cleanly
+      let extPos = makeEqPos({ symbol: 'AAPL', quantity: 10.5, availableQty: 10.5 });
+      const extSubmitEq = vi.fn(async () => ({
+        order: { id: 'eq-ext-1', state: 'ACCEPTED_WORKING', filledQuantity: 0 },
+      }));
+      const teExt = new TriggerEngine({
+        ledger,
+        executionEngine: makeMockExec().engine,
+        equityExecutionEngine: { submitEquityOrder: extSubmitEq, flattenEquityPosition: vi.fn() } as never,
+        clock,
+        ignoreMarketClosed: false,
+        getEquityPositions: () => [extPos],
+      });
+      const [fracWholeTrig] = teExt.createTriggers(
+        {
+          accountNumber: 'RH-AG-4821',
+          assetClass: 'equity',
+          symbol: 'AAPL',
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          condition: 'GTE',
+          targetUnderlyingSubCents: 2_100_000,
+          confirmTicks: 1,
+        },
+        [],
+        2_050_000,
+      );
+      await teExt.evaluateTick(new Map([['AAPL', 2_110_000]]), [], extLivePolicy, 'RH-AG-4821', 'ext-1');
+      expect(extSubmitEq).toHaveBeenCalledTimes(1);
+      expect((extSubmitEq.mock.calls[0]![0] as { intent: { quantity: number; marketHours: string } }).intent).toMatchObject({
+        quantity: 10, // floored from 10.5!
+        marketHours: 'extended_hours',
+      });
+      expect(ledger.findPriceTriggerById(fracWholeTrig!.id)?.status).toBe('EXECUTED');
+
+      // Sub-1 fractional position (0.5 sh) outside RTH -> pauses cleanly (stays ARMED, no order submitted!)
+      extSubmitEq.mockClear();
+      extPos = makeEqPos({ symbol: 'AAPL', quantity: 0.5, availableQty: 0.5 });
+      const [subOneTrig] = teExt.createTriggers(
+        {
+          accountNumber: 'RH-AG-4821',
+          assetClass: 'equity',
+          symbol: 'AAPL',
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          condition: 'GTE',
+          targetUnderlyingSubCents: 2_200_000,
+          confirmTicks: 1,
+        },
+        [],
+        2_050_000,
+      );
+      await teExt.evaluateTick(new Map([['AAPL', 2_210_000]]), [], extLivePolicy, 'RH-AG-4821', 'ext-2');
+      expect(extSubmitEq).not.toHaveBeenCalled();
+      expect(ledger.findPriceTriggerById(subOneTrig!.id)?.status).toBe('ARMED');
+
+      // 5. M-1: Option executeTriggeredExit & executeTriggeredEntry catch blocks match executeEquityTrigger
+      const optPos: OptionPosition = {
+        optionId: 'opt-m1-catch',
+        chainId: 'chain-spy',
+        accountNumber: 'RH-AG-4821',
+        symbol: 'SPY',
+        strikeSubCents: 5_500_000,
+        expirationDate: '2026-12-26',
+        optionType: 'call',
+        positionType: 'long',
+        quantity: 2,
+        availableQty: 2,
+        workingCloseQty: 0,
+        collateralHeldQty: 0,
+        averagePriceSubCents: 20_000,
+        markSubCents: 22_000,
+        bidSubCents: 21_500,
+        askSubCents: 22_500,
+        lastTradeSubCents: 22_000,
+        multiplier: 100,
+        tradable: true,
+        quoteAsOfMs: clock.now(),
+      };
+      const mockOptSubmit = vi.fn();
+      const mockExec = {
+        ...makeMockExec().engine,
+        submitOrder: mockOptSubmit,
+        getOptionPositions: () => [optPos],
+      } as unknown as ExecutionEngine;
+      const teOpt = new TriggerEngine({
+        ledger,
+        executionEngine: mockExec,
+        clock,
+        ignoreMarketClosed: true,
+        getPositions: () => [optPos],
+      });
+
+      // (a) Option exit catch with existing RECONCILING order -> stays TRIGGERED with firedOrderId & OCO sibling stays CANCELLED_OCO
+      const [optTp1, optSl1] = teOpt.createTriggers(
+        {
+          accountNumber: 'RH-AG-4821',
+          optionId: optPos.optionId,
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          confirmTicks: 1,
+          takeProfitUnderlyingSubCents: 5_600_000,
+          stopLossUnderlyingSubCents: 5_400_000,
+        },
+        [optPos],
+        5_500_000,
+      );
+      mockOptSubmit.mockImplementationOnce(async (req: { refId: string }) => {
+        ledger.insertOrder({
+          id: 'opt-rec-ord-1',
+          refId: req.refId,
+          payloadHash: 'h-opt-rec',
+          brokerOrderId: null,
+          parentOrderId: null,
+          sagaId: null,
+          accountNumber: 'RH-AG-4821',
+          assetClass: 'option',
+          symbol: 'SPY',
+          optionId: optPos.optionId,
+          contractLabel: 'SPY $550C',
+          action: 'STC',
+          orderType: 'smart_chase',
+          side: 'sell',
+          positionEffect: 'close',
+          quantity: 2,
+          filledQuantity: 0,
+          limitPriceSubCents: 22_000,
+          multiplier: 100,
+          state: 'RECONCILING',
+          rejectReason: '504 timeout',
+          createdAtMs: clock.now(),
+          updatedAtMs: clock.now(),
+        });
+        throw new Error('504 timeout');
+      });
+      await teOpt.evaluateTick(new Map([['SPY', 5_650_000]]), [optPos], extLivePolicy, 'RH-AG-4821', 'opt-rec-1');
+      expect(ledger.findPriceTriggerById(optTp1!.id)?.status).toBe('TRIGGERED');
+      expect(ledger.findPriceTriggerById(optTp1!.id)?.firedOrderId).toBe('opt-rec-ord-1');
+      expect(ledger.findPriceTriggerById(optSl1!.id)?.status).toBe('CANCELLED_OCO');
+
+      // (b) Option exit catch with existing deterministically REJECTED order -> marks FAILED AND restores OCO sibling!
+      const [optTp2, optSl2] = teOpt.createTriggers(
+        {
+          accountNumber: 'RH-AG-4821',
+          optionId: optPos.optionId,
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          confirmTicks: 1,
+          takeProfitUnderlyingSubCents: 5_700_000,
+          stopLossUnderlyingSubCents: 5_300_000,
+        },
+        [optPos],
+        5_500_000,
+      );
+      mockOptSubmit.mockImplementationOnce(async (req: { refId: string }) => {
+        ledger.insertOrder({
+          id: 'opt-rej-ord-2',
+          refId: req.refId,
+          payloadHash: 'h-opt-rej',
+          brokerOrderId: null,
+          parentOrderId: null,
+          sagaId: null,
+          accountNumber: 'RH-AG-4821',
+          assetClass: 'option',
+          symbol: 'SPY',
+          optionId: optPos.optionId,
+          contractLabel: 'SPY $550C',
+          action: 'STC',
+          orderType: 'smart_chase',
+          side: 'sell',
+          positionEffect: 'close',
+          quantity: 2,
+          filledQuantity: 0,
+          limitPriceSubCents: 22_000,
+          multiplier: 100,
+          state: 'REJECTED',
+          rejectReason: 'Broker rejected',
+          createdAtMs: clock.now(),
+          updatedAtMs: clock.now(),
+        });
+        throw new Error('Broker rejected');
+      });
+      await teOpt.evaluateTick(new Map([['SPY', 5_750_000]]), [optPos], extLivePolicy, 'RH-AG-4821', 'opt-rej-1');
+      expect(ledger.findPriceTriggerById(optTp2!.id)?.status).toBe('FAILED');
+      expect(ledger.findPriceTriggerById(optTp2!.id)?.firedOrderId).toBe('opt-rej-ord-2');
+      expect(ledger.findPriceTriggerById(optSl2!.id)?.status).toBe('ARMED');
+
+      ledger.close();
+    });
+  });
 });

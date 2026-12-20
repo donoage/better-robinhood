@@ -7829,4 +7829,1507 @@ describe('ExecutionEngine & SqliteLedger Pass-1 Hardening + Best-Price SMART Cha
     rateGovernor.dispose();
     ledger.close();
   });
+
+  it('hardens multi-leg spreads: startup lock, portfolio isolation, STO collateral math, DTE/session/closeQty/ticks, leg locks, cache upsert, and reconciliation', async () => {
+    const clock = new FakeClock(OPEN_MARKET_NOW_MS); // Tue 2026-06-16 11:00 ET
+    const ledger = new SqliteLedger(':memory:');
+    ledger.saveRiskPolicy(
+      {
+        ...DEFAULT_RISK_POLICY,
+        mode: 'LIVE',
+        capSizingMode: 'FIXED',
+        maxNotionalPerOrderCents: 100_000_000,
+        allowShortOptions: true,
+        require0dteAck: true,
+      },
+      clock.now(),
+    );
+
+    const account: Account = {
+      accountNumber: 'ACCT-A',
+      type: 'margin',
+      brokerageAccountType: 'individual',
+      agenticAllowed: true,
+      optionLevel: 'level_3',
+      state: 'active',
+    };
+    let activePortfolio: PortfolioSummary | null = {
+      accountNumber: 'ACCT-A',
+      totalValueCents: 10_000_000,
+      equityValueCents: 5_000_000,
+      optionsValueCents: 0,
+      cashCents: 5_000_000,
+      buyingPowerCents: 5_000_000,
+      optionsBuyingPowerCents: 5_000_000,
+      dayPnlCents: 0,
+      dayPnlPct: 0,
+      asOfMs: clock.now(),
+    };
+    const quotes = new Map<string, OptionContractQuote>([
+      ['opt-call-600', makeQuote({ optionId: 'opt-call-600', symbol: 'SPX', strikeSubCents: 6_000_000, minTicks: STANDARD_MIN_TICKS })],
+      ['opt-call-605', makeQuote({ optionId: 'opt-call-605', symbol: 'SPX', strikeSubCents: 6_050_000, minTicks: STANDARD_MIN_TICKS })],
+    ]);
+    let positions: OptionPosition[] = [];
+    let brokerOrders: BrokerOrder[] = [];
+
+    const stateProvider: BrokerStateProvider = {
+      getAccounts: () => [account],
+      getActiveAccountNumber: () => account.accountNumber,
+      getPortfolio: () => activePortfolio,
+      getOptionPositions: () => positions,
+      getBrokerOrders: () => brokerOrders,
+      getQuote: (id) => quotes.get(id) ?? null,
+      upsertQuote: (q) => {
+        quotes.set(q.optionId, q);
+      },
+      updateBrokerOrders: (orders) => {
+        brokerOrders = orders;
+      },
+      updateOptionPositions: (pos) => {
+        positions = pos;
+      },
+    };
+
+    const placeMultiLegSpy = vi.fn();
+    const getOptionOrdersSpy = vi.fn(async () => brokerOrders);
+    const mcpClient = {
+      getTransportState: () => 'READY',
+      getCapabilities: () => ({ hasPlaceMultiLegOptionOrder: true }),
+      getServerClockOffsetMs: () => 0,
+      placeMultiLegOptionOrder: placeMultiLegSpy,
+      getOptionOrders: getOptionOrdersSpy,
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const engine = new ExecutionEngine({
+      ledger,
+      mcpClient,
+      stateProvider,
+      clock,
+      reconcilePollDelayMs: 5,
+    });
+
+    const baseLegs = [
+      {
+        optionId: 'opt-call-600',
+        symbol: 'SPX',
+        strikeSubCents: 6_000_000,
+        expirationDate: '2026-06-26',
+        optionType: 'call' as const,
+        action: 'STO' as const,
+        ratioQuantity: 1,
+      },
+      {
+        optionId: 'opt-call-605',
+        symbol: 'SPX',
+        strikeSubCents: 6_050_000,
+        expirationDate: '2026-06-26',
+        optionType: 'call' as const,
+        action: 'BTO' as const,
+        ratioQuantity: 1,
+      },
+    ];
+
+    // 1. Cross-account portfolio check: portfolio belonging to ACCT-B is ignored for ACCT-A -> PORTFOLIO_UNAVAILABLE
+    activePortfolio = { ...activePortfolio, accountNumber: 'ACCT-B' };
+    const wrongAcctEval = engine.evaluateMultiLegGuards({
+      accountNumber: 'ACCT-A',
+      symbol: 'SPX',
+      strategy: 'bear_call_spread',
+      direction: 'credit',
+      legs: baseLegs,
+      quantity: 1,
+      limitPriceSubCents: 10_000,
+      timeInForce: 'gfd',
+      marketHours: 'regular_hours',
+      ack0dte: false,
+      ackWideSpread: false,
+    });
+    expect(wrongAcctEval.allowed).toBe(false);
+    expect(wrongAcctEval.checks.some((c) => c.code === GUARD_CHECK_CODES.PORTFOLIO_UNAVAILABLE)).toBe(true);
+    activePortfolio = { ...activePortfolio, accountNumber: 'ACCT-A' };
+
+    // 2. Short collateral math: BTC MUST NEVER cover STO; shorter-dated BTO MUST NEVER cover STO
+    const validDefinedRisk = engine.evaluateMultiLegGuards({
+      accountNumber: 'ACCT-A',
+      symbol: 'SPX',
+      strategy: 'bear_call_spread',
+      direction: 'credit',
+      legs: baseLegs,
+      quantity: 1,
+      limitPriceSubCents: 10_000, // $1.00 credit on $5 wide call spread -> $400 risk (40_000 cents)
+      timeInForce: 'gfd',
+      marketHours: 'regular_hours',
+      ack0dte: false,
+      ackWideSpread: false,
+    });
+    expect(validDefinedRisk.allowed).toBe(true);
+    expect(validDefinedRisk.estimatedCollateralCents).toBe(40_000);
+
+    // STO + BTC (closing existing short) -> STO is UNCOVERED -> full naked short call collateral (~$12,000 = 1_200_000 cents)
+    positions = [
+      makePosition({
+        optionId: 'opt-call-605',
+        symbol: 'SPX',
+        positionType: 'short',
+        quantity: 2,
+        availableQty: 2,
+      }),
+    ];
+    const btcDoesNotCoverSto = engine.evaluateMultiLegGuards({
+      accountNumber: 'ACCT-A',
+      symbol: 'SPX',
+      strategy: 'custom',
+      direction: 'credit',
+      legs: [
+        baseLegs[0]!,
+        { ...baseLegs[1]!, action: 'BTC' },
+      ],
+      quantity: 1,
+      limitPriceSubCents: 10_000,
+      timeInForce: 'gfd',
+      marketHours: 'regular_hours',
+      ack0dte: false,
+      ackWideSpread: false,
+    });
+    expect(btcDoesNotCoverSto.estimatedCollateralCents).toBeGreaterThanOrEqual(1_200_000);
+
+    // STO (2026-07-17) + shorter-dated BTO (2026-06-26) -> STO is UNCOVERED -> full naked collateral
+    const shorterBtoUncovered = engine.evaluateMultiLegGuards({
+      accountNumber: 'ACCT-A',
+      symbol: 'SPX',
+      strategy: 'calendar',
+      direction: 'credit',
+      legs: [
+        { ...baseLegs[0]!, expirationDate: '2026-07-17' },
+        { ...baseLegs[1]!, expirationDate: '2026-06-26' },
+      ],
+      quantity: 1,
+      limitPriceSubCents: 10_000,
+      timeInForce: 'gfd',
+      marketHours: 'regular_hours',
+      ack0dte: false,
+      ackWideSpread: false,
+    });
+    expect(shorterBtoUncovered.estimatedCollateralCents).toBeGreaterThanOrEqual(1_200_000);
+
+    // 3. Enforce dte < 0 (CONTRACT_EXPIRED), invalid nickel tick ($1.03), and computeAvailableCloseQty on STC/BTC
+    const expiredEval = engine.evaluateMultiLegGuards({
+      accountNumber: 'ACCT-A',
+      symbol: 'SPX',
+      strategy: 'bear_call_spread',
+      direction: 'credit',
+      legs: [
+        { ...baseLegs[0]!, expirationDate: '2026-06-10' },
+        baseLegs[1]!,
+      ],
+      quantity: 1,
+      limitPriceSubCents: 10_300, // invalid nickel increment ($1.03)
+      timeInForce: 'gfd',
+      marketHours: 'regular_hours',
+      ack0dte: false,
+      ackWideSpread: false,
+    });
+    expect(expiredEval.checks.some((c) => c.code === GUARD_CHECK_CODES.CONTRACT_EXPIRED)).toBe(true);
+    expect(expiredEval.checks.some((c) => c.code === GUARD_CHECK_CODES.INVALID_TICK_INCREMENT)).toBe(true);
+
+    // Closing leg exceeds available close qty due to working broker close order
+    positions = [
+      makePosition({
+        optionId: 'opt-call-600',
+        symbol: 'SPX',
+        positionType: 'long',
+        quantity: 2,
+        availableQty: 2,
+      }),
+    ];
+    brokerOrders = [
+      {
+        brokerOrderId: 'brk-close-1',
+        accountNumber: 'ACCT-A',
+        chainSymbol: 'SPX',
+        legs: [{ optionId: 'opt-call-600', side: 'sell', positionEffect: 'close', ratioQuantity: 1 }],
+        isMultiLeg: false,
+        quantity: 2,
+        processedQuantity: 0,
+        remainingQuantity: 2,
+        limitPriceSubCents: 10_000,
+        orderType: 'limit',
+        timeInForce: 'gfd',
+        state: 'confirmed',
+        isReplaceable: false,
+        createdAtMs: clock.now(),
+        updatedAtMs: clock.now(),
+      },
+    ];
+    const overCloseEval = engine.evaluateMultiLegGuards({
+      accountNumber: 'ACCT-A',
+      symbol: 'SPX',
+      strategy: 'custom',
+      direction: 'credit',
+      legs: [
+        { ...baseLegs[0]!, action: 'STC' },
+        { ...baseLegs[1]!, action: 'BTO' },
+      ],
+      quantity: 1,
+      limitPriceSubCents: 10_000,
+      timeInForce: 'gfd',
+      marketHours: 'regular_hours',
+      ack0dte: false,
+      ackWideSpread: false,
+    });
+    expect(overCloseEval.checks.some((c) => c.code === GUARD_CHECK_CODES.EXCEEDS_AVAILABLE_LONG_QTY)).toBe(true);
+    brokerOrders = [];
+
+    // Symbol-aware session check: Tue 2026-06-16 16:05 ET -> SPY (ETF 4:15 PM) is open while AAPL (4:00 PM) is CLOSED
+    const fourOhFiveEt = Date.UTC(2026, 5, 16, 20, 5, 0);
+    clock.setNow(fourOhFiveEt);
+    const spy405Eval = engine.evaluateMultiLegGuards({
+      accountNumber: 'ACCT-A',
+      symbol: 'SPY',
+      strategy: 'bull_call_spread',
+      direction: 'debit',
+      legs: [
+        { ...baseLegs[0]!, optionId: 'opt-spy-1', symbol: 'SPY', action: 'BTO' },
+        { ...baseLegs[1]!, optionId: 'opt-spy-2', symbol: 'SPY', action: 'STO' },
+      ],
+      quantity: 1,
+      limitPriceSubCents: 10_000,
+      timeInForce: 'gfd',
+      marketHours: 'regular_hours',
+      ack0dte: false,
+      ackWideSpread: false,
+    });
+    expect(spy405Eval.checks.some((c) => c.code === GUARD_CHECK_CODES.MARKET_CLOSED)).toBe(false);
+    const aapl405Eval = engine.evaluateMultiLegGuards({
+      accountNumber: 'ACCT-A',
+      symbol: 'AAPL',
+      strategy: 'bull_call_spread',
+      direction: 'debit',
+      legs: [
+        { ...baseLegs[0]!, optionId: 'opt-aapl-1', symbol: 'AAPL', action: 'BTO' },
+        { ...baseLegs[1]!, optionId: 'opt-aapl-2', symbol: 'AAPL', action: 'STO' },
+      ],
+      quantity: 1,
+      limitPriceSubCents: 10_000,
+      timeInForce: 'gfd',
+      marketHours: 'regular_hours',
+      ack0dte: false,
+      ackWideSpread: false,
+    });
+    expect(aapl405Eval.checks.some((c) => c.code === GUARD_CHECK_CODES.MARKET_CLOSED)).toBe(true);
+    clock.setNow(OPEN_MARKET_NOW_MS);
+
+    // 4. Reject submitMultiLegOrder while startupReconciling is true
+    (engine as unknown as { startupReconciling: boolean }).startupReconciling = true;
+    await expect(
+      engine.submitMultiLegOrder({
+        refId: '11111111-1111-4111-8111-111111111111',
+        intent: {
+          accountNumber: 'ACCT-A',
+          symbol: 'SPX',
+          strategy: 'bear_call_spread',
+          direction: 'credit',
+          legs: baseLegs,
+          quantity: 1,
+          limitPriceSubCents: 10_500,
+          timeInForce: 'gfd',
+          marketHours: 'regular_hours',
+          ack0dte: false,
+          ackWideSpread: false,
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'STARTUP_RECONCILING', statusCode: 503 });
+    (engine as unknown as { startupReconciling: boolean }).startupReconciling = false;
+
+    // 5. ACK upserts brokerOrder into cache AND formats limitPrice using leg minTicks
+    placeMultiLegSpy.mockResolvedValueOnce({
+      brokerOrderId: 'brk-ml-1',
+      refId: '22222222-2222-4222-8222-222222222222',
+      accountNumber: 'ACCT-A',
+      chainSymbol: 'SPX',
+      legs: [
+        { optionId: 'opt-call-600', side: 'sell', positionEffect: 'open', ratioQuantity: 1 },
+        { optionId: 'opt-call-605', side: 'buy', positionEffect: 'open', ratioQuantity: 1 },
+      ],
+      isMultiLeg: true,
+      quantity: 1,
+      processedQuantity: 0,
+      remainingQuantity: 1,
+      limitPriceSubCents: 10_500,
+      orderType: 'limit',
+      timeInForce: 'gfd',
+      state: 'confirmed',
+      isReplaceable: false,
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    });
+    const mlRes = await engine.submitMultiLegOrder({
+      refId: '22222222-2222-4222-8222-222222222222',
+      intent: {
+        accountNumber: 'ACCT-A',
+        symbol: 'SPX',
+        strategy: 'bear_call_spread',
+        direction: 'credit',
+        legs: baseLegs,
+        quantity: 1,
+        limitPriceSubCents: 10_500,
+        timeInForce: 'gfd',
+        marketHours: 'regular_hours',
+        ack0dte: false,
+        ackWideSpread: false,
+      },
+    });
+    expect(mlRes.order.state).toBe('ACCEPTED_WORKING');
+    expect(brokerOrders.some((b) => b.brokerOrderId === 'brk-ml-1')).toBe(true);
+    expect((placeMultiLegSpy.mock.calls[0]![0] as { limitPriceDecimal: string }).limitPriceDecimal).toBe('1.05');
+
+    // 6. Ambiguous submit error marks RECONCILING and reconciles multi-leg order by fallback tuple (even without refId echo)
+    const ambigBrokerOrder: BrokerOrder = {
+      brokerOrderId: 'brk-ml-ambig',
+      refId: null, // omitted by broker -> exercises multi-leg tuple fallback!
+      accountNumber: 'ACCT-A',
+      chainSymbol: 'SPX',
+      legs: [
+        { optionId: 'opt-call-600', side: 'sell', positionEffect: 'open', ratioQuantity: 1 },
+        { optionId: 'opt-call-605', side: 'buy', positionEffect: 'open', ratioQuantity: 1 },
+      ],
+      isMultiLeg: true,
+      quantity: 1,
+      processedQuantity: 0,
+      remainingQuantity: 1,
+      limitPriceSubCents: 11_000,
+      orderType: 'limit',
+      timeInForce: 'gfd',
+      state: 'confirmed',
+      isReplaceable: false,
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    };
+    placeMultiLegSpy.mockRejectedValueOnce(new Error('504 Gateway Timeout'));
+    getOptionOrdersSpy.mockResolvedValueOnce([ambigBrokerOrder]);
+    const recRes = await engine.submitMultiLegOrder({
+      refId: '33333333-3333-4333-8333-333333333333',
+      intent: {
+        accountNumber: 'ACCT-A',
+        symbol: 'SPX',
+        strategy: 'bear_call_spread',
+        direction: 'credit',
+        legs: baseLegs,
+        quantity: 1,
+        limitPriceSubCents: 11_000,
+        timeInForce: 'gfd',
+        marketHours: 'regular_hours',
+        ack0dte: false,
+        ackWideSpread: false,
+      },
+    });
+    expect(recRes.order.state).toBe('ACCEPTED_WORKING');
+    expect(recRes.order.brokerOrderId).toBe('brk-ml-ambig');
+
+    // 7. Active saga on leg 2 blocks multi-leg submission atomically
+    ledger.insertSaga({
+      id: 'saga-leg2-lock',
+      sagaType: 'REPLACE',
+      accountNumber: 'ACCT-A',
+      optionId: 'opt-call-605',
+      state: 'RUNNING',
+      context: {},
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    });
+    await expect(
+      engine.submitMultiLegOrder({
+        refId: '44444444-4444-4444-8444-444444444444',
+        intent: {
+          accountNumber: 'ACCT-A',
+          symbol: 'SPX',
+          strategy: 'bear_call_spread',
+          direction: 'credit',
+          legs: baseLegs,
+          quantity: 1,
+          limitPriceSubCents: 10_500,
+          timeInForce: 'gfd',
+          marketHours: 'regular_hours',
+          ack0dte: false,
+          ackWideSpread: false,
+        },
+      }),
+    ).rejects.toMatchObject({ code: 'CONTRACT_LOCKED', statusCode: 409 });
+
+    ledger.close();
+  });
+
+  it('walkOrder Path A transitions localParent to REPLACING before replaceOptionOrder so ambiguous timeout runs recovery', async () => {
+    const clock = new FakeClock(OPEN_MARKET_NOW_MS);
+    const ledger = new SqliteLedger(':memory:');
+    ledger.saveRiskPolicy({ ...DEFAULT_RISK_POLICY, mode: 'LIVE' }, clock.now());
+
+    const quote = makeQuote({ bidSubCents: 20_000, askSubCents: 22_000, quoteAsOfMs: clock.now() });
+    const brokerOrder: BrokerOrder = {
+      brokerOrderId: 'brk-patha-1',
+      refId: '55555555-5555-4555-8555-555555555555',
+      accountNumber: 'ACCT-A',
+      chainSymbol: 'SPY',
+      legs: [{ optionId: quote.optionId, side: 'buy', positionEffect: 'open', ratioQuantity: 1 }],
+      isMultiLeg: false,
+      quantity: 1,
+      processedQuantity: 0,
+      remainingQuantity: 1,
+      limitPriceSubCents: 20_500,
+      orderType: 'limit',
+      timeInForce: 'gfd',
+      state: 'confirmed',
+      isReplaceable: true,
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    };
+    let brokerOrders: BrokerOrder[] = [brokerOrder];
+    const localParent = ledger.insertOrder({
+      id: 'local-patha-1',
+      refId: brokerOrder.refId!,
+      payloadHash: 'hash-patha',
+      brokerOrderId: brokerOrder.brokerOrderId,
+      parentOrderId: null,
+      sagaId: null,
+      accountNumber: 'ACCT-A',
+      assetClass: 'option',
+      symbol: 'SPY',
+      optionId: quote.optionId,
+      contractLabel: 'SPY 2026-06-26 $550C',
+      action: 'BTO',
+      orderType: 'limit',
+      side: 'buy',
+      positionEffect: 'open',
+      quantity: 1,
+      filledQuantity: 0,
+      limitPriceSubCents: 20_500,
+      multiplier: 100,
+      state: 'ACCEPTED_WORKING',
+      rejectReason: null,
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    });
+
+    const stateProvider: BrokerStateProvider = {
+      getAccounts: () => [
+        {
+          accountNumber: 'ACCT-A',
+          type: 'margin',
+          brokerageAccountType: 'individual',
+          agenticAllowed: true,
+          optionLevel: 'level_3',
+          state: 'active',
+        },
+      ],
+      getActiveAccountNumber: () => 'ACCT-A',
+      getPortfolio: () => ({
+        accountNumber: 'ACCT-A',
+        totalValueCents: 10_000_000,
+        equityValueCents: 5_000_000,
+        optionsValueCents: 0,
+        cashCents: 5_000_000,
+        buyingPowerCents: 5_000_000,
+        optionsBuyingPowerCents: 5_000_000,
+        dayPnlCents: 0,
+        dayPnlPct: 0,
+        asOfMs: clock.now(),
+      }),
+      getOptionPositions: () => [],
+      getBrokerOrders: () => brokerOrders,
+      getQuote: () => quote,
+      upsertQuote: () => {},
+      updateBrokerOrders: (orders) => {
+        brokerOrders = orders;
+      },
+      updateOptionPositions: () => {},
+    };
+
+    let stateAtReplaceCall: string | undefined;
+    const mcpClient = {
+      getTransportState: () => 'READY',
+      getCapabilities: () => ({ hasReplaceOptionOrder: true }),
+      getServerClockOffsetMs: () => 0,
+      replaceOptionOrder: vi.fn(async () => {
+        stateAtReplaceCall = ledger.findOrderById(localParent.id)?.state;
+        throw new Error('504 Gateway Timeout during replace');
+      }),
+      // Broker unreachable during recovery -> forces NEEDS_MANUAL_INTERVENTION (only reachable if REPLACING!)
+      getOptionOrders: vi.fn(async () => {
+        throw new Error('broker temporarily unreachable');
+      }),
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const engine = new ExecutionEngine({
+      ledger,
+      mcpClient,
+      stateProvider,
+      clock,
+      ignoreMarketClosed: true,
+    });
+
+    await expect(
+      engine.walkOrder({
+        brokerOrderId: brokerOrder.brokerOrderId,
+        newLimitPriceSubCents: 21_000,
+        ackCollarOverride: false,
+      }),
+    ).rejects.toThrow(/504 Gateway Timeout/);
+
+    expect(stateAtReplaceCall).toBe('REPLACING');
+    expect(ledger.findOrderById(localParent.id)?.state).toBe('NEEDS_MANUAL_INTERVENTION');
+    expect(ledger.listActiveSagas()).toHaveLength(0);
+
+    ledger.close();
+  });
+
+  it('Round-2 H-2 & M-4: persists multi-leg option IDs in SQLite across restart (locking/unlocking leg 2), preempts submitMultiLegOrder on CancelEpoch with watchPendingCancelSettlement, and counts roll-spread daily opening exposure', async () => {
+    const ledger = new SqliteLedger(':memory:');
+    const clock = new FakeClock(OPEN_MARKET_NOW_MS);
+    ledger.saveRiskPolicy(
+      { ...DEFAULT_RISK_POLICY, mode: 'LIVE', allowShortOptions: true, maxNotionalPerOrderCents: 10_000_000 },
+      clock.now(),
+    );
+
+    const leg1Id = 'opt-roll-close-leg1';
+    const leg2Id = 'opt-roll-open-leg2';
+    const positions: OptionPosition[] = [
+      makePosition({
+        optionId: leg1Id,
+        symbol: 'SPY',
+        expirationDate: '2026-06-26',
+        strikeSubCents: 5_500_000,
+        optionType: 'call',
+        positionType: 'long',
+        quantity: 2,
+        availableQty: 2,
+      }),
+    ];
+    let brokerOrders: BrokerOrder[] = [];
+    const quotes = new Map<string, OptionContractQuote>([
+      [leg1Id, makeQuote({ optionId: leg1Id, symbol: 'SPY', expirationDate: '2026-06-26', strikeSubCents: 5_500_000 })],
+      [leg2Id, makeQuote({ optionId: leg2Id, symbol: 'SPY', expirationDate: '2026-07-17', strikeSubCents: 5_600_000 })],
+    ]);
+
+    const stateProvider: BrokerStateProvider = {
+      getAccounts: () => [
+        {
+          accountNumber: 'ACCT-A',
+          type: 'margin',
+          brokerageAccountType: 'individual',
+          agenticAllowed: true,
+          optionLevel: 'level_3',
+          state: 'active',
+        },
+      ],
+      getActiveAccountNumber: () => 'ACCT-A',
+      getPortfolio: () => ({
+        accountNumber: 'ACCT-A',
+        totalValueCents: 20_000_000,
+        equityValueCents: 5_000_000,
+        optionsValueCents: 0,
+        cashCents: 15_000_000,
+        buyingPowerCents: 15_000_000,
+        optionsBuyingPowerCents: 15_000_000,
+        dayPnlCents: 0,
+        dayPnlPct: 0,
+        asOfMs: clock.now(),
+      }),
+      getOptionPositions: () => positions,
+      getBrokerOrders: () => brokerOrders,
+      getQuote: (id) => quotes.get(id) ?? null,
+      upsertQuote: (q) => quotes.set(q.optionId, q),
+      updateBrokerOrders: (orders) => {
+        brokerOrders = orders;
+      },
+      updateOptionPositions: () => {},
+    };
+
+    // 1. Roll spread with leg 0 closing (STC) and leg 1 opening (BTO) lands in RECONCILING after timeout
+    const mcp1 = {
+      getTransportState: () => 'READY',
+      getCapabilities: () => ({ hasPlaceMultiLegOptionOrder: true }),
+      getServerClockOffsetMs: () => 0,
+      placeMultiLegOptionOrder: vi.fn(async () => {
+        throw new Error('504 Gateway Timeout');
+      }),
+      getOptionOrders: vi.fn(async () => {
+        throw new Error('broker down');
+      }),
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const engine1 = new ExecutionEngine({
+      ledger,
+      mcpClient: mcp1,
+      stateProvider,
+      clock,
+      ignoreMarketClosed: true,
+      reconcilePollDelayMs: 0,
+    });
+
+    const rollRes = await engine1.submitMultiLegOrder({
+      refId: 'aaaaaaaa-1111-4111-8111-111111111111',
+      intent: {
+        accountNumber: 'ACCT-A',
+        symbol: 'SPY',
+        strategy: 'custom',
+        direction: 'debit',
+        quantity: 2,
+        limitPriceSubCents: 15_000, // $1.50 * 2 * 100 = $300 = 30_000 cents
+        timeInForce: 'gfd',
+        marketHours: 'regular_hours',
+        ack0dte: false,
+        ackWideSpread: false,
+        legs: [
+          {
+            optionId: leg1Id,
+            symbol: 'SPY',
+            strikeSubCents: 5_500_000,
+            expirationDate: '2026-06-26',
+            optionType: 'call',
+            action: 'STC',
+            ratioQuantity: 1,
+          },
+          {
+            optionId: leg2Id,
+            symbol: 'SPY',
+            strikeSubCents: 5_600_000,
+            expirationDate: '2026-07-17',
+            optionType: 'call',
+            action: 'BTO',
+            ratioQuantity: 1,
+          },
+        ],
+      },
+    });
+    expect(rollRes.order.state).toBe('RECONCILING');
+    expect(rollRes.order.positionEffect).toBe('close'); // leg 0 is STC!
+
+    // M-4: Roll spread with leg 0 closing and leg 1 opening MUST count its opening_exposure_cents in daily open notional!
+    expect(ledger.computeDailyOpenNotionalUsedCents(clock.now() - 10_000, 'ACCT-A')).toBe(30_000);
+
+    // 2. Simulate full crash/restart: brand-new ExecutionEngine on same SQLite DB
+    const mcp2 = {
+      getTransportState: () => 'DISCONNECTED',
+      getCapabilities: () => ({ hasPlaceMultiLegOptionOrder: true }),
+      getServerClockOffsetMs: () => 0,
+    } as unknown as OfficialRobinhoodMcpClient;
+    const engine2 = new ExecutionEngine({
+      ledger,
+      mcpClient: mcp2,
+      stateProvider,
+      clock,
+      ignoreMarketClosed: true,
+    });
+    await engine2.reconcileOnStartup();
+
+    // Leg 2 is STILL detected as locked in SQLite after restart!
+    const leg2Locks = ledger.findLockingOrdersByOptionId(leg2Id, undefined, 'ACCT-A');
+    expect(leg2Locks).toHaveLength(1);
+    expect(leg2Locks[0]?.id).toBe(rollRes.order.id);
+
+    // forceUnlockContract on leg 2 unlocks the stuck multi-leg order!
+    const unlocked = engine2.forceUnlockContract(leg2Id, 'Verified at broker', undefined, 'ACCT-A');
+    expect(unlocked).toHaveLength(1);
+    expect(unlocked[0]?.id).toBe(rollRes.order.id);
+    expect(ledger.findLockingOrdersByOptionId(leg2Id, undefined, 'ACCT-A')).toHaveLength(0);
+
+    // 3. submitMultiLegOrder CancelEpoch preemption during flight + watchPendingCancelSettlement on unexpanded ACK
+    let resolvePlace!: (bo: BrokerOrder) => void;
+    const placeStarted = new Promise<void>((res) => {
+      // resolved inside mock
+      void res;
+    });
+    void placeStarted;
+    let signalPlaceStarted!: () => void;
+    const placeStartedPromise = new Promise<void>((r) => {
+      signalPlaceStarted = r;
+    });
+    const cancelSpy = vi.fn(async () => ({ cancelled: true as const, brokerOrderId: 'brk-ml-preempt' }));
+    const getOptionOrderById = vi.fn(async (): Promise<BrokerOrder> => ({
+      brokerOrderId: 'brk-ml-preempt',
+      accountNumber: 'ACCT-A',
+      chainSymbol: 'SPY',
+      legs: [
+        { optionId: leg1Id, side: 'sell', positionEffect: 'close', ratioQuantity: 1 },
+        { optionId: leg2Id, side: 'buy', positionEffect: 'open', ratioQuantity: 1 },
+      ],
+      isMultiLeg: true,
+      quantity: 1,
+      processedQuantity: 0,
+      remainingQuantity: 0,
+      limitPriceSubCents: 10_000,
+      direction: 'debit',
+      timeInForce: 'gfd',
+      state: 'cancelled',
+      isCancelable: false,
+      isReplaceable: false,
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    }));
+    const mcp3 = {
+      getTransportState: () => 'READY',
+      getCapabilities: () => ({ hasPlaceMultiLegOptionOrder: true }),
+      getServerClockOffsetMs: () => 0,
+      placeMultiLegOptionOrder: vi.fn(() => {
+        signalPlaceStarted();
+        return new Promise<BrokerOrder>((resolve) => {
+          resolvePlace = resolve;
+        });
+      }),
+      cancelOptionOrder: cancelSpy,
+      getOptionOrderById,
+      getOptionOrders: vi.fn(async () => []),
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const engine3 = new ExecutionEngine({
+      ledger,
+      mcpClient: mcp3,
+      stateProvider,
+      clock,
+      ignoreMarketClosed: true,
+    });
+
+    const mlPromise = engine3.submitMultiLegOrder({
+      refId: 'bbbbbbbb-2222-4222-8222-222222222222',
+      intent: {
+        accountNumber: 'ACCT-A',
+        symbol: 'SPY',
+        strategy: 'custom',
+        direction: 'debit',
+        quantity: 1,
+        limitPriceSubCents: 10_000,
+        timeInForce: 'gfd',
+        marketHours: 'regular_hours',
+        ack0dte: false,
+        ackWideSpread: false,
+        legs: [
+          {
+            optionId: leg1Id,
+            symbol: 'SPY',
+            strikeSubCents: 5_500_000,
+            expirationDate: '2026-06-26',
+            optionType: 'call',
+            action: 'STC',
+            ratioQuantity: 1,
+          },
+          {
+            optionId: leg2Id,
+            symbol: 'SPY',
+            strikeSubCents: 5_600_000,
+            expirationDate: '2026-07-17',
+            optionType: 'call',
+            action: 'BTO',
+            ratioQuantity: 1,
+          },
+        ],
+      },
+    });
+    await placeStartedPromise;
+
+    // Bump ONLY leg 2's cancelEpoch while placeMultiLegOptionOrder is in flight!
+    (engine3 as unknown as { bumpCancelEpoch: (optId?: string) => void }).bumpCancelEpoch(leg2Id);
+
+    resolvePlace({
+      brokerOrderId: 'brk-ml-preempt',
+      refId: 'bbbbbbbb-2222-4222-8222-222222222222',
+      accountNumber: 'ACCT-A',
+      chainSymbol: 'SPY',
+      legs: [
+        { optionId: leg1Id, side: 'sell', positionEffect: 'close', ratioQuantity: 1 },
+        { optionId: leg2Id, side: 'buy', positionEffect: 'open', ratioQuantity: 1 },
+      ],
+      isMultiLeg: true,
+      quantity: 1,
+      processedQuantity: 0,
+      remainingQuantity: 1,
+      limitPriceSubCents: 10_000,
+      direction: 'debit',
+      timeInForce: 'gfd',
+      state: 'confirmed',
+      isCancelable: true,
+      isReplaceable: false,
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    });
+
+    const mlResult = await mlPromise;
+    expect(cancelSpy).toHaveBeenCalledWith('brk-ml-preempt', 'ACCT-A');
+    expect(mlResult.order.state).toBe('CANCEL_REQUESTED');
+
+    // Advance FakeClock past first watchPendingCancelSettlement backoff (250ms) -> settles to CANCELLED!
+    await clock.advance(300);
+    expect(getOptionOrderById).toHaveBeenCalledWith('brk-ml-preempt', 'ACCT-A');
+    expect(ledger.findOrderById(mlResult.order.id)?.state).toBe('CANCELLED');
+
+    engine3.abortAllActiveChases();
+    ledger.close();
+  });
+
+  it('Round-2 H-3: evaluates multi-leg short collateral subtracting package credit ONCE and summing different-expiration wings', () => {
+    const ledger = new SqliteLedger(':memory:');
+    const clock = new FakeClock(OPEN_MARKET_NOW_MS);
+    ledger.saveRiskPolicy(
+      { ...DEFAULT_RISK_POLICY, mode: 'LIVE', allowShortOptions: true, maxNotionalPerOrderCents: 50_000_000 },
+      clock.now(),
+    );
+    const stateProvider: BrokerStateProvider = {
+      getAccounts: () => [
+        {
+          accountNumber: 'ACCT-A',
+          type: 'margin',
+          brokerageAccountType: 'individual',
+          agenticAllowed: true,
+          optionLevel: 'level_3',
+          state: 'active',
+        },
+      ],
+      getActiveAccountNumber: () => 'ACCT-A',
+      getPortfolio: () => ({
+        accountNumber: 'ACCT-A',
+        totalValueCents: 50_000_000,
+        equityValueCents: 0,
+        optionsValueCents: 0,
+        cashCents: 50_000_000,
+        buyingPowerCents: 50_000_000,
+        optionsBuyingPowerCents: 50_000_000,
+        dayPnlCents: 0,
+        dayPnlPct: 0,
+        asOfMs: clock.now(),
+      }),
+      getOptionPositions: () => [],
+      getBrokerOrders: () => [],
+      getQuote: () => null,
+      upsertQuote: () => {},
+      updateBrokerOrders: () => {},
+      updateOptionPositions: () => {},
+    };
+    const mcpClient = {
+      getTransportState: () => 'READY',
+      getCapabilities: () => ({ hasPlaceMultiLegOptionOrder: true }),
+      getServerClockOffsetMs: () => 0,
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const engine = new ExecutionEngine({
+      ledger,
+      mcpClient,
+      stateProvider,
+      clock,
+      ignoreMarketClosed: true,
+    });
+
+    // 1. Covered put vertical ($5 wide = $500) + 1 uncovered STO $90 put ($9,000) for $4.00 package credit ($400):
+    //    Total gross = 50_000 + 900_000 = 950_000 cents. Subtract package credit ONCE -> 910_000 cents (NOT 870_000!).
+    const ratioPutEval = engine.evaluateMultiLegGuards({
+      accountNumber: 'ACCT-A',
+      symbol: 'SPY',
+      strategy: 'custom',
+      direction: 'credit',
+      quantity: 1,
+      limitPriceSubCents: 40_000, // $4.00 credit
+      timeInForce: 'gfd',
+      marketHours: 'regular_hours',
+      ack0dte: false,
+      ackWideSpread: false,
+      legs: [
+        { optionId: 'p-100', symbol: 'SPY', strikeSubCents: 1_000_000, expirationDate: '2026-07-17', optionType: 'put', action: 'STO', ratioQuantity: 1 },
+        { optionId: 'p-95', symbol: 'SPY', strikeSubCents: 950_000, expirationDate: '2026-07-17', optionType: 'put', action: 'BTO', ratioQuantity: 1 },
+        { optionId: 'p-90', symbol: 'SPY', strikeSubCents: 900_000, expirationDate: '2026-07-17', optionType: 'put', action: 'STO', ratioQuantity: 1 },
+      ],
+    });
+    expect(ratioPutEval.estimatedCollateralCents).toBe(910_000);
+
+    // 2. 2x uncovered STO puts ($100P each = $20,000 gross) for $5.00 credit ($500):
+    //    Subtract package credit ONCE -> 1_950_000 cents (NOT 1_900_000!).
+    const doubleUncoveredPut = engine.evaluateMultiLegGuards({
+      accountNumber: 'ACCT-A',
+      symbol: 'SPY',
+      strategy: 'custom',
+      direction: 'credit',
+      quantity: 1,
+      limitPriceSubCents: 50_000, // $5.00 credit
+      timeInForce: 'gfd',
+      marketHours: 'regular_hours',
+      ack0dte: false,
+      ackWideSpread: false,
+      legs: [
+        { optionId: 'p-100a', symbol: 'SPY', strikeSubCents: 1_000_000, expirationDate: '2026-07-17', optionType: 'put', action: 'STO', ratioQuantity: 2 },
+        { optionId: 'c-200', symbol: 'SPY', strikeSubCents: 2_000_000, expirationDate: '2026-07-17', optionType: 'call', action: 'BTO', ratioQuantity: 1 },
+      ],
+    });
+    expect(doubleUncoveredPut.estimatedCollateralCents).toBe(1_950_000);
+
+    // 3. Iron Condor SAME expiration: $5 wide call ($500) & $10 wide put ($1,000), $3.00 credit ($300)
+    //    Same expiration -> Math.max(50_000, 100_000) - 30_000 = 70_000 cents!
+    const sameExpCondor = engine.evaluateMultiLegGuards({
+      accountNumber: 'ACCT-A',
+      symbol: 'SPY',
+      strategy: 'iron_condor',
+      direction: 'credit',
+      quantity: 1,
+      limitPriceSubCents: 30_000,
+      timeInForce: 'gfd',
+      marketHours: 'regular_hours',
+      ack0dte: false,
+      ackWideSpread: false,
+      legs: [
+        { optionId: 'ic-c-600', symbol: 'SPY', strikeSubCents: 6_000_000, expirationDate: '2026-07-17', optionType: 'call', action: 'STO', ratioQuantity: 1 },
+        { optionId: 'ic-c-605', symbol: 'SPY', strikeSubCents: 6_050_000, expirationDate: '2026-07-17', optionType: 'call', action: 'BTO', ratioQuantity: 1 },
+        { optionId: 'ic-p-550', symbol: 'SPY', strikeSubCents: 5_500_000, expirationDate: '2026-07-17', optionType: 'put', action: 'STO', ratioQuantity: 1 },
+        { optionId: 'ic-p-540', symbol: 'SPY', strikeSubCents: 5_400_000, expirationDate: '2026-07-17', optionType: 'put', action: 'BTO', ratioQuantity: 1 },
+      ],
+    });
+    expect(sameExpCondor.estimatedCollateralCents).toBe(70_000);
+
+    // 4. Different-expiration call vertical (2026-07-17, $5 wide) + put vertical (2026-08-21, $10 wide), $3.00 credit:
+    //    Different expirations -> SUM(50_000 + 100_000) - 30_000 = 120_000 cents!
+    const diffExpCondor = engine.evaluateMultiLegGuards({
+      accountNumber: 'ACCT-A',
+      symbol: 'SPY',
+      strategy: 'custom',
+      direction: 'credit',
+      quantity: 1,
+      limitPriceSubCents: 30_000,
+      timeInForce: 'gfd',
+      marketHours: 'regular_hours',
+      ack0dte: false,
+      ackWideSpread: false,
+      legs: [
+        { optionId: 'dc-c-600', symbol: 'SPY', strikeSubCents: 6_000_000, expirationDate: '2026-07-17', optionType: 'call', action: 'STO', ratioQuantity: 1 },
+        { optionId: 'dc-c-605', symbol: 'SPY', strikeSubCents: 6_050_000, expirationDate: '2026-07-17', optionType: 'call', action: 'BTO', ratioQuantity: 1 },
+        { optionId: 'dc-p-550', symbol: 'SPY', strikeSubCents: 5_500_000, expirationDate: '2026-08-21', optionType: 'put', action: 'STO', ratioQuantity: 1 },
+        { optionId: 'dc-p-540', symbol: 'SPY', strikeSubCents: 5_400_000, expirationDate: '2026-08-21', optionType: 'put', action: 'BTO', ratioQuantity: 1 },
+      ],
+    });
+    expect(diffExpCondor.estimatedCollateralCents).toBe(120_000);
+
+    ledger.close();
+  });
+
+  it('Round-2 H-4 & M-3: options native replace timeout recovery re-binds brk-new when brk-old is cancelled, escalates if open-orders fetch fails, and starts watchPendingCancelSettlement on preemption unexpanded ACKs', async () => {
+    const ledger = new SqliteLedger(':memory:');
+    const clock = new FakeClock(OPEN_MARKET_NOW_MS);
+    ledger.saveRiskPolicy(
+      { ...DEFAULT_RISK_POLICY, mode: 'LIVE', maxNotionalPerOrderCents: 5_000_000 },
+      clock.now(),
+    );
+    const quote = makeQuote({ bidSubCents: 20_000, askSubCents: 21_000, quoteAsOfMs: clock.now() });
+    let brokerOrders: BrokerOrder[] = [
+      {
+        brokerOrderId: 'brk-opt-old',
+        refId: 'cccccccc-3333-4333-8333-333333333333',
+        accountNumber: 'ACCT-A',
+        chainSymbol: 'SPY',
+        legs: [{ optionId: quote.optionId, side: 'buy', positionEffect: 'open', ratioQuantity: 1 }],
+        isMultiLeg: false,
+        quantity: 2,
+        processedQuantity: 0,
+        remainingQuantity: 2,
+        limitPriceSubCents: 20_500,
+        direction: 'debit',
+        timeInForce: 'gfd',
+        state: 'confirmed',
+        isCancelable: true,
+        isReplaceable: true,
+        createdAtMs: clock.now() - 5_000,
+        updatedAtMs: clock.now() - 5_000,
+      },
+    ];
+    const localParent = ledger.insertOrder({
+      id: 'local-opt-h4',
+      refId: 'cccccccc-3333-4333-8333-333333333333',
+      payloadHash: 'hash-h4-opt',
+      brokerOrderId: 'brk-opt-old',
+      parentOrderId: null,
+      sagaId: null,
+      accountNumber: 'ACCT-A',
+      assetClass: 'option',
+      symbol: 'SPY',
+      optionId: quote.optionId,
+      contractLabel: 'SPY 2026-06-26 $550C',
+      action: 'BTO',
+      orderType: 'limit',
+      side: 'buy',
+      positionEffect: 'open',
+      quantity: 2,
+      filledQuantity: 0,
+      limitPriceSubCents: 20_500,
+      multiplier: 100,
+      state: 'ACCEPTED_WORKING',
+      rejectReason: null,
+      createdAtMs: clock.now() - 5_000,
+      updatedAtMs: clock.now() - 5_000,
+    });
+
+    const stateProvider: BrokerStateProvider = {
+      getAccounts: () => [
+        {
+          accountNumber: 'ACCT-A',
+          type: 'margin',
+          brokerageAccountType: 'individual',
+          agenticAllowed: true,
+          optionLevel: 'level_3',
+          state: 'active',
+        },
+      ],
+      getActiveAccountNumber: () => 'ACCT-A',
+      getPortfolio: () => ({
+        accountNumber: 'ACCT-A',
+        totalValueCents: 10_000_000,
+        equityValueCents: 5_000_000,
+        optionsValueCents: 0,
+        cashCents: 5_000_000,
+        buyingPowerCents: 5_000_000,
+        optionsBuyingPowerCents: 5_000_000,
+        dayPnlCents: 0,
+        dayPnlPct: 0,
+        asOfMs: clock.now(),
+      }),
+      getOptionPositions: () => [],
+      getBrokerOrders: () => brokerOrders,
+      getQuote: () => quote,
+      upsertQuote: () => {},
+      updateBrokerOrders: (orders) => {
+        brokerOrders = orders;
+      },
+      updateOptionPositions: () => {},
+    };
+
+    const getOptionOrderById = vi.fn(async (id: string): Promise<BrokerOrder | null> => {
+      if (id === 'brk-opt-old') {
+        return {
+          ...brokerOrders[0]!,
+          brokerOrderId: 'brk-opt-old',
+          state: 'cancelled',
+          remainingQuantity: 0,
+        };
+      }
+      if (id === 'brk-opt-new') {
+        return {
+          ...brokerOrders[0]!,
+          brokerOrderId: 'brk-opt-new',
+          state: 'cancelled',
+          remainingQuantity: 0,
+        };
+      }
+      return null;
+    });
+    const getOptionOrders = vi.fn(async (): Promise<BrokerOrder[]> => [
+      {
+        brokerOrderId: 'brk-opt-new',
+        accountNumber: 'ACCT-A',
+        chainSymbol: 'SPY',
+        legs: [{ optionId: quote.optionId, side: 'buy', positionEffect: 'open', ratioQuantity: 1 }],
+        isMultiLeg: false,
+        quantity: 2,
+        processedQuantity: 1,
+        remainingQuantity: 1,
+        limitPriceSubCents: 21_000,
+        direction: 'debit',
+        timeInForce: 'gfd',
+        state: 'partially_filled',
+        isCancelable: true,
+        isReplaceable: true,
+        createdAtMs: clock.now() + 100,
+        updatedAtMs: clock.now() + 100,
+      },
+    ]);
+
+    const mcpClient = {
+      getTransportState: () => 'READY',
+      getCapabilities: () => ({ hasReplaceOptionOrder: true }),
+      getServerClockOffsetMs: () => 0,
+      replaceOptionOrder: vi.fn(async () => {
+        throw new Error('504 Gateway Timeout');
+      }),
+      getOptionOrderById,
+      getOptionOrders,
+      cancelOptionOrder: vi.fn(async (id: string) => ({ cancelled: true as const, brokerOrderId: id })),
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const engine = new ExecutionEngine({
+      ledger,
+      mcpClient,
+      stateProvider,
+      clock,
+      ignoreMarketClosed: true,
+    });
+
+    // H-4 Case 1: brk-opt-old is cancelled, open orders reveal brk-opt-new -> re-binds instead of unlocking!
+    await expect(
+      engine.walkOrder({
+        brokerOrderId: 'brk-opt-old',
+        newLimitPriceSubCents: 21_000,
+        ackCollarOverride: false,
+      }),
+    ).rejects.toThrow(/504 Gateway Timeout/);
+
+    const rebound = ledger.findOrderById(localParent.id);
+    expect(rebound?.brokerOrderId).toBe('brk-opt-new');
+    expect(rebound?.state).toBe('PARTIALLY_FILLED');
+    expect(rebound?.filledQuantity).toBe(1);
+    expect(rebound?.limitPriceSubCents).toBe(21_000);
+
+    // H-4 Case 2: brk-opt-new is cancelled AND open-orders check throws -> escalates to NEEDS_MANUAL_INTERVENTION!
+    getOptionOrders.mockRejectedValueOnce(new Error('503 open orders unavailable'));
+    await expect(
+      engine.walkOrder({
+        brokerOrderId: 'brk-opt-new',
+        newLimitPriceSubCents: 21_500,
+        ackCollarOverride: false,
+      }),
+    ).rejects.toThrow(/504 Gateway Timeout/);
+    expect(ledger.findOrderById(localParent.id)?.state).toBe('NEEDS_MANUAL_INTERVENTION');
+
+    // M-3: submitOrder preemption cancel returning unexpanded { cancelled: true } starts watchPendingCancelSettlement
+    ledger.updateOrder(localParent.id, { state: 'CANCELLED', updatedAtMs: clock.now() });
+    let resolveSubmit!: (bo: BrokerOrder) => void;
+    let signalSubmitStarted!: () => void;
+    const submitStarted = new Promise<void>((r) => {
+      signalSubmitStarted = r;
+    });
+    (mcpClient as unknown as Record<string, unknown>)['placeOptionOrder'] = vi.fn(() => {
+      signalSubmitStarted();
+      return new Promise<BrokerOrder>((resolve) => {
+        resolveSubmit = resolve;
+      });
+    });
+    getOptionOrderById.mockImplementationOnce(async () => ({
+      brokerOrderId: 'brk-preempt-watch',
+      accountNumber: 'ACCT-A',
+      chainSymbol: 'SPY',
+      legs: [{ optionId: quote.optionId, side: 'buy', positionEffect: 'open', ratioQuantity: 1 }],
+      isMultiLeg: false,
+      quantity: 1,
+      processedQuantity: 0,
+      remainingQuantity: 0,
+      limitPriceSubCents: 20_500,
+      direction: 'debit',
+      timeInForce: 'gfd',
+      state: 'cancelled',
+      isCancelable: false,
+      isReplaceable: false,
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    }));
+
+    const submitP = engine.submitOrder({
+      refId: 'dddddddd-4444-4444-8444-444444444444',
+      intent: makeIntent({ limitPriceSubCents: 20_500 }),
+    });
+    await submitStarted;
+    (engine as unknown as { bumpCancelEpoch: (optId?: string) => void }).bumpCancelEpoch(quote.optionId);
+    resolveSubmit({
+      brokerOrderId: 'brk-preempt-watch',
+      refId: 'dddddddd-4444-4444-8444-444444444444',
+      accountNumber: 'ACCT-A',
+      chainSymbol: 'SPY',
+      legs: [{ optionId: quote.optionId, side: 'buy', positionEffect: 'open', ratioQuantity: 1 }],
+      isMultiLeg: false,
+      quantity: 1,
+      processedQuantity: 0,
+      remainingQuantity: 1,
+      limitPriceSubCents: 20_500,
+      direction: 'debit',
+      timeInForce: 'gfd',
+      state: 'confirmed',
+      isCancelable: true,
+      isReplaceable: false,
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    });
+    const submitRes = await submitP;
+    expect(submitRes.order.state).toBe('CANCEL_REQUESTED');
+
+    // Advance FakeClock -> watchPendingCancelSettlement polls & settles to CANCELLED!
+    await clock.advance(300);
+    expect(ledger.findOrderById(submitRes.order.id)?.state).toBe('CANCELLED');
+
+    engine.abortAllActiveChases();
+    ledger.close();
+  });
+
+  it('second-opinion regression: multi-leg CONTRACT_LOCKED on leg 1+ and ratio/non-leg0 closing inventory deduction', async () => {
+    const ledger = new SqliteLedger(':memory:');
+    const clock = new FakeClock(OPEN_MARKET_NOW_MS);
+    ledger.saveRiskPolicy(
+      { ...DEFAULT_RISK_POLICY, mode: 'LIVE', maxNotionalPerOrderCents: 5_000_000 },
+      clock.now(),
+    );
+
+    const leg0Id = 'opt-ml-leg0';
+    const leg1Id = 'opt-ml-leg1';
+    const leg0bId = 'opt-ml-leg0b';
+    const leg2Id = 'opt-ml-leg2';
+    const quote0 = makeQuote({
+      optionId: leg0Id,
+      bidSubCents: 20_000,
+      askSubCents: 21_000,
+      quoteAsOfMs: clock.now(),
+    });
+    const quote1 = makeQuote({
+      optionId: leg1Id,
+      bidSubCents: 10_000,
+      askSubCents: 11_000,
+      quoteAsOfMs: clock.now(),
+    });
+    const quote2 = makeQuote({
+      optionId: leg2Id,
+      bidSubCents: 15_000,
+      askSubCents: 16_000,
+      quoteAsOfMs: clock.now(),
+    });
+
+    // Multi-leg order #1 in RECONCILING (a CONTRACT_LOCKING_STATES state) closing
+    // ratio 2 of leg0 (STC) and ratio 1 of leg1 (BTC), with order quantity 1.
+    ledger.insertOrder(
+      {
+        id: 'local-ml-lock-close',
+        refId: 'eeeeeeee-5555-4555-8555-555555555555',
+        payloadHash: 'hash-ml-lock-close',
+        brokerOrderId: null,
+        parentOrderId: null,
+        sagaId: null,
+        accountNumber: 'ACCT-A',
+        assetClass: 'option',
+        symbol: 'SPY',
+        optionId: leg0Id,
+        contractLabel: 'SPY ratio spread',
+        action: 'STC',
+        orderType: 'limit',
+        side: 'sell',
+        positionEffect: 'close',
+        quantity: 1,
+        filledQuantity: 0,
+        limitPriceSubCents: 10_000,
+        multiplier: 100,
+        state: 'RECONCILING',
+        rejectReason: null,
+        createdAtMs: clock.now() - 2_000,
+        updatedAtMs: clock.now() - 2_000,
+      },
+      {
+        multiLegLegs: [
+          {
+            optionId: leg0Id,
+            symbol: 'SPY',
+            strikeSubCents: 5_500_000,
+            expirationDate: '2026-06-26',
+            optionType: 'call',
+            action: 'STC',
+            ratioQuantity: 2,
+          },
+          {
+            optionId: leg1Id,
+            symbol: 'SPY',
+            strikeSubCents: 5_600_000,
+            expirationDate: '2026-06-26',
+            optionType: 'call',
+            action: 'BTC',
+            ratioQuantity: 1,
+          },
+        ],
+      },
+    );
+
+    // Multi-leg order #2 in RECONCILING where leg0 is closing (STC) and leg1 (leg2Id) is OPENING (STO).
+    ledger.insertOrder(
+      {
+        id: 'local-ml-lock-mixed',
+        refId: 'ffffffff-6666-4666-8666-666666666666',
+        payloadHash: 'hash-ml-lock-mixed',
+        brokerOrderId: null,
+        parentOrderId: null,
+        sagaId: null,
+        accountNumber: 'ACCT-A',
+        assetClass: 'option',
+        symbol: 'SPY',
+        optionId: leg0bId,
+        contractLabel: 'SPY roll spread',
+        action: 'STC',
+        orderType: 'limit',
+        side: 'sell',
+        positionEffect: 'close',
+        quantity: 1,
+        filledQuantity: 0,
+        limitPriceSubCents: 5_000,
+        multiplier: 100,
+        state: 'RECONCILING',
+        rejectReason: null,
+        createdAtMs: clock.now() - 2_000,
+        updatedAtMs: clock.now() - 2_000,
+      },
+      {
+        multiLegLegs: [
+          {
+            optionId: leg0bId,
+            symbol: 'SPY',
+            strikeSubCents: 5_400_000,
+            expirationDate: '2026-06-26',
+            optionType: 'call',
+            action: 'STC',
+            ratioQuantity: 1,
+          },
+          {
+            optionId: leg2Id,
+            symbol: 'SPY',
+            strikeSubCents: 5_700_000,
+            expirationDate: '2026-06-26',
+            optionType: 'call',
+            action: 'STO',
+            ratioQuantity: 1,
+          },
+        ],
+      },
+    );
+
+    const stateProvider: BrokerStateProvider = {
+      getAccounts: () => [
+        {
+          accountNumber: 'ACCT-A',
+          type: 'margin',
+          brokerageAccountType: 'individual',
+          agenticAllowed: true,
+          optionLevel: 'level_3',
+          state: 'active',
+        },
+      ],
+      getActiveAccountNumber: () => 'ACCT-A',
+      getPortfolio: () => ({
+        accountNumber: 'ACCT-A',
+        totalValueCents: 10_000_000,
+        equityValueCents: 5_000_000,
+        optionsValueCents: 0,
+        cashCents: 5_000_000,
+        buyingPowerCents: 5_000_000,
+        optionsBuyingPowerCents: 5_000_000,
+        dayPnlCents: 0,
+        dayPnlPct: 0,
+        asOfMs: clock.now(),
+      }),
+      getOptionPositions: () => [
+        makePosition({
+          optionId: leg0Id,
+          positionType: 'long',
+          quantity: 2,
+          availableQty: 2,
+          strikeSubCents: 5_500_000,
+        }),
+        makePosition({
+          optionId: leg1Id,
+          positionType: 'short',
+          quantity: 1,
+          availableQty: 1,
+          strikeSubCents: 5_600_000,
+        }),
+        makePosition({
+          optionId: leg2Id,
+          positionType: 'long',
+          quantity: 1,
+          availableQty: 1,
+          strikeSubCents: 5_700_000,
+        }),
+      ],
+      getBrokerOrders: () => [],
+      getQuote: (optId) => (optId === leg1Id ? quote1 : optId === leg2Id ? quote2 : quote0),
+      upsertQuote: () => {},
+      updateBrokerOrders: () => {},
+      updateOptionPositions: () => {},
+    };
+
+    const mcpClient = {
+      getTransportState: () => 'READY',
+      getCapabilities: () => ({ hasReplaceOptionOrder: true }),
+      getServerClockOffsetMs: () => 0,
+    } as unknown as OfficialRobinhoodMcpClient;
+    const engine = new ExecutionEngine({
+      ledger,
+      mcpClient,
+      stateProvider,
+      clock,
+      ignoreMarketClosed: true,
+    });
+
+    // (1) Single-leg preview targeting leg1 (non-first leg) must trigger BOTH
+    //     CONTRACT_LOCKED (remapped multi-leg order not shadowed by leg0 row)
+    //     AND EXCEEDS_AVAILABLE_SHORT_QTY (seenIds not poisoned by leg0 row).
+    const leg1Preview = await engine.previewOrder(
+      makeIntent({
+        optionId: leg1Id,
+        action: 'BTC',
+        quantity: 1,
+        limitPriceSubCents: 10_500,
+      }),
+    );
+    const leg1Codes = leg1Preview.evaluation.checks.filter((c) => !c.allowed).map((c) => c.code);
+    expect(leg1Codes).toContain(GUARD_CHECK_CODES.CONTRACT_LOCKED);
+    expect(leg1Codes).toContain(GUARD_CHECK_CODES.EXCEEDS_AVAILABLE_SHORT_QTY);
+
+    // (2) Single-leg preview targeting leg0 must deduct ratioQuantity (2 * 1 = 2),
+    //     not raw order.quantity (1), so closing 1 more against a 2-contract long fails.
+    const leg0Preview = await engine.previewOrder(
+      makeIntent({
+        optionId: leg0Id,
+        action: 'STC',
+        quantity: 1,
+        limitPriceSubCents: 20_500,
+      }),
+    );
+    const leg0Codes = leg0Preview.evaluation.checks.filter((c) => !c.allowed).map((c) => c.code);
+    expect(leg0Codes).toContain(GUARD_CHECK_CODES.CONTRACT_LOCKED);
+    expect(leg0Codes).toContain(GUARD_CHECK_CODES.EXCEEDS_AVAILABLE_LONG_QTY);
+
+    // (3) Single-leg STC targeting leg2Id where multi-leg #2 has leg0=STC (close) and leg1=STO (open):
+    //     must trigger CONTRACT_LOCKED without falsely triggering EXCEEDS_AVAILABLE_LONG_QTY.
+    const leg2Preview = await engine.previewOrder(
+      makeIntent({
+        optionId: leg2Id,
+        action: 'STC',
+        quantity: 1,
+        limitPriceSubCents: 15_500,
+      }),
+    );
+    const leg2Codes = leg2Preview.evaluation.checks.filter((c) => !c.allowed).map((c) => c.code);
+    expect(leg2Codes).toContain(GUARD_CHECK_CODES.CONTRACT_LOCKED);
+    expect(leg2Codes).not.toContain(GUARD_CHECK_CODES.EXCEEDS_AVAILABLE_LONG_QTY);
+
+    // (4) Multi-leg guard evaluation closing both leg0Id (STC) and leg1Id (BTC) must deduct
+    //     ratio 2 on leg0Id and ratio 1 on leg1Id from the RECONCILING multi-leg order.
+    const multiLegEval = engine.evaluateMultiLegGuards({
+      accountNumber: 'ACCT-A',
+      symbol: 'SPY',
+      quantity: 1,
+      limitPriceSubCents: 10_000,
+      direction: 'credit',
+      timeInForce: 'gfd',
+      marketHours: 'regular_hours',
+      ack0dte: false,
+      ackWideSpread: true,
+      legs: [
+        {
+          optionId: leg0Id,
+          symbol: 'SPY',
+          strikeSubCents: 5_500_000,
+          expirationDate: '2026-06-26',
+          optionType: 'call',
+          action: 'STC',
+          ratioQuantity: 1,
+        },
+        {
+          optionId: leg1Id,
+          symbol: 'SPY',
+          strikeSubCents: 5_600_000,
+          expirationDate: '2026-06-26',
+          optionType: 'call',
+          action: 'BTC',
+          ratioQuantity: 1,
+        },
+      ],
+    });
+    const multiLegCodes = multiLegEval.checks.filter((c) => !c.allowed).map((c) => c.code);
+    expect(multiLegCodes).toContain(GUARD_CHECK_CODES.EXCEEDS_AVAILABLE_LONG_QTY);
+    expect(multiLegCodes).toContain(GUARD_CHECK_CODES.EXCEEDS_AVAILABLE_SHORT_QTY);
+
+    engine.abortAllActiveChases();
+    ledger.close();
+  });
 });

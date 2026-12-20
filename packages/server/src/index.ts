@@ -1,14 +1,17 @@
-import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { FakeRobinhoodMcpServer } from '@better-robinhood/fake-mcp';
 import { createApp, DEFAULT_BFF_HOST, DEFAULT_BFF_PORT } from './api/createApp.js';
-import { InMemoryTokenStore, createDefaultTokenStore, type TokenStore } from './auth/tokenStore.js';
+import {
+  InMemoryTokenStore,
+  createDefaultTokenStore,
+  deriveSafeStorageSubkey,
+  type TokenStore,
+} from './auth/tokenStore.js';
 import { atomicWriteFile0600, DEFAULT_DATA_DIR } from './storage/atomicFile.js';
 
 export * from './clock.js';
 export * from './auth/tokenStore.js';
 export * from './auth/oauthManager.js';
-export * from './auth/entitlementManager.js';
 export * from './mcp/rateGovernor.js';
 export * from './mcp/officialMcpClient.js';
 export * from './ledger/sqliteLedger.js';
@@ -27,7 +30,7 @@ const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
  * avoiding exposing the OS safeStorage master key in child process environment variables.
  */
 async function readDesktopStdinSecrets(): Promise<{ safeStorageMasterKeyB64?: string }> {
-  if (process.env['RH_SAFE_STORAGE_MASTER_KEY_STDIN'] !== '1') {
+  if (process.env.RH_SAFE_STORAGE_MASTER_KEY_STDIN !== '1') {
     return {};
   }
   return new Promise((resolveSecrets) => {
@@ -73,30 +76,35 @@ async function readDesktopStdinSecrets(): Promise<{ safeStorageMasterKeyB64?: st
 }
 
 async function main(): Promise<void> {
-  const host = (process.env['RH_HOST'] ?? DEFAULT_BFF_HOST).trim();
-  const allowNonLoopback = process.env['RH_ALLOW_NON_LOOPBACK_DEV'] === '1';
+  const host = (process.env.RH_HOST ?? DEFAULT_BFF_HOST).trim();
+  const allowNonLoopback = process.env.RH_ALLOW_NON_LOOPBACK_DEV === '1';
   if (!allowNonLoopback && !LOOPBACK_HOSTS.has(host.toLowerCase())) {
     throw new Error(
       `Refusing to bind non-loopback RH_HOST="${host}". Use 127.0.0.1, ::1, or localhost (or set RH_ALLOW_NON_LOOPBACK_DEV=1 for explicit dev override).`,
     );
   }
-  const requestedPort = Number(process.env['RH_PORT'] ?? DEFAULT_BFF_PORT);
+  const requestedPort = Number(process.env.RH_PORT ?? DEFAULT_BFF_PORT);
   if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) {
-    throw new Error(`Invalid RH_PORT="${process.env['RH_PORT']}": must be an integer between 0 and 65535.`);
+    throw new Error(`Invalid RH_PORT="${process.env.RH_PORT}": must be an integer between 0 and 65535.`);
   }
-  const desktopIpc = process.env['RH_DESKTOP_IPC'] === '1';
+  const desktopIpc = process.env.RH_DESKTOP_IPC === '1';
+  const expectedSafeStorageStdin = desktopIpc && process.env.RH_SAFE_STORAGE_MASTER_KEY_STDIN === '1';
   const stdinSecrets = desktopIpc ? await readDesktopStdinSecrets() : {};
-  const simMode = process.env['RH_SIM_MODE'] === '1' || process.env['RH_SIM_MODE'] === 'true';
-  const dataDir = (process.env['RH_DATA_DIR'] ?? '').trim() || DEFAULT_DATA_DIR;
+  const failedSafeStorageStdin =
+    expectedSafeStorageStdin &&
+    !deriveSafeStorageSubkey(stdinSecrets.safeStorageMasterKeyB64, 'probe');
+  const simMode = process.env.RH_SIM_MODE === '1' || process.env.RH_SIM_MODE === 'true';
+  const dataDir = (process.env.RH_DATA_DIR ?? '').trim() || DEFAULT_DATA_DIR;
 
   let simServer: FakeRobinhoodMcpServer | null = null;
   let simTickInterval: ReturnType<typeof setInterval> | null = null;
-  let mcpUrl = process.env['RH_MCP_URL'] ?? 'https://agent.robinhood.com/mcp/trading';
+  let mcpUrl = process.env.RH_MCP_URL ?? 'https://agent.robinhood.com/mcp/trading';
   let tokenStore: TokenStore = createDefaultTokenStore({
     dataDir,
     masterKeyB64: stdinSecrets.safeStorageMasterKeyB64,
+    sealedKeyLocked: failedSafeStorageStdin || undefined,
   });
-  let dbPath = process.env['RH_DB_PATH'] ?? join(dataDir, 'cockpit.sqlite');
+  let dbPath = process.env.RH_DB_PATH ?? join(dataDir, 'cockpit.sqlite');
 
   if (simMode) {
     // Dynamic import so packaged production desktop apps do not need fake-robinhood-mcp staged
@@ -104,12 +112,12 @@ async function main(): Promise<void> {
     const devBypassToken = 'rh-dev-sim-bypass-token';
     simServer = new SimMcpServer({
       host: '127.0.0.1',
-      port: Number(process.env['RH_SIM_MCP_PORT'] ?? 0),
+      port: Number(process.env.RH_SIM_MCP_PORT ?? 0),
       devBypassToken,
     });
     const addr = await simServer.start();
     mcpUrl = addr.mcpUrl;
-    dbPath = process.env['RH_DB_PATH'] ?? join(dataDir, 'cockpit-sim.sqlite');
+    dbPath = process.env.RH_DB_PATH ?? join(dataDir, 'cockpit-sim.sqlite');
 
     tokenStore = new InMemoryTokenStore({
       accessToken: devBypassToken,
@@ -128,21 +136,15 @@ async function main(): Promise<void> {
     }, 2_500);
   }
 
-  const allowedHosts = (process.env['RH_ALLOWED_HOSTS'] ?? '')
+  const allowedHosts = (process.env.RH_ALLOWED_HOSTS ?? '')
     .split(',')
     .map((h) => h.trim())
     .filter(Boolean);
-  const publicUrl = (process.env['RH_PUBLIC_URL'] ?? '').trim().replace(/\/+$/, '');
+  const publicUrl = (process.env.RH_PUBLIC_URL ?? '').trim().replace(/\/+$/, '');
 
   const allowLoopbackAutoSession =
     simMode ||
-    (process.env['RH_ALLOW_LOOPBACK_SESSION'] === '1' && LOOPBACK_HOSTS.has(host.toLowerCase()));
-
-  const entitlementRequired = process.env['RH_ENTITLEMENT_REQUIRED'] === '1' && !simMode;
-  const entitlementPubKeyFile = (process.env['RH_ENTITLEMENT_PUBLIC_KEY_FILE'] ?? '').trim();
-  const entitlementPubKeyPem = entitlementPubKeyFile
-    ? readFileSync(entitlementPubKeyFile, 'utf8')
-    : (process.env['RH_ENTITLEMENT_PUBLIC_KEY_PEM'] ?? '').replace(/\\n/g, '\n');
+    (process.env.RH_ALLOW_LOOPBACK_SESSION === '1' && LOOPBACK_HOSTS.has(host.toLowerCase()));
 
   const ctx = createApp({
     host,
@@ -158,13 +160,7 @@ async function main(): Promise<void> {
     publicUrl: publicUrl || undefined,
     allowLoopbackAutoSession,
     ignoreMarketClosed: simMode,
-    desktopIpcSecret: (process.env['RH_DESKTOP_IPC_SECRET'] ?? '').trim() || undefined,
-    entitlement: {
-      required: entitlementRequired,
-      controlPlaneUrl: process.env['RH_CONTROL_PLANE_URL'],
-      publicKeyPem: entitlementPubKeyPem || undefined,
-      dataDir,
-    },
+    isDesktopApp: desktopIpc,
   });
 
   await ctx.initPersistence();
@@ -275,7 +271,7 @@ async function main(): Promise<void> {
 
 // Only execute CLI server entrypoint when run directly (or explicitly via RH_START_SERVER=1)
 const isDirectRun =
-  process.env['RH_START_SERVER'] === '1' ||
+  process.env.RH_START_SERVER === '1' ||
   (process.argv[1] !== undefined && /[/\\]index\.(ts|js)$/.test(process.argv[1]));
 
 if (isDirectRun) {

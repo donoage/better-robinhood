@@ -20,7 +20,7 @@ import {
 import { FakeRobinhoodMcpServer } from '@better-robinhood/fake-mcp';
 import { createApp } from '../api/createApp.js';
 import { InMemoryTokenStore } from '../auth/tokenStore.js';
-import { evaluateEquityOrderGuards } from './equityGuardrails.js';
+import { evaluateEquityOrderGuards, isEquityBrokerOrderOpen } from './equityGuardrails.js';
 
 const BASE_ACCOUNT: Account = {
   accountNumber: 'RH-AG-4821',
@@ -434,5 +434,33 @@ describe('Shares (Equities) tick math, sessions & guardrails', () => {
 
     // 4. Eastern start-of-day helper returns exact 00:00 ET (05:00 UTC in Dec EST)
     expect(getStartOfEasternDayMs(RTH_NOW_MS)).toBe(Date.UTC(2026, 11, 16, 5, 0, 0));
+  });
+
+  it('Round-2 H-5: treats open dollar-notional equity orders with quantity=0 and remainingQuantity=0 as open until processed or terminal', () => {
+    const baseNotionalOrder = {
+      brokerOrderId: 'eq-notional-1',
+      accountNumber: 'RH-AG-4821',
+      symbol: 'AAPL',
+      side: 'buy' as const,
+      orderType: 'market' as const,
+      quantity: 0,
+      processedQuantity: 0,
+      remainingQuantity: 0,
+      notionalCents: 25_000, // $250.00 dollar-notional order
+      limitPriceSubCents: null,
+      timeInForce: 'gfd' as const,
+      marketHours: 'regular_hours' as const,
+      state: 'confirmed',
+      isReplaceable: false,
+      createdAtMs: RTH_NOW_MS,
+      updatedAtMs: RTH_NOW_MS,
+    };
+
+    expect(isEquityBrokerOrderOpen(baseNotionalOrder)).toBe(true);
+    expect(isEquityBrokerOrderOpen({ ...baseNotionalOrder, state: 'queued' })).toBe(true);
+    expect(isEquityBrokerOrderOpen({ ...baseNotionalOrder, processedQuantity: 1.25 })).toBe(false);
+    expect(isEquityBrokerOrderOpen({ ...baseNotionalOrder, notionalCents: 0 })).toBe(false);
+    expect(isEquityBrokerOrderOpen({ ...baseNotionalOrder, state: 'filled' })).toBe(false);
+    expect(isEquityBrokerOrderOpen({ ...baseNotionalOrder, state: 'cancelled' })).toBe(false);
   });
 });

@@ -6,7 +6,6 @@ import {
   type OptionContractQuote,
   type OptionPosition,
 } from '@better-robinhood/shared';
-import type { EntitlementManager } from '../../auth/entitlementManager.js';
 import type { Clock } from '../../clock.js';
 import type { TriggerEngine } from '../../execution/triggerEngine.js';
 import type { SqliteLedger } from '../../ledger/sqliteLedger.js';
@@ -16,7 +15,6 @@ import { RequestLane } from '../../mcp/rateGovernor.js';
 export interface RegisterTriggerRoutesDeps {
   ledger: SqliteLedger;
   clock: Clock;
-  entitlementManager?: EntitlementManager;
   triggerEngine: TriggerEngine;
   mcpClient: OfficialRobinhoodMcpClient;
   instrumentCache: Map<string, OptionInstrumentInfo>;
@@ -43,7 +41,6 @@ export function registerTriggerRoutes(
   const {
     ledger,
     clock,
-    entitlementManager,
     triggerEngine,
     mcpClient,
     instrumentCache,
@@ -99,7 +96,6 @@ export function registerTriggerRoutes(
   app.post('/api/v1/triggers', async (req, reply) => {
     try {
       const parsed = CreatePriceTriggerRequestSchema.parse(req.body);
-      entitlementManager?.assertTriggerCreateAllowed(parsed.triggerRole);
       const activeAccountNumber = getActiveAccountNumber();
       if (activeAccountNumber && parsed.accountNumber !== activeAccountNumber) {
         return reply.code(409).send({
@@ -155,8 +151,7 @@ export function registerTriggerRoutes(
       const cachedQuote = isEquityTrigger ? null : getQuote(resolvedOptionId);
       const cachedOptionPrice = extractOptionQuotePrice(cachedQuote);
       const quoteMissingOrStale =
-        !cachedQuote ||
-        !cachedQuote.symbol ||
+        !cachedQuote?.symbol ||
         cachedQuote.symbol === 'UNKNOWN' ||
         cachedQuote.strikeSubCents <= 0 ||
         cachedOptionPrice <= 0 ||
@@ -213,12 +208,8 @@ export function registerTriggerRoutes(
 
   app.patch<{ Params: { id: string } }>('/api/v1/triggers/:id', async (req, reply) => {
     try {
-      entitlementManager?.assertAuthenticatedSessionAllowed();
       const parsed = UpdatePriceTriggerRequestSchema.parse(req.body);
       const existing = ledger.findPriceTriggerById(req.params.id);
-      if (existing) {
-        entitlementManager?.assertTriggerCreateAllowed(existing.triggerRole);
-      }
       const activeAccountNumber = getActiveAccountNumber();
       if (existing && activeAccountNumber && existing.accountNumber !== activeAccountNumber) {
         return reply.code(409).send({
@@ -310,7 +301,6 @@ export function registerTriggerRoutes(
     reply: FastifyReply,
   ) => {
     try {
-      entitlementManager?.assertAuthenticatedSessionAllowed();
       const existing = ledger.findPriceTriggerById(req.params.id);
       const activeAccountNumber = getActiveAccountNumber();
       if (existing && activeAccountNumber && existing.accountNumber !== activeAccountNumber) {
@@ -320,7 +310,7 @@ export function registerTriggerRoutes(
         });
       }
       const q = (req.query ?? {}) as Record<string, unknown>;
-      const cancelGroup = q['cancelGroup'] === '1' || q['cancelGroup'] === 'true';
+      const cancelGroup = q.cancelGroup === '1' || q.cancelGroup === 'true';
       const cancelled = triggerEngine.cancelTrigger(req.params.id, cancelGroup);
       return reply.code(200).send({ ok: true, cancelled });
     } catch (err) {

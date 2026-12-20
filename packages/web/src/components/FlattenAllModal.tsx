@@ -14,6 +14,8 @@ export interface FlattenAllModalProps {
   optionPositions: OptionPosition[];
   equityPositions: EquityPosition[];
   isFlattening: boolean;
+  isLiveMode: boolean;
+  isFrozenQuotes: boolean;
   serverNowMs?: number;
   onCancel: () => void;
   onConfirm: () => Promise<void>;
@@ -24,6 +26,8 @@ export const FlattenAllModal: React.FC<FlattenAllModalProps> = ({
   optionPositions,
   equityPositions,
   isFlattening,
+  isLiveMode,
+  isFrozenQuotes,
   serverNowMs,
   onCancel,
   onConfirm,
@@ -121,7 +125,9 @@ export const FlattenAllModal: React.FC<FlattenAllModalProps> = ({
                         <strong>{p.symbol}</strong> {formatStrikeCompact(p.strikeSubCents)}
                         {cp} {p.expirationDate.slice(5)}{' '}
                         <span className={p.positionType === 'short' ? 'text-[#E06D61]' : 'text-[#33B8AB]'}>
-                          ({p.positionType === 'short' ? `SHORT -${p.quantity}x` : `LONG ${p.quantity}x`})
+                          ({p.positionType === 'short'
+                            ? `SHORT -${privacyMode ? PRIVACY_MASK_QTY : p.quantity}x`
+                            : `LONG ${privacyMode ? PRIVACY_MASK_QTY : p.quantity}x`})
                         </span>
                       </span>
                       <span className="text-[#9BA1AE]">
@@ -154,7 +160,7 @@ export const FlattenAllModal: React.FC<FlattenAllModalProps> = ({
                       </span>
                       {(p.collateralHeldQty ?? 0) > 0 && (
                         <span className="ml-1.5 text-2xs text-[#E5B869]">
-                          ({p.collateralHeldQty} sh CC collateral)
+                          ({privacyMode ? PRIVACY_MASK_QTY : p.collateralHeldQty} sh CC collateral)
                         </span>
                       )}
                     </span>
@@ -178,6 +184,14 @@ export const FlattenAllModal: React.FC<FlattenAllModalProps> = ({
               Outside Regular Market Hours ({eqSession.label}): whole shares exit via aggressive touch Limit orders; fractional share remainders cannot be sold until 9:30 ET.
             </div>
           )}
+
+          {(!isLiveMode || isFrozenQuotes) && (
+            <div className="px-3 py-2 rounded bg-[#3B1E1C] border border-[#D1594D]/40 text-compact text-[#F2BCB6]">
+              {!isLiveMode
+                ? 'READ-ONLY mode active — enable LIVE routing before flattening.'
+                : 'Quotes are FROZEN — refresh telemetry before flattening.'}
+            </div>
+          )}
         </div>
 
         {/* Footer */}
@@ -192,7 +206,14 @@ export const FlattenAllModal: React.FC<FlattenAllModalProps> = ({
           </button>
           <button
             type="button"
-            disabled={isFlattening || totalCount === 0}
+            disabled={isFlattening || totalCount === 0 || !isLiveMode || isFrozenQuotes}
+            title={
+              !isLiveMode
+                ? 'Enable LIVE mode to flatten positions'
+                : isFrozenQuotes
+                  ? 'Quotes are frozen — refresh telemetry first'
+                  : undefined
+            }
             data-testid="confirm-flatten-all-btn"
             onClick={() => void onConfirm()}
             className="px-4 py-1.5 rounded bg-[#D1594D] hover:bg-[#DE6E62] text-white font-display font-bold text-xs disabled:opacity-40"

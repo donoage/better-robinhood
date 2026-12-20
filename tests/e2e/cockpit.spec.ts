@@ -11,7 +11,7 @@ import {
   type RequestLane,
 } from '@better-robinhood/server';
 
-if (!process.env['CI']) {
+if (!process.env.CI) {
   test.use({ channel: 'chrome' });
 }
 
@@ -95,9 +95,9 @@ async function assertZeroTopBarOverlap(page: Page, viewportLabel: string): Promi
 
   for (let i = 0; i < groupBoxes.length; i++) {
     const cur = groupBoxes[i]!;
-    expect(cur.x, `${viewportLabel}: group ${i} clips left edge`).toBeGreaterThanOrEqual(headerBox!.x - 1);
+    expect(cur.x, `${viewportLabel}: group ${i} clips left edge`).toBeGreaterThanOrEqual(headerBox?.x - 1);
     expect(cur.x + cur.width, `${viewportLabel}: group ${i} clips right edge`).toBeLessThanOrEqual(
-      headerBox!.x + headerBox!.width + 1,
+      headerBox?.x + headerBox?.width + 1,
     );
     if (i > 0) {
       const prev = groupBoxes[i - 1]!;
@@ -330,9 +330,9 @@ test.describe('Better Robinhood E2E Suite', () => {
     const toastBox = await toastStack.boundingBox();
     expect(headerBox).not.toBeNull();
     expect(toastBox).not.toBeNull();
-    expect(toastBox!.y).toBeGreaterThanOrEqual(headerBox!.y + headerBox!.height);
-    expect(toastBox!.y).toBeLessThan(200);
-    expect(toastBox!.x + toastBox!.width).toBeGreaterThanOrEqual(1440 - 32);
+    expect(toastBox?.y).toBeGreaterThanOrEqual(headerBox?.y + headerBox?.height);
+    expect(toastBox?.y).toBeLessThan(200);
+    expect(toastBox?.x + toastBox?.width).toBeGreaterThanOrEqual(1440 - 32);
     const holdings = page.locator('section[aria-label="Live Holdings and Instant Exit Ladder"]');
     await expect(holdings.getByText('LONG 1x')).toBeVisible();
 
@@ -676,12 +676,12 @@ test.describe('Better Robinhood E2E Suite', () => {
     const firstCanvas = heroChart.locator('canvas').first();
     const box = await firstCanvas.boundingBox();
     expect(box).not.toBeNull();
-    await page.mouse.move(box!.x + box!.width * 0.5, box!.y + box!.height * 0.5);
+    await page.mouse.move(box?.x + box?.width * 0.5, box?.y + box?.height * 0.5);
     await page.mouse.wheel(180, 0);
     await page.mouse.wheel(-120, 0);
     await page.mouse.wheel(0, -180);
     await page.mouse.down();
-    await page.mouse.move(box!.x + box!.width * 0.72, box!.y + box!.height * 0.5, { steps: 4 });
+    await page.mouse.move(box?.x + box?.width * 0.72, box?.y + box?.height * 0.5, { steps: 4 });
     await page.mouse.up();
     await heroChart.getByRole('button', { name: 'Fit', exact: true }).click();
     await assertZeroTopBarOverlap(page, 'desk-chart-1440x900');
@@ -714,7 +714,7 @@ test.describe('Better Robinhood E2E Suite', () => {
     const heroBox = await heroChart.boundingBox();
     expect(chainBox).not.toBeNull();
     expect(heroBox).not.toBeNull();
-    expect(chainBox!.x).toBeLessThan(heroBox!.x);
+    expect(chainBox?.x).toBeLessThan(heroBox?.x);
 
     await expect(chain.getByText('Γ', { exact: true }).first()).toBeVisible();
     await expect(chain.getByText('Δ', { exact: true }).first()).toBeVisible();
@@ -765,14 +765,14 @@ test.describe('Better Robinhood E2E Suite', () => {
     await holdings.getByTestId('watchlist-add-submit-btn').click();
     expect((await addWlPromise).status()).toBe(200);
     await expect(iwmBtn).toBeVisible();
-    await expect(iwmBtn.locator('img[src*="/api/v1/logos/IWM"]')).toBeVisible();
+    await expect(iwmBtn.locator('[data-ticker-logo="IWM"]')).toBeVisible();
 
     // Sort watchlist A-Z and verify AAPL precedes SPY
     await holdings.getByTestId('watchlist-sort-btn').click();
     await expect(holdings.getByTestId('watchlist-sort-btn')).toContainText('A–Z');
     const sortedSyms = await holdings
       .locator('button[title^="Switch chart & option chain to "]')
-      .evaluateAll((els) => els.map((el) => el.getAttribute('title')!.replace('Switch chart & option chain to ', '')));
+      .evaluateAll((els) => els.map((el) => el.getAttribute('title')?.replace('Switch chart & option chain to ', '')));
     expect(sortedSyms.indexOf('AAPL')).toBeLessThan(sortedSyms.indexOf('SPY'));
 
     const qqqChainSelectPromise = page.waitForResponse(
@@ -780,7 +780,7 @@ test.describe('Better Robinhood E2E Suite', () => {
     );
     const qqqWatchlistBtn = holdings.getByTitle('Switch chart & option chain to QQQ');
     await expect(qqqWatchlistBtn).toBeVisible();
-    await expect(qqqWatchlistBtn.locator('img[src*="/api/v1/logos/QQQ"]')).toBeVisible();
+    await expect(qqqWatchlistBtn.locator('[data-ticker-logo="QQQ"]')).toBeVisible();
     await qqqWatchlistBtn.click();
     expect((await qqqChainSelectPromise).status()).toBe(200);
     await expect(chain.locator('.atm-laser-bar')).toContainText('QQQ');
@@ -951,8 +951,13 @@ test.describe('Better Robinhood E2E Suite', () => {
     const singleFlattenRespPromise = page.waitForResponse(
       (res) => res.url().includes('/api/v1/orders/flatten') && res.request().method() === 'POST',
     );
-    await perStrikeBtn.click();
+    // Per-strike Flatten now requires a mandatory 220ms hold even in ARMED_ONE_CLICK mode
+    const perStrikeBox = await perStrikeBtn.boundingBox();
+    expect(perStrikeBox).not.toBeNull();
+    await page.mouse.move(perStrikeBox!.x + perStrikeBox!.width / 2, perStrikeBox!.y + perStrikeBox!.height / 2);
+    await page.mouse.down();
     const singleFlattenResp = await singleFlattenRespPromise;
+    await page.mouse.up();
     expect(singleFlattenResp.status()).toBe(200);
     const singleFlattenJson = (await singleFlattenResp.json()) as { ok: boolean; qtyClosed: number };
     expect(singleFlattenJson.ok).toBe(true);
@@ -992,7 +997,7 @@ test.describe('Better Robinhood E2E Suite', () => {
     };
     page.on('response', onResp);
     try {
-      await page.mouse.move(flatAllBox!.x + flatAllBox!.width / 2, flatAllBox!.y + flatAllBox!.height / 2);
+      await page.mouse.move(flatAllBox?.x + flatAllBox?.width / 2, flatAllBox?.y + flatAllBox?.height / 2);
       await page.mouse.down();
       const flattenModal = page.getByTestId('flatten-all-modal');
       await expect(flattenModal).toBeVisible({ timeout: 5_000 });
@@ -1042,7 +1047,7 @@ test.describe('Better Robinhood E2E Suite', () => {
     const header = page.locator('header');
     await expect(header.getByText('MCP LIVE')).toBeVisible();
 
-    const shotDir = process.env['TOS_SCREENSHOT_DIR'];
+    const shotDir = process.env.TOS_SCREENSHOT_DIR;
     if (shotDir) {
       await page.screenshot({ path: `${shotDir}/desk-dark-1440x900.png` });
     }
@@ -1116,8 +1121,8 @@ test.describe('Better Robinhood E2E Suite', () => {
     const pod0TwoBox = await page.getByTestId('tos-pod-0').boundingBox();
     const pod1TwoBox = await page.getByTestId('tos-pod-1').boundingBox();
     expect(pod0TwoBox && pod1TwoBox).toBeTruthy();
-    expect(pod1TwoBox!.x).toBeGreaterThan(pod0TwoBox!.x + 100);
-    expect(Math.abs(pod1TwoBox!.y - pod0TwoBox!.y)).toBeLessThan(10);
+    expect(pod1TwoBox?.x).toBeGreaterThan(pod0TwoBox?.x + 100);
+    expect(Math.abs(pod1TwoBox?.y - pod0TwoBox?.y)).toBeLessThan(10);
     await page.getByTestId('tos-layout-4').click();
     await expect(page.getByTestId('tos-pod-3')).toBeVisible();
 
@@ -1133,12 +1138,12 @@ test.describe('Better Robinhood E2E Suite', () => {
     const railHandle = page.getByTestId('tos-rail-resize');
     const railHandleBox = await railHandle.boundingBox();
     expect(railBoxBefore && railHandleBox).toBeTruthy();
-    await page.mouse.move(railHandleBox!.x + railHandleBox!.width / 2, railHandleBox!.y + railHandleBox!.height / 2);
+    await page.mouse.move(railHandleBox?.x + railHandleBox?.width / 2, railHandleBox?.y + railHandleBox?.height / 2);
     await page.mouse.down();
-    await page.mouse.move(railHandleBox!.x + 60, railHandleBox!.y + railHandleBox!.height / 2, { steps: 4 });
+    await page.mouse.move(railHandleBox?.x + 60, railHandleBox?.y + railHandleBox?.height / 2, { steps: 4 });
     await page.mouse.up();
     const railBoxAfter = await leftRail.boundingBox();
-    expect(railBoxAfter!.width).toBeGreaterThan(railBoxBefore!.width + 20);
+    expect(railBoxAfter?.width).toBeGreaterThan(railBoxBefore?.width + 20);
 
     // Drag outer column & row splitters + per-pod Chart|AT splitter, then Reset Layout
     const pod0 = page.getByTestId('tos-pod-0');
@@ -1146,26 +1151,26 @@ test.describe('Better Robinhood E2E Suite', () => {
     const colHandle0 = page.getByTestId('tos-col-resize-0');
     const colHandleBox = await colHandle0.boundingBox();
     expect(pod0Before && colHandleBox).toBeTruthy();
-    await page.mouse.move(colHandleBox!.x + colHandleBox!.width / 2, colHandleBox!.y + 40);
+    await page.mouse.move(colHandleBox?.x + colHandleBox?.width / 2, colHandleBox?.y + 40);
     await page.mouse.down();
-    await page.mouse.move(colHandleBox!.x + 50, colHandleBox!.y + 40, { steps: 4 });
+    await page.mouse.move(colHandleBox?.x + 50, colHandleBox?.y + 40, { steps: 4 });
     await page.mouse.up();
     const pod0AfterCol = await pod0.boundingBox();
-    expect(pod0AfterCol!.width).toBeGreaterThan(pod0Before!.width + 15);
+    expect(pod0AfterCol?.width).toBeGreaterThan(pod0Before?.width + 15);
 
     const rowHandle0 = page.getByTestId('tos-row-resize-0');
     const rowHandleBox = await rowHandle0.boundingBox();
     expect(rowHandleBox).toBeTruthy();
-    await page.mouse.move(rowHandleBox!.x + 40, rowHandleBox!.y + rowHandleBox!.height / 2);
+    await page.mouse.move(rowHandleBox?.x + 40, rowHandleBox?.y + rowHandleBox?.height / 2);
     await page.mouse.down();
-    await page.mouse.move(rowHandleBox!.x + 40, rowHandleBox!.y + 40, { steps: 4 });
+    await page.mouse.move(rowHandleBox?.x + 40, rowHandleBox?.y + 40, { steps: 4 });
     await page.mouse.up();
     const pod0AfterRow = await pod0.boundingBox();
-    expect(pod0AfterRow!.height).toBeGreaterThan(pod0Before!.height + 15);
+    expect(pod0AfterRow?.height).toBeGreaterThan(pod0Before?.height + 15);
 
     await page.getByTestId('tos-reset-layout-btn').click();
     const railBoxReset = await leftRail.boundingBox();
-    expect(Math.abs(railBoxReset!.width - railBoxBefore!.width)).toBeLessThanOrEqual(4);
+    expect(Math.abs(railBoxReset?.width - railBoxBefore?.width)).toBeLessThanOrEqual(4);
     await toggleRailBtn.click();
 
     // Test L2 Book tab + Tape toggle + SAFE 2-step confirmation in pod-0 Active Trader
@@ -1241,7 +1246,7 @@ test.describe('Better Robinhood E2E Suite', () => {
     const underlyingBox = await heroChart.locator('[data-testid^="chart-tile-"]').first().boundingBox();
     const contractBox = await contractTile.boundingBox();
     expect(underlyingBox && contractBox).toBeTruthy();
-    expect(contractBox!.x).toBeGreaterThan(underlyingBox!.x + 50);
+    expect(contractBox?.x).toBeGreaterThan(underlyingBox?.x + 50);
 
     // Toggle Contract chart off and back on
     const toggleContractBtn = heroChart.getByTestId('toggle-contract-chart-btn');
@@ -1318,7 +1323,7 @@ test.describe('Better Robinhood E2E Suite', () => {
     const beforeRowText = (await row.textContent()) ?? '';
     const beforeQtyMatch = beforeRowText.match(/LONG\s+(\d+)x/i);
     expect(beforeQtyMatch, `Expected LONG Nx badge in row: ${beforeRowText}`).not.toBeNull();
-    const beforeQty = Number(beforeQtyMatch![1]);
+    const beforeQty = Number(beforeQtyMatch?.[1]);
 
     // Switch Order peg to ASK and click Buy 1 -> increments position to LONG (beforeQty + 1)x
     await holdings
@@ -1332,7 +1337,7 @@ test.describe('Better Robinhood E2E Suite', () => {
     expect([200, 201]).toContain((await buy1RespPromise).status());
     await expect(row).toContainText(`LONG ${beforeQty + 1}x`, { timeout: 10_000 });
 
-    const shotDir = process.env['TOS_SCREENSHOT_DIR'];
+    const shotDir = process.env.TOS_SCREENSHOT_DIR;
     if (shotDir) {
       await page.screenshot({ path: `${shotDir}/desk-contract-buy1-1440x900.png` });
     }

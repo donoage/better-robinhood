@@ -59,7 +59,7 @@ function recordsEqual(
   const keysB = Object.keys(b);
   if (keysA.length !== keysB.length) return false;
   for (const k of keysA) {
-    if (!Object.prototype.hasOwnProperty.call(b, k) || a[k] !== b[k]) return false;
+    if (!Object.hasOwn(b, k) || a[k] !== b[k]) return false;
   }
   return true;
 }

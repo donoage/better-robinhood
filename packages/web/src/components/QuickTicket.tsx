@@ -491,11 +491,10 @@ export const QuickTicket = React.memo(
       const allowMarketOrders = policy?.allowMarketOrders ?? true;
       const effectiveSmartFallbackToMarket = smartFallbackToMarket && allowMarketOrders;
       const activeAccountNumber = snapshot?.activeAccountNumber ?? '';
-      const activeAccount =
-        snapshot?.accounts.find((a) => a.accountNumber === activeAccountNumber) ??
-        snapshot?.accounts[0] ??
-        null;
-      const isAccountTradable = activeAccount ? activeAccount.agenticAllowed : true;
+      const activeAccount = activeAccountNumber
+        ? (snapshot?.accounts.find((a) => a.accountNumber === activeAccountNumber) ?? null)
+        : null;
+      const isAccountTradable = Boolean(activeAccount?.agenticAllowed);
       const optBpCents = snapshot?.portfolio?.optionsBuyingPowerCents ?? 0;
       const isSim = snapshot?.isSimServer ?? false;
 
@@ -1379,7 +1378,10 @@ export const QuickTicket = React.memo(
               return;
             }
             if (blockReason) return;
-            const requireTwoStepKbd = safetyMode !== 'ARMED_ONE_CLICK';
+            const requireTwoStepKbd =
+              safetyMode !== 'ARMED_ONE_CLICK' ||
+              action === 'STO' ||
+              (orderType === 'market' && !isCloseAction);
             if (requireTwoStepKbd) {
               if (kbdConfirmWaiting) {
                 clearKbdConfirm();
@@ -2589,6 +2591,9 @@ export const QuickTicket = React.memo(
                 mode={safetyMode}
                 tone={ACTION_TONES[action]}
                 size="lg"
+                requireHoldEvenWhenOneClick={
+                  action === 'STO' || (orderType === 'market' && !isCloseAction)
+                }
                 holdDurationMs={
                   action === 'STO' || (orderType === 'market' && !isCloseAction) ? 220 : 160
                 }
@@ -2648,6 +2653,7 @@ export const QuickTicket = React.memo(
                   mode={safetyMode}
                   tone="slate"
                   size="lg"
+                  requireHoldEvenWhenOneClick={!isCloseAction}
                   holdDurationMs={220}
                   disabled={secondaryDisabled}
                   disabledTitle={secondaryBlockReason ?? undefined}
@@ -2675,6 +2681,7 @@ export const QuickTicket = React.memo(
                   mode={safetyMode}
                   tone="slate"
                   size="lg"
+                  requireHoldEvenWhenOneClick={action === 'STO'}
                   holdDurationMs={action === 'STO' ? 220 : 160}
                   disabled={secondaryDisabled}
                   disabledTitle={secondaryBlockReason ?? undefined}

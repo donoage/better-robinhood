@@ -356,7 +356,7 @@ describe('FakeRobinhoodMcpServer', () => {
       day_pnl: '1142.50',
       day_pnl_pct: 2.43,
     });
-    expect((pf.data?.['intraday_sparkline'] as number[]).length).toBeGreaterThanOrEqual(20);
+    expect((pf.data?.['intraday_sparkline'] as number[] | undefined)?.length).toBeGreaterThanOrEqual(20);
 
     // Held option positions (long + short + read-only primary account)
     const posRes = await client.callTool('get_option_positions');
@@ -696,7 +696,7 @@ describe('FakeRobinhoodMcpServer', () => {
     });
     expect(dbaRes.httpStatus).toBe(502);
     const dbaCheck = await client.callTool('get_option_orders', { ref_id: dbaRefId });
-    expect((dbaCheck.data?.['results'] as unknown[]).length).toBe(0);
+    expect((dbaCheck.data?.['results'] as unknown[] | undefined)?.length).toBe(0);
 
     // 3. RATE_LIMIT_HTTP_429 & RATE_LIMIT_MCP_IS_ERROR
     srv.injectNextCallFault('get_accounts', { type: 'RATE_LIMIT_HTTP_429', retryAfterSeconds: 7 });
@@ -831,7 +831,7 @@ describe('FakeRobinhoodMcpServer', () => {
       bounds: 'regular',
     });
     expect(idxHistRes.isError).toBe(false);
-    const idxResults = (idxHistRes.data?.['data'] as { results: Array<Record<string, unknown>> }).results;
+    const idxResults = (idxHistRes.data?.['data'] as { results: Array<Record<string, unknown>> } | undefined)?.results ?? [];
     const spxBars = idxResults.find((r) => r['symbol'] === 'SPX')!['bars'] as Array<Record<string, unknown>>;
     const spxwBars = idxResults.find((r) => r['symbol'] === 'SPXW')!['bars'] as Array<Record<string, unknown>>;
     const vixBars = idxResults.find((r) => r['symbol'] === 'VIX')!['bars'] as Array<Record<string, unknown>>;
@@ -871,7 +871,7 @@ describe('FakeRobinhoodMcpServer', () => {
     srv.setQuote(spy600c, { bid: '2.00', ask: '2.20' });
     const qRes = await client.callTool('get_option_quotes', { instrument_ids: [spy600c] });
     expect(qRes.isError).toBe(false);
-    const qItem = (qRes.data?.['results'] as Array<Record<string, unknown>>)[0]!;
+    const qItem = (qRes.data?.['results'] as Array<Record<string, unknown>> | undefined)?.[0]!;
     const hfrBuy = Number(qItem['high_fill_rate_buy_price']);
     const hfrSell = Number(qItem['high_fill_rate_sell_price']);
     expect(hfrBuy).toBeGreaterThanOrEqual(2.0);
@@ -972,7 +972,7 @@ describe('FakeRobinhoodMcpServer', () => {
     expect(workingRes.isError).toBe(false);
     expect(workingRes.data?.['state']).toBe('confirmed');
     expect(workingRes.data?.['direction']).toBe('debit');
-    expect((workingRes.data?.['legs'] as unknown[]).length).toBe(2);
+    expect((workingRes.data?.['legs'] as unknown[] | undefined)?.length).toBe(2);
 
     // 2. Idempotent replay with same ref_id returns the exact same order
     const replayRes = await client.callTool('place_multi_leg_option_order', {

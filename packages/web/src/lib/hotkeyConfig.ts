@@ -782,7 +782,7 @@ export function getDefaultHotkeyBindings(): HotkeyBindingsMap {
 }
 
 export function isValidHotkeyActionId(id: string): id is HotkeyActionId {
-  return Object.prototype.hasOwnProperty.call(HOTKEY_ACTION_BY_ID, id);
+  return  Object.hasOwn(HOTKEY_ACTION_BY_ID, id);
 }
 
 /**

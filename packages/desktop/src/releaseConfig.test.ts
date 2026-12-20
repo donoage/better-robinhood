@@ -211,4 +211,23 @@ describe('Desktop release & packaging configuration', () => {
     ]);
     expect(workflow.jobs['package-win']['runs-on']).toEqual(['self-hosted', 'windows', 'x64']);
   });
+
+  it('flips hardening Electron fuses in an afterPack hook while keeping RunAsNode', () => {
+    const raw = yaml.load(readFileSync(electronBuilderPath, 'utf8')) as { afterPack?: string };
+    expect(raw.afterPack).toBe('./scripts/after-pack-fuses.cjs');
+    const hookPath = resolve(desktopDir, raw.afterPack ?? '');
+    expect(existsSync(hookPath)).toBe(true);
+
+    const hook = readFileSync(hookPath, 'utf8');
+    expect(hook).toMatch(/require\('@electron\/fuses'\)/);
+    expect(hook).toMatch(/version:\s*FuseVersion\.V1/);
+    expect(hook).toMatch(/\[FuseV1Options\.EnableNodeOptionsEnvironmentVariable\]:\s*false/);
+    expect(hook).toMatch(/\[FuseV1Options\.EnableNodeCliInspectArguments\]:\s*false/);
+    expect(hook).toMatch(/\[FuseV1Options\.EnableCookieEncryption\]:\s*true/);
+    // main.ts spawns the BFF with ELECTRON_RUN_AS_NODE=1, so RunAsNode must stay on.
+    expect(hook).toMatch(/\[FuseV1Options\.RunAsNode\]:\s*true/);
+    // The staged runtime lives in extraResources, outside asar.
+    expect(hook).not.toMatch(/\[FuseV1Options\.OnlyLoadAppFromAsar\]/);
+    expect(hook).not.toMatch(/\[FuseV1Options\.EnableEmbeddedAsarIntegrityValidation\]/);
+  });
 });

@@ -34,6 +34,7 @@ export function redactSensitiveMessage(text: string): string {
     .replace(/[+-]?\$[\d,]+(?:\.\d+)?/g, PRIVACY_MASK_AMOUNT)
     .replace(/\b\d+\s*×/g, `${PRIVACY_MASK_QTY}×`)
     .replace(/\b\d+[xX]\b/g, `${PRIVACY_MASK_QTY}x`)
+    .replace(/\b\d+(?:\.\d+)?\s*sh\b/gi, `${PRIVACY_MASK_QTY}sh`)
     .replace(/\b\d+(\s+(?:contracts?|short|long|shares?))\b/gi, `${PRIVACY_MASK_QTY}$1`)
     .replace(
       /\b(qty|held|workingClose|collateral|pendingEx)(\s*[:=]\s*|\s+)\d+\b/gi,
@@ -63,7 +64,7 @@ export function sanitizeGuardrailMessage(
   privacyMode: boolean,
 ): string {
   if (!privacyMode) return rawMessage;
-  if (code && Object.prototype.hasOwnProperty.call(PRIVACY_GUARDRAIL_COPY, code)) {
+  if (code && Object.hasOwn(PRIVACY_GUARDRAIL_COPY, code)) {
     return PRIVACY_GUARDRAIL_COPY[code as GuardCheckCode]!;
   }
   return redactSensitiveMessage(rawMessage);

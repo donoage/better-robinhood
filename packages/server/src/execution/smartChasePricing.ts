@@ -24,8 +24,8 @@ export interface SmartChaseMicrostructure {
  */
 export function countSpreadTicks(safeBid: number, safeAsk: number, minTicks: MinTicks): number {
   if (safeAsk <= safeBid) return 0;
-  const belowTick = Math.max(100, minTicks.belowTickSubCents);
-  const aboveTick = Math.max(100, minTicks.aboveTickSubCents);
+  const belowTick = Math.max(1, minTicks.belowTickSubCents);
+  const aboveTick = Math.max(1, minTicks.aboveTickSubCents);
   const cutoff = minTicks.cutoffPriceSubCents;
   if (cutoff <= 0 || belowTick === aboveTick || safeAsk <= cutoff) {
     return Math.max(1, Math.round((safeAsk - safeBid) / belowTick));
@@ -56,7 +56,7 @@ export function buildSmartChaseLadder(
   maxSteps = 3,
   microstructure?: SmartChaseMicrostructure,
 ): number[] {
-  const minFloor = Math.max(100, minTicks.belowTickSubCents);
+  const minFloor = Math.max(1, minTicks.belowTickSubCents);
   const stepsLimit = Math.max(1, Math.min(3, maxSteps));
   const safeBid = bidSubCents > 0 ? Math.max(minFloor, roundToTick(bidSubCents, minTicks, 'down')) : 0;
   const safeAsk = askSubCents > 0 ? Math.max(minFloor, roundToTick(askSubCents, minTicks, 'up')) : 0;
@@ -274,7 +274,7 @@ export function computeLiveSmartChaseTarget(params: {
     liveBidSize,
     liveAskSize,
   } = params;
-  const minFloor = Math.max(100, minTicks.belowTickSubCents);
+  const minFloor = Math.max(1, minTicks.belowTickSubCents);
   const safeBid = liveBidSubCents > 0 ? Math.max(minFloor, roundToTick(liveBidSubCents, minTicks, 'down')) : 0;
   const safeAsk = liveAskSubCents > 0 ? Math.max(minFloor, roundToTick(liveAskSubCents, minTicks, 'up')) : 0;
   // Never substitute the opposite side's price when our crossing touch is $0.00 (no liquidity on our side)
@@ -466,7 +466,7 @@ export function computeAdaptiveSmartDwellMs(params: {
 
 export function computeQuoteSpreadTicks(quote: OptionContractQuote | null | undefined): number {
   if (!quote || quote.bidSubCents <= 0 || quote.askSubCents <= quote.bidSubCents) return 2;
-  const minFloor = Math.max(100, quote.minTicks.belowTickSubCents);
+  const minFloor = Math.max(1, quote.minTicks.belowTickSubCents);
   const safeBid = Math.max(minFloor, roundToTick(quote.bidSubCents, quote.minTicks, 'down'));
   const safeAsk = Math.max(minFloor, roundToTick(quote.askSubCents, quote.minTicks, 'up'));
   if (safeAsk <= safeBid) return 1;

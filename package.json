@@ -8,9 +8,10 @@
     "packages/*"
   ],
   "scripts": {
-    "build": "npm run build -w @better-robinhood/shared && npm run build -w @better-robinhood/fake-mcp && npm run build -w @better-robinhood/server && npm run build -w @better-robinhood/web && npm run build -w @better-robinhood/desktop",
-    "build:desktop-runtime": "npm run build -w @better-robinhood/shared && npm run build -w @better-robinhood/fake-mcp && npm run build -w @better-robinhood/server && npm run build -w @better-robinhood/web && npm run build -w @better-robinhood/desktop",
-    "typecheck": "npm run typecheck -w @better-robinhood/shared && npm run typecheck -w @better-robinhood/fake-mcp && npm run typecheck -w @better-robinhood/server && npm run typecheck -w @better-robinhood/web && npm run typecheck -w @better-robinhood/desktop",
+    "build": "npm run build -w @better-robinhood/shared && concurrently --kill-others-on-fail \"npm run build -w @better-robinhood/fake-mcp && npm run build -w @better-robinhood/server\" \"npm run build -w @better-robinhood/web\" \"npm run build -w @better-robinhood/desktop\"",
+    "build:e2e": "npm run build -w @better-robinhood/shared && concurrently --kill-others-on-fail \"npm run build -w @better-robinhood/fake-mcp && npm run build -w @better-robinhood/server\" \"npm run build -w @better-robinhood/web\"",
+    "build:desktop-runtime": "npm run build",
+    "typecheck": "npm run typecheck -w @better-robinhood/shared && concurrently --kill-others-on-fail \"npm run typecheck -w @better-robinhood/fake-mcp && npm run typecheck -w @better-robinhood/server\" \"npm run typecheck -w @better-robinhood/web\" \"npm run typecheck -w @better-robinhood/desktop\"",
     "lint": "biome lint packages tests",
     "dev": "concurrently -k -n bff,web -c cyan,magenta \"npm run dev -w @better-robinhood/server\" \"npm run dev -w @better-robinhood/web\"",
     "dev:sim": "RH_SIM_MODE=1 concurrently -k -n bff,web -c cyan,magenta \"npm run dev -w @better-robinhood/server\" \"npm run dev -w @better-robinhood/web\"",

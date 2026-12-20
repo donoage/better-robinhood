@@ -255,12 +255,13 @@ async function finish(exitCode, message) {
   process.exit(exitCode);
 }
 
+// Allow up to 60s so cold Rosetta 2 AOT translation of signed x64 Electron on Apple Silicon never flakes.
 const timeout = setTimeout(() => {
   void finish(
     1,
     `Smoke timeout (${target.label}) waiting for BETTER_ROBINHOOD_READY. stderr=${stderrBuf.slice(-800)}`,
   );
-}, 20_000);
+}, 60_000);
 
 child.stderr?.on('data', (chunk) => {
   stderrBuf += chunk.toString('utf8');

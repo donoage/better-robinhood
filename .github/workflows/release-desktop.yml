@@ -22,15 +22,12 @@ jobs:
   package-mac:
     name: Package macOS (${{ matrix.arch }})
     if: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '' || inputs.include_mac_win == true }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: [self-hosted, macOS, arm64, better-robinhood-release]
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
-        include:
-          - runner: [self-hosted, macOS, arm64]
-            arch: arm64
-          - runner: [self-hosted, macOS, x64]
-            arch: x64
+        arch: [arm64, x64]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -52,7 +49,7 @@ jobs:
           '
 
       - name: Stage desktop runtime
-        run: npm run stage:runtime -w @better-robinhood/desktop
+        run: node packages/desktop/scripts/stage-runtime.mjs --os=darwin --cpu=${{ matrix.arch }}
 
       - name: Build macOS installers (${{ matrix.arch }})
         working-directory: packages/desktop
@@ -66,6 +63,7 @@ jobs:
           GH_OWNER: ${{ github.repository_owner }}
           GH_REPO: ${{ github.event.repository.name }}
         run: |
+          rm -rf release
           if [ -z "${CSC_LINK:-}" ]; then
             unset CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
           fi
@@ -81,6 +79,7 @@ jobs:
       - name: Smoke-test packaged macOS app bundle (${{ matrix.arch }})
         env:
           BRH_SMOKE_REQUIRE_PACKAGED: '1'
+          BRH_SMOKE_TARGET: packaged-mac-${{ matrix.arch }}
         run: node packages/desktop/scripts/smoke-staged-runtime.mjs
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -95,7 +94,7 @@ jobs:
   package-win:
     name: Package Windows (x64)
     if: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '' || inputs.include_mac_win == true }}
-    runs-on: [self-hosted, windows, x64]
+    runs-on: [self-hosted, better-robinhood]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -106,7 +105,6 @@ jobs:
       - run: npm run build:desktop-runtime
 
       - name: Write public desktop build-config.json
-        shell: bash
         env:
           GITHUB_UPDATE_REPO: ${{ github.repository }}
         run: |
@@ -118,12 +116,10 @@ jobs:
           '
 
       - name: Stage desktop runtime
-        shell: bash
-        run: npm run stage:runtime -w @better-robinhood/desktop
+        run: node packages/desktop/scripts/stage-runtime.mjs --os=win32 --cpu=x64
 
       - name: Build Windows installer
         working-directory: packages/desktop
-        shell: bash
         env:
           WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
@@ -133,6 +129,7 @@ jobs:
           GH_OWNER: ${{ github.repository_owner }}
           GH_REPO: ${{ github.event.repository.name }}
         run: |
+          rm -rf release
           EXTRA_ARGS=()
           if [ -z "${WIN_CSC_LINK:-}" ]; then
             unset WIN_CSC_LINK WIN_CSC_KEY_PASSWORD WIN_PUBLISHER_NAME
@@ -145,37 +142,37 @@ jobs:
           fi
           npx electron-builder --win --x64 --publish never \
             --config ./electron-builder.yml \
+            -c.toolsets.wine=1.0.1 \
             -c.publish.provider=github \
             -c.publish.owner="$GH_OWNER" \
             -c.publish.repo="$GH_REPO" \
             "${EXTRA_ARGS[@]}"
 
       - name: Verify Windows Authenticode signature
-        shell: pwsh
         env:
           WIN_SIGNED: ${{ secrets.WIN_CSC_LINK != '' && 'true' || 'false' }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          if ($env:WIN_SIGNED -ne 'true') {
-            Write-Host "Skipping Authenticode verification (WIN_CSC_LINK not configured; unsigned build)."
+          set -euo pipefail
+          if [ "${WIN_SIGNED}" != "true" ]; then
+            echo "Skipping Authenticode verification (WIN_CSC_LINK not configured; unsigned build)."
             exit 0
-          }
-          $installers = Get-ChildItem -Path "packages/desktop/release" -Filter "*.exe" -File
-          if (-not $installers -or $installers.Count -eq 0) {
-            throw "No built .exe installer found under packages/desktop/release"
-          }
-          foreach ($exe in $installers) {
-            $sig = Get-AuthenticodeSignature -FilePath $exe.FullName
-            Write-Host "Authenticode check for $($exe.Name): Status=$($sig.Status), Subject=$($sig.SignerCertificate.Subject), Timestamp=$($sig.TimeStamperCertificate.Subject)"
-            if ($sig.Status -ne 'Valid') {
-              throw "Authenticode signature verification failed for $($exe.Name): Status=$($sig.Status) ($($sig.StatusMessage))"
-            }
-          }
+          fi
+          command -v osslsigncode >/dev/null 2>&1 || { echo "osslsigncode is required to verify signed Windows installers on Linux" >&2; exit 1; }
+          shopt -s nullglob
+          installers=(packages/desktop/release/*.exe)
+          shopt -u nullglob
+          if [ "${#installers[@]}" -eq 0 ]; then
+            echo "No built .exe installer found under packages/desktop/release" >&2
+            exit 1
+          fi
+          for exe in "${installers[@]}"; do
+            osslsigncode verify -in "$exe"
+          done
 
       - name: Smoke-test packaged Windows app bundle (x64)
-        shell: bash
         env:
           BRH_SMOKE_REQUIRE_PACKAGED: '1'
+          BRH_SMOKE_TARGET: packaged-win-x64
         run: node packages/desktop/scripts/smoke-staged-runtime.mjs
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -210,7 +207,7 @@ jobs:
           '
 
       - name: Stage desktop runtime
-        run: npm run stage:runtime -w @better-robinhood/desktop
+        run: node packages/desktop/scripts/stage-runtime.mjs --os=linux --cpu=x64 --libc=glibc
 
       - name: Build Linux installers (x64)
         working-directory: packages/desktop
@@ -219,6 +216,7 @@ jobs:
           GH_OWNER: ${{ github.repository_owner }}
           GH_REPO: ${{ github.event.repository.name }}
         run: |
+          rm -rf release
           npx electron-builder --linux AppImage deb --x64 --publish never \
             --config ./electron-builder.yml \
             -c.publish.provider=github \
@@ -228,6 +226,7 @@ jobs:
       - name: Smoke-test packaged Linux app bundle (x64)
         env:
           BRH_SMOKE_REQUIRE_PACKAGED: '1'
+          BRH_SMOKE_TARGET: packaged-linux-x64
         run: node packages/desktop/scripts/smoke-staged-runtime.mjs
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

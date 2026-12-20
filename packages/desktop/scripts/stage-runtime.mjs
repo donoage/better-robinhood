@@ -11,6 +11,69 @@ const stageDir = join(desktopDir, 'staged-runtime');
 const RUNTIME_ONLY_FILTER = (src) =>
   !src.endsWith('.map') && !src.endsWith('.d.ts');
 
+const ALLOWED_OS = new Set(['darwin', 'linux', 'win32']);
+const ALLOWED_CPU = new Set(['arm64', 'x64']);
+const ALLOWED_LIBC = new Set(['glibc', 'musl']);
+
+function parseCliFlags(argv) {
+  const parsed = {};
+  const allowedFlags = new Set(['os', 'cpu', 'libc']);
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (!arg.startsWith('--')) {
+      throw new Error(`Unexpected positional argument "${arg}" (expected --os, --cpu, or --libc)`);
+    }
+    const eqIdx = arg.indexOf('=');
+    let name;
+    let value;
+    if (eqIdx !== -1) {
+      name = arg.slice(2, eqIdx);
+      value = arg.slice(eqIdx + 1);
+    } else {
+      name = arg.slice(2);
+      if (i + 1 >= argv.length || argv[i + 1].startsWith('--')) {
+        throw new Error(`Flag --${name} requires a value`);
+      }
+      value = argv[i + 1];
+      i += 1;
+    }
+    if (!allowedFlags.has(name)) {
+      throw new Error(`Unknown CLI flag "--${name}" (allowed: --os, --cpu, --libc)`);
+    }
+    if (!value.trim()) {
+      throw new Error(`Flag --${name} cannot be empty`);
+    }
+    parsed[name] = value.trim();
+  }
+  return parsed;
+}
+
+const cliFlags = parseCliFlags(process.argv.slice(2));
+const targetOs = (cliFlags.os ?? process.env['BRH_TARGET_OS'] ?? process.platform).trim();
+const targetCpu = (cliFlags.cpu ?? process.env['BRH_TARGET_CPU'] ?? process.arch).trim();
+const targetLibc = (
+  cliFlags.libc ??
+  process.env['BRH_TARGET_LIBC'] ??
+  (targetOs === 'linux' ? 'glibc' : '')
+).trim();
+
+if (!ALLOWED_OS.has(targetOs)) {
+  throw new Error(`Unsupported target --os="${targetOs}" (expected one of: darwin, linux, win32)`);
+}
+if (!ALLOWED_CPU.has(targetCpu)) {
+  throw new Error(`Unsupported target --cpu="${targetCpu}" (expected one of: arm64, x64)`);
+}
+if (targetOs === 'linux' && !ALLOWED_LIBC.has(targetLibc)) {
+  throw new Error(`Unsupported target --libc="${targetLibc}" for linux (expected one of: glibc, musl)`);
+}
+
+function resolveExpectedKeyringPkg(os, cpu, libc) {
+  if (os === 'darwin') return `keyring-darwin-${cpu}`;
+  if (os === 'win32') return `keyring-win32-${cpu}-msvc`;
+  if (os === 'linux') return `keyring-linux-${cpu}-${libc === 'musl' ? 'musl' : 'gnu'}`;
+  throw new Error(`No keyring mapping for ${os}/${cpu}`);
+}
+
 rmSync(stageDir, { recursive: true, force: true });
 mkdirSync(join(stageDir, 'packages'), { recursive: true });
 
@@ -30,6 +93,9 @@ const npmArgs = [
   '--workspace=@better-robinhood/shared',
   '--workspace=@better-robinhood/server',
   '--include-workspace-root=false',
+  `--os=${targetOs}`,
+  `--cpu=${targetCpu}`,
+  ...(targetOs === 'linux' ? [`--libc=${targetLibc}`] : []),
   '--no-audit',
   '--no-fund',
 ];
@@ -45,6 +111,14 @@ if (process.platform === 'win32') {
     stdio: 'inherit',
     shell: false,
   });
+}
+
+const expectedKeyringPkg = resolveExpectedKeyringPkg(targetOs, targetCpu, targetLibc);
+const expectedKeyringDir = join(stageDir, 'node_modules', '@napi-rs', expectedKeyringPkg);
+if (!existsSync(expectedKeyringDir)) {
+  throw new Error(
+    `Cross-staging verification failed: expected @napi-rs/${expectedKeyringPkg} under ${stageDir}/node_modules/@napi-rs for target ${targetOs}/${targetCpu}`,
+  );
 }
 
 // Remove lockfile and non-runtime workspace stubs now that locked node_modules are installed
@@ -81,4 +155,6 @@ for (const [pkgDir, pkgName] of [['shared', 'shared']]) {
   rmSync(join(stageDir, 'packages', pkgDir), { recursive: true, force: true });
 }
 
-console.log(`Staged clean locked production desktop runtime in ${stageDir}`);
+console.log(
+  `Staged clean locked production desktop runtime (${targetOs}/${targetCpu}, @napi-rs/${expectedKeyringPkg}) in ${stageDir}`,
+);

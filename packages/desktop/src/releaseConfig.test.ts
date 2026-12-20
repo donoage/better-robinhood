@@ -35,8 +35,10 @@ interface WorkflowJob {
   'runs-on'?: string | string[];
   needs?: string[];
   strategy?: {
+    'max-parallel'?: number;
     matrix?: {
       os?: unknown[];
+      arch?: unknown[];
       runner?: unknown[];
       include?: Array<Record<string, unknown>>;
     };
@@ -111,6 +113,9 @@ describe('Desktop release & packaging configuration', () => {
     expect(winJob).toBeDefined();
     const steps = winJob.steps ?? [];
 
+    const stageStep = steps.find((s) => s.name === 'Stage desktop runtime');
+    expect(stageStep?.run).toContain('stage-runtime.mjs --os=win32 --cpu=x64');
+
     const buildStep = steps.find((s) => s.name === 'Build Windows installer');
     expect(buildStep).toBeDefined();
     expect(buildStep?.env?.['WIN_CSC_LINK']).toBe('${{ secrets.WIN_CSC_LINK }}');
@@ -120,14 +125,13 @@ describe('Desktop release & packaging configuration', () => {
     expect(buildStep?.run).toContain('unset WIN_CSC_LINK WIN_CSC_KEY_PASSWORD');
     expect(buildStep?.run).toContain('http://timestamp.digicert.com');
     expect(buildStep?.run).toContain('-c.win.signtoolOptions.rfc3161TimeStampServer=');
+    expect(buildStep?.run).toContain('-c.toolsets.wine=1.0.1');
 
     const verifyStep = steps.find((s) => s.name === 'Verify Windows Authenticode signature');
     expect(verifyStep).toBeDefined();
     expect(verifyStep?.if).toBeUndefined();
-    expect(verifyStep?.shell).toBe('pwsh');
     expect(verifyStep?.env?.['WIN_SIGNED']).toContain('secrets.WIN_CSC_LINK');
-    expect(verifyStep?.run).toContain('Get-AuthenticodeSignature');
-    expect(verifyStep?.run).toContain("Status -ne 'Valid'");
+    expect(verifyStep?.run).toContain('osslsigncode verify');
   });
 
   it('wires package-linux job for AppImage and deb with smoke test and artifact upload', () => {
@@ -136,6 +140,9 @@ describe('Desktop release & packaging configuration', () => {
     expect(linuxJob['runs-on']).toEqual(['self-hosted', 'better-robinhood']);
 
     const steps = linuxJob.steps ?? [];
+    const stageStep = steps.find((s) => s.name === 'Stage desktop runtime');
+    expect(stageStep?.run).toContain('stage-runtime.mjs --os=linux --cpu=x64 --libc=glibc');
+
     const buildStep = steps.find((s) => s.name === 'Build Linux installers (x64)');
     expect(buildStep).toBeDefined();
     expect(buildStep?.run).toContain('electron-builder --linux AppImage deb --x64 --publish never');
@@ -205,11 +212,12 @@ describe('Desktop release & packaging configuration', () => {
     }
 
     const macJob = workflow.jobs['package-mac'];
-    expect(macJob.strategy?.matrix?.include).toEqual([
-      { runner: ['self-hosted', 'macOS', 'arm64'], arch: 'arm64' },
-      { runner: ['self-hosted', 'macOS', 'x64'], arch: 'x64' },
-    ]);
-    expect(workflow.jobs['package-win']['runs-on']).toEqual(['self-hosted', 'windows', 'x64']);
+    expect(macJob['runs-on']).toEqual(['self-hosted', 'macOS', 'arm64', 'better-robinhood-release']);
+    expect(macJob.strategy?.['max-parallel']).toBe(1);
+    expect(macJob.strategy?.matrix?.arch).toEqual(['arm64', 'x64']);
+    const macStageStep = (macJob.steps ?? []).find((s) => s.name === 'Stage desktop runtime');
+    expect(macStageStep?.run).toContain('stage-runtime.mjs --os=darwin --cpu=${{ matrix.arch }}');
+    expect(workflow.jobs['package-win']['runs-on']).toEqual(['self-hosted', 'better-robinhood']);
   });
 
   it('flips hardening Electron fuses in an afterPack hook while keeping RunAsNode', () => {

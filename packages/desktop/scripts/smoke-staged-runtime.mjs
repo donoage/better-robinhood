@@ -1,11 +1,12 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { closeSync, existsSync, mkdtempSync, openSync, readSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
+const { FuseState, FuseV1Options, getCurrentFuseWire } = require('@electron/fuses');
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const desktopDir = resolve(scriptDir, '..');
 
@@ -97,6 +98,20 @@ function resolvePackagedTargets() {
     },
   ];
 
+  const requestedTarget = (process.env['BRH_SMOKE_TARGET'] ?? '').trim();
+  if (requestedTarget) {
+    const matched = candidates.find((c) => c.label === requestedTarget);
+    if (!matched) {
+      throw new Error(`Unknown BRH_SMOKE_TARGET="${requestedTarget}"`);
+    }
+    if (!existsSync(matched.bin) || !existsSync(matched.entry)) {
+      throw new Error(
+        `Requested smoke target ${requestedTarget} not found (bin=${matched.bin}, entry=${matched.entry})`,
+      );
+    }
+    return matched;
+  }
+
   for (const c of candidates) {
     if (existsSync(c.bin) && existsSync(c.entry)) {
       return c;
@@ -118,6 +133,56 @@ const target = resolvePackagedTargets();
 if (!existsSync(target.entry)) {
   console.error(`Smoke test entry not found: ${target.entry}`);
   process.exit(1);
+}
+
+let spawnBin = target.bin;
+if (target.label === 'packaged-win-x64' && process.platform !== 'win32') {
+  // Cross-built Windows bundle on Linux/macOS: verify PE header, Electron fuses,
+  // app.asar, and Windows native keyring addon, then boot the exact packaged JS/SPA
+  // runtime using the host Electron binary with ELECTRON_RUN_AS_NODE=1.
+  const exeHead = Buffer.alloc(2);
+  let bytesRead = 0;
+  const fd = openSync(target.bin, 'r');
+  try {
+    bytesRead = readSync(fd, exeHead, 0, 2, 0);
+  } finally {
+    closeSync(fd);
+  }
+  if (bytesRead < 2 || exeHead[0] !== 0x4d || exeHead[1] !== 0x5a) {
+    console.error(`Smoke (${target.label}) invalid PE executable header in ${target.bin}`);
+    process.exit(1);
+  }
+  const fuseWire = await getCurrentFuseWire(target.bin);
+  const expectedFuses = [
+    [FuseV1Options.RunAsNode, FuseState.ENABLE, 'RunAsNode'],
+    [FuseV1Options.EnableCookieEncryption, FuseState.ENABLE, 'EnableCookieEncryption'],
+    [
+      FuseV1Options.EnableNodeOptionsEnvironmentVariable,
+      FuseState.DISABLE,
+      'EnableNodeOptionsEnvironmentVariable',
+    ],
+    [FuseV1Options.EnableNodeCliInspectArguments, FuseState.DISABLE, 'EnableNodeCliInspectArguments'],
+  ];
+  for (const [opt, expected, name] of expectedFuses) {
+    if (fuseWire[opt] !== expected) {
+      console.error(
+        `Smoke (${target.label}) unexpected Electron fuse ${name}: got=${fuseWire[opt]}, expected=${expected}`,
+      );
+      process.exit(1);
+    }
+  }
+  const winResources = join(desktopDir, 'release', 'win-unpacked', 'resources');
+  const appAsar = join(winResources, 'app.asar');
+  const winKeyring = join(winResources, 'app-runtime', 'node_modules', '@napi-rs', 'keyring-win32-x64-msvc');
+  if (!existsSync(appAsar)) {
+    console.error(`Smoke (${target.label}) missing packaged app.asar at ${appAsar}`);
+    process.exit(1);
+  }
+  if (!existsSync(winKeyring)) {
+    console.error(`Smoke (${target.label}) missing Windows native addon at ${winKeyring}`);
+    process.exit(1);
+  }
+  spawnBin = process.env['BRH_SMOKE_RUNTIME_BIN'] || String(require('electron'));
 }
 
 const tmpDir = mkdtempSync(join(tmpdir(), 'brh-smoke-'));
@@ -149,7 +214,7 @@ function waitForExit(child, graceMs = 5_000) {
   });
 }
 
-const child = spawn(target.bin, [target.entry], {
+const child = spawn(spawnBin, [target.entry], {
   env: {
     ...process.env,
     ELECTRON_RUN_AS_NODE: '1',

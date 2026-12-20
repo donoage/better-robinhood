@@ -2,7 +2,7 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
-## [Unreleased]
+## [0.2.4] — 2026-12-19
 
 ### Removed
 - **Discord membership control plane:** Deleted `packages/control-plane` (Discord OAuth2, Ed25519 entitlement JWTs, R2 release feed), the local `EntitlementManager`, `/api/v1/entitlement/*` routes, `/internal/entitlement-token`, and Exit-Only membership gating. Better Robinhood is now a fully local app with no backend.
@@ -20,6 +20,7 @@ All notable changes to **Better Robinhood** are documented in this file.
 
 ### Tooling
 - Added Biome lint (`npm run lint`) as a required CI step.
+- Added Linux `AppImage` and `.deb` desktop packaging (`linux-x64`), cross-platform runtime staging (`--os`/`--cpu`/`--libc`), Linux-hosted Windows cross-packaging, and self-hosted Apple Silicon dual-arch (`arm64` + `x64`) releases.
 - Linux auto-update slugs (`linux-x64`, `linux-arm64`) and ±20% jitter on update checks.
 
 ## [0.2.3] — 2026-12-19

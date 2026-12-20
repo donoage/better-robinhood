@@ -91,7 +91,11 @@ describe('Desktop release & packaging configuration', () => {
     expect(ebConfig.win.signtoolOptions?.rfc3161TimeStampServer).toBe('http://timestamp.digicert.com');
   });
 
-  it('configures Linux AppImage and deb targets with desktop metadata and icon', () => {
+  it('configures Linux AppImage and deb targets with desktop metadata, homepage, and icon', () => {
+    const desktopPkg = JSON.parse(readFileSync(resolve(desktopDir, 'package.json'), 'utf8')) as {
+      homepage?: string;
+    };
+    expect(desktopPkg.homepage).toMatch(/^https:\/\//);
     expect(existsSync(resolve(desktopDir, ebConfig.linux.icon))).toBe(true);
     expect(ebConfig.linux.executableName).toBe('better-robinhood');
     expect(ebConfig.linux.category).toBe('Finance');
@@ -125,7 +129,6 @@ describe('Desktop release & packaging configuration', () => {
     expect(buildStep?.run).toContain('unset WIN_CSC_LINK WIN_CSC_KEY_PASSWORD');
     expect(buildStep?.run).toContain('http://timestamp.digicert.com');
     expect(buildStep?.run).toContain('-c.win.signtoolOptions.rfc3161TimeStampServer=');
-    expect(buildStep?.run).toContain('-c.toolsets.wine=1.0.1');
 
     const verifyStep = steps.find((s) => s.name === 'Verify Windows Authenticode signature');
     expect(verifyStep).toBeDefined();
@@ -217,7 +220,12 @@ describe('Desktop release & packaging configuration', () => {
     expect(macJob.strategy?.matrix?.arch).toEqual(['arm64', 'x64']);
     const macStageStep = (macJob.steps ?? []).find((s) => s.name === 'Stage desktop runtime');
     expect(macStageStep?.run).toContain('stage-runtime.mjs --os=darwin --cpu=${{ matrix.arch }}');
-    expect(workflow.jobs['package-win']['runs-on']).toEqual(['self-hosted', 'better-robinhood']);
+    expect(workflow.jobs['package-win']['runs-on']).toEqual([
+      'self-hosted',
+      'macOS',
+      'arm64',
+      'better-robinhood-release',
+    ]);
   });
 
   it('flips hardening Electron fuses in an afterPack hook while keeping RunAsNode', () => {

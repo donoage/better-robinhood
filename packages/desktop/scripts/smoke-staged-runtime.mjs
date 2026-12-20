@@ -182,7 +182,15 @@ if (target.label === 'packaged-win-x64' && process.platform !== 'win32') {
     console.error(`Smoke (${target.label}) missing Windows native addon at ${winKeyring}`);
     process.exit(1);
   }
-  spawnBin = process.env['BRH_SMOKE_RUNTIME_BIN'] || String(require('electron'));
+  let hostRuntimeBin = process.env['BRH_SMOKE_RUNTIME_BIN'];
+  if (!hostRuntimeBin) {
+    try {
+      hostRuntimeBin = String(require('electron'));
+    } catch {
+      hostRuntimeBin = process.execPath;
+    }
+  }
+  spawnBin = hostRuntimeBin;
 }
 
 const tmpDir = mkdtempSync(join(tmpdir(), 'brh-smoke-'));

@@ -69,65 +69,86 @@ async function assertZeroTopBarOverlap(page: Page, viewportLabel: string): Promi
   const header = page.locator('header');
   await expect(header).toBeVisible();
 
-  const headerBox = await header.boundingBox();
-  expect(headerBox, `${viewportLabel}: header boundingBox missing`).not.toBeNull();
+  const snapshot = await header.evaluate((el) => {
+    const headerRect = el.getBoundingClientRect();
+    const groups = Array.from(el.children).filter(
+      (child): child is HTMLDivElement => child.tagName === 'DIV',
+    );
+    return {
+      headerBox: {
+        x: headerRect.x,
+        y: headerRect.y,
+        width: headerRect.width,
+        height: headerRect.height,
+      },
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+      groups: groups.map((group, idx) => {
+        const gRect = group.getBoundingClientRect();
+        const visibleChildren: Array<{
+          label: string;
+          x: number;
+          y: number;
+          width: number;
+          height: number;
+        }> = [];
+        Array.from(group.children).forEach((child, c) => {
+          const style = window.getComputedStyle(child);
+          if (style.display === 'none' || style.visibility === 'hidden') return;
+          const r = child.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return;
+          const rawText = child instanceof HTMLElement ? child.innerText : (child.textContent ?? '');
+          const label = (rawText || `child-${c}`).replace(/\s+/g, ' ').trim();
+          visibleChildren.push({ label, x: r.x, y: r.y, width: r.width, height: r.height });
+        });
+        return {
+          idx,
+          x: gRect.x,
+          y: gRect.y,
+          width: gRect.width,
+          height: gRect.height,
+          visibleChildren,
+        };
+      }),
+    };
+  });
 
-  const overflow = await header.evaluate((el) => ({
-    scrollWidth: el.scrollWidth,
-    clientWidth: el.clientWidth,
-  }));
+  const { headerBox } = snapshot;
+  expect(headerBox.width, `${viewportLabel}: header width missing`).toBeGreaterThan(0);
+
   expect(
-    overflow.scrollWidth,
-    `${viewportLabel}: header horizontal overflow (${overflow.scrollWidth} > ${overflow.clientWidth})`,
-  ).toBeLessThanOrEqual(overflow.clientWidth + 1);
+    snapshot.scrollWidth,
+    `${viewportLabel}: header horizontal overflow (${snapshot.scrollWidth} > ${snapshot.clientWidth})`,
+  ).toBeLessThanOrEqual(snapshot.clientWidth + 1);
 
   // Check the 3 direct flex groups (Left / Center / Right) never overlap each other
-  const groups = header.locator(':scope > div');
-  const groupCount = await groups.count();
-  expect(groupCount).toBe(3);
+  expect(snapshot.groups.length).toBe(3);
 
-  const groupBoxes: Array<{ idx: number; x: number; y: number; width: number; height: number }> = [];
-  for (let i = 0; i < groupCount; i++) {
-    const box = await groups.nth(i).boundingBox();
-    expect(box, `${viewportLabel}: header group ${i} missing`).not.toBeNull();
-    groupBoxes.push({ idx: i, ...box! });
-  }
-
-  for (let i = 0; i < groupBoxes.length; i++) {
-    const cur = groupBoxes[i]!;
-    expect(cur.x, `${viewportLabel}: group ${i} clips left edge`).toBeGreaterThanOrEqual(headerBox?.x - 1);
+  for (let i = 0; i < snapshot.groups.length; i++) {
+    const cur = snapshot.groups[i]!;
+    expect(cur.width, `${viewportLabel}: header group ${i} missing`).toBeGreaterThan(0);
+    expect(cur.height, `${viewportLabel}: header group ${i} missing height`).toBeGreaterThan(0);
+    expect(cur.x, `${viewportLabel}: group ${i} clips left edge`).toBeGreaterThanOrEqual(headerBox.x - 1);
     expect(cur.x + cur.width, `${viewportLabel}: group ${i} clips right edge`).toBeLessThanOrEqual(
-      headerBox?.x + headerBox?.width + 1,
+      headerBox.x + headerBox.width + 1,
     );
     if (i > 0) {
-      const prev = groupBoxes[i - 1]!;
+      const prev = snapshot.groups[i - 1]!;
       expect(
         prev.x + prev.width,
         `${viewportLabel}: header group ${i - 1} overlaps group ${i} (${prev.x + prev.width} > ${cur.x})`,
       ).toBeLessThanOrEqual(cur.x + 1);
     }
-  }
 
-  // Check all visible child controls inside each group never overlap siblings
-  for (let g = 0; g < groupCount; g++) {
-    const children = groups.nth(g).locator(':scope > *');
-    const childCount = await children.count();
-    const visibleBoxes: Array<{ label: string; x: number; y: number; width: number; height: number }> = [];
-    for (let c = 0; c < childCount; c++) {
-      const el = children.nth(c);
-      if (!(await el.isVisible())) continue;
-      const box = await el.boundingBox();
-      if (!box || box.width <= 0 || box.height <= 0) continue;
-      const txt = ((await el.innerText().catch(() => '')) || `child-${c}`).replace(/\s+/g, ' ').trim();
-      visibleBoxes.push({ label: txt, ...box });
-    }
-    for (let i = 1; i < visibleBoxes.length; i++) {
-      const prev = visibleBoxes[i - 1]!;
-      const cur = visibleBoxes[i]!;
+    // Check all visible child controls inside each group never overlap siblings
+    const visibleBoxes = cur.visibleChildren;
+    for (let j = 1; j < visibleBoxes.length; j++) {
+      const prev = visibleBoxes[j - 1]!;
+      const next = visibleBoxes[j]!;
       expect(
         prev.x + prev.width,
-        `${viewportLabel}: TopBar item "${prev.label}" overlaps "${cur.label}"`,
-      ).toBeLessThanOrEqual(cur.x + 1);
+        `${viewportLabel}: TopBar item "${prev.label}" overlaps "${next.label}"`,
+      ).toBeLessThanOrEqual(next.x + 1);
     }
   }
 }
@@ -1181,7 +1202,7 @@ test.describe('Better Robinhood E2E Suite', () => {
     await pod0At.getByRole('button', { name: 'Tape', exact: true }).click();
     await expect(page.getByTestId('tos-at-split-pod-0')).toBeVisible();
     await pod0At.getByRole('button', { name: /Buy MKT/i }).click();
-    const cancelStageBtn = pod0At.getByRole('button', { name: /^Cancel$/i }).last();
+    const cancelStageBtn = pod0At.getByRole('button', { name: /^Cancel staged order$/i });
     await expect(cancelStageBtn).toBeVisible();
     await cancelStageBtn.click();
 

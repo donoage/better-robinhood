@@ -329,10 +329,6 @@ test.describe('Better Robinhood E2E Suite', () => {
       await ack0dteCheckbox.click();
       await expect(blade.getByText('0DTE ✓')).toBeVisible();
     }
-    const wideSpreadCheckbox = blade.getByLabel(/Wide Spread/i);
-    if (await wideSpreadCheckbox.isVisible()) {
-      await wideSpreadCheckbox.click();
-    }
 
     // Execute SAFE 2-step BTO submit (supports SMART default or LIMIT mode)
     const submitBtn = page.getByTestId('ticket-submit-btn');
@@ -410,14 +406,10 @@ test.describe('Better Robinhood E2E Suite', () => {
     expect(updatedAria).not.toBe(initialAria);
     expect(updatedPathD).not.toBe(initialPathD);
 
-    // Acknowledge 0DTE (if not already persisted in session) / wide spread if present
+    // Acknowledge 0DTE (if not already persisted in session)
     const ack0dteCheckbox = blade.getByLabel(/0DTE Contract/i);
     if (await ack0dteCheckbox.isVisible()) {
       await ack0dteCheckbox.click();
-    }
-    const wideSpreadCheckbox = blade.getByLabel(/Wide Spread/i);
-    if (await wideSpreadCheckbox.isVisible()) {
-      await wideSpreadCheckbox.click();
     }
 
     // Submit STO order in SAFE 2-step mode

@@ -20,6 +20,7 @@ import {
   type TriggerCondition,
 } from '@better-robinhood/shared';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Crosshair,
@@ -188,7 +189,6 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     const [qtyInputText, setQtyInputText] = useState<string>(() => String(quantity));
     const [isEditingQty, setIsEditingQty] = useState<boolean>(false);
     const [ack0dte, setAck0dte] = useState<boolean>(() => readSession0DteAck(todayDate));
-    const [ackWideSpread, setAckWideSpread] = useState<boolean>(false);
     const [confirmEnableLive, setConfirmEnableLive] = useState<boolean>(false);
 
     // Anchor price & dynamic top/bottom expansion for the vertical ladder; kept stable while hovering
@@ -493,7 +493,6 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         setDraggingItem(null);
         setDragOverPrice(null);
         setConfirmEnableLive(false);
-        setAckWideSpread(false);
         if (roundedMarkSubCents > 0) {
           setAnchorSubCents(roundedMarkSubCents);
           pendingScrollBehaviorRef.current = 'auto';
@@ -909,7 +908,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
           marketHours: isExtendedCurb ? 'regular_curb_hours' : 'regular_hours',
           skipBrokerReview: true,
           ack0dte: isClose ? true : ack0dte,
-          ackWideSpread: isClose ? true : ackWideSpread,
+          ackWideSpread: true,
           ackCollarOverride: params.ackCollarOverride ?? false,
           smartFastPace,
           smartFallbackToMarket,
@@ -922,7 +921,6 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         minTickFloor,
         isExtendedCurb,
         ack0dte,
-        ackWideSpread,
         smartFastPace,
         smartFallbackToMarket,
       ],
@@ -1398,9 +1396,6 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         if (isOpeningOrder && requires0DteAckForOpen && !ack0dte) {
           return 'Acknowledge 0DTE risk first';
         }
-        if (isOpeningOrder && isWideSpread && !ackWideSpread) {
-          return 'Wide spread — acknowledge spread warning first';
-        }
         if (resolved.kind === 'MARKET') {
           if (!allowMarketOrders) return 'Market orders disabled in Risk Settings';
           if (isExtendedCurb) return 'Market orders disabled in Curb/GTH — use LMT';
@@ -1421,8 +1416,6 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         isOvernightStaleRth,
         requires0DteAckForOpen,
         ack0dte,
-        isWideSpread,
-        ackWideSpread,
         allowMarketOrders,
         isExtendedCurb,
       ],
@@ -2449,8 +2442,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                 className: 'text-[#33B8AB]',
                 title: 'ARMED 1-Click Direct (STO, opening MKT, and Flatten still require 220ms hold)',
               };
-    const showTopFloatingGates =
-      !isLadderLockedRo && (show0DteAckGate || (isWideSpread && !ackWideSpread));
+    const showTopFloatingGates = !isLadderLockedRo && show0DteAckGate;
 
     return (
       <section
@@ -3154,6 +3146,21 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
           </div>
         )}
 
+        {/* 5b. DOCKED WIDE-SPREAD / GTH WARNING STRIP (static above column header — never occludes price rows) */}
+        {!isLadderLockedRo && isWideSpread && (
+          <div
+            role="status"
+            className="shrink-0 px-2.5 py-1 border-b border-[#D4A14B]/30 bg-[#241E14] flex items-center gap-1.5 text-compact text-[#E8C684]"
+          >
+            <AlertTriangle className="w-3 h-3 text-[#D4A14B] shrink-0" />
+            <span className="truncate">
+              {isOvernightMarkOnly
+                ? 'GTH overnight (NBBO paused) — check limit price'
+                : `Wide spread (${(spreadBps / 100).toFixed(1)}%) — check limit price`}
+            </span>
+          </div>
+        )}
+
         {/* 6. 5-COLUMN VERTICAL PRICE LADDER HEADER */}
         <div
           data-ladder-header="true"
@@ -3179,36 +3186,19 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
           {(showTopFloatingGates || pendingConfirm || movingItem || notice || offscreenAboveCount > 0) && (
             <div className="pointer-events-none absolute top-0 inset-x-0 z-20 flex flex-col">
-              {showTopFloatingGates &&
-                (show0DteAckGate ? (
-                  <div className="pointer-events-auto px-2.5 py-1.5 border-b border-[#D4A14B]/35 bg-[#241E14] flex items-center justify-between gap-2">
-                    <label className="inline-flex items-center gap-1.5 text-data text-[#E8C684] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={ack0dte}
-                        onChange={(e) => handleToggle0DteAck(e.target.checked)}
-                        className="shrink-0"
-                      />
-                      <span>Acknowledge 0DTE expiration risk to open</span>
-                    </label>
-                  </div>
-                ) : isWideSpread && !ackWideSpread ? (
-                  <div className="pointer-events-auto px-2.5 py-1.5 border-b border-[#D4A14B]/35 bg-[#241E14] flex items-center justify-between gap-2">
-                    <label className="inline-flex items-center gap-1.5 text-data text-[#E8C684] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={ackWideSpread}
-                        onChange={(e) => setAckWideSpread(e.target.checked)}
-                        className="shrink-0"
-                      />
-                      <span>
-                        {isOvernightMarkOnly
-                          ? 'Acknowledge GTH overnight (NBBO paused) to open'
-                          : `Acknowledge wide spread (${(spreadBps / 100).toFixed(1)}%) to open`}
-                      </span>
-                    </label>
-                  </div>
-                ) : null)}
+              {showTopFloatingGates && show0DteAckGate && (
+                <div className="pointer-events-auto px-2.5 py-1.5 border-b border-[#D4A14B]/35 bg-[#241E14] flex items-center justify-between gap-2">
+                  <label className="inline-flex items-center gap-1.5 text-data text-[#E8C684] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={ack0dte}
+                      onChange={(e) => handleToggle0DteAck(e.target.checked)}
+                      className="shrink-0"
+                    />
+                    <span>Acknowledge 0DTE expiration risk to open</span>
+                  </label>
+                </div>
+              )}
 
               {pendingConfirm ? (
                 <div

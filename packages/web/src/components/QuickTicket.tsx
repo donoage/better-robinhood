@@ -109,7 +109,6 @@ const DETERMINISTIC_PREVIEW_BLOCK_CODES: ReadonlySet<string> = new Set([
   'EXTENDED_HOURS_MARKET_ORDER_BLOCKED',
   'CONTRACT_EXPIRED',
   'ZERO_DTE_ACK_REQUIRED',
-  'WIDE_SPREAD_ACK_REQUIRED',
   'SHORT_OPTIONS_DISABLED',
   'NO_LONG_POSITION_TO_CLOSE',
   'EXCEEDS_AVAILABLE_LONG_QTY',
@@ -253,7 +252,6 @@ export const QuickTicket = React.memo(
       const [isEditingQty, setIsEditingQty] = useState(false);
       // Session-scoped 0DTE ack (persisted per Eastern trading date, NEVER reset on strike switch!)
       const [ack0dte, setAck0dte] = useState<boolean>(() => readSession0DteAck(todayDate));
-      const [ackWideSpread, setAckWideSpread] = useState(false);
       const [localSmartFastPace, setLocalSmartFastPace] = useState<boolean>(() =>
         readBoolStorage(SMART_FAST_PACE_STORAGE_KEY),
       );
@@ -525,11 +523,6 @@ export const QuickTicket = React.memo(
         clearKbdConfirm,
       ]);
 
-      // Reset ONLY wide-spread ack on contract/action change (NEVER reset session 0DTE ack!)
-      useEffect(() => {
-        setAckWideSpread(false);
-      }, [quote?.optionId, action]);
-
       const heldLongQty = position && position.positionType === 'long' ? position.availableQty : 0;
       const heldShortQty = position && position.positionType === 'short' ? position.availableQty : 0;
 
@@ -642,7 +635,7 @@ export const QuickTicket = React.memo(
         !quote?.overnightStaleRth &&
         !isCrossedQuote &&
         (Boolean(quote?.overnightMarkOnly) || spreadBps >= (policy?.spreadWarningBps ?? 500));
-      const requiresWideSpreadAck = !isCloseAction && isWideSpread;
+      const showWideSpreadWarning = !isCloseAction && isWideSpread;
 
       // Match server guardrail worst-case sizing (SMART walks to touch, MKT fills at touch)
       const sizingPriceSubCents =
@@ -796,7 +789,6 @@ export const QuickTicket = React.memo(
       const qExpirationDate = quote?.expirationDate ?? '';
       const qOptionType = quote?.optionType ?? 'call';
       const effectiveAck0dte = isCloseAction ? true : ack0dte;
-      const effectiveAckWideSpread = isCloseAction ? true : ackWideSpread;
 
       const currentIntent: SingleLegOrderIntent | null = useMemo(() => {
         if (!qOptionId || !activeAccountNumber || quantity <= 0 || qStrikeSubCents <= 0) {
@@ -818,7 +810,7 @@ export const QuickTicket = React.memo(
           marketHours: 'regular_hours',
           skipBrokerReview: true,
           ack0dte: effectiveAck0dte,
-          ackWideSpread: effectiveAckWideSpread,
+          ackWideSpread: true,
           ackCollarOverride: false,
           smartMaxSteps,
           smartFastPace,
@@ -836,7 +828,6 @@ export const QuickTicket = React.memo(
         quantity,
         action,
         effectiveAck0dte,
-        effectiveAckWideSpread,
         smartMaxSteps,
         smartFastPace,
         effectiveSmartFallbackToMarket,
@@ -981,11 +972,6 @@ export const QuickTicket = React.memo(
         if (requires0DteAck && !ack0dte) {
           return 'Acknowledge 0DTE expiration risk once for this session';
         }
-        if (requiresWideSpreadAck && !ackWideSpread) {
-          return quote?.overnightMarkOnly
-            ? 'Acknowledge GTH overnight (NBBO paused) warning below'
-            : 'Acknowledge wide bid-ask spread warning below';
-        }
         if (
           (action === 'BTO' || action === 'STO') &&
           effectiveCaps?.maxContractsPerOrder != null &&
@@ -1032,8 +1018,6 @@ export const QuickTicket = React.memo(
         canSto,
         requires0DteAck,
         ack0dte,
-        requiresWideSpreadAck,
-        ackWideSpread,
         effectiveCaps,
         snapshot?.portfolio,
         optBpCents,
@@ -1078,9 +1062,6 @@ export const QuickTicket = React.memo(
           if (!isBuySide && quote.bidSubCents <= 0) return 'No live bid quote for SMART sell';
         }
         if (requires0DteAck && !ack0dte) return 'Acknowledge 0DTE risk first';
-        if (requiresWideSpreadAck && !ackWideSpread) {
-          return quote?.overnightMarkOnly ? 'Acknowledge GTH overnight first' : 'Acknowledge wide spread first';
-        }
         if (
           (action === 'BTO' || action === 'STO') &&
           effectiveCaps?.maxContractsPerOrder != null &&
@@ -1137,8 +1118,6 @@ export const QuickTicket = React.memo(
         canSto,
         requires0DteAck,
         ack0dte,
-        requiresWideSpreadAck,
-        ackWideSpread,
         effectiveCaps,
         snapshot?.portfolio,
         optBpCents,
@@ -1568,7 +1547,6 @@ export const QuickTicket = React.memo(
 
       const show0DteCheckbox = requires0DteAck && !ack0dte;
       const show0DteAckPill = requires0DteAck && ack0dte;
-      const showWideSpreadCheckbox = requiresWideSpreadAck && !ackWideSpread;
       const primaryDisabled = Boolean(blockReason) || submitting;
       const secondaryDisabled = Boolean(secondaryBlockReason) || submitting;
       const sellDisabled = !canStc && !canSto;
@@ -1577,16 +1555,16 @@ export const QuickTicket = React.memo(
       const activeFooterGate:
         | 'readonly'
         | 'ack0dte'
-        | 'ackWideSpread'
         | 'block'
+        | 'wideSpreadWarn'
         | null = !isLiveMode
         ? 'readonly'
         : show0DteCheckbox
           ? 'ack0dte'
-          : showWideSpreadCheckbox
-            ? 'ackWideSpread'
-            : blockReason
-              ? 'block'
+          : blockReason
+            ? 'block'
+            : showWideSpreadWarning
+              ? 'wideSpreadWarn'
               : null;
 
       return (
@@ -2549,23 +2527,23 @@ export const QuickTicket = React.memo(
               </label>
             )}
 
-            {activeFooterGate === 'ackWideSpread' && (
-              <label className="flex items-center gap-2 px-2.5 py-1.5 rounded-[4px] bg-[#D4A14B]/10 border border-[#D4A14B]/35 text-data text-[#E6C27D] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={ackWideSpread}
-                  onChange={(e) => setAckWideSpread(e.target.checked)}
-                  className="checked:bg-[#D4A14B] checked:border-[#D4A14B] w-3.5 h-3.5 shrink-0"
-                />
+            {activeFooterGate === 'wideSpreadWarn' && (
+              <div
+                role="status"
+                className="flex items-center gap-2 px-2.5 py-1.5 rounded-[4px] bg-[#D4A14B]/10 border border-[#D4A14B]/35 text-data text-[#E6C27D]"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 text-[#D4A14B] shrink-0" />
                 <span className="leading-snug">
                   <strong className="text-[#E6C27D]">
                     {quote?.overnightMarkOnly
                       ? 'GTH Overnight (NBBO paused):'
                       : `Wide Spread (${(spreadBps / 100).toFixed(1)}%):`}
                   </strong>{' '}
-                  Confirm ${formatSubCentsPlain(effectiveDisplayPriceSubCents)}.
+                  {orderType === 'market'
+                    ? 'Market order may slip on wide spread.'
+                    : `Check limit price ($${formatSubCentsPlain(effectiveDisplayPriceSubCents)}).`}
                 </span>
-              </label>
+              </div>
             )}
 
             {activeFooterGate === 'block' && blockReason && (

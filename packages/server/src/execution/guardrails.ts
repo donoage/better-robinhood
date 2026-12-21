@@ -384,50 +384,21 @@ export function evaluateOrderGuards(input: GuardrailInput): GuardEvaluation {
     }
 
     if (quote.overnightMarkOnly && !quote.overnightStaleRth) {
-      if (!isClosing) {
-        if (!intent.ackWideSpread) {
-          checks.push({
-            allowed: false,
-            code: GUARD_CHECK_CODES.WIDE_SPREAD_ACK_REQUIRED,
-            severity: 'BLOCK',
-            message:
-              'Overnight GTH quote provides live 15s mark only (NBBO bid/ask paused outside RTH). Explicit confirmation required to open.',
-            requiresAck: 'WIDE_SPREAD',
-          });
-        } else {
-          checks.push({
-            allowed: true,
-            code: GUARD_CHECK_CODES.WIDE_SPREAD_ACKNOWLEDGED,
-            severity: 'WARN',
-            message: 'Overnight GTH mark-only open order acknowledged by trader.',
-          });
-        }
-      } else {
-        checks.push({
-          allowed: true,
-          code: GUARD_CHECK_CODES.WIDE_SPREAD_ACKNOWLEDGED,
-          severity: 'WARN',
-          message:
-            'Overnight GTH quote provides live 15s mark only (NBBO bid/ask paused outside RTH); closing exit permitted without wide-spread block.',
-        });
-      }
+      checks.push({
+        allowed: true,
+        code: GUARD_CHECK_CODES.WIDE_SPREAD_ACKNOWLEDGED,
+        severity: 'WARN',
+        message: isClosing
+          ? 'Overnight GTH quote provides live 15s mark only (NBBO bid/ask paused outside RTH); closing exit permitted.'
+          : 'Overnight GTH quote provides live 15s mark only (NBBO bid/ask paused outside RTH). Verify limit price carefully.',
+      });
     } else if (!isCrossedQuote && !quote.overnightStaleRth && spreadBps > policy.spreadWarningBps) {
-      if (!intent.ackWideSpread) {
-        checks.push({
-          allowed: false,
-          code: GUARD_CHECK_CODES.WIDE_SPREAD_ACK_REQUIRED,
-          severity: 'BLOCK',
-          message: `Bid/Ask spread is ${(spreadBps / 100).toFixed(1)}% (${spreadBps} bps > ${policy.spreadWarningBps} bps threshold). Explicit confirmation required.`,
-          requiresAck: 'WIDE_SPREAD',
-        });
-      } else {
-        checks.push({
-          allowed: true,
-          code: GUARD_CHECK_CODES.WIDE_SPREAD_ACKNOWLEDGED,
-          severity: 'WARN',
-          message: `Wide spread (${spreadBps} bps) acknowledged by trader.`,
-        });
-      }
+      checks.push({
+        allowed: true,
+        code: GUARD_CHECK_CODES.WIDE_SPREAD_ACKNOWLEDGED,
+        severity: 'WARN',
+        message: `Wide bid/ask spread: ${(spreadBps / 100).toFixed(1)}% (${spreadBps} bps > ${policy.spreadWarningBps} bps threshold).`,
+      });
     }
 
     // Market order specific liquidity checks

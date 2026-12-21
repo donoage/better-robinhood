@@ -589,24 +589,26 @@ describe('evaluateOrderGuards', () => {
         quoteAsOfMs: OPEN_MARKET_NOW_MS - 500, // 0.5s fresh!
       });
 
-      const blocked = evaluateOrderGuards(
+      const warned = evaluateOrderGuards(
         makeBaseInput({
           quote: illiquidFreshQuote,
           intent: makeIntent({ limitPriceSubCents: 500, ackWideSpread: false }),
         }),
       );
-      expect(blocked.allowed).toBe(false);
-      expect(blocked.checks.some((c) => c.code === 'QUOTE_STALE' || c.code === 'QUOTE_FROZEN')).toBe(false);
-      expect(blocked.checks.some((c) => c.code === 'ZERO_BID_ILLIQUID' && c.severity === 'WARN')).toBe(true);
-      expect(blocked.checks.some((c) => c.code === 'WIDE_SPREAD_ACK_REQUIRED')).toBe(true);
-
-      const acked = evaluateOrderGuards(
-        makeBaseInput({
-          quote: illiquidFreshQuote,
-          intent: makeIntent({ limitPriceSubCents: 500, ackWideSpread: true }),
-        }),
+      expect(warned.allowed).toBe(true);
+      expect(warned.checks.some((c) => c.code === 'QUOTE_STALE' || c.code === 'QUOTE_FROZEN')).toBe(false);
+      expect(warned.checks.some((c) => c.code === 'ZERO_BID_ILLIQUID' && c.severity === 'WARN')).toBe(true);
+      expect(
+        warned.checks.some(
+          (c) =>
+            c.code === GUARD_CHECK_CODES.WIDE_SPREAD_ACKNOWLEDGED &&
+            c.severity === 'WARN' &&
+            c.allowed,
+        ),
+      ).toBe(true);
+      expect(warned.checks.some((c) => c.code === GUARD_CHECK_CODES.WIDE_SPREAD_ACK_REQUIRED)).toBe(
+        false,
       );
-      expect(acked.allowed).toBe(true);
     });
 
     it('blocks when market is closed (weekend or holiday) and enforces 0DTE ack gate', () => {
@@ -1361,7 +1363,7 @@ describe('evaluateOrderGuards', () => {
       }
 
       // 3. Enriched overnightMarkOnly quote (bid=0, ask=0, mark>0, overnightStaleRth undefined) blocks SMART & MKT,
-      //    while allowing LIMIT close (STC) and acked LIMIT open (BTO)
+      //    while allowing LIMIT close (STC) and LIMIT open (BTO) with a non-blocking WARN (no ack checkbox required)
       const enrichedGthQuote = makeQuote({
         symbol: 'SPX',
         expirationDate: '2026-12-18',
@@ -1439,6 +1441,32 @@ describe('evaluateOrderGuards', () => {
         }),
       );
       expect(limitCloseOvernight.allowed).toBe(true);
+
+      const limitOpenOvernight = evaluateOrderGuards(
+        makeBaseInput({
+          nowMs: thuGthMs,
+          quote: enrichedGthQuote,
+          intent: makeIntent({
+            symbol: 'SPX',
+            expirationDate: '2026-12-18',
+            action: 'BTO',
+            orderType: 'limit',
+            quantity: 1,
+            limitPriceSubCents: 30_000,
+            ackWideSpread: false,
+            ack0dte: true,
+          }),
+        }),
+      );
+      expect(limitOpenOvernight.allowed).toBe(true);
+      expect(
+        limitOpenOvernight.checks.some(
+          (c) =>
+            c.code === GUARD_CHECK_CODES.WIDE_SPREAD_ACKNOWLEDGED &&
+            c.severity === 'WARN' &&
+            c.allowed,
+        ),
+      ).toBe(true);
     });
   });
 });

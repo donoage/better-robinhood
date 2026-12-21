@@ -325,22 +325,12 @@ export function evaluateEquityOrderGuards(input: EvaluateEquityOrderGuardsInput)
       spreadBps = computeSpreadBps(quote.bidSubCents, quote.askSubCents);
       const eqSpreadThreshold = policy.equitySpreadWarningBps ?? 75;
       if (spreadBps > eqSpreadThreshold) {
-        if (!intent.ackWideSpread) {
-          checks.push({
-            allowed: false,
-            code: GUARD_CHECK_CODES.WIDE_SPREAD_ACK_REQUIRED,
-            severity: 'BLOCK',
-            message: `${symbol} bid/ask spread is ${(spreadBps / 100).toFixed(2)}% (${spreadBps} bps > ${eqSpreadThreshold} bps). Confirm to proceed.`,
-            requiresAck: 'WIDE_SPREAD',
-          });
-        } else {
-          checks.push({
-            allowed: true,
-            code: GUARD_CHECK_CODES.WIDE_SPREAD_ACKNOWLEDGED,
-            severity: 'WARN',
-            message: `Wide equity spread (${spreadBps} bps) acknowledged.`,
-          });
-        }
+        checks.push({
+          allowed: true,
+          code: GUARD_CHECK_CODES.WIDE_SPREAD_ACKNOWLEDGED,
+          severity: 'WARN',
+          message: `Wide ${symbol} bid/ask spread: ${(spreadBps / 100).toFixed(2)}% (${spreadBps} bps > ${eqSpreadThreshold} bps threshold).`,
+        });
       }
     }
 

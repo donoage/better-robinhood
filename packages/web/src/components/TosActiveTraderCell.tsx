@@ -31,6 +31,7 @@ import {
 } from '@better-robinhood/shared';
 import {
   Activity,
+  AlertTriangle,
   Crosshair,
   Layers,
   Link2,
@@ -146,7 +147,6 @@ interface StatusPill {
   tone: 'warn' | 'error' | 'info' | 'ok';
   text: string;
   offer0dteAck?: boolean;
-  offerWideSpreadAck?: boolean;
 }
 
 interface EquityLadderRow {
@@ -258,7 +258,6 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
     const [template, setTemplate] = useState<OrderTemplate>('Single');
     const [autoSend, setAutoSend] = useState<boolean>(false);
     const [ack0dte, setAck0dte] = useState<boolean>(() => readSession0DteAck(todayDate));
-    const [ackWideSpread, setAckWideSpread] = useState<boolean>(false);
     const [mainView, setMainView] = useState<RightPanelView>('AT');
     const [showAt, setShowAt] = useState<boolean>(true);
     const [showTs, setShowTs] = useState<boolean>(false);
@@ -302,7 +301,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       (
         tone: StatusPill['tone'],
         text: string,
-        opts?: { offer0dteAck?: boolean; offerWideSpreadAck?: boolean },
+        opts?: { offer0dteAck?: boolean },
       ) => {
         if (statusTimerRef.current !== null) {
           clearTimeout(statusTimerRef.current);
@@ -311,7 +310,6 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           tone,
           text,
           offer0dteAck: opts?.offer0dteAck,
-          offerWideSpreadAck: opts?.offerWideSpreadAck,
         });
         statusTimerRef.current = setTimeout(() => {
           statusTimerRef.current = null;
@@ -349,11 +347,6 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       }
     }, [editingSymbol]);
 
-    // Reset wide-spread acknowledgement when switching option contracts
-    useEffect(() => {
-      setAckWideSpread(false);
-    }, [quote?.optionId]);
-
     // Reset autoSend automatically whenever not ARMED_ONE_CLICK or not LIVE
     useEffect(() => {
       if (safetyMode !== 'ARMED_ONE_CLICK' || !isLiveMode) {
@@ -385,7 +378,6 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       isFrozenQuotes,
       activeAccountNumber,
       ack0dte,
-      ackWideSpread,
       position?.optionId,
       position?.positionType,
       position?.quantity,
@@ -1242,16 +1234,6 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           flashStatus('warn', 'Stale RTH quote — execution blocked awaiting 24/5 mark');
           return;
         }
-        if (!isClose && isWideSpread && !ackWideSpread) {
-          flashStatus(
-            'warn',
-            quote.overnightMarkOnly
-              ? 'GTH mark-only — ack required to open'
-              : 'Wide spread — ack required to open',
-            { offerWideSpreadAck: true },
-          );
-          return;
-        }
 
         if (params.orderType === 'market') {
           if (!allowMarketOrders) {
@@ -1297,7 +1279,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           marketHours: isExtendedCurb ? 'regular_curb_hours' : 'regular_hours',
           skipBrokerReview: true,
           ack0dte: isClose ? true : ack0dte,
-          ackWideSpread: isClose ? true : ackWideSpread,
+          ackWideSpread: true,
           ackCollarOverride: params.ackCollarOverride ?? false,
           smartFastPace,
           smartFallbackToMarket,
@@ -1334,8 +1316,6 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         resolveOptionAction,
         requires0DteAckForOpen,
         ack0dte,
-        isWideSpread,
-        ackWideSpread,
         allowMarketOrders,
         isExtendedCurb,
         safeAskSubCents,
@@ -2178,22 +2158,20 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
               )}
 
               {mode === 'option' && isWideSpread && (
-                <label
+                <span
+                  role="status"
                   title={
                     quote?.overnightMarkOnly
-                      ? 'Overnight GTH live 15s mark only (NBBO paused) — acknowledge to open'
-                      : `Wide bid/ask spread (${(spreadBps / 100).toFixed(1)}%) — acknowledge to open`
+                      ? 'Overnight GTH live 15s mark only (NBBO paused) — verify limit price'
+                      : `Wide bid/ask spread (${(spreadBps / 100).toFixed(1)}%) — verify limit price`
                   }
-                  className="inline-flex items-center gap-1 cursor-pointer text-2xs font-medium text-[#E6C27D] shrink-0 whitespace-nowrap"
+                  className="inline-flex items-center gap-1 px-1.5 py-px rounded-[4px] bg-[#D4A14B]/12 border border-[#D4A14B]/35 text-2xs font-medium text-[#E6C27D] shrink-0 whitespace-nowrap"
                 >
-                  <input
-                    type="checkbox"
-                    checked={ackWideSpread}
-                    onChange={(e) => setAckWideSpread(e.target.checked)}
-                    className="w-3 h-3 shrink-0"
-                  />
-                  <span>{quote?.overnightMarkOnly ? 'GTH' : 'Wide'}</span>
-                </label>
+                  <AlertTriangle className="w-2.5 h-2.5 text-[#D4A14B] shrink-0" />
+                  <span>
+                    {quote?.overnightMarkOnly ? 'GTH' : `Wide ${(spreadBps / 100).toFixed(1)}%`}
+                  </span>
+                </span>
               )}
             </div>
 
@@ -2309,18 +2287,6 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                     className="px-1.5 py-px rounded-[4px] bg-[#332714] border border-[#D4A14B]/45 text-[#E6C27D] font-semibold text-2xs"
                   >
                     Allow 0DTE
-                  </button>
-                )}
-                {statusPill.offerWideSpreadAck && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAckWideSpread(true);
-                      setStatusPill(null);
-                    }}
-                    className="px-1.5 py-px rounded-[4px] bg-[#332714] border border-[#D4A14B]/45 text-[#E6C27D] font-semibold text-2xs"
-                  >
-                    {quote?.overnightMarkOnly ? 'Allow GTH' : 'Allow Spread'}
                   </button>
                 )}
                 <button

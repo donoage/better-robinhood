@@ -1,7 +1,6 @@
 import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import {
   computeSideFavorableMidSubCents,
-  computeSpreadBps,
   getEasternParts,
   roundToTick,
   TERMINAL_ORDER_STATES,
@@ -348,15 +347,6 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         }
       }
 
-      if (quote.overnightMarkOnly && (action === 'BTO' || action === 'STO')) {
-        pushToast(
-          'warning',
-          'GTH Overnight Open Requires Confirmation',
-          'NBBO bid/ask is paused outside RTH — confirm opening order in Quick Ticket or Trade Ladder.',
-        );
-        return;
-      }
-
       const allowMktFallback =
         smartFallbackToMarketRef.current && (snap.policy.allowMarketOrders ?? true);
 
@@ -375,7 +365,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         marketHours: 'regular_hours',
         skipBrokerReview: true,
         ack0dte,
-        ackWideSpread: action === 'STC' || action === 'BTC',
+        ackWideSpread: true,
         ackCollarOverride: false,
         smartMaxSteps: smartFastPaceRef.current ? 2 : 3,
         smartFastPace: smartFastPaceRef.current,
@@ -408,12 +398,11 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         pushToast('warning', 'Quotes Frozen', 'Refresh telemetry before routing orders.');
         return;
       }
-      if (pos.overnightMarkOnly) {
-        handleAddToPosition(pos);
+      if (pos.overnightStaleRth) {
         pushToast(
           'warning',
-          'GTH Overnight Open Requires Confirmation',
-          'NBBO bid/ask is paused outside RTH — confirm opening order in the Order Blade.',
+          'Stale Overnight RTH Quote',
+          'Overnight GTH quote is still using regular-hours closing mark — wait for live 24/5 mark.',
         );
         return;
       }
@@ -432,16 +421,6 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
           'warning',
           'Acknowledge 0DTE Risk First',
           'Check the 0DTE risk confirmation once for today in the Order Blade before buying.',
-        );
-        return;
-      }
-      const spreadBps = computeSpreadBps(pos.bidSubCents, pos.askSubCents);
-      if (spreadBps >= snap.policy.spreadWarningBps) {
-        handleAddToPosition(pos);
-        pushToast(
-          'warning',
-          `Wide Spread (${(spreadBps / 100).toFixed(1)}%)`,
-          'Loaded in Order Blade — confirm wide-spread opening order there.',
         );
         return;
       }
@@ -479,7 +458,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         marketHours: 'regular_hours',
         skipBrokerReview: true,
         ack0dte,
-        ackWideSpread: false,
+        ackWideSpread: true,
         ackCollarOverride: false,
         smartMaxSteps: smartFastPaceRef.current ? 2 : 3,
         smartFastPace: smartFastPaceRef.current,

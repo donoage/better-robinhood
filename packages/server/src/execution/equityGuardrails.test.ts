@@ -131,6 +131,54 @@ describe('Shares (Equities) tick math, sessions & guardrails', () => {
     expect(res.checks.some((c) => c.code === GUARD_CHECK_CODES.SHARES_LOCKED_FOR_COLLATERAL)).toBe(true);
   });
 
+  it('emits a non-blocking WARN (never BLOCK) on wide equity bid/ask spread', () => {
+    const res = evaluateEquityOrderGuards({
+      intent: {
+        accountNumber: 'RH-AG-4821',
+        symbol: 'NVDA',
+        side: 'buy',
+        orderType: 'limit',
+        quantity: 5,
+        limitPriceSubCents: 141_0000,
+        timeInForce: 'gfd',
+        marketHours: 'regular_hours',
+        skipBrokerReview: true,
+        ackWideSpread: false,
+        ackCollarOverride: false,
+      },
+      policy: { ...DEFAULT_RISK_POLICY, mode: 'LIVE', equitySpreadWarningBps: 75 },
+      transportState: 'READY',
+      account: BASE_ACCOUNT,
+      portfolio: BASE_PORTFOLIO,
+      quote: {
+        symbol: 'NVDA',
+        lastPriceSubCents: 141_0000,
+        bidSubCents: 140_0000,
+        askSubCents: 142_0000, // ~142 bps > 75 bps threshold
+        quoteAsOfMs: RTH_NOW_MS - 200,
+      },
+      position: null,
+      equityOrders: [],
+      lockingLocalOrders: [],
+      dailyOpenNotionalUsedCents: 0,
+      nowMs: RTH_NOW_MS,
+      hasPlaceEquityOrder: true,
+    });
+
+    expect(res.allowed).toBe(true);
+    expect(
+      res.checks.some(
+        (c) =>
+          c.code === GUARD_CHECK_CODES.WIDE_SPREAD_ACKNOWLEDGED &&
+          c.severity === 'WARN' &&
+          c.allowed,
+      ),
+    ).toBe(true);
+    expect(res.checks.some((c) => c.code === GUARD_CHECK_CODES.WIDE_SPREAD_ACK_REQUIRED)).toBe(
+      false,
+    );
+  });
+
   it('enforces Limit-only and blocks fractional shares during Extended & 24-Hour sessions', () => {
     const mktExt = evaluateEquityOrderGuards({
       intent: {

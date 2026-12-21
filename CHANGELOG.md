@@ -2,6 +2,11 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.7] — 2026-12-21
+
+### Execution & Order UX
+- **Non-Blocking Wide Spread Warnings:** Converted wide bid/ask spread and overnight GTH mark-only alerts from blocking confirmation checkboxes to non-blocking amber warning banners across `QuickTicket`, `EquityTicket`, `TradeLadder` (docked static strip above the ladder header), `TosActiveTraderCell`, quick-buy/direct-ladder actions, and server guardrails (`guardrails.ts`, `equityGuardrails.ts`). All other safety gates (0DTE acknowledgment, crossed quotes, stale overnight RTH quotes, equity collar override, and zero-bid/ask market/SMART blocks) remain enforced.
+
 ## [0.2.6] — 2026-12-21
 
 ### Charting

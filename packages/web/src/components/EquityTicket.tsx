@@ -105,7 +105,6 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
   );
   const [timeInForce, setTimeInForce] = useState<EquityTimeInForce>('gfd');
   const [marketHours, setMarketHours] = useState<EquityMarketHours>('regular_hours');
-  const [ackWideSpread, setAckWideSpread] = useState(false);
   const [ackCollarOverride, setAckCollarOverride] = useState(false);
   const [confirmEnableLive, setConfirmEnableLive] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -162,7 +161,6 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
   useEffect(() => {
     if (seededSymRef.current !== sym) {
       seededSymRef.current = null;
-      setAckWideSpread(false);
       setAckCollarOverride(false);
       if (spotSubCents <= 0) {
         updateLimitPrice(0);
@@ -309,7 +307,7 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
       timeInForce: effectiveOrderType === 'market' ? 'gfd' : timeInForce,
       marketHours,
       skipBrokerReview: true,
-      ackWideSpread,
+      ackWideSpread: true,
       ackCollarOverride,
     };
   }, [
@@ -326,7 +324,6 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
     stopPriceSubCents,
     timeInForce,
     marketHours,
-    ackWideSpread,
     ackCollarOverride,
   ]);
 
@@ -370,7 +367,10 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
     () => (previewEval?.checks ?? []).filter((c) => !c.allowed && c.code !== 'READ_ONLY_MODE'),
     [previewEval],
   );
-  const needsWideSpreadAck = blockingChecks.some((c) => c.requiresAck === 'WIDE_SPREAD');
+  const warningChecks = useMemo(
+    () => (previewEval?.checks ?? []).filter((c) => c.allowed && c.severity === 'WARN'),
+    [previewEval],
+  );
   const needsCollarAck = blockingChecks.some((c) => c.requiresAck === 'COLLAR');
   // Fail-closed until broker equity capabilities confirm place_equity_order is available
   const hasPlaceEquityCap = snapshot?.equityCapabilities?.hasPlaceEquityOrder ?? false;
@@ -384,7 +384,7 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
       ? roundToTick(stopPriceSubCents, EQUITY_MIN_TICKS, 'nearest')
       : stopPriceSubCents;
   const sizingInputKey = sizingMode === 'dollars' ? dollarText : qtyText;
-  const equitySubmitKey = `${activeAccountNumber}:${sym}:${side}:${effectiveOrderType}:${sizingMode}:${sizingInputKey}:${requiresLimitPrice ? displayLimitSubCents : 0}:${requiresStopPrice ? displayStopSubCents : 0}:${marketHours}:${timeInForce}:${ackWideSpread ? 1 : 0}:${ackCollarOverride ? 1 : 0}`;
+  const equitySubmitKey = `${activeAccountNumber}:${sym}:${side}:${effectiveOrderType}:${sizingMode}:${sizingInputKey}:${requiresLimitPrice ? displayLimitSubCents : 0}:${requiresStopPrice ? displayStopSubCents : 0}:${marketHours}:${timeInForce}:${ackCollarOverride ? 1 : 0}`;
 
   const handleSubmit = async () => {
     const intent = buildIntent();
@@ -413,7 +413,6 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
       const ok = await onSubmitEquityOrder(refId, intent);
       if (ok) {
         refIdRef.current = null;
-        setAckWideSpread(false);
         setAckCollarOverride(false);
       }
     } finally {
@@ -914,16 +913,6 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
               <span>{privacyMode ? sanitizeGuardrailMessage(c.code, c.message, true) : c.message}</span>
             </div>
           ))}
-          {needsWideSpreadAck && (
-            <label className="flex items-center gap-1.5 text-2xs text-[#E8EAEE] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={ackWideSpread}
-                onChange={(e) => setAckWideSpread(e.target.checked)}
-              />
-              Acknowledge wide bid/ask spread
-            </label>
-          )}
           {needsCollarAck && (
             <label className="flex items-center gap-1.5 text-2xs text-[#E8EAEE] cursor-pointer">
               <input
@@ -934,6 +923,19 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
               Override 5% equity collar
             </label>
           )}
+        </div>
+      )}
+      {blockingChecks.length === 0 && warningChecks.length > 0 && (
+        <div
+          role="status"
+          className="rounded border border-[#D4A14B]/35 bg-[#D4A14B]/10 px-2.5 py-1.5 space-y-1 text-compact text-[#E6C27D]"
+        >
+          {warningChecks.slice(0, 2).map((c) => (
+            <div key={c.code} className="flex items-start gap-1.5">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-[#D4A14B]" />
+              <span>{privacyMode ? sanitizeGuardrailMessage(c.code, c.message, true) : c.message}</span>
+            </div>
+          ))}
         </div>
       )}
 

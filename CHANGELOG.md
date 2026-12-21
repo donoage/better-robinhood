@@ -2,6 +2,20 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.5] — 2026-12-21
+
+### Performance
+- Eliminated idle CSS/SVG GPU animations, 118+ permanent `will-change` layers, and linear Paper-theme attribute selectors (`cockpit.css` and chart/gauge/button components).
+- Virtualized ToS Active Trader option and equity DOM ladders, delegated `TradeLadder` row handlers, and split `StrikeLadder` cells/rows to cut DOM nodes and event listeners by 60–94%.
+- Replaced hot-path `toLocaleString` calls with pure-integer and cached formatters; added scoped `React.memo` comparators and minute-quantized `serverNowMs` across `TopBar`, `ChainPanel`, `QuickTicket`, `EquityTicket`, `HoldingsPanel`, `TradeLadder`, and `TosActiveTraderCell`.
+- Lazy-created chart indicator series (`area`, `EMA`, `SMA`, `VWAP`), paused chart/ticker updates when browser tabs are hidden with `visibilitychange` catch-up, and lazy-loaded `EquityTicket` and `FlattenAllModal`.
+- Added SQLite prepared statements, invalidation-backed caches with `priceTriggersVersion` delta suppression, and identity-preserving quote deltas on both server and client.
+
+### Fixed
+- Stabilized TopBar `FreshnessTicker` width (`min-w-[3ch]`) and scoped button transitions to visual properties (`background-color`, `border-color`, `color`, `scale`) to prevent resize layout jitter.
+- Made E2E TopBar overlap verification atomic and equity-ticket session E2E deterministic across market hours.
+- Added a `Reload Page` action and reverse-proxy session-expired copy to the unauthorized gate.
+
 ## [0.2.4] — 2026-12-19
 
 ### Removed

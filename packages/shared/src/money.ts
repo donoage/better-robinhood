@@ -328,12 +328,17 @@ export function formatSubCentsToBrokerPrice(priceSubCents: number, minTicks?: Mi
 }
 
 export function formatSubCentsDisplay(priceSubCents: number): string {
-  const abs = Math.abs(priceSubCents);
-  const sign = priceSubCents < 0 ? '-' : '';
+  if (!Number.isFinite(priceSubCents)) return '$0.00';
+  const rounded = Math.round(priceSubCents);
+  const abs = Math.abs(rounded);
+  const sign = rounded < 0 ? '-' : '';
   if (abs > 0 && abs < SUBCENTS_PER_DOLLAR && abs % SUBCENTS_PER_CENT !== 0) {
-    return `${sign}$${(abs / SUBCENTS_PER_DOLLAR).toFixed(4)}`;
+    return `${sign}$0.${String(abs).padStart(4, '0')}`;
   }
-  return `${sign}$${(abs / SUBCENTS_PER_DOLLAR).toFixed(2)}`;
+  const cents = Math.round(abs / SUBCENTS_PER_CENT);
+  const dollars = Math.floor(cents / 100);
+  const remCents = cents % 100;
+  return `${sign}$${dollars}.${String(remCents).padStart(2, '0')}`;
 }
 
 export function formatIntegerWithCommas(n: number): string {

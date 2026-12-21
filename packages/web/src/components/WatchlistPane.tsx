@@ -45,7 +45,11 @@ interface WatchlistSparklineProps {
 
 const WatchlistSparkline = React.memo<WatchlistSparklineProps>(({ points, direction, hasSpot }) => {
   const stroke =
-    direction === 'up' ? '#26A69A' : direction === 'down' ? '#D1594D' : '#646A75';
+    direction === 'up'
+      ? 'var(--om-bull)'
+      : direction === 'down'
+        ? 'var(--om-bear)'
+        : 'var(--om-text-muted)';
 
   if (points.length >= 2) {
     let min = Infinity;
@@ -83,11 +87,11 @@ const WatchlistSparkline = React.memo<WatchlistSparklineProps>(({ points, direct
         y1={8}
         x2={38}
         y2={8}
-        stroke="rgba(255,255,255,0.14)"
+        stroke="var(--border-elevated)"
         strokeWidth={1.1}
         strokeDasharray="2 2"
       />
-      <circle cx={40} cy={8} r={2} fill={hasSpot ? stroke : '#5E6472'} />
+      <circle cx={40} cy={8} r={2} fill={hasSpot ? stroke : 'var(--om-text-muted)'} />
     </svg>
   );
 });
@@ -121,30 +125,34 @@ const WatchlistRow = React.memo<WatchlistRowProps>(
 
     return (
       <div
-        className={`group relative w-full h-[28px] flex items-center transition-colors ${
+        className={`group relative w-full h-[30px] flex items-center transition-[background-color,color] duration-150 ${
           isActiveSym
-            ? 'bg-white/[0.05] text-[#E8EAEE]'
-            : 'text-[#8F95A0] hover:bg-[#202328] hover:text-[#E8EAEE]'
+            ? 'bg-white/[0.055] text-[#F4F5F7]'
+            : 'text-[#8F95A0] hover:bg-white/[0.035] hover:text-[#F4F5F7]'
         }`}
       >
-        {isActiveSym && (
-          <span
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-y-1 left-0 w-[2px] rounded-r bg-[#E8EAEE]"
-          />
-        )}
+        <span
+          aria-hidden="true"
+          className={`pointer-events-none absolute inset-y-1 left-0 w-[2px] rounded-r transition-opacity duration-150 ${
+            isActiveSym
+              ? 'bg-[#26A69A] opacity-100'
+              : 'bg-white/30 opacity-0 group-hover:opacity-60'
+          }`}
+        />
 
         <button
           type="button"
           title={`Switch chart & option chain to ${sym}`}
           onClick={() => onSelectSymbol?.(sym)}
-          className="flex-1 min-w-0 h-full pl-2 pr-1 flex items-center justify-between gap-1.5 text-left"
+          className="flex-1 min-w-0 h-full pl-2.5 pr-1 flex items-center justify-between gap-1.5 text-left"
         >
           <div className="flex items-center gap-1.5 shrink-0">
-            <TickerLogo symbol={sym} size={15} />
+            <TickerLogo symbol={sym} size={16} />
             <span
-              className={`font-display text-data tracking-tight whitespace-nowrap ${
-                isActiveSym ? 'font-bold text-[#E8EAEE]' : 'font-semibold text-[#D1D5DB]'
+              className={`font-display text-data tracking-tight whitespace-nowrap transition-colors ${
+                isActiveSym
+                  ? 'font-bold text-[#F4F5F7]'
+                  : 'font-semibold text-[#D1D5DB] group-hover:text-[#F4F5F7]'
               }`}
             >
               {sym}
@@ -152,7 +160,7 @@ const WatchlistRow = React.memo<WatchlistRowProps>(
             {heldCount > 0 && (
               <span
                 title={`${heldCount} open option position${heldCount > 1 ? 's' : ''}`}
-                className="px-1 py-px rounded bg-white/[0.07] font-mono-num text-2xs font-semibold text-[#8F95A0] shrink-0"
+                className="px-1 py-px rounded bg-[#26A69A]/14 border border-[#26A69A]/28 font-mono-num tabular-nums text-2xs font-bold text-[#33B8AB] leading-none shrink-0"
               >
                 {heldCount}
               </span>
@@ -164,14 +172,14 @@ const WatchlistRow = React.memo<WatchlistRowProps>(
               <WatchlistSparkline points={sparkPoints} direction={direction} hasSpot={hasSpot} />
             </div>
             <span
-              className={`font-mono-num text-data font-semibold tabular-nums text-right whitespace-nowrap ${
+              className={`px-1.5 py-[2px] rounded-[4px] font-mono-num text-data font-semibold tabular-nums leading-none text-right whitespace-nowrap transition-colors ${
                 !hasSpot
                   ? 'text-[#646A75]'
                   : direction === 'up'
-                    ? 'text-[#26A69A]'
+                    ? 'bg-[#26A69A]/[0.09] text-[#26A69A]'
                     : direction === 'down'
-                      ? 'text-[#D1594D]'
-                      : 'text-[#E8EAEE]'
+                      ? 'bg-[#D1594D]/[0.09] text-[#D1594D]'
+                      : 'bg-white/[0.045] text-[#E8EAEE]'
               }`}
             >
               {hasSpot ? `$${formatSubCentsPlain(spotSubCents)}` : '—'}
@@ -189,7 +197,7 @@ const WatchlistRow = React.memo<WatchlistRowProps>(
             e.stopPropagation();
             void onRemoveSymbol(sym);
           }}
-          className="w-4 h-4 mr-1 shrink-0 inline-flex items-center justify-center rounded text-[#646A75] opacity-55 group-hover:opacity-100 focus:opacity-100 hover:bg-[#D1594D]/18 hover:text-[#DE6E62] transition-all cursor-pointer disabled:opacity-30"
+          className="w-4 h-4 mr-1.5 shrink-0 inline-flex items-center justify-center rounded text-[#646A75] opacity-35 group-hover:opacity-100 focus-visible:opacity-100 hover:bg-[#D1594D]/18 hover:text-[#DE6E62] transition-[opacity,background-color,color] duration-150 cursor-pointer disabled:opacity-30"
         >
           <X className="w-3 h-3" />
         </button>
@@ -500,12 +508,12 @@ export const WatchlistPane = React.memo<WatchlistPaneProps>(
             : 'w-full @[470px]/holdings:w-auto'
         } ${showOnNarrowRail ? 'flex' : 'hidden @[470px]/holdings:flex'}`}
       >
-        <div className="shrink-0 w-full h-[28px] px-2 flex items-center justify-between gap-1 text-compact uppercase tracking-wider font-semibold text-[#646A75]">
+        <div className="shrink-0 w-full h-[30px] px-2.5 flex items-center justify-between gap-1 text-compact uppercase tracking-wider font-semibold text-[#646A75]">
           <button
             type="button"
             onClick={handleToggleWatchlistExpanded}
             aria-expanded={watchlistExpanded}
-            className="flex-1 min-w-0 h-full inline-flex items-center gap-1 text-left text-[#646A75] hover:text-[#E8EAEE] transition-colors"
+            className="flex-1 min-w-0 h-full inline-flex items-center gap-1.5 text-left text-[#646A75] hover:text-[#E8EAEE] transition-colors"
           >
             {watchlistExpanded ? (
               <>
@@ -515,7 +523,7 @@ export const WatchlistPane = React.memo<WatchlistPaneProps>(
             ) : (
               <span>WL</span>
             )}
-            <span className="font-mono-num text-2xs text-[#646A75]">
+            <span className="px-1.5 py-px rounded-full bg-white/[0.06] font-mono-num tabular-nums text-2xs font-semibold text-[#8F95A0] leading-none">
               {effectiveWatchlistSymbols.length}
             </span>
           </button>
@@ -534,10 +542,10 @@ export const WatchlistPane = React.memo<WatchlistPaneProps>(
                     : 'Sort watchlist by ticker name (A–Z)'
               }
               aria-label="Sort watchlist by ticker name"
-              className={`h-5 px-1.5 rounded inline-flex items-center justify-center font-mono-num text-2xs font-semibold normal-case tracking-normal whitespace-nowrap transition-colors ${
+              className={`h-5 px-1.5 rounded-[4px] inline-flex items-center justify-center font-mono-num text-2xs font-semibold normal-case tracking-normal whitespace-nowrap transition-colors ${
                 watchlistSort !== 'default'
-                  ? 'bg-white/[0.14] text-[#E8EAEE]'
-                  : 'text-[#8F95A0] hover:text-[#E8EAEE] hover:bg-white/[0.08]'
+                  ? 'bg-white/[0.12] text-[#F4F5F7]'
+                  : 'text-[#8F95A0] hover:text-[#F4F5F7] hover:bg-white/[0.07]'
               }`}
             >
               {watchlistSort === 'asc' ? 'A–Z' : watchlistSort === 'desc' ? 'Z–A' : 'Sort'}
@@ -554,10 +562,10 @@ export const WatchlistPane = React.memo<WatchlistPaneProps>(
                 }
                 setWatchlistAdding((v) => !v);
               }}
-              className={`h-5 px-1.5 rounded inline-flex items-center justify-center font-mono-num text-2xs font-semibold normal-case tracking-normal whitespace-nowrap transition-colors ${
+              className={`h-5 px-1.5 rounded-[4px] inline-flex items-center justify-center font-mono-num text-2xs font-semibold normal-case tracking-normal whitespace-nowrap transition-colors ${
                 watchlistAdding
                   ? 'bg-[#E8EAEE] text-[#111214]'
-                  : 'text-[#8F95A0] hover:text-[#E8EAEE] hover:bg-white/[0.08]'
+                  : 'text-[#8F95A0] hover:text-[#F4F5F7] hover:bg-white/[0.07]'
               }`}
             >
               + Add
@@ -568,7 +576,7 @@ export const WatchlistPane = React.memo<WatchlistPaneProps>(
               type="button"
               onClick={handleToggleWatchlistExpanded}
               aria-label={watchlistExpanded ? 'Collapse watchlist' : 'Expand watchlist'}
-              className="h-5 px-1.5 rounded inline-flex items-center justify-center font-mono-num text-2xs font-semibold normal-case tracking-normal whitespace-nowrap text-[#8F95A0] hover:text-[#E8EAEE] hover:bg-white/[0.06] transition-colors"
+              className="h-5 px-1.5 rounded-[4px] inline-flex items-center justify-center font-mono-num text-2xs font-semibold normal-case tracking-normal whitespace-nowrap text-[#8F95A0] hover:text-[#F4F5F7] hover:bg-white/[0.06] transition-colors"
             >
               {watchlistExpanded ? 'Hide' : 'Show'}
             </button>
@@ -593,19 +601,31 @@ export const WatchlistPane = React.memo<WatchlistPaneProps>(
                   setWatchlistDraft('');
                 }
               }}
-              placeholder="Ticker (e.g. PLTR)"
+              placeholder="Symbol (e.g. PLTR)"
               aria-label="Ticker symbol to add to watchlist"
               maxLength={12}
               disabled={watchlistAddMutating}
-              className="flex-1 min-w-0 h-6 px-1.5 rounded bg-[#191B1F] border border-white/[0.11] font-mono-num text-data font-semibold text-[#E8EAEE] placeholder:text-[#646A75] uppercase focus:outline-none focus:border-white/35"
+              className="flex-1 min-w-0 h-6 px-2 rounded-[4px] bg-[#141517] border border-white/[0.11] font-mono-num text-data font-semibold text-[#F4F5F7] placeholder:text-[#646A75] uppercase focus:outline-none focus:border-[#26A69A]/70 transition-colors"
             />
             <button
               type="submit"
               data-testid="watchlist-add-submit-btn"
               disabled={watchlistAddMutating || !watchlistDraft.trim()}
-              className="h-6 px-2 rounded bg-[#26A69A] text-[#111214] font-display text-compact font-bold hover:bg-[#2EB5A8] disabled:opacity-40 transition-colors shrink-0"
+              className="h-6 px-2 rounded-[4px] bg-[#26A69A] text-[#111214] font-display text-compact font-bold hover:bg-[#33B8AB] disabled:opacity-40 transition-colors shrink-0"
             >
               Add
+            </button>
+            <button
+              type="button"
+              aria-label="Cancel adding ticker"
+              title="Cancel (Esc)"
+              onClick={() => {
+                setWatchlistAdding(false);
+                setWatchlistDraft('');
+              }}
+              className="h-6 w-5 rounded-[4px] inline-flex items-center justify-center text-[#646A75] hover:text-[#E8EAEE] hover:bg-white/[0.07] transition-colors shrink-0"
+            >
+              <X className="w-3 h-3" />
             </button>
           </form>
         )}
@@ -613,8 +633,15 @@ export const WatchlistPane = React.memo<WatchlistPaneProps>(
         {watchlistExpanded && (
           <div className="divide-y divide-white/[0.05] max-h-[144px] @[470px]/holdings:max-h-none @[470px]/holdings:flex-1 min-h-0 overflow-y-auto cockpit-scroll border-t border-white/[0.06]">
             {effectiveWatchlistSymbols.length === 0 ? (
-              <div className="px-2.5 py-4 text-center text-compact text-[#646A75]">
-                Watchlist empty — click <span className="text-[#8F95A0] font-semibold">+ Add</span> to add a ticker.
+              <div className="px-3 py-5 flex flex-col items-center justify-center gap-2 text-center">
+                <div className="text-compact text-[#7A8190]">No tickers in watchlist yet.</div>
+                <button
+                  type="button"
+                  onClick={() => setWatchlistAdding(true)}
+                  className="h-6 px-2.5 rounded-[4px] border border-white/[0.1] bg-white/[0.04] hover:bg-white/[0.08] font-display text-compact font-semibold text-[#E8EAEE] transition-colors"
+                >
+                  + Add Ticker
+                </button>
               </div>
             ) : (
               effectiveWatchlistSymbols.map((rawSym) => {

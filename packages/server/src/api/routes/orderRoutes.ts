@@ -385,9 +385,20 @@ export function registerOrderRoutes(
           });
         }
         const eqKey = `eq:${parsed.symbol}`;
-        const res = await equityExecutionEngine.flattenEquityPosition(parsed);
-        // Only disarm protective equity triggers AFTER flatten succeeds (matching option flatten failure checks)
-        let cancelledTriggersCount = 0;
+        let preFlattenCancelledTriggers = 0;
+        const res = await equityExecutionEngine.flattenEquityPosition(parsed, {
+          onBeforeCancelOrders: !parsed.maxQuantity
+            ? () => {
+                const count = triggerEngine.cancelTriggersForContract(
+                  parsed.accountNumber,
+                  eqKey,
+                  false,
+                ).length;
+                preFlattenCancelledTriggers = count;
+                return count;
+              }
+            : undefined,
+        });
         const eqState = res.order.state;
         const eqFailed =
           eqState === 'REJECTED' ||
@@ -395,14 +406,37 @@ export function registerOrderRoutes(
           eqState === 'NOT_FOUND_EXPIRED' ||
           eqState === 'NEEDS_MANUAL_INTERVENTION' ||
           (eqState === 'CANCELLED' && (res.order.filledQuantity ?? 0) === 0);
+        let postFlattenCancelledTriggers = 0;
         if (!parsed.maxQuantity && !eqFailed) {
-          cancelledTriggersCount = triggerEngine.cancelTriggersForContract(
+          // Belt-and-suspenders sweep: disarm any mid-flight arms on this symbol after flatten succeeds
+          postFlattenCancelledTriggers = triggerEngine.cancelTriggersForContract(
             parsed.accountNumber,
             eqKey,
             false,
           ).length;
         }
-        return reply.code(200).send({ ok: !eqFailed, ...res, cancelledTriggersCount });
+        const cancelledTriggersCount =
+          Math.max(preFlattenCancelledTriggers, res.cancelledTriggersCount ?? 0) +
+          postFlattenCancelledTriggers;
+        const statusCode = eqFailed
+          ? eqState === 'NEEDS_MANUAL_INTERVENTION'
+            ? 409
+            : 422
+          : 200;
+        const rawErrorMsg = eqFailed
+          ? (res.order.rejectReason || `Equity flatten failed (${eqState})`)
+          : undefined;
+        const errorMsg =
+          rawErrorMsg && cancelledTriggersCount > 0 && !/disarmed/i.test(rawErrorMsg)
+            ? `${rawErrorMsg} Note: ${cancelledTriggersCount} armed ${
+                cancelledTriggersCount === 1 ? 'trigger was' : 'triggers were'
+              } disarmed — re-arm TP/SL if still open.`
+            : rawErrorMsg;
+        return reply.code(statusCode).send(
+          errorMsg
+            ? { ok: false, error: errorMsg, ...res, cancelledTriggersCount }
+            : { ok: true, ...res, cancelledTriggersCount },
+        );
       } catch (err) {
         return sendDomainError(reply, err);
       }

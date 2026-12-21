@@ -4,6 +4,7 @@ import {
   ChartIntervalSchema,
   SUBCENTS_PER_DOLLAR,
   getEasternParts,
+  getEquityMarketSessionStatus,
   getMarketSessionStatus,
   is24HourMarketOpen,
   isGthCurbEligibleSymbol,
@@ -21,7 +22,9 @@ import { z } from 'zod';
 import { AuthRequiredError } from '../../auth/oauthManager.js';
 import { AbortError } from '../../clock.js';
 import {
+  DEFAULT_INDEX_OPTION_SYMBOLS,
   computeHistoricalStartIso,
+  getEquityHistoryAnchorEndMs,
   type EquityQuoteInfo,
   type OfficialRobinhoodMcpClient,
   type OptionInstrumentInfo,
@@ -32,6 +35,7 @@ import {
   getHistoryAnchorEndMs,
   getHistoryChunkPlan,
   getMaxReturnedBars,
+  getTargetHistoryStartSec,
   INTERVAL_STEP_SEC,
   mergeCandleBars,
   type PgCandleCache,
@@ -40,18 +44,62 @@ import {
 
 const VALID_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-function isMarketOpenForChartBounds(tsMs: number, bounds: string, symbol?: string): boolean {
+const CHART_CANDLE_TTL_MS_BY_INTERVAL: Readonly<Record<ChartInterval, number>> = {
+  '15second': 4_500,
+  '30second': 4_500,
+  minute: 9_000,
+  '5minute': 18_000,
+  '10minute': 18_000,
+  '15minute': 18_000,
+  '30minute': 18_000,
+  hour: 55_000,
+  '4hour': 60_000,
+  day: 55_000,
+  week: 300_000,
+  month: 300_000,
+};
+
+const MAX_LIVE_EQUITY_QUOTE_STALENESS_MS = 15 * 60_000;
+
+export function isMarketOpenForChartBounds(
+  tsMs: number,
+  bounds: string,
+  symbol?: string,
+  opts?: { isOption?: boolean; isIndex?: boolean },
+): boolean {
+  const isOption = Boolean(opts?.isOption);
+  if (isOption) {
+    const status = getMarketSessionStatus(tsMs, symbol);
+    if (status.state === 'REGULAR_OPEN' || status.state === 'EARLY_CLOSE_SOON') {
+      return true;
+    }
+    if (status.state === 'EXTENDED_CURB') {
+      return bounds !== 'regular';
+    }
+    return false;
+  }
+
+  const upperSym = symbol?.trim().toUpperCase();
+  const isCashIndex = Boolean(
+    opts?.isIndex || (upperSym && DEFAULT_INDEX_OPTION_SYMBOLS.has(upperSym)),
+  );
+  const eqStatus = getEquityMarketSessionStatus(tsMs);
+
+  if (isCashIndex) {
+    return eqStatus.state === 'REGULAR_OPEN' || eqStatus.state === 'EARLY_CLOSE_SOON';
+  }
+
   if (bounds === '24_5') {
     return is24HourMarketOpen(tsMs);
   }
-  const status = getMarketSessionStatus(tsMs, symbol);
-  if (status.state === 'REGULAR_OPEN' || status.state === 'EARLY_CLOSE_SOON' || status.state === 'EXTENDED_CURB') {
+  if (eqStatus.state === 'REGULAR_OPEN' || eqStatus.state === 'EARLY_CLOSE_SOON') {
     return true;
   }
   if (bounds === 'extended') {
+    if (eqStatus.isExtendedHours) return true;
+    if (eqStatus.state === 'CLOSED') return false;
     const et = getEasternParts(tsMs);
     if (et.dayOfWeek === 0 || et.dayOfWeek === 6) return false;
-    if (status.label.toLowerCase().includes('holiday')) return false;
     return et.minutesFromMidnight >= 4 * 60 && et.minutesFromMidnight < 20 * 60;
   }
   return false;
@@ -426,27 +474,18 @@ export function registerMarketDataRoutes(
         typeof q['bounds'] === 'string' && q['bounds'].trim().length > 0 ? q['bounds'].trim() : 'regular',
       );
 
-      const ttlMsByInterval: Record<ChartInterval, number> = {
-        '15second': 4_500,
-        '30second': 4_500,
-        minute: 9_000,
-        '5minute': 18_000,
-        '10minute': 18_000,
-        '15minute': 18_000,
-        '30minute': 18_000,
-        hour: 55_000,
-        '4hour': 60_000,
-        day: 55_000,
-        week: 300_000,
-        month: 300_000,
-      };
-      const ttlMs = ttlMsByInterval[interval];
+      const ttlMs = CHART_CANDLE_TTL_MS_BY_INTERVAL[interval];
       const nowMs = clock.now();
       const nowSec = Math.floor(nowMs / 1000);
       const stepSec = INTERVAL_STEP_SEC[interval];
       const maxBars = getMaxReturnedBars(interval, bounds);
       const getSymTargetStartSec = (sym: string): number =>
         getEffectiveTargetHistoryStartSec(nowMs, mcpClient.isKnownIndexSymbol(sym), interval, bounds);
+      const getSymReadFromSec = (sym: string): number => {
+        const isIndex = mcpClient.isKnownIndexSymbol(sym);
+        const anchorMs = getHistoryAnchorEndMs(nowMs, isIndex, interval, bounds);
+        return getTargetHistoryStartSec(anchorMs, interval, bounds);
+      };
       const charts: Record<string, SymbolCandles> = {};
       const inFlightToAwait: Array<{ sym: string; promise: Promise<SymbolCandles | null> }> = [];
       const missingSymbols: string[] = [];
@@ -480,7 +519,7 @@ export function registerMarketDataRoutes(
                   sym,
                   interval,
                   bounds,
-                  getSymTargetStartSec(sym),
+                  getSymReadFromSec(sym),
                   maxBars,
                 ),
               })),
@@ -530,7 +569,7 @@ export function registerMarketDataRoutes(
             const cov = pgSeries?.coverage;
             const isIndex = mcpClient.isKnownIndexSymbol(sym);
             const symTargetStartSec = getSymTargetStartSec(sym);
-            const symAnchorMs = getHistoryAnchorEndMs(nowMs, isIndex, interval);
+            const symAnchorMs = getHistoryAnchorEndMs(nowMs, isIndex, interval, bounds);
             const alignSec = interval === '15minute' ? 900 : 60;
             const plan = getHistoryChunkPlan(isIndex, interval, bounds);
             const oneChunkBackSec =
@@ -623,11 +662,23 @@ export function registerMarketDataRoutes(
 
           if (incrementalEquitySyms.length > 0) {
             const eqAlignSec = interval === '15minute' ? 900 : 60;
-            branches.push(runIncrementalGroup(incrementalEquitySyms, minIncEqStartSec, eqAlignSec));
+            const eqAnchorMs = getHistoryAnchorEndMs(nowMs, false, interval, bounds);
+            const eqEndBoundarySec =
+              eqAnchorMs < nowMs
+                ? Math.floor(eqAnchorMs / (eqAlignSec * 1000)) * eqAlignSec
+                : undefined;
+            branches.push(
+              runIncrementalGroup(
+                incrementalEquitySyms,
+                minIncEqStartSec,
+                eqAlignSec,
+                eqEndBoundarySec,
+              ),
+            );
           }
           if (incrementalIndexSyms.length > 0) {
             const idxAlignSec = interval === '15minute' ? 900 : 60;
-            const idxAnchorMs = getHistoryAnchorEndMs(nowMs, true, interval);
+            const idxAnchorMs = getHistoryAnchorEndMs(nowMs, true, interval, bounds);
             const idxEndBoundarySec =
               idxAnchorMs < nowMs
                 ? Math.floor(idxAnchorMs / (idxAlignSec * 1000)) * idxAlignSec
@@ -645,7 +696,7 @@ export function registerMarketDataRoutes(
           if (coldSyms.length > 0) {
             branches.push(
               (async () => {
-                // Chunk 1: compute explicit start_time (and anchored end_time for off-hours indexes) from `nowMs`
+                // Chunk 1: compute explicit start_time (and anchored end_time during closed sessions) from `nowMs`
                 // so Chunk 1 fetch, PG coverage, and Chunk 2 `end_time` never diverge across a clock boundary.
                 const coldAlignSec = interval === '15minute' ? 900 : 60;
                 const coldEqSyms = coldSyms.filter((s) => !mcpClient.isKnownIndexSymbol(s));
@@ -662,16 +713,19 @@ export function registerMarketDataRoutes(
                     interval,
                     bounds,
                   );
-                  const symAnchorMs = getHistoryAnchorEndMs(nowMs, isIndex, interval);
+                  const symAnchorMs = getHistoryAnchorEndMs(nowMs, isIndex, interval, bounds);
                   const plan = getHistoryChunkPlan(isIndex, interval, bounds);
-                  const chunk1StartSec = Math.max(
-                    Math.floor(symTargetStartSec / coldAlignSec) * coldAlignSec,
-                    Math.floor(plan.stepBackFrom(symAnchorMs) / (coldAlignSec * 1000)) * coldAlignSec,
-                  );
                   const endBoundarySec =
                     symAnchorMs < nowMs
                       ? Math.floor(symAnchorMs / (coldAlignSec * 1000)) * coldAlignSec
                       : undefined;
+                  const alignedAnchorMs =
+                    endBoundarySec !== undefined ? endBoundarySec * 1000 : symAnchorMs;
+                  const chunk1StartSec = Math.max(
+                    Math.floor(symTargetStartSec / coldAlignSec) * coldAlignSec,
+                    Math.floor(plan.stepBackFrom(alignedAnchorMs) / (coldAlignSec * 1000)) *
+                      coldAlignSec,
+                  );
                   return { chunk1StartSec, endBoundarySec };
                 };
 
@@ -687,6 +741,9 @@ export function registerMarketDataRoutes(
                         interval,
                         bounds,
                         startTimeIso: new Date(eqWindow.chunk1StartSec * 1000).toISOString(),
+                        ...(eqWindow.endBoundarySec !== undefined
+                          ? { endTimeIso: new Date(eqWindow.endBoundarySec * 1000).toISOString() }
+                          : {}),
                       },
                       RequestLane.INTERACTIVE,
                     ),
@@ -946,20 +1003,49 @@ export function registerMarketDataRoutes(
       }
 
       if (inFlightToAwait.length > 0) {
-        const resolved = await Promise.all(
+        const settled = await Promise.allSettled(
           inFlightToAwait.map(async ({ sym, promise }) => ({ sym, data: await promise })),
         );
-        for (const { sym, data } of resolved) {
-          if (data) {
-            charts[sym] = data;
+        let firstFatalErr: unknown = null;
+        let firstAnyErr: unknown = null;
+        for (let i = 0; i < settled.length; i++) {
+          const res = settled[i]!;
+          const { sym } = inFlightToAwait[i]!;
+          const cacheKey = `${sym}:${interval}:${bounds}`;
+          if (res.status === 'fulfilled') {
+            if (res.value.data) {
+              charts[sym] = res.value.data;
+            } else {
+              const stale = chartCandlesCache.get(cacheKey);
+              if (stale) {
+                charts[sym] = stale.data;
+              }
+            }
+          } else {
+            if (firstAnyErr === null) firstAnyErr = res.reason;
+            if (
+              firstFatalErr === null &&
+              (res.reason instanceof AuthRequiredError || res.reason instanceof AbortError)
+            ) {
+              firstFatalErr = res.reason;
+            }
+            const stale = chartCandlesCache.get(cacheKey);
+            if (stale) {
+              charts[sym] = stale.data;
+            }
           }
+        }
+        if (firstFatalErr !== null) {
+          throw firstFatalErr;
+        }
+        if (Object.keys(charts).length === 0 && firstAnyErr !== null) {
+          throw firstAnyErr;
         }
       }
 
       // Immutably merge any newer live underlying quote into its actual trade-timestamp bar bucket
       // (never stamp a stale/unchanged quote into a future synthetic candle from poll wall-clock time)
       const mergeNowMs = clock.now();
-      const isExtendedOr24x5 = bounds === '24_5' || bounds === 'extended';
       if (interval !== 'day' && interval !== 'week' && interval !== 'month') {
         for (const [sym, series] of Object.entries(charts)) {
           const liveSpotSubCents = underlyingQuotesCache.get(sym);
@@ -969,21 +1055,23 @@ export function registerMarketDataRoutes(
           const tradeTsMs =
             lastTradeAtMs > 0 ? lastTradeAtMs : isSimServer && liveAsOfMs > 0 ? liveAsOfMs : 0;
           if (tradeTsMs <= 0) continue;
-          const hasRecentExtendedTrade =
-            !isExtendedOr24x5 || mergeNowMs - tradeTsMs <= 15 * 60_000;
+          const isRecentTrade = mergeNowMs - tradeTsMs <= MAX_LIVE_EQUITY_QUOTE_STALENESS_MS;
           if (
             liveSpotSubCents &&
             liveSpotSubCents > 0 &&
-            liveAsOfMs > series.asOfMs &&
             series.bars.length > 0 &&
-            isMarketOpenForChartBounds(tradeTsMs, bounds, sym) &&
-            hasRecentExtendedTrade
+            isRecentTrade &&
+            isMarketOpenForChartBounds(tradeTsMs, bounds, sym, {
+              isOption: false,
+              isIndex: mcpClient.isKnownIndexSymbol(sym),
+            })
           ) {
             const spotDollars = Number((liveSpotSubCents / SUBCENTS_PER_DOLLAR).toFixed(4));
             const lastBar = series.bars[series.bars.length - 1]!;
             if (tradeTsMs < lastBar.timeSec * 1000) continue;
             const tradeSec = Math.floor(tradeTsMs / 1000);
             const bucketSec = Math.floor(tradeSec / stepSec) * stepSec;
+            const stitchedAsOfMs = Math.max(series.asOfMs, liveAsOfMs, tradeTsMs);
             if (bucketSec > lastBar.timeSec) {
               if (lastTradeAtMs === 0 && spotDollars === lastBar.close) continue;
               const syntheticBar: CandleBar = {
@@ -998,9 +1086,15 @@ export function registerMarketDataRoutes(
               charts[sym] = {
                 ...series,
                 bars: mergedBars,
-                asOfMs: liveAsOfMs,
+                asOfMs: stitchedAsOfMs,
               };
             } else if (bucketSec === lastBar.timeSec) {
+              // Require a recently polled quote for same-bucket overrides so an older LRU cache entry
+              // cannot overwrite a fresher historical bar's close backwards.
+              const isRecentlyPolledQuote =
+                liveAsOfMs > 0 &&
+                (liveAsOfMs >= series.asOfMs - 15_000 || mergeNowMs - liveAsOfMs <= 30_000);
+              if (!isRecentlyPolledQuote) continue;
               if (
                 spotDollars === lastBar.close &&
                 spotDollars >= lastBar.low &&
@@ -1017,7 +1111,7 @@ export function registerMarketDataRoutes(
               charts[sym] = {
                 ...series,
                 bars: [...series.bars.slice(0, -1), updatedLast],
-                asOfMs: liveAsOfMs,
+                asOfMs: stitchedAsOfMs,
               };
             }
           }
@@ -1101,7 +1195,28 @@ export function registerMarketDataRoutes(
         typeof q['bounds'] === 'string' && q['bounds'].trim().length > 0 ? q['bounds'].trim() : 'regular',
       );
 
-      const cacheKey = `${optionId}:${interval}:${bounds}`;
+      const knownQuote = quoteCache.get(optionId);
+      const knownInst = instrumentCache.get(optionId);
+      const knownPos =
+        !knownQuote && !knownInst
+          ? getOptionPositions().find((p) => p.optionId === optionId)
+          : undefined;
+      const optionUnderlying =
+        knownQuote?.symbol && knownQuote.symbol !== 'UNKNOWN'
+          ? knownQuote.symbol
+          : knownInst?.symbol ?? knownPos?.symbol ?? null;
+      const effectiveBounds: ChartBounds =
+        optionUnderlying &&
+        !isGthCurbEligibleSymbol(optionUnderlying) &&
+        !knownQuote?.overnightMarkOnly
+          ? 'regular'
+          : bounds;
+      const effectiveOptionTtlMs = Math.min(
+        optionCandlesTtlMs,
+        CHART_CANDLE_TTL_MS_BY_INTERVAL[interval],
+      );
+
+      const cacheKey = `${optionId}:${interval}:${effectiveBounds}`;
       const nowMs = clock.now();
       const stitchLiveOptionMark = (sourceBars: CandleBar[]): CandleBar[] => {
         if (
@@ -1134,14 +1249,14 @@ export function registerMarketDataRoutes(
         if (!Number.isFinite(quoteTsMs) || quoteTsMs <= 0) {
           return sourceBars;
         }
-        const effectiveBounds =
+        const stitchBounds =
           isGthCurbEligibleSymbol(liveQuote.symbol) || liveQuote.overnightMarkOnly
-            ? bounds
+            ? effectiveBounds
             : 'regular';
         const canStitch =
           isSimServer ||
           ignoreMarketClosed ||
-          isMarketOpenForChartBounds(quoteTsMs, effectiveBounds, liveQuote.symbol);
+          isMarketOpenForChartBounds(quoteTsMs, stitchBounds, liveQuote.symbol, { isOption: true });
         if (!canStitch) return sourceBars;
 
         const stepSec = INTERVAL_STEP_SEC[interval] ?? 300;
@@ -1165,7 +1280,7 @@ export function registerMarketDataRoutes(
           };
           return [...sourceBars.slice(0, -1), updatedLast];
         }
-        if (bucketSec === last.timeSec + stepSec) {
+        if (bucketSec > last.timeSec) {
           if (rawUpdatedAtMs <= 0 && livePrice === last.close) {
             return sourceBars;
           }
@@ -1184,12 +1299,12 @@ export function registerMarketDataRoutes(
       };
 
       const cached = optionCandlesCache.get(cacheKey);
-      if (cached && nowMs - cached.fetchedAtMs < optionCandlesTtlMs) {
+      if (cached && nowMs - cached.fetchedAtMs < effectiveOptionTtlMs) {
         return reply.code(200).send({
           ok: true,
           optionId,
           interval,
-          bounds,
+          bounds: effectiveBounds,
           bars: stitchLiveOptionMark(cached.bars),
         });
       }
@@ -1199,7 +1314,7 @@ export function registerMarketDataRoutes(
           ok: true,
           optionId,
           interval,
-          bounds,
+          bounds: effectiveBounds,
           bars: stitchLiveOptionMark(cached?.bars ?? []),
         });
       }
@@ -1207,9 +1322,20 @@ export function registerMarketDataRoutes(
       let inFlight = optionCandlesInFlight.get(cacheKey);
       if (!inFlight) {
         const reqEpoch = getEnrichmentEpoch();
-        const startTimeIso = computeHistoricalStartIso(nowMs, interval, bounds);
+        const optionAnchorMs = getEquityHistoryAnchorEndMs(nowMs, interval, effectiveBounds);
+        const startTimeIso = computeHistoricalStartIso(optionAnchorMs, interval, effectiveBounds);
+        const endTimeIso =
+          optionAnchorMs < nowMs ? new Date(optionAnchorMs).toISOString() : undefined;
         inFlight = mcpClient
-          .getOptionHistoricals(optionId, interval, startTimeIso, RequestLane.INTERACTIVE, bounds)
+          .getOptionHistoricals(
+            optionId,
+            interval,
+            startTimeIso,
+            RequestLane.INTERACTIVE,
+            effectiveBounds,
+            undefined,
+            endTimeIso,
+          )
           .then((bars) => {
             if (reqEpoch === getEnrichmentEpoch() && !getIsClosing()) {
               setOptionCandlesCacheEntry(cacheKey, bars, clock.now());
@@ -1229,7 +1355,7 @@ export function registerMarketDataRoutes(
         ok: true,
         optionId,
         interval,
-        bounds,
+        bounds: effectiveBounds,
         bars: stitchLiveOptionMark(bars),
       });
     } catch (err) {

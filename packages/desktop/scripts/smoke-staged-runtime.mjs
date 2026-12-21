@@ -162,6 +162,11 @@ if (target.label === 'packaged-win-x64' && process.platform !== 'win32') {
       'EnableNodeOptionsEnvironmentVariable',
     ],
     [FuseV1Options.EnableNodeCliInspectArguments, FuseState.DISABLE, 'EnableNodeCliInspectArguments'],
+    [
+      FuseV1Options.GrantFileProtocolExtraPrivileges,
+      FuseState.DISABLE,
+      'GrantFileProtocolExtraPrivileges',
+    ],
   ];
   for (const [opt, expected, name] of expectedFuses) {
     if (fuseWire[opt] !== expected) {

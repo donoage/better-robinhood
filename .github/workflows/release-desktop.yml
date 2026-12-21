@@ -33,6 +33,28 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
+      - name: Verify release tag matches package versions
+        env:
+          TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const rootVer = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const desktopVer = JSON.parse(fs.readFileSync("packages/desktop/package.json", "utf8")).version;
+            if (rootVer !== desktopVer) {
+              console.error(`Version mismatch: package.json (${rootVer}) !== packages/desktop/package.json (${desktopVer})`);
+              process.exit(1);
+            }
+            const tag = (process.env.TAG || "").trim();
+            if (tag) {
+              const expected = tag.replace(/^v/, "");
+              if (desktopVer !== expected) {
+                console.error(`Tag/version mismatch: tag ${tag} expects ${expected}, found ${desktopVer}`);
+                process.exit(1);
+              }
+            }
+            console.log(`Version parity OK: v${desktopVer}${tag ? ` (tag ${tag})` : ""}`);
+          '
       - run: npm ci --prefer-offline --no-audit --no-fund
       - run: npm run build:desktop-runtime
 
@@ -99,6 +121,28 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
+      - name: Verify release tag matches package versions
+        env:
+          TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const rootVer = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const desktopVer = JSON.parse(fs.readFileSync("packages/desktop/package.json", "utf8")).version;
+            if (rootVer !== desktopVer) {
+              console.error(`Version mismatch: package.json (${rootVer}) !== packages/desktop/package.json (${desktopVer})`);
+              process.exit(1);
+            }
+            const tag = (process.env.TAG || "").trim();
+            if (tag) {
+              const expected = tag.replace(/^v/, "");
+              if (desktopVer !== expected) {
+                console.error(`Tag/version mismatch: tag ${tag} expects ${expected}, found ${desktopVer}`);
+                process.exit(1);
+              }
+            }
+            console.log(`Version parity OK: v${desktopVer}${tag ? ` (tag ${tag})` : ""}`);
+          '
       - run: npm ci --prefer-offline --no-audit --no-fund
       - run: npm run build:desktop-runtime
 
@@ -188,6 +232,28 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
+      - name: Verify release tag matches package versions
+        env:
+          TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const rootVer = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
+            const desktopVer = JSON.parse(fs.readFileSync("packages/desktop/package.json", "utf8")).version;
+            if (rootVer !== desktopVer) {
+              console.error(`Version mismatch: package.json (${rootVer}) !== packages/desktop/package.json (${desktopVer})`);
+              process.exit(1);
+            }
+            const tag = (process.env.TAG || "").trim();
+            if (tag) {
+              const expected = tag.replace(/^v/, "");
+              if (desktopVer !== expected) {
+                console.error(`Tag/version mismatch: tag ${tag} expects ${expected}, found ${desktopVer}`);
+                process.exit(1);
+              }
+            }
+            console.log(`Version parity OK: v${desktopVer}${tag ? ` (tag ${tag})` : ""}`);
+          '
       - run: npm ci --prefer-offline --no-audit --no-fund
       - run: npm run build:desktop-runtime
 
@@ -243,6 +309,23 @@ jobs:
     runs-on: [self-hosted, better-robinhood]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Verify release tag matches package versions
+        env:
+          TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+          root_ver = json.load(open("package.json", encoding="utf-8"))["version"]
+          desktop_ver = json.load(open("packages/desktop/package.json", encoding="utf-8"))["version"]
+          tag = os.environ.get("TAG", "").strip()
+          expected = tag[1:] if tag.startswith("v") else tag
+          if root_ver != desktop_ver:
+              sys.exit(f"Version mismatch: package.json ({root_ver}) != packages/desktop/package.json ({desktop_ver})")
+          if not expected or desktop_ver != expected:
+              sys.exit(f"Tag/version mismatch: tag {tag!r} expects {expected!r}, found {desktop_ver!r}")
+          print(f"Version parity OK: v{desktop_ver} (tag {tag})")
+          PY
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:

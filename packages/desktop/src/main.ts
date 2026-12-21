@@ -244,7 +244,10 @@ async function tryCheckForUpdates(config: DesktopBuildConfig): Promise<boolean> 
       owner: config.githubUpdateRepo.owner,
       repo: config.githubUpdateRepo.repo,
     });
-    await autoUpdater.checkForUpdates();
+    const result = await autoUpdater.checkForUpdates();
+    if (result?.downloadPromise) {
+      await result.downloadPromise;
+    }
     return true;
   } catch {
     return false;

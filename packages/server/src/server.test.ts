@@ -4,7 +4,12 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import { FakeRobinhoodMcpServer } from '@better-robinhood/fake-mcp';
+import Fastify from 'fastify';
 import { createApp, SESSION_COOKIE_NAME } from './api/createApp.js';
+import {
+  isMarketOpenForChartBounds,
+  registerMarketDataRoutes,
+} from './api/routes/marketDataRoutes.js';
 import { AuthRequiredError, OAuthManager } from './auth/oauthManager.js';
 import {
   EncryptedFileTokenStore,
@@ -18,6 +23,10 @@ import {
 import { FakeClock } from './clock.js';
 import { SqliteLedger, sanitizeAuditPayload } from './ledger/sqliteLedger.js';
 import {
+  computeHistoricalStartIso,
+  getEquityHistoryAnchorEndMs,
+  getMaxSafeEquityLookbackMs,
+  McpToolError,
   OfficialRobinhoodMcpClient,
   normalizeAccount,
   normalizeBrokerOrder,
@@ -33,9 +42,12 @@ import {
 } from '@better-robinhood/shared';
 import { RateGovernor, RateLimitError, RequestLane } from './mcp/rateGovernor.js';
 import {
+  getEffectiveTargetHistoryStartSec,
+  getHistoryAnchorEndMs,
   getHistoryChunkPlan,
   getMaxReturnedBars,
   getTargetHistoryStartSec,
+  INTERVAL_STEP_SEC,
   mergeCandleBars,
   PgCandleCache,
 } from './storage/pgCandleCache.js';
@@ -5530,6 +5542,63 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     expect(empty).toEqual({ bars: [], coverage: null });
   });
 
+  it('keeps equity historical lookbacks and chunk steps under Robinhood MCP 5,000-bar wall-clock cap on Mondays and weekends', () => {
+    const intervals = ['15second', '30second', 'minute', '5minute', '10minute', '15minute'] as const;
+    const boundsList = ['regular', 'extended', '24_5'] as const;
+    const stepSecByUpstream: Record<(typeof intervals)[number], number> = {
+      '15second': 15,
+      '30second': 30,
+      minute: 60,
+      '5minute': 300,
+      '10minute': 600,
+      '15minute': 300, // fetched upstream as 5minute and aggregated 3:1
+    };
+    const hoursPerDayByBounds: Record<(typeof boundsList)[number], number> = {
+      regular: 6.5,
+      extended: 16,
+      '24_5': 24,
+    };
+
+    // Test every day of the week including Mon Dec 21 2026 08:55 ET (pre-market after weekend)
+    for (let dayOffset = 0; dayOffset < 7; dayOffset++) {
+      const nowMs = Date.UTC(2026, 11, 21 + dayOffset, 13, 55, 0);
+      for (const interval of intervals) {
+        const upstreamStepSec = stepSecByUpstream[interval];
+        for (const bounds of boundsList) {
+          const barsPerCalendarDay = (hoursPerDayByBounds[bounds] * 3600) / upstreamStepSec;
+
+          const startIso = computeHistoricalStartIso(nowMs, interval, bounds);
+          const isoSpanDays = (nowMs - Date.parse(startIso)) / 86_400_000;
+          const isoEstBars = isoSpanDays * barsPerCalendarDay;
+          expect(
+            isoEstBars,
+            `computeHistoricalStartIso(${interval}, ${bounds}, day+${dayOffset}) estimated ${isoEstBars} bars`,
+          ).toBeLessThan(4_900);
+
+          const plan = getHistoryChunkPlan(false, interval, bounds);
+          const chunkStartMs = plan.stepBackFrom(nowMs);
+          const chunkSpanDays = (nowMs - chunkStartMs) / 86_400_000;
+          const chunkEstBars = chunkSpanDays * barsPerCalendarDay;
+          expect(
+            chunkEstBars,
+            `getHistoryChunkPlan(${interval}, ${bounds}, day+${dayOffset}) estimated ${chunkEstBars} bars`,
+          ).toBeLessThan(4_900);
+
+          // Verify cold backfill converges to getEffectiveTargetHistoryStartSec within maxTotalChunks
+          let cursorMs = getHistoryAnchorEndMs(nowMs, false, interval, bounds);
+          for (let i = 0; i < plan.maxTotalChunks; i++) {
+            cursorMs = plan.stepBackFrom(cursorMs);
+          }
+          const effectiveTargetSec = getEffectiveTargetHistoryStartSec(nowMs, false, interval, bounds);
+          expect(
+            Math.floor(cursorMs / 1000),
+            `convergence for (${interval}, ${bounds}, day+${dayOffset})`,
+          ).toBeLessThanOrEqual(effectiveTargetSec + INTERVAL_STEP_SEC[interval]);
+        }
+      }
+    }
+  });
+
   it('GET /api/v1/charts/option-candles supports bounds, falls back to regular when non-regular returns empty, and stitches live mark', async () => {
     const fixedNow = Date.UTC(2026, 11, 18, 15, 0, 0); // Fri 10:00 ET (RTH)
     const sim = new FakeRobinhoodMcpServer({ port: 0, nowMs: fixedNow, devBypassToken: 'opt-candle-tok' });
@@ -5660,13 +5729,27 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       bars: Array<{ timeSec: number; open: number; high: number; low: number; close: number; volume: number }>;
     };
     expect(body.ok).toBe(true);
-    expect(body.bounds).toBe('24_5');
+    // SPY is a non-GTH option underlying: effectiveBounds clamps to 'regular' BEFORE getOptionHistoricals (single MCP call!)
+    expect(body.bounds).toBe('regular');
     expect(body.bars).toHaveLength(2);
-    // Verified fallback: first tried bounds='24_5', then retried bounds='regular'
-    expect(rawHistCalls.map((c) => c.bounds)).toEqual(['24_5', 'regular']);
+    expect(rawHistCalls.map((c) => c.bounds)).toEqual(['regular']);
     // Latest bar close & high stitched from live quoteCache mark ($19.75)
     expect(body.bars[1]?.close).toBeCloseTo(liveMarkDollars, 2);
     expect(body.bars[1]?.high).toBeCloseTo(liveMarkDollars, 2);
+
+    // GTH-eligible option (or unknown underlying not yet cached) still tries bounds='24_5' then falls back to 'regular'
+    rawHistCalls.length = 0;
+    const gthRes = await ctx.app.inject({
+      method: 'GET',
+      url: `/api/v1/charts/option-candles?optionId=${encodeURIComponent('opt-spx-gth-fallback-001')}&interval=5minute&bounds=24_5`,
+      headers: authHeaders,
+    });
+    expect(gthRes.statusCode).toBe(200);
+    const gthBody = gthRes.json() as { ok: boolean; bounds: string; bars: Array<{ timeSec: number }> };
+    expect(gthBody.ok).toBe(true);
+    expect(gthBody.bounds).toBe('24_5');
+    expect(gthBody.bars).toHaveLength(2);
+    expect(rawHistCalls.map((c) => c.bounds)).toEqual(['24_5', 'regular']);
   });
 
   it('Live Pricing Safety (CRITICAL #2, HIGH #4/#5/#6, MEDIUM #7/#8/#9/#10): overnight stale-RTH fallback, two-sided pagination + truncated flag, binary bisection, bounded caches, stale trigger quote re-fetch, lastQuotePollSuccessMs separation, and timestamp-bucketed synthetic candles', async () => {
@@ -6089,5 +6172,623 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     const afterOrdersOnly = ctx.buildSnapshot();
     expect(afterOrdersOnly.lastPollSuccessMs).toBeGreaterThan(prevQuoteTs);
     expect(afterOrdersOnly.lastQuotePollSuccessMs).toBe(prevQuoteTs);
+  });
+
+  it('Track 1 Charting Backend: closed-session anchoring, SPX Mon 09:30 PG read lower bound, parseToolResult regex, session gating, live equity/option stitching, and batch resilience', async () => {
+    // --- 1. Finding #10: Weekend/holiday closed-session anchoring for equity short intraday intervals ---
+    const satAfternoonEt = Date.UTC(2026, 11, 19, 19, 0, 0); // Sat Dec 19 2026 14:00 ET
+    const fri1600Et = Date.UTC(2026, 11, 18, 21, 0, 0); // Fri Dec 18 2026 16:00 ET
+    const fri2000Et = Date.UTC(2026, 11, 19, 1, 0, 0); // Fri Dec 18 2026 20:00 ET
+    expect(getEquityHistoryAnchorEndMs(satAfternoonEt, '15second', 'regular')).toBe(fri1600Et);
+    expect(getEquityHistoryAnchorEndMs(satAfternoonEt, '15second', 'extended')).toBe(fri2000Et);
+    expect(getEquityHistoryAnchorEndMs(satAfternoonEt, '15second', '24_5')).toBe(fri2000Et);
+    expect(getEquityHistoryAnchorEndMs(satAfternoonEt, '30second', '24_5')).toBe(fri2000Et);
+    expect(getHistoryAnchorEndMs(satAfternoonEt, false, '15second', '24_5')).toBe(fri2000Et);
+    expect(getHistoryAnchorEndMs(satAfternoonEt, false, 'day', '24_5')).toBe(satAfternoonEt);
+
+    // Christmas holiday Fri Dec 25 2026 12:00 ET -> prior trading day is Thu Dec 24 early close (13:00 ET regular, 20:00 ET extended/24_5)
+    const xmasNoonEt = Date.UTC(2026, 11, 25, 17, 0, 0); // Fri Dec 25 2026 12:00 ET
+    const thuDec24_1300Et = Date.UTC(2026, 11, 24, 18, 0, 0); // Thu Dec 24 2026 13:00 ET
+    const thuDec24_2000Et = Date.UTC(2026, 11, 25, 1, 0, 0); // Thu Dec 24 2026 20:00 ET
+    expect(getEquityHistoryAnchorEndMs(xmasNoonEt, '15second', 'regular')).toBe(thuDec24_1300Et);
+    expect(getEquityHistoryAnchorEndMs(xmasNoonEt, '30second', 'regular')).toBe(thuDec24_1300Et);
+    expect(getEquityHistoryAnchorEndMs(xmasNoonEt, '15second', 'extended')).toBe(thuDec24_2000Et);
+    expect(getEquityHistoryAnchorEndMs(xmasNoonEt, '15second', '24_5')).toBe(thuDec24_2000Et);
+
+    // Pre-market Mon Dec 21 2026 08:55 ET: regular anchored to Fri 16:00 ET; extended & 24_5 are open (stay at nowMs)
+    const monPreMarketEt = Date.UTC(2026, 11, 21, 13, 55, 0);
+    expect(getEquityHistoryAnchorEndMs(monPreMarketEt, '15second', 'regular')).toBe(fri1600Et);
+    expect(getEquityHistoryAnchorEndMs(monPreMarketEt, '15second', 'extended')).toBe(monPreMarketEt);
+    expect(getEquityHistoryAnchorEndMs(monPreMarketEt, '15second', '24_5')).toBe(monPreMarketEt);
+
+    // Verify getEquityHistoricals sends anchored end_time + cap-safe span on weekend & holiday
+    const anchorClock = new FakeClock(satAfternoonEt);
+    const anchorGov = new RateGovernor({ clock: anchorClock, totalBurst: 30, totalRatePerSec: 30 });
+    stopCallbacks.push(async () => anchorGov.dispose());
+    const stubOauth = {
+      getValidAccessToken: async () => 'tok-track1',
+      getAuthState: () => ({ status: 'CONNECTED' as const, expiresAtMs: satAfternoonEt + 86_400_000 }),
+    } as unknown as OAuthManager;
+    const mcpClient = new OfficialRobinhoodMcpClient({
+      mcpUrl: 'https://agent.robinhood.com/mcp/trading',
+      oauthManager: stubOauth,
+      rateGovernor: anchorGov,
+      clock: anchorClock,
+    });
+    const histCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const internalMcp = mcpClient as unknown as {
+      client: { callTool: (req: { name: string; arguments?: Record<string, unknown> }) => Promise<unknown> };
+      availableToolNames: Set<string>;
+      indexIdBySymbol: Map<string, string>;
+      callToolRaw: OfficialRobinhoodMcpClient['callToolRaw'];
+    };
+    internalMcp.availableToolNames = new Set([
+      'get_equity_historicals',
+      'get_index_historicals',
+      'get_indexes',
+    ]);
+    internalMcp.indexIdBySymbol.set('MYIDX', 'idx-uuid-myidx');
+    internalMcp.client = {
+      callTool: async (req) => {
+        const args = req.arguments ?? {};
+        histCalls.push({ name: req.name, args });
+        if (req.name === 'get_equity_historicals') {
+          const syms = (args.symbols as string[] | undefined) ?? [];
+          if (syms.includes('MYIDX')) {
+            return {
+              isError: true,
+              content: [
+                {
+                  type: 'text',
+                  text: "Symbol 'MYIDX' is a market index; use get_index_historicals(['MYIDX'])",
+                },
+              ],
+            };
+          }
+          if (syms.includes('BADSYM')) {
+            return {
+              isError: true,
+              content: [{ type: 'text', text: 'Unknown symbol in request batch' }],
+            };
+          }
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  results: syms.map((s) => ({
+                    symbol: s,
+                    bars: [
+                      {
+                        begins_at: new Date(fri1600Et - 60_000).toISOString(),
+                        open_price: '100.00',
+                        high_price: '101.00',
+                        low_price: '99.50',
+                        close_price: '100.50',
+                        volume: 500,
+                      },
+                    ],
+                  })),
+                }),
+              },
+            ],
+          };
+        }
+        if (req.name === 'get_index_historicals') {
+          return {
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  results: [
+                    {
+                      instrument_id: 'idx-uuid-myidx',
+                      symbol: 'MYIDX',
+                      data_points: [
+                        {
+                          begins_at: new Date(fri1600Et - 60_000).toISOString(),
+                          open_value: '5800.00',
+                          high_value: '5810.00',
+                          low_value: '5795.00',
+                          close_value: '5805.00',
+                        },
+                      ],
+                    },
+                  ],
+                }),
+              },
+            ],
+          };
+        }
+        return { content: [{ type: 'text', text: '{}' }] };
+      },
+    };
+
+    const sat15s = await mcpClient.getEquityHistoricals({
+      symbols: ['SPY'],
+      interval: '15second',
+      bounds: '24_5',
+    });
+    expect(sat15s.get('SPY')?.bars).toHaveLength(1);
+    const satCall = histCalls[0]!;
+    expect(Date.parse(String(satCall.args.end_time))).toBe(fri2000Et);
+    expect(
+      Date.parse(String(satCall.args.end_time)) - Date.parse(String(satCall.args.start_time)),
+    ).toBeLessThanOrEqual(getMaxSafeEquityLookbackMs('15second', '24_5'));
+
+    histCalls.length = 0;
+    anchorClock.setNow(xmasNoonEt);
+    await mcpClient.getEquityHistoricals({
+      symbols: ['SPY'],
+      interval: '30second',
+      bounds: 'regular',
+    });
+    const xmasCall = histCalls[0]!;
+    expect(Date.parse(String(xmasCall.args.end_time))).toBe(thuDec24_1300Et);
+    expect(
+      Date.parse(String(xmasCall.args.end_time)) - Date.parse(String(xmasCall.args.start_time)),
+    ).toBeLessThanOrEqual(getMaxSafeEquityLookbackMs('30second', 'regular'));
+
+    // --- 2. Finding #2: getEquityHistoricals unknown-symbol bisection + negative cache + index fallback ---
+    histCalls.length = 0;
+    const bisected = await mcpClient.getEquityHistoricals({
+      symbols: ['SPY', 'QQQ', 'BADSYM'],
+      interval: '5minute',
+      bounds: 'regular',
+    });
+    expect([...bisected.keys()].sort()).toEqual(['QQQ', 'SPY']);
+
+    // Second batch call skips negatively-cached BADSYM immediately in 1 MCP call
+    histCalls.length = 0;
+    const cachedSkip = await mcpClient.getEquityHistoricals({
+      symbols: ['SPY', 'BADSYM'],
+      interval: '5minute',
+      bounds: 'regular',
+    });
+    expect([...cachedSkip.keys()]).toEqual(['SPY']);
+    expect(histCalls).toHaveLength(1);
+    expect(histCalls[0]?.args.symbols).toEqual(['SPY']);
+
+    // Index fallback inside getEquityHistoricals discovers MYIDX and fetches SPY + MYIDX
+    histCalls.length = 0;
+    const withIdxFallback = await mcpClient.getEquityHistoricals({
+      symbols: ['SPY', 'MYIDX'],
+      interval: '5minute',
+      bounds: 'regular',
+    });
+    expect([...withIdxFallback.keys()].sort()).toEqual(['MYIDX', 'SPY']);
+    expect(mcpClient.isKnownIndexSymbol('MYIDX')).toBe(true);
+
+    // --- 3. Finding #23: parseToolResult deterministic reject regex ---
+    const runParseErrorCase = async (errorPayload: string): Promise<McpToolError> => {
+      internalMcp.client = {
+        callTool: async () => ({
+          isError: true,
+          content: [{ type: 'text', text: errorPayload }],
+        }),
+      };
+      try {
+        await mcpClient.callToolRaw('place_option_order', {}, { lane: RequestLane.INTERACTIVE });
+        throw new Error('Expected McpToolError');
+      } catch (err) {
+        expect(err).toBeInstanceOf(McpToolError);
+        return err as McpToolError;
+      }
+    };
+
+    // Bare 400/404 in echoed request metadata MUST NOT be treated as deterministic reject
+    expect(
+      (await runParseErrorCase(JSON.stringify({ quantity: 400, detail: 'upstream retry' })))
+        .isDeterministicReject,
+    ).toBe(false);
+    expect(
+      (await runParseErrorCase(JSON.stringify({ strike: 400, message: 'temporary issue' })))
+        .isDeterministicReject,
+    ).toBe(false);
+    expect(
+      (
+        await runParseErrorCase(
+          JSON.stringify({ option_id: '11111111-404-4000-8000-111111111111', detail: 'reset' }),
+        )
+      ).isDeterministicReject,
+    ).toBe(false);
+
+    // Explicit HTTP/status/error 4xx MUST remain deterministic reject
+    expect((await runParseErrorCase('HTTP 400 Bad Request')).isDeterministicReject).toBe(true);
+    expect(
+      (await runParseErrorCase(JSON.stringify({ status_code: 422, detail: 'bad payload' })))
+        .isDeterministicReject,
+    ).toBe(true);
+    expect((await runParseErrorCase('status: 404')).isDeterministicReject).toBe(true);
+    expect((await runParseErrorCase('error=403')).isDeterministicReject).toBe(true);
+    expect((await runParseErrorCase('HTTP 400 request timeout')).isDeterministicReject).toBe(false);
+
+    // --- 4. Finding #6: Session gating in isMarketOpenForChartBounds ---
+    const wed1555Et = Date.UTC(2026, 11, 16, 20, 55, 0); // Wed 15:55 ET
+    const wed1605Et = Date.UTC(2026, 11, 16, 21, 5, 0); // Wed 16:05 ET
+    const wed1630Et = Date.UTC(2026, 11, 16, 21, 30, 0); // Wed 16:30 ET (Cboe Curb)
+    const thu2335Et = Date.UTC(2026, 11, 18, 4, 35, 0); // Thu 23:35 ET (Cboe GTH + 24/5)
+    const earlyClose1305Et = Date.UTC(2026, 11, 24, 18, 5, 0); // Thu Dec 24 13:05 ET (after 13:00 early close)
+
+    // Non-option equity: RTH ends at 16:00 ET (13:00 ET early close), NOT 16:15 ET for SPY/QQQ/IWM
+    expect(isMarketOpenForChartBounds(wed1555Et, 'regular', 'SPY', { isOption: false })).toBe(true);
+    expect(isMarketOpenForChartBounds(wed1605Et, 'regular', 'SPY', { isOption: false })).toBe(false);
+    expect(isMarketOpenForChartBounds(wed1605Et, 'regular', 'QQQ', { isOption: false })).toBe(false);
+    expect(isMarketOpenForChartBounds(wed1605Et, 'extended', 'SPY', { isOption: false })).toBe(true);
+    expect(isMarketOpenForChartBounds(earlyClose1305Et, 'regular', 'SPY', { isOption: false })).toBe(false);
+    expect(isMarketOpenForChartBounds(thu2335Et, '24_5', 'SPY', { isOption: false })).toBe(true);
+
+    // Cash indexes: live stitching ONLY during RTH even on extended / 24_5
+    expect(isMarketOpenForChartBounds(wed1555Et, '24_5', 'SPX', { isOption: false, isIndex: true })).toBe(true);
+    expect(isMarketOpenForChartBounds(wed1605Et, '24_5', 'SPX', { isOption: false, isIndex: true })).toBe(false);
+    expect(isMarketOpenForChartBounds(wed1605Et, 'extended', 'SPX', { isOption: false, isIndex: true })).toBe(false);
+    expect(isMarketOpenForChartBounds(thu2335Et, '24_5', 'SPX', { isOption: false, isIndex: true })).toBe(false);
+    expect(isMarketOpenForChartBounds(thu2335Et, 'extended', 'CUSTOMIDX', { isOption: false, isIndex: true })).toBe(false);
+
+    // EXTENDED_CURB: ONLY allowed when isOption && bounds !== 'regular'
+    expect(isMarketOpenForChartBounds(thu2335Et, 'regular', 'SPX', { isOption: true })).toBe(false);
+    expect(isMarketOpenForChartBounds(thu2335Et, '24_5', 'SPX', { isOption: true })).toBe(true);
+    expect(isMarketOpenForChartBounds(wed1630Et, 'regular', 'SPX', { isOption: true })).toBe(false);
+    expect(isMarketOpenForChartBounds(wed1630Et, 'extended', 'SPX', { isOption: true })).toBe(true);
+    // SPY options still trade until 16:15 ET in regular session
+    expect(isMarketOpenForChartBounds(wed1605Et, 'regular', 'SPY', { isOption: true })).toBe(true);
+
+    // --- 5. Findings #2, #7, #8, #10 via registerMarketDataRoutes ---
+    const mon0935Et = Date.UTC(2026, 11, 21, 14, 35, 0); // Mon Dec 21 2026 09:35:00 ET (RTH)
+    const routeClock = new FakeClock(mon0935Et);
+    const fri1559Sec = Math.floor(Date.UTC(2026, 11, 18, 20, 59, 45) / 1000); // Fri 15:59:45 ET
+    const mon0934Sec = Math.floor(Date.UTC(2026, 11, 21, 14, 34, 45) / 1000); // Mon 09:34:45 ET
+    const pgReadFromSecCalls: Array<{ sym: string; interval: string; fromTimeSec: number }> = [];
+
+    const mockPgCandleCache = {
+      isReady: () => true,
+      getSeries: async (
+        sym: string,
+        interval: string,
+        _bounds: string,
+        fromTimeSec: number,
+        _maxBars: number,
+      ) => {
+        pgReadFromSecCalls.push({ sym, interval, fromTimeSec });
+        if (sym === 'SPX') {
+          const friBar = {
+            timeSec: fri1559Sec,
+            open: 5900,
+            high: 5905,
+            low: 5898,
+            close: 5902,
+            volume: 0,
+          };
+          return {
+            bars: friBar.timeSec >= fromTimeSec ? [friBar] : [],
+            coverage: {
+              earliestFetchedSec: fri1559Sec - 3600,
+              latestFetchedSec: fri1559Sec,
+            },
+          };
+        }
+        return { bars: [], coverage: null };
+      },
+      upsertBars: async () => undefined,
+    } as unknown as PgCandleCache;
+
+    const chartCandlesCache = new Map<string, { data: { symbol: string; interval: '15second' | '30second' | 'minute' | '5minute' | '10minute' | '15minute' | '30minute' | 'hour' | '4hour' | 'day' | 'week' | 'month'; bounds: 'regular' | 'extended' | '24_5'; bars: Array<{ timeSec: number; open: number; high: number; low: number; close: number; volume: number }>; asOfMs: number }; fetchedAtMs: number }>();
+    const chartCandlesInFlight = new Map<string, Promise<typeof chartCandlesCache extends Map<string, { data: infer T; fetchedAtMs: number }> ? T | null : never>>();
+    const underlyingQuotesCache = new Map<string, number>();
+    const underlyingQuoteAsOfCache = new Map<string, number>();
+    const equityQuoteCache = new Map<string, { symbol: string; lastPriceSubCents: number; bidSubCents: number; askSubCents: number; priorCloseSubCents: number; changePct: number; sparkline: number[]; quoteAsOfMs: number; lastTradeAtMs?: number }>();
+    const optionCandlesCache = new Map<string, { bars: Array<{ timeSec: number; open: number; high: number; low: number; close: number; volume: number }>; fetchedAtMs: number }>();
+    const optionCandlesInFlight = new Map<string, Promise<Array<{ timeSec: number; open: number; high: number; low: number; close: number; volume: number }>>>();
+    const quoteCache = new Map<string, { optionId: string; chainId: string; symbol: string; expirationDate: string; strikeSubCents: number; optionType: 'call' | 'put'; multiplier: number; minTicks: { aboveTick: number; belowTick: number; cutoffPrice: number }; bidSubCents: number; askSubCents: number; markSubCents: number; lastTradeSubCents: number; priorCloseSubCents: number; quoteAsOfMs: number; quoteUpdatedAtMs?: number; delta: number | null; gamma: number | null; theta: number | null; vega: number | null; impliedVolatility: number | null; openInterest: number; volume: number; changePct: number | null; overnightMarkOnly?: boolean; overnightStaleRth?: boolean }>();
+    const instrumentCache = new Map();
+
+    const optHistCalls: Array<{ optionId: string; interval: string; bounds: string }> = [];
+    let failNextEquityHist: Error | null = null;
+    const mockMcp = {
+      getTransportState: () => 'READY',
+      isKnownIndexSymbol: (sym: string) => sym.toUpperCase() === 'SPX',
+      getEquityHistoricals: async (params: { symbols: string[]; interval: '15second' | '30second' | 'minute' | '5minute'; bounds?: 'regular' | 'extended' | '24_5' }) => {
+        if (failNextEquityHist) {
+          const err = failNextEquityHist;
+          failNextEquityHist = null;
+          throw err;
+        }
+        const m = new Map();
+        for (const sym of params.symbols) {
+          if (sym === 'SPX') {
+            m.set('SPX', {
+              symbol: 'SPX',
+              interval: params.interval,
+              bounds: params.bounds ?? 'regular',
+              bars: [
+                {
+                  timeSec: mon0934Sec,
+                  open: 5910,
+                  high: 5912,
+                  low: 5909,
+                  close: 5911,
+                  volume: 0,
+                },
+              ],
+              asOfMs: routeClock.now(),
+            });
+          } else if (sym === 'NVDA') {
+            const barSec = Math.floor(routeClock.now() / 1000 / 300) * 300 - 300;
+            m.set('NVDA', {
+              symbol: 'NVDA',
+              interval: params.interval,
+              bounds: params.bounds ?? 'regular',
+              bars: [
+                {
+                  timeSec: barSec,
+                  open: 140,
+                  high: 141,
+                  low: 139.5,
+                  close: 140.5,
+                  volume: 1000,
+                },
+              ],
+              // Intentionally equal to routeClock.now() (>= liveAsOfMs) to verify Finding #7
+              asOfMs: routeClock.now(),
+            });
+          }
+        }
+        return m;
+      },
+      getOptionHistoricals: async (
+        optionId: string,
+        interval: string,
+        _startTime: string,
+        _lane: RequestLane,
+        bounds: string,
+      ) => {
+        optHistCalls.push({ optionId, interval, bounds });
+        const step = INTERVAL_STEP_SEC[interval as keyof typeof INTERVAL_STEP_SEC] ?? 60;
+        const nowBucket = Math.floor(Math.floor(routeClock.now() / 1000) / step) * step;
+        // Sparse contract: last historical bar is 4 buckets behind current bucket!
+        return [
+          {
+            timeSec: nowBucket - 4 * step,
+            open: 3.1,
+            high: 3.25,
+            low: 3.05,
+            close: 3.2,
+            volume: 10,
+          },
+        ];
+      },
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const routeApp = Fastify({ logger: false });
+    registerMarketDataRoutes(routeApp, {
+      mcpClient: mockMcp,
+      pgCandleCache: mockPgCandleCache,
+      clock: routeClock,
+      isSimServer: false,
+      ignoreMarketClosed: false,
+      validSymbolRe: /^[A-Z0-9.\-^]{1,12}$/,
+      safeOptionIdRe: /^[A-Za-z0-9_-]{3,64}$/,
+      l2BookTtlMs: 3_000,
+      optionCandlesTtlMs: 10_000,
+      maxConcurrentQuoteWarms: 4,
+      chartCandlesCache,
+      chartCandlesInFlight,
+      underlyingQuotesCache,
+      underlyingQuoteAsOfCache,
+      equityQuoteCache,
+      priceBookCache: new Map(),
+      priceBookInFlight: new Map(),
+      optionCandlesCache,
+      optionCandlesInFlight,
+      quoteCache,
+      instrumentCache,
+      quoteWarmInFlight: new Map(),
+      getSelectedChainSymbol: () => 'SPY',
+      getSelectedStrikeRadius: () => 12,
+      getChartCacheEpoch: () => 1,
+      getEnrichmentEpoch: () => 1,
+      getAuthSessionEpoch: () => 1,
+      getIsClosing: () => false,
+      getFocusedOptionId: () => null,
+      setFocusedOptionId: () => undefined,
+      getFocusedOptionIds: () => [],
+      setFocusedOptionIds: () => undefined,
+      getOptionPositions: () => [],
+      setOptionPositions: () => undefined,
+      getActiveChain: () => null,
+      setActiveChain: () => undefined,
+      loadChain: async () => null,
+      setChartCandlesCacheEntry: (k, d, t) => chartCandlesCache.set(k, { data: d, fetchedAtMs: t }),
+      setPriceBookCacheEntry: () => undefined,
+      setOptionCandlesCacheEntry: (k, b, t) => optionCandlesCache.set(k, { bars: b, fetchedAtMs: t }),
+      upsertQuoteRaceSafe: (q) => q,
+      mergeQuotesIntoOptionPositions: (p) => p,
+      broadcastSnapshot: () => undefined,
+      broadcastQuoteDelta: () => undefined,
+      sendDomainError: (reply, err) => {
+        if (err instanceof AuthRequiredError) {
+          return reply.code(401).send({ error: err.message, code: 'AUTH_REQUIRED' });
+        }
+        return reply.code(502).send({ error: err instanceof Error ? err.message : String(err) });
+      },
+    });
+    stopCallbacks.push(() => routeApp.close());
+
+    // 5a. SPX Mon 09:35 ET 15second PG read lower bound preserves Friday's cached PG bars!
+    const spxMonRes = await routeApp.inject({
+      method: 'GET',
+      url: '/api/v1/charts/candles?symbols=SPX&interval=15second&bounds=regular',
+    });
+    expect(spxMonRes.statusCode).toBe(200);
+    const spxMonBars = (
+      spxMonRes.json() as { charts: Record<string, { bars: Array<{ timeSec: number }> }> }
+    ).charts.SPX?.bars ?? [];
+    expect(pgReadFromSecCalls[0]?.fromTimeSec).toBeLessThanOrEqual(fri1559Sec);
+    expect(spxMonBars.map((b) => b.timeSec)).toEqual([fri1559Sec, mon0934Sec]);
+
+    // 5b. Finding #7: live equity quote stitches onto fresh historical series even when series.asOfMs >= liveAsOfMs
+    const nvdaTradeMs = mon0935Et - 2_000; // 2s earlier than fresh fetch series.asOfMs!
+    underlyingQuotesCache.set('NVDA', 1_425_000); // $142.50
+    underlyingQuoteAsOfCache.set('NVDA', nvdaTradeMs);
+    equityQuoteCache.set('NVDA', {
+      symbol: 'NVDA',
+      lastPriceSubCents: 1_425_000,
+      bidSubCents: 1_424_900,
+      askSubCents: 1_425_100,
+      priorCloseSubCents: 1_400_000,
+      changePct: 1.79,
+      sparkline: [],
+      quoteAsOfMs: nvdaTradeMs,
+      lastTradeAtMs: nvdaTradeMs,
+    });
+    const nvdaRes = await routeApp.inject({
+      method: 'GET',
+      url: '/api/v1/charts/candles?symbols=NVDA&interval=5minute&bounds=regular',
+    });
+    expect(nvdaRes.statusCode).toBe(200);
+    const nvdaBars = (
+      nvdaRes.json() as { charts: Record<string, { bars: Array<{ timeSec: number; close: number }> }> }
+    ).charts.NVDA?.bars ?? [];
+    // Opened the next 5m bucket (09:35:00 -> trade at 09:34:58 is in 09:30 bucket! Wait: 09:34:58 is same bucket as 09:30 bar!)
+    expect(nvdaBars[nvdaBars.length - 1]?.close).toBeCloseTo(142.5, 2);
+
+    // Advance into next 5m bucket (09:35:10 ET) with trade at 09:35:08 ET while series.asOfMs = 09:35:10 ET -> appends new bar!
+    await routeClock.advance(10_000);
+    chartCandlesCache.clear();
+    const nextBucketTradeMs = routeClock.now() - 2_000; // 09:35:08 ET (in 09:35 bucket > 09:30 lastBar)
+    underlyingQuotesCache.set('NVDA', 1_430_000); // $143.00
+    underlyingQuoteAsOfCache.set('NVDA', nextBucketTradeMs);
+    equityQuoteCache.set('NVDA', {
+      ...equityQuoteCache.get('NVDA')!,
+      lastPriceSubCents: 1_430_000,
+      quoteAsOfMs: nextBucketTradeMs,
+      lastTradeAtMs: nextBucketTradeMs,
+    });
+    const nvdaNextBucketRes = await routeApp.inject({
+      method: 'GET',
+      url: '/api/v1/charts/candles?symbols=NVDA&interval=5minute&bounds=regular',
+    });
+    expect(nvdaNextBucketRes.statusCode).toBe(200);
+    const nvdaNextBars = (
+      nvdaNextBucketRes.json() as { charts: Record<string, { bars: Array<{ timeSec: number; close: number }> }> }
+    ).charts.NVDA?.bars ?? [];
+    expect(nvdaNextBars).toHaveLength(2);
+    expect(nvdaNextBars[1]?.close).toBeCloseTo(143.0, 2);
+
+    // 5c. Finding #2: Partial failure tolerance in /api/v1/charts/candles + stale cache fallback
+    const staleFailData = {
+      symbol: 'FAILSYM',
+      interval: '5minute' as const,
+      bounds: 'regular' as const,
+      bars: [{ timeSec: mon0934Sec, open: 50, high: 51, low: 49, close: 50.5, volume: 100 }],
+      asOfMs: routeClock.now() - 60_000,
+    };
+    // Stale entry (older than 18s TTL) for FAILSYM, fresh entry already cached for NVDA
+    chartCandlesCache.set('FAILSYM:5minute:regular', {
+      data: staleFailData,
+      fetchedAtMs: routeClock.now() - 60_000,
+    });
+    // Attach a rejecting in-flight promise for FAILSYM and an uncached rejecting promise for NOSYM
+    const rejectedFail = Promise.reject(new Error('Upstream transient 502'));
+    rejectedFail.catch(() => undefined);
+    chartCandlesInFlight.set('FAILSYM:5minute:regular', rejectedFail);
+    const rejectedNoCache = Promise.reject(new Error('Upstream transient 502'));
+    rejectedNoCache.catch(() => undefined);
+    chartCandlesInFlight.set('NOSYM:5minute:regular', rejectedNoCache);
+
+    const partialTolRes = await routeApp.inject({
+      method: 'GET',
+      url: '/api/v1/charts/candles?symbols=NVDA,FAILSYM,NOSYM&interval=5minute&bounds=regular',
+    });
+    expect(partialTolRes.statusCode).toBe(200);
+    const partialCharts = (
+      partialTolRes.json() as { charts: Record<string, { bars: Array<{ close: number }> }> }
+    ).charts;
+    // Preserved fresh NVDA AND fell back to stale cache for FAILSYM while tolerating NOSYM failure
+    expect(partialCharts.NVDA?.bars.length).toBeGreaterThan(0);
+    expect(partialCharts.FAILSYM?.bars[0]?.close).toBe(50.5);
+    expect(partialCharts.NOSYM).toBeUndefined();
+
+    // When ALL requested symbols fail with no stale fallback, error still propagates
+    const rejectedOnly = Promise.reject(new Error('Upstream down'));
+    rejectedOnly.catch(() => undefined);
+    chartCandlesInFlight.set('ONLYFAIL:5minute:regular', rejectedOnly);
+    const allFailRes = await routeApp.inject({
+      method: 'GET',
+      url: '/api/v1/charts/candles?symbols=ONLYFAIL&interval=5minute&bounds=regular',
+    });
+    expect(allFailRes.statusCode).toBe(502);
+
+    // AuthRequiredError always propagates even when another symbol is cached!
+    const rejectedAuth = Promise.reject(new AuthRequiredError('re-auth needed'));
+    rejectedAuth.catch(() => undefined);
+    chartCandlesInFlight.set('AUTHSYM:5minute:regular', rejectedAuth);
+    const authFailRes = await routeApp.inject({
+      method: 'GET',
+      url: '/api/v1/charts/candles?symbols=NVDA,AUTHSYM&interval=5minute&bounds=regular',
+    });
+    expect(authFailRes.statusCode).toBe(401);
+
+    // 5d. Finding #8: non-GTH option bounds clamp, sparse stitchLiveOptionMark (> last.timeSec), and 15s TTL
+    const spyOptId = 'opt-spy-sparse-001';
+    quoteCache.set(spyOptId, {
+      optionId: spyOptId,
+      chainId: 'chain-spy',
+      symbol: 'SPY',
+      expirationDate: '2026-12-24',
+      strikeSubCents: 6_000_000,
+      optionType: 'call',
+      multiplier: 100,
+      minTicks: { aboveTick: 0.05, belowTick: 0.01, cutoffPrice: 3 },
+      bidSubCents: 38_000,
+      askSubCents: 40_000,
+      markSubCents: 39_000, // $3.90
+      lastTradeSubCents: 39_000,
+      priorCloseSubCents: 32_000,
+      quoteAsOfMs: routeClock.now(),
+      quoteUpdatedAtMs: routeClock.now() - 1_000,
+      delta: 0.5,
+      gamma: 0.02,
+      theta: -0.05,
+      vega: 0.1,
+      impliedVolatility: 0.2,
+      openInterest: 1000,
+      volume: 50,
+      changePct: 21.8,
+    });
+    const optRes1 = await routeApp.inject({
+      method: 'GET',
+      url: `/api/v1/charts/option-candles?optionId=${spyOptId}&interval=15second&bounds=24_5`,
+    });
+    expect(optRes1.statusCode).toBe(200);
+    const optBody1 = optRes1.json() as {
+      ok: boolean;
+      bounds: string;
+      bars: Array<{ timeSec: number; open: number; high: number; low: number; close: number }>;
+    };
+    // Clamped non-GTH SPY option to 'regular' before cache lookup and getOptionHistoricals
+    expect(optBody1.bounds).toBe('regular');
+    expect(optHistCalls).toHaveLength(1);
+    expect(optHistCalls[0]?.bounds).toBe('regular');
+    // Sparse contract skipped 4 buckets (bucketSec = last.timeSec + 4*15 > last.timeSec) -> STILL appends live candle!
+    expect(optBody1.bars).toHaveLength(2);
+    expect(optBody1.bars[1]?.timeSec).toBe(optBody1.bars[0]!.timeSec + 60);
+    expect(optBody1.bars[1]?.close).toBeCloseTo(3.9, 2);
+
+    // Cache hit within 4_500ms 15s TTL -> 0 new calls
+    await routeClock.advance(2_000);
+    await routeApp.inject({
+      method: 'GET',
+      url: `/api/v1/charts/option-candles?optionId=${spyOptId}&interval=15second&bounds=24_5`,
+    });
+    expect(optHistCalls).toHaveLength(1);
+
+    // Advance past 4_500ms 15s interval TTL (still < 10_000ms flat optionCandlesTtlMs) -> refreshes!
+    await routeClock.advance(3_000);
+    await routeApp.inject({
+      method: 'GET',
+      url: `/api/v1/charts/option-candles?optionId=${spyOptId}&interval=15second&bounds=24_5`,
+    });
+    expect(optHistCalls).toHaveLength(2);
   });
 });

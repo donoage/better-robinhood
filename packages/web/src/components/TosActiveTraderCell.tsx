@@ -584,6 +584,21 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       let sellCount = 0;
       const buyMap = new Map<number, BrokerOrder[]>();
       const sellMap = new Map<number, BrokerOrder[]>();
+      if (mode === 'equity') {
+        for (const order of equityWorkingOrders) {
+          if (order.side === 'buy') {
+            buyCount += 1;
+          } else {
+            sellCount += 1;
+          }
+        }
+        return {
+          workingBuyCount: buyCount,
+          workingSellCount: sellCount,
+          buyOrdersByPrice: buyMap,
+          sellOrdersByPrice: sellMap,
+        };
+      }
       for (const order of contractWorkingOrders) {
         const leg = order.legs[0];
         if (!leg) continue;
@@ -609,7 +624,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         buyOrdersByPrice: buyMap,
         sellOrdersByPrice: sellMap,
       };
-    }, [contractWorkingOrders, minTicks, roundedMarkSubCents]);
+    }, [mode, equityWorkingOrders, contractWorkingOrders, minTicks, roundedMarkSubCents]);
 
     // Full tick-aligned price ladder for Option DOM (161 rungs centered on live mark/anchor, O(N) incremental)
     const hasOptionQuote = mode === 'option' && Boolean(quote);
@@ -1487,8 +1502,12 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         busyRef.current = true;
         setBusy(true);
         try {
-          await onFlattenPosition(pos);
-          flashStatus('ok', `Flatten sent (${privacyMode ? PRIVACY_MASK_QTY : pos.quantity}×)`);
+          const ok = await onFlattenPosition(pos);
+          if (ok === false) {
+            flashStatus('error', 'Flatten failed');
+          } else {
+            flashStatus('ok', `Flatten sent (${privacyMode ? PRIVACY_MASK_QTY : pos.quantity}×)`);
+          }
         } catch {
           flashStatus('error', 'Flatten failed');
         } finally {
@@ -1651,8 +1670,12 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           busyRef.current = true;
           setBusy(true);
           try {
-            await onFlattenEquityPosition(equityPosition);
-            flashStatus('ok', `Flatten sent (${equityPosition.symbol})`);
+            const ok = await onFlattenEquityPosition(equityPosition);
+            if (ok === false) {
+              flashStatus('error', 'Flatten failed');
+            } else {
+              flashStatus('ok', `Flatten sent (${equityPosition.symbol})`);
+            }
           } catch {
             flashStatus('error', 'Flatten failed');
           } finally {
@@ -2315,7 +2338,11 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         {/* 3. Position Telemetry Row — compact non-truncating metrics */}
         <div className="shrink-0 h-[22px] px-2 bg-[#141517] border-b border-white/[0.075] flex items-center justify-between gap-1.5 font-mono-num text-compact tabular-nums overflow-hidden">
           <span
-            title="Working Buy / Sell orders on this contract"
+            title={
+              mode === 'equity'
+                ? 'Working Buy / Sell orders on this symbol'
+                : 'Working Buy / Sell orders on this contract'
+            }
             className="text-[#858C98] whitespace-nowrap"
           >
             <span className="hidden @[270px]:inline">Orders</span>

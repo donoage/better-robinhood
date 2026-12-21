@@ -172,6 +172,43 @@ export class TriggerEngine {
     ];
   }
 
+  getArmedOptionUnderlyingSymbols(activeAccountNumber?: string | null): string[] {
+    if (activeAccountNumber === null) return [];
+    const armed = this.ledger.findArmedPriceTriggers();
+    const scoped =
+      activeAccountNumber !== undefined
+        ? armed.filter((t) => t.accountNumber === activeAccountNumber)
+        : armed;
+    return [
+      ...new Set(
+        scoped
+          .filter(
+            (t) =>
+              t.priceBasis !== 'OPTION_MARK' &&
+              t.assetClass !== 'equity' &&
+              !t.optionId.toLowerCase().startsWith('eq:'),
+          )
+          .map((t) => t.underlyingSymbol.toUpperCase()),
+      ),
+    ];
+  }
+
+  getArmedEquitySymbols(activeAccountNumber?: string | null): string[] {
+    if (activeAccountNumber === null) return [];
+    const armed = this.ledger.findArmedPriceTriggers();
+    const scoped =
+      activeAccountNumber !== undefined
+        ? armed.filter((t) => t.accountNumber === activeAccountNumber)
+        : armed;
+    return [
+      ...new Set(
+        scoped
+          .filter((t) => t.assetClass === 'equity' || t.optionId.toLowerCase().startsWith('eq:'))
+          .map((t) => t.underlyingSymbol.toUpperCase()),
+      ),
+    ];
+  }
+
   getArmedOptionIds(activeAccountNumber?: string | null): string[] {
     if (activeAccountNumber === null) return [];
     const armed = this.ledger.findArmedPriceTriggers();

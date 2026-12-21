@@ -669,14 +669,14 @@ const StrikeLadderRow = React.memo<StrikeLadderRowProps>(
       return (
         <div
           data-strike-idx={idx}
-          className={`grid grid-cols-[minmax(0,1fr)_54px_minmax(0,1fr)] @[500px]:grid-cols-[minmax(0,1fr)_58px_minmax(0,1fr)] @[560px]:grid-cols-[minmax(0,1fr)_68px_minmax(0,1fr)] items-center gap-0.5 px-1 py-[1px] border-b border-white/[0.04] hover:bg-white/[0.02] [contain:layout_style] ${
+          className={`grid grid-cols-[minmax(0,1fr)_54px_minmax(0,1fr)] @[480px]:grid-cols-[minmax(0,1fr)_58px_minmax(0,1fr)] @[560px]:grid-cols-[minmax(0,1fr)_68px_minmax(0,1fr)] items-stretch gap-0.5 px-1 border-b border-white/[0.04] hover:bg-white/[0.02] transition-colors duration-100 [contain:layout_style] ${
             isFocused ? 'bg-white/[0.04]' : ''
           }`}
         >
-          {/* CALL HALF: Γ | Δ | POP | [Pos/FLAT] | BID | ASK */}
+          {/* CALL HALF: [Γ >=480px] | Δ | POP | [Pos/FLAT] | BID | ASK */}
           <div
             onClick={() => onSelectSide(row.call, heldCallQty, 'body', idx)}
-            className={`group/half relative grid grid-cols-[26px_26px_25px_minmax(22px,1fr)_39px_39px] @[500px]:grid-cols-[30px_29px_28px_minmax(24px,1fr)_41px_41px] @[560px]:grid-cols-[36px_32px_32px_minmax(0,1fr)_48px_48px] items-center gap-0.5 px-0.5 py-[0.5px] rounded-[5px] cursor-pointer overflow-hidden ${
+            className={`group/half relative grid grid-cols-[34px_27px_minmax(12px,1fr)_40px_40px] @[480px]:grid-cols-[32px_35px_27px_minmax(16px,1fr)_40px_40px] @[560px]:grid-cols-[36px_38px_30px_minmax(16px,1fr)_48px_48px] items-center gap-0.5 @[560px]:gap-1 px-0.5 py-[1.5px] rounded-[5px] cursor-pointer overflow-hidden transition-colors duration-100 ${
               callSelected
                 ? 'ring-1 ring-inset ring-[#26A69A]/70 bg-[#26A69A]/[0.11] shadow-[inset_2px_0_0_#26A69A]'
                 : callItm
@@ -704,7 +704,7 @@ const StrikeLadderRow = React.memo<StrikeLadderRowProps>(
               title={
                 row.call?.gamma != null ? `Call Gamma: ${row.call.gamma.toFixed(4)}` : undefined
               }
-              className="relative z-10 col-start-1 row-start-1 min-w-[28px] pl-1 font-mono-num tabular-nums text-compact @[560px]:text-compact leading-none text-[#7A8190]/80 text-left whitespace-nowrap"
+              className="hidden @[480px]:block relative z-10 @[480px]:col-start-1 row-start-1 min-w-0 overflow-hidden pl-0.5 @[560px]:pl-1 font-mono-num tabular-nums text-compact leading-none text-[#7A8190]/85 text-left whitespace-nowrap"
             >
               {formatGammaCell(row.call?.gamma)}
             </span>
@@ -713,7 +713,7 @@ const StrikeLadderRow = React.memo<StrikeLadderRowProps>(
               title={
                 row.call?.delta != null ? `Call Delta: ${row.call.delta.toFixed(3)}` : undefined
               }
-              className="relative z-10 col-start-2 row-start-1 font-mono-num tabular-nums text-compact @[560px]:text-data leading-none text-[#9BA1AE] text-right whitespace-nowrap"
+              className="relative z-10 col-start-1 @[480px]:col-start-2 row-start-1 min-w-0 overflow-hidden pl-0.5 @[480px]:pl-0 font-mono-num tabular-nums text-compact @[560px]:text-data leading-none text-[#9BA1AE] text-left @[480px]:text-right whitespace-nowrap"
             >
               {formatDeltaCell(row.call?.delta)}
             </span>
@@ -725,13 +725,13 @@ const StrikeLadderRow = React.memo<StrikeLadderRowProps>(
                   ? `Live Call POP · Long BTO: ${callPopPct}% · Short STO: ${100 - callPopPct}% · Breakeven $${callBreakevenDollars.toFixed(2)}`
                   : 'Probability unavailable'
               }
-              className={`relative z-10 col-start-3 row-start-1 font-mono-num tabular-nums text-compact @[560px]:text-compact leading-none font-medium text-right whitespace-nowrap ${popTextClass(callPopPct)}`}
+              className={`relative z-10 col-start-2 @[480px]:col-start-3 row-start-1 min-w-0 overflow-hidden font-mono-num tabular-nums text-compact leading-none font-medium text-right whitespace-nowrap ${popTextClass(callPopPct)}`}
             >
               {callPopPct != null ? `${callPopPct}%` : '—'}
             </span>
 
-            {/* BID & ASK placed before col-start-4 hint in DOM order so pure-CSS ~ sibling hover works without :has() */}
-            <div data-cell-wrap="bid" className="relative z-10 col-start-5 row-start-1 min-w-0">
+            {/* BID & ASK placed before Pos/Hint in DOM order so pure-CSS ~ sibling hover works without :has() */}
+            <div data-cell-wrap="bid" className="relative z-10 col-start-4 @[480px]:col-start-5 row-start-1 min-w-0">
               <TickCellButton
                 quote={row.call}
                 contractKey={`${row.call?.optionId ?? rowKey}:bid`}
@@ -750,7 +750,7 @@ const StrikeLadderRow = React.memo<StrikeLadderRowProps>(
                 onDirectFire={onDirectFire}
               />
             </div>
-            <div data-cell-wrap="ask" className="relative z-10 col-start-6 row-start-1 min-w-0">
+            <div data-cell-wrap="ask" className="relative z-10 col-start-5 @[480px]:col-start-6 row-start-1 min-w-0">
               <TickCellButton
                 quote={row.call}
                 contractKey={`${row.call?.optionId ?? rowKey}:ask`}
@@ -770,9 +770,9 @@ const StrikeLadderRow = React.memo<StrikeLadderRowProps>(
               />
             </div>
 
-            {/* Held Position Flatten Button OR Pure-CSS Hover Action Hint (visually col 4) */}
+            {/* Held Position Flatten Button OR Pure-CSS Hover Action Hint (visually col 3 below 480px, col 4 at >=480px) */}
             {heldCallQty !== 0 && row.call && onFlattenContract ? (
-              <div className="relative z-10 col-start-4 row-start-1 min-w-0 h-[20px] flex items-center justify-center overflow-hidden">
+              <div className="relative z-10 col-start-3 @[480px]:col-start-4 row-start-1 min-w-0 h-[20px] flex items-center justify-center overflow-hidden">
                 <StrikeFlattenButton
                   quote={row.call}
                   heldQty={heldCallQty}
@@ -788,7 +788,7 @@ const StrikeLadderRow = React.memo<StrikeLadderRowProps>(
                 />
               </div>
             ) : heldCallQty !== 0 ? (
-              <div className="relative z-10 col-start-4 row-start-1 min-w-0 h-[20px] flex items-center justify-center overflow-hidden">
+              <div className="relative z-10 col-start-3 @[480px]:col-start-4 row-start-1 min-w-0 h-[20px] flex items-center justify-center overflow-hidden">
                 <span
                   title={
                     privacyMode
@@ -818,15 +818,15 @@ const StrikeLadderRow = React.memo<StrikeLadderRowProps>(
                 data-bid-hint={`${directHintPrefix}${callBidAction} @ BID`}
                 data-ask-hint={`${directHintPrefix}${callAskAction} @ ASK`}
                 data-bid-sto={callBidAction === 'STO' ? '1' : undefined}
-                className="sl-hover-hint relative z-10 col-start-4 row-start-1 min-w-0 h-[20px] hidden @[540px]:block pointer-events-none overflow-hidden"
+                className="sl-hover-hint relative z-10 col-start-3 @[480px]:col-start-4 row-start-1 min-w-0 h-[20px] hidden @[540px]:block pointer-events-none overflow-hidden"
               />
             )}
           </div>
 
-          {/* CENTER STRIKE COLUMN (Fits 4-digit SPX strikes like $6975 + 1σ cleanly!) */}
+          {/* CENTER STRIKE COLUMN (Continuous subtle vertical hairline rail framing Call | Strike | Put) */}
           <div
             data-strike-subcents={row.strikeSubCents}
-            className="flex items-center justify-center gap-0.5 font-mono-num tabular-nums text-data @[560px]:text-xs leading-none font-bold text-[#F4F5F7] select-none whitespace-nowrap"
+            className="flex items-center justify-center gap-0.5 py-[1.5px] border-x border-white/[0.05] bg-white/[0.02] font-mono-num tabular-nums text-data @[560px]:text-xs leading-none font-bold text-[#F4F5F7] select-none whitespace-nowrap"
           >
             <span>{formatStrike(row.strikeSubCents)}</span>
             {emBoundarySide !== null && (
@@ -843,10 +843,10 @@ const StrikeLadderRow = React.memo<StrikeLadderRowProps>(
             )}
           </div>
 
-          {/* PUT HALF: BID | ASK | [Pos/FLAT] | POP | Δ | Γ */}
+          {/* PUT HALF: BID | ASK | [Pos/FLAT] | POP | Δ | [Γ >=480px] */}
           <div
             onClick={() => onSelectSide(row.put, heldPutQty, 'body', idx)}
-            className={`group/half relative grid grid-cols-[39px_39px_minmax(22px,1fr)_25px_26px_26px] @[500px]:grid-cols-[41px_41px_minmax(24px,1fr)_28px_29px_30px] @[560px]:grid-cols-[48px_48px_minmax(0,1fr)_32px_32px_36px] items-center gap-0.5 px-0.5 py-[0.5px] rounded-[5px] cursor-pointer overflow-hidden ${
+            className={`group/half relative grid grid-cols-[40px_40px_minmax(12px,1fr)_27px_34px] @[480px]:grid-cols-[40px_40px_minmax(16px,1fr)_27px_35px_32px] @[560px]:grid-cols-[48px_48px_minmax(16px,1fr)_30px_38px_36px] items-center gap-0.5 @[560px]:gap-1 px-0.5 py-[1.5px] rounded-[5px] cursor-pointer overflow-hidden transition-colors duration-100 ${
               putSelected
                 ? 'ring-1 ring-inset ring-[#D1594D]/70 bg-[#D1594D]/[0.11] shadow-[inset_-2px_0_0_#D1594D]'
                 : putItm
@@ -870,7 +870,7 @@ const StrikeLadderRow = React.memo<StrikeLadderRowProps>(
               />
             )}
 
-            <div data-cell-wrap="bid" className="relative z-10 min-w-0">
+            <div data-cell-wrap="bid" className="relative z-10 col-start-1 row-start-1 min-w-0">
               <TickCellButton
                 quote={row.put}
                 contractKey={`${row.put?.optionId ?? rowKey}:bid`}
@@ -889,7 +889,7 @@ const StrikeLadderRow = React.memo<StrikeLadderRowProps>(
                 onDirectFire={onDirectFire}
               />
             </div>
-            <div data-cell-wrap="ask" className="relative z-10 min-w-0">
+            <div data-cell-wrap="ask" className="relative z-10 col-start-2 row-start-1 min-w-0">
               <TickCellButton
                 quote={row.put}
                 contractKey={`${row.put?.optionId ?? rowKey}:ask`}
@@ -909,9 +909,9 @@ const StrikeLadderRow = React.memo<StrikeLadderRowProps>(
               />
             </div>
 
-            {/* Held Position Flatten Button OR Pure-CSS Hover Action Hint */}
+            {/* Held Position Flatten Button OR Pure-CSS Hover Action Hint (explicit col-start-3 so hidden hint <540px never shifts POP/Δ/Γ) */}
             {heldPutQty !== 0 && row.put && onFlattenContract ? (
-              <div className="relative z-10 min-w-0 h-[20px] flex items-center justify-center overflow-hidden">
+              <div className="relative z-10 col-start-3 row-start-1 min-w-0 h-[20px] flex items-center justify-center overflow-hidden">
                 <StrikeFlattenButton
                   quote={row.put}
                   heldQty={heldPutQty}
@@ -927,7 +927,7 @@ const StrikeLadderRow = React.memo<StrikeLadderRowProps>(
                 />
               </div>
             ) : heldPutQty !== 0 ? (
-              <div className="relative z-10 min-w-0 h-[20px] flex items-center justify-center overflow-hidden">
+              <div className="relative z-10 col-start-3 row-start-1 min-w-0 h-[20px] flex items-center justify-center overflow-hidden">
                 <span
                   title={
                     privacyMode
@@ -957,7 +957,7 @@ const StrikeLadderRow = React.memo<StrikeLadderRowProps>(
                 data-bid-hint={`${directHintPrefix}${putBidAction} @ BID`}
                 data-ask-hint={`${directHintPrefix}${putAskAction} @ ASK`}
                 data-bid-sto={putBidAction === 'STO' ? '1' : undefined}
-                className="sl-hover-hint relative z-10 min-w-0 h-[20px] hidden @[540px]:block pointer-events-none overflow-hidden"
+                className="sl-hover-hint relative z-10 col-start-3 row-start-1 min-w-0 h-[20px] hidden @[540px]:block pointer-events-none overflow-hidden"
               />
             )}
 
@@ -968,7 +968,7 @@ const StrikeLadderRow = React.memo<StrikeLadderRowProps>(
                   ? `Live Put POP · Long BTO: ${putPopPct}% · Short STO: ${100 - putPopPct}% · Breakeven $${putBreakevenDollars.toFixed(2)}`
                   : 'Probability unavailable'
               }
-              className={`relative z-10 font-mono-num tabular-nums text-compact @[560px]:text-compact leading-none font-medium text-left whitespace-nowrap ${popTextClass(putPopPct)}`}
+              className={`relative z-10 col-start-4 row-start-1 min-w-0 overflow-hidden font-mono-num tabular-nums text-compact leading-none font-medium text-left whitespace-nowrap ${popTextClass(putPopPct)}`}
             >
               {putPopPct != null ? `${putPopPct}%` : '—'}
             </span>
@@ -977,7 +977,7 @@ const StrikeLadderRow = React.memo<StrikeLadderRowProps>(
               title={
                 row.put?.delta != null ? `Put Delta: ${row.put.delta.toFixed(3)}` : undefined
               }
-              className="relative z-10 font-mono-num tabular-nums text-compact @[560px]:text-data leading-none text-[#9BA1AE] text-left whitespace-nowrap"
+              className="relative z-10 col-start-5 row-start-1 min-w-0 overflow-hidden pr-0.5 @[480px]:pr-0 font-mono-num tabular-nums text-compact @[560px]:text-data leading-none text-[#9BA1AE] text-right @[480px]:text-left whitespace-nowrap"
             >
               {formatDeltaCell(row.put?.delta)}
             </span>
@@ -986,7 +986,7 @@ const StrikeLadderRow = React.memo<StrikeLadderRowProps>(
               title={
                 row.put?.gamma != null ? `Put Gamma: ${row.put.gamma.toFixed(4)}` : undefined
               }
-              className="relative z-10 min-w-[28px] pr-1 font-mono-num tabular-nums text-compact @[560px]:text-compact leading-none text-[#7A8190]/80 text-right whitespace-nowrap"
+              className="hidden @[480px]:block relative z-10 @[480px]:col-start-6 row-start-1 min-w-0 overflow-hidden pr-0.5 @[560px]:pr-1 font-mono-num tabular-nums text-compact leading-none text-[#7A8190]/85 text-right whitespace-nowrap"
             >
               {formatGammaCell(row.put?.gamma)}
             </span>
@@ -1469,31 +1469,33 @@ export const StrikeLadder = React.memo<StrikeLadderProps>(
       <div
         key="atm-laser"
         ref={atmLaserRef}
-        className="atm-laser-bar px-2 py-0.5 flex items-center justify-between gap-1.5 select-none text-compact"
+        className="atm-laser-bar px-2.5 py-1 flex items-center justify-between gap-2 select-none text-compact"
       >
-        <div className="flex items-center gap-1.5 min-w-0">
+        <div className="flex items-center gap-2 min-w-0">
           <span
             aria-hidden="true"
-            className={`inline-flex rounded-full h-1.5 w-1.5 shrink-0 ${
-              upUnderlying ? 'bg-[#26A69A]' : 'bg-[#D1594D]'
+            className={`inline-flex rounded-full h-1.5 w-1.5 shrink-0 ring-2 ${
+              upUnderlying ? 'bg-[#26A69A] ring-[#26A69A]/25' : 'bg-[#D1594D] ring-[#D1594D]/25'
             }`}
           />
-          <span className="font-display font-bold text-data tracking-wider text-[#E8EAEE]">
+          <span className="font-display font-bold text-data tracking-wide text-[#F4F5F7]">
             {chain.symbol}
           </span>
-          <span className="font-mono-num tabular-nums text-xs font-bold text-[#E8EAEE] leading-none">
+          <span className="font-mono-num tabular-nums text-xs font-bold text-[#F4F5F7] leading-none">
             ${(chain.underlyingPriceSubCents / SUBCENTS_PER_DOLLAR).toFixed(2)}
           </span>
           <span
-            className={`font-mono-num tabular-nums text-compact font-semibold leading-none ${
-              upUnderlying ? 'text-[#26A69A]' : 'text-[#D1594D]'
+            className={`px-1.5 py-[2px] rounded-[4px] font-mono-num tabular-nums text-compact font-semibold leading-none ${
+              upUnderlying
+                ? 'bg-[#26A69A]/[0.12] text-[#26A69A]'
+                : 'bg-[#D1594D]/[0.12] text-[#D1594D]'
             }`}
           >
             {formatPct(chain.underlyingChangePct, true, 2)}
           </span>
         </div>
-        <div className="flex items-center gap-1.5 shrink-0">
-          <span className="text-2xs uppercase tracking-widest text-[#8F95A0] font-semibold">
+        <div className="flex items-center gap-2 shrink-0">
+          <span className="px-1.5 py-[2px] rounded-[4px] bg-white/[0.05] border border-white/[0.08] text-2xs uppercase tracking-[0.09em] text-[#8F95A0] font-semibold leading-none">
             ATM Spot
           </span>
           <Sparkline
@@ -1508,15 +1510,15 @@ export const StrikeLadder = React.memo<StrikeLadderProps>(
 
     return (
       <div className="@container flex-1 min-h-0 flex flex-col overflow-hidden bg-[#141517]">
-        {/* Column Header — Pixel-Aligned Above Every Data Column (Γ | Δ | POP | BID | ASK || STRIKE || BID | ASK | POP | Δ | Γ) */}
-        <div className="shrink-0 py-1 bg-[#121316] border-b border-white/[0.075] text-compact leading-none uppercase tracking-wider font-semibold text-[#646A75]">
+        {/* Column Header — Pixel-Aligned Above Every Data Column ([Γ >=480px] | Δ | POP | BID | ASK || STRIKE || BID | ASK | POP | Δ | [Γ >=480px]) */}
+        <div className="shrink-0 bg-[#121316] border-b border-white/[0.075] text-compact leading-none uppercase tracking-wider font-semibold text-[#646A75]">
           {viewMode === 'straddle' ? (
-            <div className="grid grid-cols-[minmax(0,1fr)_54px_minmax(0,1fr)] @[500px]:grid-cols-[minmax(0,1fr)_58px_minmax(0,1fr)] @[560px]:grid-cols-[minmax(0,1fr)_68px_minmax(0,1fr)] items-center gap-0.5 px-1">
-              <div className="grid grid-cols-[26px_26px_25px_minmax(22px,1fr)_39px_39px] @[500px]:grid-cols-[30px_29px_28px_minmax(24px,1fr)_41px_41px] @[560px]:grid-cols-[36px_32px_32px_minmax(0,1fr)_48px_48px] items-center gap-0.5 px-0.5">
-                <span className="pl-0.5 @[500px]:pl-1 text-left text-[#646A75] tabular-nums" title="Call Gamma">
+            <div className="grid grid-cols-[minmax(0,1fr)_54px_minmax(0,1fr)] @[480px]:grid-cols-[minmax(0,1fr)_58px_minmax(0,1fr)] @[560px]:grid-cols-[minmax(0,1fr)_68px_minmax(0,1fr)] items-stretch gap-0.5 px-1">
+              <div className="grid grid-cols-[34px_27px_minmax(12px,1fr)_40px_40px] @[480px]:grid-cols-[32px_35px_27px_minmax(16px,1fr)_40px_40px] @[560px]:grid-cols-[36px_38px_30px_minmax(16px,1fr)_48px_48px] items-center gap-0.5 @[560px]:gap-1 px-0.5 py-1.5">
+                <span className="hidden @[480px]:block pl-0.5 @[560px]:pl-1 text-left text-[#646A75] tabular-nums" title="Call Gamma">
                   Γ
                 </span>
-                <span className="text-right text-[#26A69A]/85" title="Call Delta">
+                <span className="pl-0.5 @[480px]:pl-0 text-left @[480px]:text-right text-[#26A69A]/85" title="Call Delta">
                   Δ
                 </span>
                 <span className="text-right text-[#D4A14B]/85" title="Live Call Probability of Profit (Long BTO POP %)">
@@ -1528,8 +1530,10 @@ export const StrikeLadder = React.memo<StrikeLadderProps>(
                 <span className="text-center text-[#26A69A]/80">BID</span>
                 <span className="text-center text-[#D1594D]/80">ASK</span>
               </div>
-              <div className="text-center text-[#8F95A0]">STRIKE</div>
-              <div className="grid grid-cols-[39px_39px_minmax(22px,1fr)_25px_26px_26px] @[500px]:grid-cols-[41px_41px_minmax(24px,1fr)_28px_29px_30px] @[560px]:grid-cols-[48px_48px_minmax(0,1fr)_32px_32px_36px] items-center gap-0.5 px-0.5">
+              <div className="flex items-center justify-center py-1.5 border-x border-white/[0.05] bg-white/[0.02] text-center text-[#8F95A0]">
+                STRIKE
+              </div>
+              <div className="grid grid-cols-[40px_40px_minmax(12px,1fr)_27px_34px] @[480px]:grid-cols-[40px_40px_minmax(16px,1fr)_27px_35px_32px] @[560px]:grid-cols-[48px_48px_minmax(16px,1fr)_30px_38px_36px] items-center gap-0.5 @[560px]:gap-1 px-0.5 py-1.5">
                 <span className="text-center text-[#26A69A]/80">BID</span>
                 <span className="text-center text-[#D1594D]/80">ASK</span>
                 <span className="text-center text-2xs text-[#D1594D]/65 truncate">
@@ -1538,16 +1542,16 @@ export const StrikeLadder = React.memo<StrikeLadderProps>(
                 <span className="text-left text-[#D4A14B]/85" title="Live Put Probability of Profit (Long BTO POP %)">
                   POP
                 </span>
-                <span className="text-left text-[#D1594D]/85" title="Put Delta">
+                <span className="pr-0.5 @[480px]:pr-0 text-right @[480px]:text-left text-[#D1594D]/85" title="Put Delta">
                   Δ
                 </span>
-                <span className="pr-0.5 @[500px]:pr-1 text-right text-[#646A75] tabular-nums" title="Put Gamma">
+                <span className="hidden @[480px]:block pr-0.5 @[560px]:pr-1 text-right text-[#646A75] tabular-nums" title="Put Gamma">
                   Γ
                 </span>
               </div>
             </div>
           ) : (
-            <div className="grid grid-cols-[72px_36px_40px_38px_46px_minmax(0,1fr)_52px_52px] items-center gap-1 px-2">
+            <div className="grid grid-cols-[72px_36px_40px_38px_46px_minmax(0,1fr)_52px_52px] items-center gap-1 px-2 py-1.5">
               <span>STRIKE</span>
               <span className="text-right text-[#D4A14B]/85" title="Live Probability of Profit (Long BTO POP %)">
                 POP

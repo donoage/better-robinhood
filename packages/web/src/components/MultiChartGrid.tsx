@@ -663,6 +663,7 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
 
     const [optionCandlesByKey, setOptionCandlesByKey] = useState<Record<string, readonly CandleBar[]>>({});
     const [isFetchingContract, setIsFetchingContract] = useState(false);
+    const [contractFetchError, setContractFetchError] = useState<string | null>(null);
 
     const lastFetchMsRef = useRef<number>(0);
     const lastContractFetchMsRef = useRef<number>(0);
@@ -939,6 +940,7 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
       contractAbortRef.current = controller;
 
       setIsFetchingContract(true);
+      setContractFetchError(null);
       try {
         const res = await cockpitApi.getOptionCandles(
           selectedOptionId,
@@ -969,7 +971,7 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
         if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
           return;
         }
-        // Non-fatal: contract tile shows empty/loading fallback cleanly without overwriting underlying chart error
+        setContractFetchError(err instanceof Error ? err.message : 'Option candle fetch failed');
       } finally {
         if (!controller.signal.aborted) {
           setIsFetchingContract(false);
@@ -980,6 +982,7 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
     useEffect(() => {
       if (!isAuthenticated || !isContractPaneActive) {
         setIsFetchingContract(false);
+        setContractFetchError(null);
         contractAbortRef.current?.abort();
         return;
       }
@@ -1194,6 +1197,8 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
       const triggersBySym = new Map<string, PriceTrigger[]>();
       for (const tr of priceTriggers) {
         if (tr.status !== 'ARMED' && tr.status !== 'TRIGGERED') continue;
+        // Option-mark triggers belong on the contract chart, never the underlying equity chart
+        if (tr.priceBasis === 'OPTION_MARK') continue;
         const sym = resolveIndexQuoteSymbol(tr.underlyingSymbol);
         const arr = triggersBySym.get(sym) ?? [];
         arr.push(tr);
@@ -1214,24 +1219,45 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
 
         // Armed underlying triggers on this symbol
         for (const tr of triggersBySym.get(sym) ?? []) {
+          if (tr.priceBasis === 'OPTION_MARK') continue;
           const price = tr.targetUnderlyingSubCents / SUBCENTS_PER_DOLLAR;
+          if (!Number.isFinite(price) || price <= 0) continue;
+          const isTrail = tr.trailOffsetSubCents != null || tr.trailPercentBps != null;
+          const isEntryBuy = tr.triggerRole === 'ENTRY_BUY';
+          const isEntrySell = tr.triggerRole === 'ENTRY_SELL';
+          const isEntry = isEntryBuy || isEntrySell;
           const matchedPos = posByOptionId.get(tr.optionId);
           const bullish = matchedPos
             ? (matchedPos.positionType === 'long' && matchedPos.optionType === 'call') ||
               (matchedPos.positionType === 'short' && matchedPos.optionType === 'put')
             : true;
-          const isTp = bullish ? tr.condition === 'GTE' : tr.condition === 'LTE';
+          const isTp = !isEntry && (bullish ? tr.condition === 'GTE' : tr.condition === 'LTE');
           const op = tr.condition === 'GTE' ? '≥' : '≤';
+          const tag = isTrail
+            ? 'TRL'
+            : isEntryBuy
+              ? 'ENTRY BUY'
+              : isEntrySell
+                ? 'ENTRY SELL'
+                : isTp
+                  ? 'TP'
+                  : 'SL';
+          const color =
+            isTrail || isEntry
+              ? isPaper
+                ? '#A88132'
+                : '#D4A14B'
+              : isTp
+                ? isPaper
+                  ? '#1E8A7E'
+                  : '#26A69A'
+                : isPaper
+                  ? '#C44E43'
+                  : '#D1594D';
           lines.push({
             price,
-            title: `⚡ ${isTp ? 'TP' : 'SL'} ${op} $${price.toFixed(2)}`,
-            color: isTp
-              ? isPaper
-                ? '#1E8A7E'
-                : '#26A69A'
-              : isPaper
-                ? '#C44E43'
-                : '#D1594D',
+            title: `⚡ ${tag} ${op} $${price.toFixed(2)}`,
+            color,
             lineStyle: 'dashed',
             lineWidth: 1,
           });
@@ -1636,19 +1662,6 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
             )}
 
             <div className="flex items-center gap-1.5 shrink-0 ml-auto">
-              {fetchError && (
-                <span
-                  title={fetchError}
-                  className={`text-compact font-mono-num rounded-[3px] px-1.5 py-0.5 max-w-[160px] truncate border ${
-                    isPaper
-                      ? 'text-[#C44E43] bg-[#C44E43]/[0.10] border-[#C44E43]/30'
-                      : 'text-[#D1594D] bg-[#D1594D]/[0.12] border-[#D1594D]/35'
-                  }`}
-                >
-                  Chart error
-                </span>
-              )}
-
               {showSyncControl && (
                 <button
                   type="button"
@@ -1724,8 +1737,28 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
             />
           </div>
 
-          {/* Pinned Right Controls: Contract Toggle + Refresh + Order Blade (always visible outside overflow-x-auto strip!) */}
+          {/* Pinned Right Controls: Error Badge + Contract Toggle + Refresh + Order Blade (always visible outside overflow-x-auto strip!) */}
           <div className="flex items-center gap-1 shrink-0">
+            {fetchError && (
+              <button
+                type="button"
+                data-testid="chart-fetch-error-btn"
+                onClick={() => {
+                  void fetchCandles();
+                  if (isContractPaneActive) {
+                    void fetchContractCandles();
+                  }
+                }}
+                title={`${fetchError} — Click to retry`}
+                className={`h-6 px-1.5 rounded-[4px] font-mono-num text-compact font-semibold max-w-[180px] truncate border transition-colors ${
+                  isPaper
+                    ? 'text-[#C44E43] bg-[#C44E43]/[0.10] border-[#C44E43]/35 hover:bg-[#C44E43]/[0.18]'
+                    : 'text-[#D1594D] bg-[#D1594D]/[0.12] border-[#D1594D]/40 hover:bg-[#D1594D]/[0.20]'
+                }`}
+              >
+                {fetchError.length > 26 ? `${fetchError.slice(0, 25)}…` : fetchError}
+              </button>
+            )}
             {embeddedDeskMode && selectedQuote && (
               <button
                 type="button"
@@ -1836,7 +1869,7 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
                     liveSpotSubCents={liveSpotSubCents}
                     isLinkedActive={sym === activeUpper}
                     isMaximized={maximizedSlotIdx === slotIdx}
-                    isLoading={isFetching}
+                    isLoading={isFetching && symBars.length === 0}
                     hasTradablePosition={tradableSymbols.has(sym)}
                     priceLinesSignature={overlay?.sig ?? ''}
                     priceLines={overlay?.lines ?? EMPTY_PRICE_LINES}
@@ -1862,14 +1895,20 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
               watermarkText={contractDisplayLabel}
               referenceCloseSubCents={quote.priorCloseSubCents}
               readOnlySymbol
-              emptyStateText={`No historical bars yet for ${contractDisplayLabel}`}
+              emptyStateText={
+                contractFetchError
+                  ? `Chart error: ${contractFetchError}`
+                  : `No historical bars yet for ${contractDisplayLabel}`
+              }
               interval={interval}
               bounds={bounds}
               bars={contractBars}
-              liveSpotSubCents={quote.markSubCents > 0 ? quote.markSubCents : null}
+              liveSpotSubCents={
+                !quote.overnightStaleRth && quote.markSubCents > 0 ? quote.markSubCents : null
+              }
               isLinkedActive={isMaximized}
               isMaximized={isMaximized}
-              isLoading={isFetchingContract}
+              isLoading={isFetchingContract && contractBars.length === 0}
               hasTradablePosition={false}
               priceLinesSignature={contractOverlay.sig}
               priceLines={contractOverlay.lines}

@@ -145,6 +145,7 @@ export class EquityExecutionEngine {
   private readonly onToast: ((toast: ToastPayload) => void) | undefined;
   private readonly onRefreshAfterTrade: (() => Promise<void>) | undefined;
   private readonly cancelEpochBySymbol = new Map<string, number>();
+  private readonly orderSubmitCancelEpoch = new Map<string, number>();
   private readonly activeChaseControllers = new Map<string, Set<AbortController>>();
   private globalCancelEpoch = 0;
   private brokerRttEwmaMs = 0;
@@ -339,14 +340,24 @@ export class EquityExecutionEngine {
     }
   }
 
-  close(): void {
-    this.isClosed = true;
+  abortAllActiveChases(): void {
     this.globalCancelEpoch += 1;
     for (const ctrls of this.activeChaseControllers.values()) {
       for (const c of ctrls) c.abort();
       ctrls.clear();
     }
     this.activeChaseControllers.clear();
+  }
+
+  close(): void {
+    this.isClosed = true;
+    this.abortAllActiveChases();
+  }
+
+  private clearOrderSubmitEpochIfTerminal(order: LocalOrderRecord | null | undefined): void {
+    if (order && TERMINAL_ORDER_STATES.has(order.state)) {
+      this.orderSubmitCancelEpoch.delete(order.id);
+    }
   }
 
   private getSymbolCancelEpoch(symbol: string): number {
@@ -532,6 +543,7 @@ export class EquityExecutionEngine {
       ).order;
       if (updated) {
         this.onOrderUpdate?.(updated);
+        this.clearOrderSubmitEpochIfTerminal(updated);
       }
     }
   }
@@ -553,6 +565,10 @@ export class EquityExecutionEngine {
     try {
       const now = this.clock.now();
       for (const order of pending) {
+        const sym = (order.symbol ?? order.optionId.replace(/^eq:/i, '')).trim().toUpperCase();
+        if (!this.orderSubmitCancelEpoch.has(order.id)) {
+          this.orderSubmitCancelEpoch.set(order.id, this.getSymbolCancelEpoch(sym));
+        }
         if (order.state === 'SUBMITTING' || order.state === 'REPLACING' || order.state === 'CANCEL_REQUESTED') {
           const moved = this.ledger.updateOrderWithAudit(
             order.id,
@@ -751,6 +767,65 @@ export class EquityExecutionEngine {
             Math.max(0, matched.processedQuantity - incrementalDelta).toFixed(6),
           );
 
+          const recordedEpoch = this.orderSubmitCancelEpoch.get(order.id);
+          const preemptedByCancel =
+            recordedEpoch !== undefined && this.getSymbolCancelEpoch(sym) !== recordedEpoch;
+          const isOpenNextState =
+            mappedState === 'ACCEPTED_WORKING' ||
+            mappedState === 'PARTIALLY_FILLED' ||
+            mappedState === 'AWAITING_BROKER_APPROVAL';
+
+          if (preemptedByCancel && isOpenNextState && isEquityBrokerOrderOpen(matched)) {
+            let updated = this.ledger.updateOrderWithAudit(
+              order.id,
+              {
+                brokerOrderId: matched.brokerOrderId,
+                state: 'CANCEL_REQUESTED',
+                filledQuantity: nextFilledQuantity,
+                limitPriceSubCents: matched.limitPriceSubCents ?? order.limitPriceSubCents,
+                rejectReason: 'Preempted by Cancel All during reconciliation',
+                updatedAtMs: now,
+              },
+              {
+                tsMs: now,
+                eventType: 'EQUITY_ORDER_RECONCILED_PREEMPTED_CANCEL',
+                correlationId: order.refId,
+                refId: order.refId,
+                orderId: order.id,
+                payload: {
+                  assetClass: 'equity',
+                  symbol: sym,
+                  matchStrategy,
+                  brokerOrderId: matched.brokerOrderId,
+                  brokerState: matched.state,
+                  filledQuantity: nextFilledQuantity,
+                },
+              },
+            ).order;
+            this.upsertBrokerOrderAndPositionCache(matched, cachePrevFilled);
+            if (updated) this.onOrderUpdate?.(updated);
+
+            try {
+              await this.cancelEquityOrder(matched.brokerOrderId, order.accountNumber);
+              const refreshed = this.ledger.findOrderById(order.id);
+              if (refreshed) updated = refreshed;
+            } catch (cancelErr) {
+              const msg = cancelErr instanceof Error ? cancelErr.message : String(cancelErr);
+              const recovered = await this.recoverEquityOrderAfterFailedReplace(
+                order.id,
+                matched.brokerOrderId,
+                order.accountNumber,
+                sym,
+                `Reconciliation preemption cancel failed: ${msg}`,
+              );
+              if (recovered) updated = recovered;
+            }
+
+            this.clearOrderSubmitEpochIfTerminal(updated);
+            this.onStateMutated?.();
+            return updated;
+          }
+
           const updated = this.ledger.updateOrderWithAudit(
             order.id,
             {
@@ -786,6 +861,7 @@ export class EquityExecutionEngine {
           ).order;
           this.upsertBrokerOrderAndPositionCache(matched, cachePrevFilled);
           if (updated) this.onOrderUpdate?.(updated);
+          this.clearOrderSubmitEpochIfTerminal(updated);
           this.onStateMutated?.();
           return updated;
         }
@@ -849,6 +925,7 @@ export class EquityExecutionEngine {
           },
         ).order;
         if (expired) this.onOrderUpdate?.(expired);
+        this.clearOrderSubmitEpochIfTerminal(expired);
         this.onStateMutated?.();
         return expired;
       }
@@ -1007,6 +1084,14 @@ export class EquityExecutionEngine {
     idempotentReplay: boolean;
     latencyMs: number;
   }> {
+    if (this.startupReconciling) {
+      throw new ExecutionError(
+        'Startup reconciliation in progress; trading temporarily locked until complete',
+        'STARTUP_RECONCILING',
+        503,
+      );
+    }
+
     const startedPerfMs = performance.now();
     const { refId, intent } = req;
     const sym = intent.symbol.trim().toUpperCase();
@@ -1208,6 +1293,7 @@ export class EquityExecutionEngine {
     }
 
     const { newOrder, evaluation, initialLimitSubCents, resolvedQty } = reservation;
+    this.orderSubmitCancelEpoch.set(newOrder.id, entryCancelEpoch);
     this.onOrderUpdate?.(newOrder);
 
     const submitPerfStartMs = performance.now();
@@ -1307,6 +1393,7 @@ export class EquityExecutionEngine {
 
       this.upsertBrokerOrderAndPositionCache(brokerOrder, 0);
       this.onOrderUpdate?.(updated);
+      this.clearOrderSubmitEpochIfTerminal(updated);
 
       // Kill-switch / CancelEpoch preemption: if Cancel / Cancel-All / Flatten bumped cancelEpoch
       // while quote fetch or placeEquityOrder was in flight, immediately best-effort cancel the
@@ -1321,6 +1408,7 @@ export class EquityExecutionEngine {
           }
         }
         const finalLocal = this.ledger.findOrderById(newOrder.id) ?? updated;
+        this.clearOrderSubmitEpochIfTerminal(finalLocal);
         const finalBroker =
           this.getEquityOrders().find((o) => o.brokerOrderId === brokerOrder.brokerOrderId) ??
           brokerOrder;
@@ -1444,6 +1532,7 @@ export class EquityExecutionEngine {
         },
       ).order ?? newOrder;
       this.onOrderUpdate?.(failed);
+      this.clearOrderSubmitEpochIfTerminal(failed);
       this.onStateMutated?.();
       throw new ExecutionError(errMsg, isDet ? 'BROKER_REJECTED' : 'BROKER_RECONCILING', isDet ? 422 : 502);
     }
@@ -2116,6 +2205,7 @@ export class EquityExecutionEngine {
               hopSagaFinalState = 'ABORTED';
               return;
             }
+            this.orderSubmitCancelEpoch.set(replaceLocal.id, startEpoch);
             this.onOrderUpdate?.(replaceLocal);
 
             try {
@@ -2152,7 +2242,10 @@ export class EquityExecutionEngine {
                   payload: { symbol: sym, error: errMsg },
                 },
               ).order;
-              if (failedRep) this.onOrderUpdate?.(failedRep);
+              if (failedRep) {
+                this.clearOrderSubmitEpochIfTerminal(failedRep);
+                this.onOrderUpdate?.(failedRep);
+              }
               hopSagaFinalState = 'FAILED';
               return;
             }
@@ -2169,6 +2262,7 @@ export class EquityExecutionEngine {
               updatedAtMs: nowMs,
             });
             if (updatedNew) {
+              this.clearOrderSubmitEpochIfTerminal(updatedNew);
               currentLocal = updatedNew;
               this.onOrderUpdate?.(updatedNew);
             }
@@ -2392,7 +2486,10 @@ export class EquityExecutionEngine {
               : (bo.rejectReason ?? current.rejectReason),
           updatedAtMs: this.clock.now(),
         });
-        if (updated) this.onOrderUpdate?.(updated);
+        if (updated) {
+          this.onOrderUpdate?.(updated);
+          this.clearOrderSubmitEpochIfTerminal(updated);
+        }
         return updated;
       }
     }
@@ -2514,7 +2611,10 @@ export class EquityExecutionEngine {
           },
         },
       ).order;
-      if (updated) this.onOrderUpdate?.(updated);
+      if (updated) {
+        this.onOrderUpdate?.(updated);
+        this.clearOrderSubmitEpochIfTerminal(updated);
+      }
     }
     this.onStateMutated?.();
     return { cancelled: wasCancelled, brokerOrderId, brokerOrder: resolvedOrder };
@@ -2881,6 +2981,7 @@ export class EquityExecutionEngine {
         orderType: 'limit',
         openingExposureCents: walkReplaceExposure,
       });
+      this.orderSubmitCancelEpoch.set(replaceLocal.id, startEpoch);
       this.onOrderUpdate?.(replaceLocal);
 
       let nextBroker: EquityBrokerOrder;
@@ -2915,7 +3016,10 @@ export class EquityExecutionEngine {
             payload: { symbol: sym, error: errMsg },
           },
         ).order;
-        if (failedRep) this.onOrderUpdate?.(failedRep);
+        if (failedRep) {
+          this.onOrderUpdate?.(failedRep);
+          this.clearOrderSubmitEpochIfTerminal(failedRep);
+        }
         sagaFinalState = 'FAILED';
         this.onStateMutated?.();
         throw new ExecutionError(
@@ -2951,7 +3055,10 @@ export class EquityExecutionEngine {
           },
         },
       ).order;
-      if (updatedNew) this.onOrderUpdate?.(updatedNew);
+      if (updatedNew) {
+        this.onOrderUpdate?.(updatedNew);
+        this.clearOrderSubmitEpochIfTerminal(updatedNew);
+      }
       // Replacement is a brand-new broker order (starts at 0 prior fills)
       this.upsertBrokerOrderAndPositionCache(nextBroker, 0);
 
@@ -2997,18 +3104,26 @@ export class EquityExecutionEngine {
     }
   }
 
-  async flattenEquityPosition(req: EquityFlattenRequest): Promise<{
+  async flattenEquityPosition(
+    req: EquityFlattenRequest,
+    internalOpts?: { onBeforeCancelOrders?: () => number | void | Promise<number | void> },
+  ): Promise<{
     order: LocalOrderRecord;
     brokerOrder: EquityBrokerOrder | null;
     cancelledWorkingCount: number;
+    cancelledTriggersCount?: number;
   }> {
-    return this.withUrgentSaga(() => this.flattenEquityPositionInternal(req));
+    return this.withUrgentSaga(() => this.flattenEquityPositionInternal(req, internalOpts));
   }
 
-  private async flattenEquityPositionInternal(req: EquityFlattenRequest): Promise<{
+  private async flattenEquityPositionInternal(
+    req: EquityFlattenRequest,
+    internalOpts?: { onBeforeCancelOrders?: () => number | void | Promise<number | void> },
+  ): Promise<{
     order: LocalOrderRecord;
     brokerOrder: EquityBrokerOrder | null;
     cancelledWorkingCount: number;
+    cancelledTriggersCount?: number;
   }> {
     const sym = req.symbol.trim().toUpperCase();
     const key = equityInstrumentKey(sym);
@@ -3349,7 +3464,16 @@ export class EquityExecutionEngine {
     });
 
     let sagaFinalState: 'COMPLETED' | 'ABORTED' | 'FAILED' | 'NEEDS_MANUAL_INTERVENTION' = 'ABORTED';
+    let cancelledTriggersCount = 0;
     try {
+      // Disarm armed triggers BEFORE cancelling resting broker orders so a trigger can never fire
+      // mid-cancel or race with the flatten closing order.
+      const rawCancelledTriggers = await internalOpts?.onBeforeCancelOrders?.();
+      cancelledTriggersCount =
+        typeof rawCancelledTriggers === 'number' && Number.isFinite(rawCancelledTriggers)
+          ? Math.max(0, Math.trunc(rawCancelledTriggers))
+          : 0;
+
       // Build the open-order cancel set strictly AFTER bumping CancelEpoch and acquiring the FLATTEN saga
       // so no SMART-chase hop or in-flight submit landing during quote pre-validation can escape cancellation!
       const openById = new Map<string, EquityBrokerOrder>();
@@ -3573,7 +3697,21 @@ export class EquityExecutionEngine {
         order: res.order,
         brokerOrder: res.brokerOrder,
         cancelledWorkingCount,
+        ...(cancelledTriggersCount > 0 ? { cancelledTriggersCount } : {}),
       };
+    } catch (err) {
+      if (sagaFinalState !== 'NEEDS_MANUAL_INTERVENTION' && sagaFinalState !== 'ABORTED') {
+        sagaFinalState = 'FAILED';
+      } else if (!(err instanceof ExecutionError) || err.statusCode >= 500) {
+        sagaFinalState = 'FAILED';
+      }
+      if (cancelledTriggersCount > 0 && err instanceof Error) {
+        const disarmNote = ` Note: ${cancelledTriggersCount} armed TP/SL trigger${cancelledTriggersCount === 1 ? '' : 's'} on ${sym} ${cancelledTriggersCount === 1 ? 'was' : 'were'} disarmed before flatten failed — re-arm protection if still holding.`;
+        if (!err.message.includes('disarmed before flatten failed')) {
+          err.message = `${err.message}${disarmNote}`;
+        }
+      }
+      throw err;
     } finally {
       this.ledger.updateSaga(sagaId, {
         state: sagaFinalState,
@@ -3606,6 +3744,7 @@ export class EquityExecutionEngine {
       ).order;
       if (updated) {
         this.onOrderUpdate?.(updated);
+        this.clearOrderSubmitEpochIfTerminal(updated);
         count++;
       }
     }

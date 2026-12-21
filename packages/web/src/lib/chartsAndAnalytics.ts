@@ -1,5 +1,6 @@
 import {
   computeMidSubCents,
+  getEasternParts,
   SUBCENTS_PER_DOLLAR,
   type OptionAction,
   type OptionType,
@@ -85,15 +86,31 @@ export interface IndicatorPoint {
 }
 
 /**
+ * Resolves the ET trading-session date key for intraday VWAP resets.
+ * Robinhood's 24-Hour Market session opens at 20:00 ET (e.g. Sun 20:00 ET belongs to Monday's
+ * trading session, Mon 20:00 ET starts Tuesday's session, etc.), while RTH/EXT bars (< 20:00 ET)
+ * stay keyed to their ET calendar date.
+ */
+function getVwapEtTradingSessionDate(timeSec: number): string {
+  const et = getEasternParts(timeSec * 1000);
+  if (et.minutesFromMidnight >= 20 * 60) {
+    return getEasternParts((timeSec + 4 * 3_600) * 1000).dateStr;
+  }
+  return et.dateStr;
+}
+
+/**
  * Computes intraday VWAP from sanitized ascending bars.
- * For intraday intervals, resets cumulative PV/V whenever an overnight session gap (>3h) occurs.
+ * For intraday intervals, resets cumulative PV/V whenever the ET trading session date rolls over
+ * (keeping continuous 24_5 streams true intraday VWAP instead of a multi-day average) or on an
+ * unexpected session gap (>3h) fallback.
  */
 export function computeIntradayVwap(
   bars: readonly CandleBar[],
   interval: ChartInterval,
 ): IndicatorPoint[] {
   if (bars.length === 0) return [];
-  const resetOnSessionGap =
+  const resetOnSession =
     interval !== 'day' &&
     interval !== 'week' &&
     interval !== 'month' &&
@@ -102,11 +119,18 @@ export function computeIntradayVwap(
   let cumPv = 0;
   let cumVol = 0;
   let prevTimeSec = 0;
+  let prevSessionDate = '';
 
   for (const bar of bars) {
-    if (resetOnSessionGap && prevTimeSec > 0 && bar.timeSec - prevTimeSec > 10_800) {
-      cumPv = 0;
-      cumVol = 0;
+    if (resetOnSession) {
+      const sessionDate = getVwapEtTradingSessionDate(bar.timeSec);
+      const sessionRolled = prevSessionDate !== '' && sessionDate !== prevSessionDate;
+      const gapReset = prevTimeSec > 0 && bar.timeSec - prevTimeSec > 10_800;
+      if (sessionRolled || gapReset) {
+        cumPv = 0;
+        cumVol = 0;
+      }
+      prevSessionDate = sessionDate;
     }
     prevTimeSec = bar.timeSec;
     const typical = (bar.high + bar.low + bar.close) / 3;

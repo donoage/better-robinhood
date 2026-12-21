@@ -33,7 +33,7 @@
 </p>
 
 <p>
-  <img src="https://img.shields.io/badge/Platform-macOS%20(ARM64%20%2F%20x64)%20%7C%20Windows%20(x64)%20%7C%20Linux%20(x64%20%2F%20ARM64)-181A1E?style=flat-square" alt="Platforms" />
+  <img src="https://img.shields.io/badge/Platform-macOS%20(ARM64%20%2F%20x64)%20%7C%20Windows%20(x64)%20%7C%20Linux%20(x64)-181A1E?style=flat-square" alt="Platforms" />
   <img src="https://img.shields.io/badge/Node.js-%3E%3D22-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node 22+" />
   <img src="https://img.shields.io/badge/TypeScript-5.8-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript" />
   <img src="https://img.shields.io/badge/React-19-20232A?style=flat-square&logo=react&logoColor=61DAFB" alt="React 19" />
@@ -91,7 +91,7 @@ Robinhood's official MCP OAuth 2.1 flow is built for local user-run clients (`12
 | **161-Rung Active Trader DOM & 40-Level L2 Book** | No | Rarely | **Built-in** |
 | **Multi-Pod Flexible Grid (`2×1` / `2×2` / `2×3`)** | No | No | **Built-in (`Alt+2`)** |
 | **Midpoint-Seeking SMART Order Chase** | Manual | Varies | **Adaptive wire-aware dwell** |
-| **Server-Side Price Triggers, Trailing Stops & OCO** | Basic | Cloud-hosted | **Local BFF + atomic SQLite lock** |
+| **Price Triggers, Trailing Stops & OCO Brackets** | Basic | Cloud-hosted | **Local BFF + atomic SQLite lock** |
 | **Broker OAuth Token Custody** | Robinhood | Third-party servers | **Strictly your OS Keychain** |
 | **Rate-Limit & IP Isolation** | Your IP | Shared datacenter IPs | **Your own residential IP** |
 | **Deterministic Offline Simulation Mode** | No | No | **Built-in (`npm run dev:sim`)** |
@@ -173,6 +173,9 @@ Monitor and trade `2` (`2×1`), `4` (`2×2`), or `6` (`2×3`) paired chart + Act
 - **OS-Native Credential Encryption:** Robinhood OAuth tokens stay strictly on your machine via Electron `safeStorage` / OS Keychain (macOS Keychain & Windows Credential Manager, with AES-256-GCM fallback).
 - **Desktop Fill Alerts & Audit CSV Export:** Native OS notifications on fills/rejections, expandable desk feed telemetry, one-click **Audit Trail CSV** export, and zero-PII **Copy Redacted Diagnostics**.
 
+> [!IMPORTANT]
+> **Local OCO Brackets & Triggers Are Not Resting at Robinhood:** Robinhood does not expose native broker-hosted OCO brackets through the API, so both legs of a local OCO bracket, price trigger, or trailing stop live **only inside your local server's SQLite database** until a level is hit. **If your computer sleeps, shuts down, or loses internet through a gap down, there is NO stop order resting at Robinhood** unless you also place a separate plain native stop order directly with the broker. Keep the machine awake while local brackets are armed; if you close a position manually on your phone while offline, the bracket disarms automatically on reconnect.
+
 ---
 
 ## Download & Install (No Terminal Required)
@@ -186,7 +189,7 @@ You do **not** need Node.js, Git, or any command-line tools. Pick the one-click 
 | **Mac (Apple Silicon)** | Most Macs bought in **late 2020 or newer** (M1, M2, M3, M4 chip) | [**Download for Mac (Apple Silicon)**](https://github.com/donoage/better-robinhood/releases/latest/download/Better-Robinhood-mac-Apple-Silicon.dmg) |
 | **Mac (Intel)** | Older Macs with an **Intel** processor | [**Download for Mac (Intel)**](https://github.com/donoage/better-robinhood/releases/latest/download/Better-Robinhood-mac-Intel.dmg) |
 | **Windows PC** | Any standard **Windows 10 / 11 (64-bit)** computer | [**Download for Windows (.exe)**](https://github.com/donoage/better-robinhood/releases/latest/download/Better-Robinhood-Windows.exe) |
-| **Linux (x64 / ARM64)** | Ubuntu, Debian, Fedora, Arch, etc. | [**Download AppImage (x64)**](https://github.com/donoage/better-robinhood/releases/latest/download/Better-Robinhood-Linux-x64.AppImage) · [**Download .deb (x64)**](https://github.com/donoage/better-robinhood/releases/latest/download/Better-Robinhood-Linux-x64.deb) |
+| **Linux (x64)** | Ubuntu, Debian, Fedora, Arch, etc. | [**Download AppImage (x64)**](https://github.com/donoage/better-robinhood/releases/latest/download/Better-Robinhood-Linux-x64.AppImage) · [**Download .deb (x64)**](https://github.com/donoage/better-robinhood/releases/latest/download/Better-Robinhood-Linux-x64.deb) |
 
 > [!TIP]
 > **Not sure which Mac you have?** Click the **Apple menu ()** in the top-left corner of your screen → **About This Mac**.
@@ -208,7 +211,7 @@ You do **not** need Node.js, Git, or any command-line tools. Pick the one-click 
 3. The one-click installer finishes automatically and adds **Better Robinhood** to your Desktop and Start Menu.
 
 #### On Linux (`.AppImage` & `.deb`)
-- **AppImage (any distro, x64 / ARM64):**
+- **AppImage (any distro, x64):**
   ```bash
   chmod +x Better-Robinhood-Linux-x64.AppImage
   ./Better-Robinhood-Linux-x64.AppImage
@@ -358,7 +361,7 @@ Instead of immediately crossing the spread with a market order, SMART Chase post
 
 <br />
 
-**No.** Price triggers, trailing stops, and OCO brackets are evaluated locally inside your computer's Fastify BFF (never throttled by background browser tabs, and safely guarded by atomic SQLite single-fire locks), so the desktop app must remain running and awake while triggers are armed.
+**No — and there is no resting stop sitting at Robinhood.** Neither leg of a local OCO bracket, price trigger, or trailing stop rests on Robinhood's books ahead of time; both live locally inside your computer's Fastify BFF and SQLite database (with atomic `BEGIN IMMEDIATE` single-fire locks so sibling legs cannot double-fill). **If your laptop sleeps or loses internet through a gap down, nothing fires while offline** unless you separately place a plain native stop order at Robinhood. Keep the app running and awake while local triggers are armed; if you close the position manually on your phone in the meantime, the bracket disarms automatically on wake.
 
 </details>
 
@@ -419,9 +422,9 @@ npm start
 npm run dev:desktop
 
 # Package installers locally
-npm run package:mac -w @better-robinhood/desktop   # macOS (.dmg + .zip for arm64 & x64)
+npm run package:mac -w @better-robinhood/desktop   # macOS (.dmg + .zip for host Mac architecture)
 npm run package:win -w @better-robinhood/desktop   # Windows (.exe NSIS installer for x64)
-npm run package:linux -w @better-robinhood/desktop # Linux (.AppImage + .deb for x64 / arm64)
+npm run package:linux -w @better-robinhood/desktop # Linux (.AppImage + .deb for x64)
 ```
 
 > [!NOTE]

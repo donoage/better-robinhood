@@ -32,12 +32,17 @@ import {
   type CandleBar,
   type ChartBounds,
   type ChartInterval,
+  type MacdPoint,
 } from '../lib/chartsAndAnalytics';
 import {
+  attachChartWheelInteractions,
   canMutateLiveCandle,
+  CHART_INTERVAL_STEP_SEC,
   computeSessionReferenceOpen,
+  EXCLUDE_FROM_PRICE_AUTOSCALE,
   getOpenMarketChartPalette,
   isTickInCandleBucket,
+  sanitizeTickerSymbol,
 } from '../lib/chartUtils';
 import { useIsPaperTheme } from '../hooks/useIsPaperTheme';
 import { TickerLogo } from './TickerLogo';
@@ -68,6 +73,7 @@ export interface TosChartTileProps {
   askSubCents?: number | null;
   changePct?: number | null;
   isLoading: boolean;
+  errorMessage?: string | null;
   showStudies: boolean;
   showMovingAverages?: boolean;
   isMaximized: boolean;
@@ -149,6 +155,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
   askSubCents,
   changePct,
   isLoading,
+  errorMessage,
   showStudies,
   showMovingAverages = true,
   isMaximized,
@@ -190,8 +197,14 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
   const watermarkRef = useRef<ITextWatermarkPluginApi<Time> | null>(null);
 
   const lastBarRef = useRef<CandleBar | null>(null);
+  const barsRef = useRef<CandleBar[]>([]);
+  const macdPointsRef = useRef<MacdPoint[]>([]);
   const latestRsiRef = useRef<number | null>(null);
   const latestMacdRef = useRef<{ macd: number; signal: number; histogram: number } | null>(null);
+  const showStudiesRef = useRef<boolean>(showStudies);
+  showStudiesRef.current = showStudies;
+  const showMovingAveragesRef = useRef<boolean>(showMovingAverages);
+  showMovingAveragesRef.current = showMovingAverages;
   const missedHiddenTickRef = useRef<boolean>(false);
   const [visResumeNonce, setVisResumeNonce] = useState<number>(0);
   const isCrosshairActiveRef = useRef<boolean>(false);
@@ -673,6 +686,15 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       resetChartView();
     };
 
+    const detachWheelInteractions = attachChartWheelInteractions({
+      el,
+      getChart: () => chartRef.current,
+      hasBars: () => barsCountRef.current > 0,
+      onPinchOrScrollStart: () => {
+        userHasInteractedRef.current = true;
+      },
+    });
+
     window.addEventListener('pointerup', handlePointerUp, { passive: true });
     el.addEventListener('dblclick', handleDoubleClick);
 
@@ -746,6 +768,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       }
       syncStudyOverlayPositionsRef.current = null;
       resizeObs?.disconnect();
+      detachWheelInteractions();
       window.removeEventListener('pointerup', handlePointerUp);
       el.removeEventListener('dblclick', handleDoubleClick);
       chart.unsubscribeCrosshairMove(handleCrosshairMove);
@@ -771,6 +794,8 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       macdLineSeriesRef.current = null;
       macdSignalSeriesRef.current = null;
       lastBarRef.current = null;
+      barsRef.current = [];
+      macdPointsRef.current = [];
       latestRsiRef.current = null;
       latestMacdRef.current = null;
       barsCountRef.current = 0;
@@ -840,6 +865,42 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
     rsiLowerLineRef.current?.applyOptions({ color: palette.rsiLower });
     macdLineSeriesRef.current?.applyOptions({ color: palette.macdLine });
     macdSignalSeriesRef.current?.applyOptions({ color: palette.macdSignal });
+    const volumeSeries = volumeSeriesRef.current;
+    const curBars = barsRef.current;
+    const macdHistSeries = macdHistSeriesRef.current;
+    const curMacdPoints = macdPointsRef.current;
+    if ((volumeSeries && curBars.length > 0) || (showStudies && macdHistSeries && curMacdPoints.length > 0)) {
+      suppressRangeInteractionRef.current = true;
+      try {
+        if (volumeSeries && curBars.length > 0) {
+          const volData: HistogramData<UTCTimestamp>[] = new Array(curBars.length);
+          for (let i = 0; i < curBars.length; i++) {
+            const b = curBars[i]!;
+            volData[i] = {
+              time: b.timeSec as UTCTimestamp,
+              value: b.volume,
+              color: b.close >= b.open ? palette.upVolume : palette.downVolume,
+            };
+          }
+          volumeSeries.setData(volData);
+        }
+        if (showStudies && macdHistSeries && curMacdPoints.length > 0) {
+          const histData: HistogramData<UTCTimestamp>[] = [];
+          for (const p of curMacdPoints) {
+            if (Number.isFinite(p.histogram)) {
+              histData.push({
+                time: p.timeSec as UTCTimestamp,
+                value: p.histogram,
+                color: p.histogram >= 0 ? palette.macdHistUp : palette.macdHistDown,
+              });
+            }
+          }
+          macdHistSeries.setData(histData);
+        }
+      } finally {
+        suppressRangeInteractionRef.current = false;
+      }
+    }
     watermarkRef.current?.applyOptions({
       lines: [
         {
@@ -915,6 +976,8 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
         suppressRangeInteractionRef.current = false;
       }
       lastBarRef.current = null;
+      barsRef.current = [];
+      macdPointsRef.current = [];
       latestRsiRef.current = null;
       latestMacdRef.current = null;
       barsCountRef.current = 0;
@@ -990,6 +1053,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
 
     const latest = workingBars[workingBars.length - 1]!;
     lastBarRef.current = latest;
+    barsRef.current = workingBars;
     barsCountRef.current = workingBars.length;
 
     if (!isCrosshairActiveRef.current && ohlcvRef.current) {
@@ -1024,6 +1088,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       }
 
       const macdPoints = computeMacd(workingBars, 12, 26, 9);
+      macdPointsRef.current = macdPoints;
       const macdLineData: LineData<UTCTimestamp>[] = [];
       const macdSignalData: LineData<UTCTimestamp>[] = [];
       const macdHistData: HistogramData<UTCTimestamp>[] = [];
@@ -1065,6 +1130,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       }
       syncStudyOverlayPositionsRef.current?.();
     } else {
+      macdPointsRef.current = [];
       latestRsiRef.current = null;
       latestMacdRef.current = null;
     }
@@ -1102,21 +1168,26 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
     if (!chart) return;
 
     if (!showMovingAverages || sanitizedBars.length === 0) {
-      if (ema9SeriesRef.current) {
-        ema9SeriesRef.current.applyOptions({ visible: false });
-        ema9SeriesRef.current.setData([]);
-      }
-      if (ema20SeriesRef.current) {
-        ema20SeriesRef.current.applyOptions({ visible: false });
-        ema20SeriesRef.current.setData([]);
-      }
-      if (sma50SeriesRef.current) {
-        sma50SeriesRef.current.applyOptions({ visible: false });
-        sma50SeriesRef.current.setData([]);
-      }
-      if (vwapSeriesRef.current) {
-        vwapSeriesRef.current.applyOptions({ visible: false });
-        vwapSeriesRef.current.setData([]);
+      suppressRangeInteractionRef.current = true;
+      try {
+        if (ema9SeriesRef.current) {
+          ema9SeriesRef.current.applyOptions({ visible: false });
+          ema9SeriesRef.current.setData([]);
+        }
+        if (ema20SeriesRef.current) {
+          ema20SeriesRef.current.applyOptions({ visible: false });
+          ema20SeriesRef.current.setData([]);
+        }
+        if (sma50SeriesRef.current) {
+          sma50SeriesRef.current.applyOptions({ visible: false });
+          sma50SeriesRef.current.setData([]);
+        }
+        if (vwapSeriesRef.current) {
+          vwapSeriesRef.current.applyOptions({ visible: false });
+          vwapSeriesRef.current.setData([]);
+        }
+      } finally {
+        suppressRangeInteractionRef.current = false;
       }
       return;
     }
@@ -1131,6 +1202,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
           priceLineVisible: false,
           lastValueVisible: false,
           crosshairMarkerVisible: false,
+          autoscaleInfoProvider: EXCLUDE_FROM_PRICE_AUTOSCALE,
         },
         0,
       );
@@ -1144,6 +1216,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
           priceLineVisible: false,
           lastValueVisible: false,
           crosshairMarkerVisible: false,
+          autoscaleInfoProvider: EXCLUDE_FROM_PRICE_AUTOSCALE,
         },
         0,
       );
@@ -1157,6 +1230,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
           priceLineVisible: false,
           lastValueVisible: false,
           crosshairMarkerVisible: false,
+          autoscaleInfoProvider: EXCLUDE_FROM_PRICE_AUTOSCALE,
         },
         0,
       );
@@ -1171,6 +1245,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
           priceLineVisible: false,
           lastValueVisible: false,
           crosshairMarkerVisible: false,
+          autoscaleInfoProvider: EXCLUDE_FROM_PRICE_AUTOSCALE,
         },
         0,
       );
@@ -1180,16 +1255,17 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
     const ema20Series = ema20SeriesRef.current;
     const sma50Series = sma50SeriesRef.current;
     const vwapSeries = vwapSeriesRef.current;
+    const sourceBars = barsRef.current.length > 0 ? barsRef.current : sanitizedBars;
 
-    const e9: LineData<UTCTimestamp>[] = computeEma(sanitizedBars, 9)
+    const e9: LineData<UTCTimestamp>[] = computeEma(sourceBars, 9)
       .filter((p) => Number.isFinite(p.value))
       .map((p) => ({ time: p.timeSec as UTCTimestamp, value: p.value }));
 
-    const e20: LineData<UTCTimestamp>[] = computeEma(sanitizedBars, 20)
+    const e20: LineData<UTCTimestamp>[] = computeEma(sourceBars, 20)
       .filter((p) => Number.isFinite(p.value))
       .map((p) => ({ time: p.timeSec as UTCTimestamp, value: p.value }));
 
-    const s50: LineData<UTCTimestamp>[] = computeSma(sanitizedBars, 50)
+    const s50: LineData<UTCTimestamp>[] = computeSma(sourceBars, 50)
       .filter((p) => Number.isFinite(p.value))
       .map((p) => ({ time: p.timeSec as UTCTimestamp, value: p.value }));
 
@@ -1203,7 +1279,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       sma50Series.applyOptions({ visible: s50.length > 0 });
 
       if (!isHigherTimeframe(timeframeId, interval)) {
-        const vwapData: LineData<UTCTimestamp>[] = computeIntradayVwap(sanitizedBars, interval)
+        const vwapData: LineData<UTCTimestamp>[] = computeIntradayVwap(sourceBars, interval)
           .filter((p) => Number.isFinite(p.value))
           .map((p) => ({ time: p.timeSec as UTCTimestamp, value: p.value }));
         vwapSeries.setData(vwapData);
@@ -1254,24 +1330,60 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
     const candleSeries = candleSeriesRef.current;
     const lastBarCur = lastBarRef.current;
     if (!candleSeries || !lastBarCur) return;
-    const stepSecOverride = timeframeIdRef.current === '12h' ? 12 * 3_600 : undefined;
-    if (!isTickInCandleBucket(lastBarCur.timeSec, intervalRef.current, nowMs, stepSecOverride)) {
-      return;
-    }
 
     const spot = liveSpotSubCents / SUBCENTS_PER_DOLLAR;
     if (!Number.isFinite(spot) || spot <= 0) return;
 
-    const prevUp = lastBarCur.close >= lastBarCur.open;
-    const updated: CandleBar = {
-      ...lastBarCur,
-      high: Math.max(lastBarCur.high, spot),
-      low: Math.min(lastBarCur.low, spot),
-      close: spot,
-    };
-    const nextUp = updated.close >= updated.open;
-    lastBarRef.current = updated;
+    const curTf = timeframeIdRef.current;
+    const curInterval = intervalRef.current;
+    const stepSecOverride = curTf === '12h' ? 12 * 3_600 : undefined;
+    const inBucket = isTickInCandleBucket(lastBarCur.timeSec, curInterval, nowMs, stepSecOverride);
+    let updated: CandleBar;
+    let isRollover = false;
+    let prevUp = lastBarCur.close >= lastBarCur.open;
 
+    if (inBucket) {
+      updated = {
+        ...lastBarCur,
+        high: Math.max(lastBarCur.high, spot),
+        low: Math.min(lastBarCur.low, spot),
+        close: spot,
+      };
+      lastBarRef.current = updated;
+      if (barsRef.current.length > 0) {
+        barsRef.current[barsRef.current.length - 1] = updated;
+      }
+    } else {
+      if (isHigherTimeframe(curTf, curInterval)) {
+        return;
+      }
+      const stepSec = stepSecOverride ?? CHART_INTERVAL_STEP_SEC[curInterval];
+      if (!stepSec || stepSec <= 0) {
+        return;
+      }
+      const bucketSec = Math.floor(Math.floor(nowMs / 1000) / stepSec) * stepSec;
+      if (bucketSec <= lastBarCur.timeSec) {
+        return;
+      }
+      isRollover = true;
+      prevUp = false;
+      updated = {
+        timeSec: bucketSec,
+        open: spot,
+        high: spot,
+        low: spot,
+        close: spot,
+        volume: 0,
+      };
+      lastBarRef.current = updated;
+      barsRef.current = [...barsRef.current, updated];
+      barsCountRef.current = barsRef.current.length;
+    }
+
+    const nextUp = updated.close >= updated.open;
+    const livePalette = getOpenMarketChartPalette(isPaperRef.current);
+
+    suppressRangeInteractionRef.current = true;
     try {
       candleSeries.update({
         time: updated.timeSec as UTCTimestamp,
@@ -1280,16 +1392,115 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
         low: updated.low,
         close: updated.close,
       });
-      if (prevUp !== nextUp) {
-        const livePalette = getOpenMarketChartPalette(isPaperRef.current);
+      if (isRollover || prevUp !== nextUp) {
         volumeSeriesRef.current?.update({
           time: updated.timeSec as UTCTimestamp,
           value: updated.volume,
           color: nextUp ? livePalette.upVolume : livePalette.downVolume,
         });
       }
+
+      // Keep overlay indicators & lower studies synced with live close / rolled-over candle
+      const curBars = barsRef.current;
+      if (curBars.length > 0) {
+        if (showMovingAveragesRef.current) {
+          if (ema9SeriesRef.current) {
+            const e9 = computeEma(curBars, 9);
+            const tail = e9[e9.length - 1];
+            if (tail && Number.isFinite(tail.value)) {
+              ema9SeriesRef.current.update({
+                time: tail.timeSec as UTCTimestamp,
+                value: tail.value,
+              });
+            }
+          }
+          if (ema20SeriesRef.current) {
+            const e20 = computeEma(curBars, 20);
+            const tail = e20[e20.length - 1];
+            if (tail && Number.isFinite(tail.value)) {
+              ema20SeriesRef.current.update({
+                time: tail.timeSec as UTCTimestamp,
+                value: tail.value,
+              });
+            }
+          }
+          if (sma50SeriesRef.current && curBars.length >= 50) {
+            const s50 = computeSma(curBars, 50);
+            const tail = s50[s50.length - 1];
+            if (tail && Number.isFinite(tail.value)) {
+              sma50SeriesRef.current.update({
+                time: tail.timeSec as UTCTimestamp,
+                value: tail.value,
+              });
+              if (curBars.length === 50) {
+                sma50SeriesRef.current.applyOptions({ visible: true });
+              }
+            }
+          }
+          if (vwapSeriesRef.current && !isHigherTimeframe(curTf, curInterval)) {
+            const vwap = computeIntradayVwap(curBars, curInterval);
+            const tail = vwap[vwap.length - 1];
+            if (tail && Number.isFinite(tail.value)) {
+              vwapSeriesRef.current.update({
+                time: tail.timeSec as UTCTimestamp,
+                value: tail.value,
+              });
+            }
+          }
+        }
+        if (showStudiesRef.current) {
+          if (rsiSeriesRef.current) {
+            const rsiPts = computeRsi(curBars, 14);
+            const tail = rsiPts[rsiPts.length - 1];
+            if (tail && Number.isFinite(tail.value)) {
+              rsiSeriesRef.current.update({
+                time: tail.timeSec as UTCTimestamp,
+                value: tail.value,
+              });
+              latestRsiRef.current = tail.value;
+              if (!isCrosshairActiveRef.current && rsiValueRef.current) {
+                rsiValueRef.current.textContent = formatRsiValue(tail.value);
+              }
+            }
+          }
+          if (macdHistSeriesRef.current && macdLineSeriesRef.current && macdSignalSeriesRef.current) {
+            const macdPts = computeMacd(curBars, 12, 26, 9);
+            macdPointsRef.current = macdPts;
+            const tail = macdPts[macdPts.length - 1];
+            if (
+              tail &&
+              Number.isFinite(tail.macd) &&
+              Number.isFinite(tail.signal) &&
+              Number.isFinite(tail.histogram)
+            ) {
+              const t = tail.timeSec as UTCTimestamp;
+              macdHistSeriesRef.current.update({
+                time: t,
+                value: tail.histogram,
+                color: tail.histogram >= 0 ? livePalette.macdHistUp : livePalette.macdHistDown,
+              });
+              macdLineSeriesRef.current.update({ time: t, value: tail.macd });
+              macdSignalSeriesRef.current.update({ time: t, value: tail.signal });
+              latestMacdRef.current = {
+                macd: tail.macd,
+                signal: tail.signal,
+                histogram: tail.histogram,
+              };
+              if (!isCrosshairActiveRef.current && macdValueRef.current) {
+                macdValueRef.current.textContent = formatMacdValues(
+                  tail.macd,
+                  tail.signal,
+                  tail.histogram,
+                );
+              }
+            }
+          }
+        }
+      }
     } catch {
       // ignore out-of-order update race during rapid symbol/timeframe transitions
+    } finally {
+      suppressRangeInteractionRef.current = false;
     }
 
     if (!isCrosshairActiveRef.current && ohlcvRef.current) {
@@ -1304,7 +1515,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
   }, [liveSpotSubCents, visResumeNonce]);
 
   const commitSymbolEdit = () => {
-    const cleaned = symbolDraft.trim().toUpperCase().replace(/[^A-Z0-9.]/g, '');
+    const cleaned = sanitizeTickerSymbol(symbolDraft);
     setEditingSymbol(false);
     if (cleaned && cleaned !== symbol.toUpperCase() && onChangeSymbol) {
       onChangeSymbol(cleaned);
@@ -1611,10 +1822,21 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
                   />
                 )}
               </div>
-              <span>
+              <span
+                title={!isLoading && errorMessage ? errorMessage : undefined}
+                className={
+                  !isLoading && errorMessage
+                    ? `max-w-[90%] text-center truncate ${
+                        isPaper ? 'text-[#C44E43]' : 'text-[#D1594D]'
+                      }`
+                    : undefined
+                }
+              >
                 {isLoading
                   ? `Loading ${symbol} ${timeframeLabel}…`
-                  : `No bars for ${symbol} (${timeframeLabel})`}
+                  : errorMessage
+                    ? `Chart error: ${errorMessage}`
+                    : `No bars for ${symbol} (${timeframeLabel})`}
               </span>
               {!isLoading && (onRefresh || (onChangeTimeframe && timeframeId !== '5m')) && (
                 <div className="pointer-events-auto flex items-center gap-1.5 mt-1">
@@ -1669,6 +1891,7 @@ export const TosChartTile: React.FC<TosChartTileProps> = React.memo(
       prev.askSubCents === next.askSubCents &&
       prev.changePct === next.changePct &&
       prev.isLoading === next.isLoading &&
+      prev.errorMessage === next.errorMessage &&
       prev.showStudies === next.showStudies &&
       prev.showMovingAverages === next.showMovingAverages &&
       prev.isMaximized === next.isMaximized &&

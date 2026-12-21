@@ -27,7 +27,7 @@ import {
   type ChartBounds,
   type ChartInterval,
 } from '../lib/chartsAndAnalytics';
-import { isUsEquityExtendedSessionOpen } from '../lib/chartUtils';
+import { isUsEquityExtendedSessionOpen, sanitizeTickerSymbol } from '../lib/chartUtils';
 import { formatPct } from '../utils/format';
 import { TickerLogo } from './TickerLogo';
 import { TosActiveTraderCell, type TosTapePrint } from './TosActiveTraderCell';
@@ -77,6 +77,7 @@ interface PodConfig {
 
 type BarsByInterval = Partial<Record<FetchInterval, CandleBar[]>>;
 type LoadingByInterval = Partial<Record<FetchInterval, boolean>>;
+type ErrorsByInterval = Partial<Record<FetchInterval, string | null>>;
 
 const ALL_FETCH_INTERVALS: readonly FetchInterval[] = [
   '5minute',
@@ -94,6 +95,7 @@ const INTRADAY_SET: ReadonlySet<FetchInterval> = new Set([
   '15minute',
   '30minute',
   'hour',
+  '4hour',
 ]);
 
 const WAVE_SIZE = 3;
@@ -304,7 +306,7 @@ function useIsDesktopViewport(): boolean {
 
 function normalizeSymbol(raw: string | null | undefined): string {
   if (!raw) return '';
-  const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9.]/g, '');
+  const cleaned = sanitizeTickerSymbol(raw);
   if (!cleaned) return '';
   return resolveIndexQuoteSymbol(cleaned) || cleaned;
 }
@@ -664,10 +666,19 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
       contextKey: `${activeChainNorm}|${bounds}`,
       data: {},
     }));
+    const [errorsState, setErrorsState] = useState<{
+      contextKey: string;
+      data: ErrorsByInterval;
+    }>(() => ({
+      contextKey: `${activeChainNorm}|${bounds}`,
+      data: {},
+    }));
     const [isRefreshingAll, setIsRefreshingAll] = useState<boolean>(false);
     const candleCacheRef = useRef<Map<string, CachedBarsEntry>>(new Map());
     const fetchAbortRef = useRef<AbortController | null>(null);
     const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const rateLimitRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const lastIntradayRefreshMsRef = useRef<number>(0);
     const fetchSeqRef = useRef<number>(0);
 
     // Equity L2 book state + abort-managed manual refresh nonce
@@ -743,6 +754,12 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
           for (const iv of toFetch) next[iv] = true;
           return { contextKey: targetContextKey, data: next };
         });
+        setErrorsState((prev) => {
+          const base = prev.contextKey === targetContextKey ? prev.data : {};
+          const next = { ...base };
+          for (const iv of toFetch) next[iv] = null;
+          return { contextKey: targetContextKey, data: next };
+        });
 
         const settled = await Promise.allSettled(
           toFetch.map(async (iv) => {
@@ -755,19 +772,44 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
         if (signal.aborted || seq !== fetchSeqRef.current) return;
 
         const updates: BarsByInterval = {};
-        for (const item of settled) {
-          // Never cache transient empty [] responses or wipe SWR bars
-          if (item.status === 'fulfilled' && item.value.bars.length > 0) {
-            const { interval: iv, bars } = item.value;
-            writeCachedBars(sym, iv, b, bars);
-            updates[iv] = bars;
+        const errorUpdates: ErrorsByInterval = {};
+        let refreshedIntraday = false;
+        for (let idx = 0; idx < settled.length; idx++) {
+          const item = settled[idx]!;
+          const iv = toFetch[idx]!;
+          if (item.status === 'fulfilled') {
+            errorUpdates[iv] = null;
+            // Never cache transient empty [] responses or wipe SWR bars
+            if (item.value.bars.length > 0) {
+              writeCachedBars(sym, iv, b, item.value.bars);
+              updates[iv] = item.value.bars;
+              if (INTRADAY_SET.has(iv)) refreshedIntraday = true;
+            }
+          } else {
+            const reason = item.reason;
+            if (!(reason instanceof DOMException && reason.name === 'AbortError')) {
+              errorUpdates[iv] =
+                reason instanceof Error && reason.message ? reason.message : 'Candle fetch failed';
+            }
           }
+        }
+        if (refreshedIntraday) {
+          lastIntradayRefreshMsRef.current = Date.now();
         }
 
         if (Object.keys(updates).length > 0) {
           setBarsState((prev) => ({
             contextKey: targetContextKey,
             data: prev.contextKey === targetContextKey ? { ...prev.data, ...updates } : updates,
+          }));
+        }
+        if (Object.keys(errorUpdates).length > 0) {
+          setErrorsState((prev) => ({
+            contextKey: targetContextKey,
+            data:
+              prev.contextKey === targetContextKey
+                ? { ...prev.data, ...errorUpdates }
+                : errorUpdates,
           }));
         }
         setLoadingState((prev) => {
@@ -793,11 +835,27 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
           clearTimeout(debounceTimerRef.current);
           debounceTimerRef.current = null;
         }
+        if (rateLimitRetryTimerRef.current !== null) {
+          clearTimeout(rateLimitRetryTimerRef.current);
+          rateLimitRetryTimerRef.current = null;
+        }
         const targetContextKey = `${sym}|${b}`;
         fetchAbortRef.current?.abort();
         const controller = new AbortController();
         fetchAbortRef.current = controller;
         const seq = ++fetchSeqRef.current;
+
+        const scheduleRateLimitRetry = () => {
+          const waitMs = Math.max(150, rateLimitedUntilRef.current - Date.now() + 150);
+          if (rateLimitRetryTimerRef.current !== null) {
+            clearTimeout(rateLimitRetryTimerRef.current);
+          }
+          rateLimitRetryTimerRef.current = setTimeout(() => {
+            rateLimitRetryTimerRef.current = null;
+            if (seq !== fetchSeqRef.current) return;
+            void loadVisibleTimeframes(sym, b, intervals, forceRefresh);
+          }, waitMs);
+        };
 
         const isRateLimitedNow = rateLimitedUntilRef.current > Date.now();
 
@@ -824,6 +882,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
 
         if (isRateLimitedNow) {
           setIsRefreshingAll(false);
+          scheduleRateLimitRetry();
           return;
         }
 
@@ -833,7 +892,10 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
           // Gentle waves of at most 3 intervals strictly for visible pods
           for (let offset = 0; offset < intervals.length; offset += WAVE_SIZE) {
             if (controller.signal.aborted || seq !== fetchSeqRef.current) return;
-            if (rateLimitedUntilRef.current > Date.now()) return;
+            if (rateLimitedUntilRef.current > Date.now()) {
+              scheduleRateLimitRetry();
+              return;
+            }
             const wave = intervals.slice(offset, offset + WAVE_SIZE);
             await fetchWave(sym, wave, b, controller.signal, seq, forceRefresh);
           }
@@ -858,6 +920,10 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
         clearTimeout(debounceTimerRef.current);
         debounceTimerRef.current = null;
       }
+      if (rateLimitRetryTimerRef.current !== null) {
+        clearTimeout(rateLimitRetryTimerRef.current);
+        rateLimitRetryTimerRef.current = null;
+      }
       fetchAbortRef.current?.abort();
       fetchAbortRef.current = null;
       fetchSeqRef.current += 1;
@@ -867,6 +933,10 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
         if (debounceTimerRef.current !== null) {
           clearTimeout(debounceTimerRef.current);
           debounceTimerRef.current = null;
+        }
+        if (rateLimitRetryTimerRef.current !== null) {
+          clearTimeout(rateLimitRetryTimerRef.current);
+          rateLimitRetryTimerRef.current = null;
         }
         fetchAbortRef.current?.abort();
         fetchAbortRef.current = null;
@@ -895,10 +965,24 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
         data: prev.contextKey === targetContextKey ? { ...prev.data, ...hydrated } : hydrated,
       }));
 
-      if (!hasCacheMiss || rateLimitedUntilRef.current > Date.now()) {
+      if (!hasCacheMiss) {
         const clearedLoading: LoadingByInterval = {};
         for (const iv of intervals) clearedLoading[iv] = false;
         setLoadingState({ contextKey: targetContextKey, data: clearedLoading });
+        return cleanupFetches;
+      }
+
+      if (rateLimitedUntilRef.current > Date.now()) {
+        const clearedLoading: LoadingByInterval = {};
+        for (const iv of intervals) clearedLoading[iv] = false;
+        setLoadingState({ contextKey: targetContextKey, data: clearedLoading });
+        const retryDelayMs = Math.max(150, rateLimitedUntilRef.current - Date.now() + 150);
+        const scheduledSeq = fetchSeqRef.current;
+        rateLimitRetryTimerRef.current = setTimeout(() => {
+          rateLimitRetryTimerRef.current = null;
+          if (scheduledSeq !== fetchSeqRef.current) return;
+          void loadVisibleTimeframes(linkedSymbol, bounds, intervals, false);
+        }, retryDelayMs);
         return cleanupFetches;
       }
 
@@ -923,13 +1007,14 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
       readCachedBars,
     ]);
 
-    // Periodic 30s refresh ONLY for visible intraday intervals while mounted & authenticated
+    // Periodic 30s refresh + visibilitychange catch-up ONLY for visible intraday intervals while mounted & authenticated
     useEffect(() => {
       const intradayTargets = requiredIntervalsRef.current.filter((iv) => INTRADAY_SET.has(iv));
       if (!isAuthenticated || !linkedSymbol || intradayTargets.length === 0) return;
       const targetContextKey = `${linkedSymbol}|${bounds}`;
       let activeAbort: AbortController | null = null;
-      const timer = setInterval(() => {
+
+      const runIntradayRefresh = () => {
         if (typeof document !== 'undefined' && document.hidden) return;
         if (rateLimitedUntilRef.current > Date.now()) return;
         activeAbort?.abort();
@@ -945,12 +1030,25 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
         ).then((settled) => {
           if (controller.signal.aborted || seq !== fetchSeqRef.current) return;
           const updates: BarsByInterval = {};
-          for (const item of settled) {
-            if (item.status === 'fulfilled' && item.value.bars.length > 0) {
-              writeCachedBars(linkedSymbol, item.value.interval, bounds, item.value.bars);
-              updates[item.value.interval] = item.value.bars;
+          const errorUpdates: ErrorsByInterval = {};
+          for (let idx = 0; idx < settled.length; idx++) {
+            const item = settled[idx]!;
+            const iv = intradayTargets[idx]!;
+            if (item.status === 'fulfilled') {
+              errorUpdates[iv] = null;
+              if (item.value.bars.length > 0) {
+                writeCachedBars(linkedSymbol, iv, bounds, item.value.bars);
+                updates[iv] = item.value.bars;
+              }
+            } else {
+              const reason = item.reason;
+              if (!(reason instanceof DOMException && reason.name === 'AbortError')) {
+                errorUpdates[iv] =
+                  reason instanceof Error && reason.message ? reason.message : 'Candle fetch failed';
+              }
             }
           }
+          lastIntradayRefreshMsRef.current = Date.now();
           if (Object.keys(updates).length > 0) {
             setBarsState((prev) =>
               prev.contextKey === targetContextKey
@@ -958,11 +1056,37 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
                 : prev,
             );
           }
+          if (Object.keys(errorUpdates).length > 0) {
+            setErrorsState((prev) => ({
+              contextKey: targetContextKey,
+              data:
+                prev.contextKey === targetContextKey
+                  ? { ...prev.data, ...errorUpdates }
+                  : errorUpdates,
+            }));
+          }
         });
-      }, INTRADAY_REFRESH_MS);
+      };
+
+      const timer = setInterval(runIntradayRefresh, INTRADAY_REFRESH_MS);
+
+      const handleVisibilityChange = () => {
+        if (
+          document.visibilityState === 'visible' &&
+          Date.now() - lastIntradayRefreshMsRef.current >= Math.max(2_000, INTRADAY_REFRESH_MS - 3_000)
+        ) {
+          runIntradayRefresh();
+        }
+      };
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', handleVisibilityChange);
+      }
 
       return () => {
         clearInterval(timer);
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', handleVisibilityChange);
+        }
         activeAbort?.abort();
       };
     }, [isAuthenticated, linkedSymbol, bounds, requiredIntervalsKey, writeCachedBars]);
@@ -1037,6 +1161,17 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
 
     const activeLoadingByInterval: LoadingByInterval =
       loadingState.contextKey === activeContextKey ? loadingState.data : {};
+
+    const activeErrorsByInterval: ErrorsByInterval =
+      errorsState.contextKey === activeContextKey ? errorsState.data : {};
+
+    const firstVisibleError = useMemo(() => {
+      for (const iv of requiredIntervals) {
+        const msg = activeErrorsByInterval[iv];
+        if (msg) return msg;
+      }
+      return null;
+    }, [requiredIntervals, activeErrorsByInterval]);
 
     // Strictly gate L2 book to current linkedSymbol so stale depth never leaks across switches
     const matchedEquityBook: EquityPriceBookSnapshot | null =
@@ -2133,6 +2268,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
         ? bars12h
         : (activeBarsByInterval[spec.sourceInterval] ?? EMPTY_BARS);
       const isLoading = Boolean(activeLoadingByInterval[spec.sourceInterval]);
+      const errorMessage = activeErrorsByInterval[spec.sourceInterval] ?? null;
 
       return (
         <TosChartTile
@@ -2148,6 +2284,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
           askSubCents={linkedMeta.askSubCents > 0 ? linkedMeta.askSubCents : undefined}
           changePct={linkedMeta.changePct ?? undefined}
           isLoading={isLoading}
+          errorMessage={errorMessage}
           showStudies={showStudies}
           showMovingAverages={showMovingAverages}
           isMaximized={isMaximized}
@@ -2511,6 +2648,21 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
               >
                 <RotateCcw className="w-3 h-3 shrink-0" strokeWidth={1.65} aria-hidden="true" />
                 <span>Reset</span>
+              </button>
+            )}
+
+            {/* Visible Chart Error Pill with Click-to-Retry */}
+            {firstVisibleError && (
+              <button
+                type="button"
+                data-testid="tos-chart-error-btn"
+                onClick={handleManualRefresh}
+                title={`${firstVisibleError} — Click to retry`}
+                className="h-6 px-1.5 rounded bg-[#D1594D]/14 border border-[#D1594D]/40 hover:bg-[#D1594D]/22 text-[#EDA199] text-compact font-mono-num font-semibold max-w-[170px] truncate shrink-0 active:scale-[0.98] transition-all duration-150"
+              >
+                {firstVisibleError.length > 24
+                  ? `${firstVisibleError.slice(0, 23)}…`
+                  : firstVisibleError}
               </button>
             )}
 

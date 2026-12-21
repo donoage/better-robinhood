@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   formatCentsDisplay,
   formatIntegerWithCommas,
+  SUBCENTS_PER_CENT,
   SUBCENTS_PER_DOLLAR,
   type OptionAction,
   type OptionType,
@@ -54,7 +55,17 @@ export function formatStrikeCompact(strikeSubCents: number): string {
 }
 
 export function formatSubCentsPlain(subCents: number): string {
-  return (subCents / SUBCENTS_PER_DOLLAR).toFixed(2);
+  if (!Number.isFinite(subCents)) return '0.00';
+  const rounded = Math.round(subCents);
+  const abs = Math.abs(rounded);
+  const sign = rounded < 0 ? '-' : '';
+  if (abs > 0 && abs < SUBCENTS_PER_DOLLAR && abs % SUBCENTS_PER_CENT !== 0) {
+    return `${sign}0.${String(abs).padStart(4, '0')}`;
+  }
+  const cents = Math.round(abs / SUBCENTS_PER_CENT);
+  const dollars = Math.floor(cents / 100);
+  const remCents = cents % 100;
+  return `${sign}${dollars}.${String(remCents).padStart(2, '0')}`;
 }
 
 export function formatCompactDollars(cents: number, signed = false): string {

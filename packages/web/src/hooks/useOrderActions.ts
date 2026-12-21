@@ -59,7 +59,7 @@ function formatFlattenToastDetail(
   return `Cancelled working orders & triggers · ${closePart}`;
 }
 
-function getFlattenFailureReason(res: {
+export function getFlattenFailureReason(res: {
   ok?: boolean;
   alreadyFlat?: boolean;
   haltedForManual?: boolean;
@@ -762,14 +762,15 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
           }),
         ),
       );
-      // Track any short-call symbols that did not confirm FILLED so covered-call collateral isn't blindly raced
+      // Track any short-call symbols that did not confirm FILLED (or alreadyFlat) so covered-call collateral isn't blindly raced
       const unfilledShortCallSymbols = new Set<string>();
       optResults.forEach((res, idx) => {
         const pos = tradableOptions[idx]!;
         if (pos.positionType === 'short' && pos.optionType === 'call') {
-          const filled =
-            res.status === 'fulfilled' && res.value?.order?.state === 'FILLED';
-          if (!filled) {
+          const satisfied =
+            res.status === 'fulfilled' &&
+            (res.value?.order?.state === 'FILLED' || res.value?.alreadyFlat === true);
+          if (!satisfied) {
             unfilledShortCallSymbols.add(pos.symbol.trim().toUpperCase());
           }
         }
@@ -822,6 +823,14 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
           failedLabels.push(`${eq.symbol} shares`);
           if (!firstErrorMsg && res.reason instanceof Error && res.reason.message) {
             firstErrorMsg = res.reason.message;
+          }
+          return;
+        }
+        const failReason = getFlattenFailureReason(res.value);
+        if (failReason) {
+          failedLabels.push(`${eq.symbol} shares`);
+          if (!firstErrorMsg) {
+            firstErrorMsg = failReason;
           }
         }
       });
@@ -1253,12 +1262,22 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
       flatteningEquitySymbolsRef.current.add(mutexKey);
       try {
         soundEngine.playSubmit();
-        await cockpitApi.flattenEquityPosition({
+        const res = await cockpitApi.flattenEquityPosition({
           accountNumber: pos.accountNumber,
           symbol: pos.symbol,
           aggressionTicks: 1,
           ...(maxQuantity !== undefined ? { maxQuantity } : {}),
         });
+        const failReason = getFlattenFailureReason(res);
+        if (failReason) {
+          soundEngine.playReject();
+          pushToast(
+            'error',
+            `Flatten ${pos.symbol} Failed`,
+            privacyModeRef.current ? redactSensitiveMessage(failReason) : failReason,
+          );
+          return false;
+        }
         pushToast(
           'warning',
           maxQuantity !== undefined

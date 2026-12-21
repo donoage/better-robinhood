@@ -1,11 +1,33 @@
+import type { IChartApi, IRange, LogicalRange, Time } from 'lightweight-charts';
 import {
   getEasternParts,
+  getEquityMarketSessionStatus,
   getMarketSessionStatus,
   is24HourMarketOpen,
   isGthCurbEligibleSymbol,
   resolveIndexQuoteSymbol,
 } from '@better-robinhood/shared';
 import { type CandleBar, type ChartBounds, type ChartInterval } from './chartsAndAnalytics';
+
+/**
+ * TradingView "Scale price chart only" autoscaleInfoProvider for lightweight-charts v5.
+ * Returning `null` excludes overlay indicators (VWAP, EMA, SMA) and inactive price series
+ * from the right price scale's auto-range calculation so overlays never distort price scaling.
+ */
+export const EXCLUDE_FROM_PRICE_AUTOSCALE = (): null => null;
+
+/**
+ * Sanitizes user-entered ticker symbols while preserving dot, hyphen, and caret class/index
+ * characters (e.g. `BRK-B`, `BRK.B`, `BF-B`, `^SPX`) consistent with backend validation
+ * (`/^[A-Z0-9.\-^]{1,12}$/`).
+ */
+export function sanitizeTickerSymbol(raw: string): string {
+  return raw
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9.\-^]/g, '')
+    .slice(0, 12);
+}
 
 export interface OpenMarketChartPalette {
   canvasBg: string;
@@ -172,10 +194,19 @@ export function isTickInCandleBucket(
   return nowSec >= lastBarTimeSec && nowSec < lastBarTimeSec + stepSec;
 }
 
+export function isCashIndexSymbol(symbol: string): boolean {
+  return CASH_INDEX_SYMBOLS.has(resolveIndexQuoteSymbol(symbol));
+}
+
 /**
  * Returns true only when live spot ticks belong to an actively trading session for the
  * selected symbol, interval, and bounds. Prevents after-hours / overnight / weekend ticks
  * from mutating closed RTH or daily candle wicks and closes.
+ *
+ * - Non-option equities use `getEquityMarketSessionStatus` (16:00 ET / 13:00 ET early close),
+ *   preventing SPY/QQQ/IWM equity candles from mutating during the 16:00–16:15 ET options window.
+ * - Cash indexes (SPX/NDX/RUT/VIX/etc.) are restricted to equity RTH even under extended/24_5.
+ * - Options allow `EXTENDED_CURB` only for GTH/curb-eligible symbols when `bounds !== 'regular'`.
  */
 export function canMutateLiveCandle(
   symbol: string,
@@ -184,23 +215,265 @@ export function canMutateLiveCandle(
   nowMs: number,
   isOptionContract = false,
 ): boolean {
-  const session = getMarketSessionStatus(nowMs, symbol);
-  const isRthOpen =
-    session.state === 'REGULAR_OPEN' || session.state === 'EARLY_CLOSE_SOON';
-  if (bounds === 'regular' || interval === 'day') {
-    return isRthOpen;
+  const isHigherTf = interval === 'day' || interval === 'week' || interval === 'month';
+
+  if (isOptionContract) {
+    const optSession = getMarketSessionStatus(nowMs, symbol);
+    const isOptRthOpen =
+      optSession.state === 'REGULAR_OPEN' || optSession.state === 'EARLY_CLOSE_SOON';
+    if (bounds === 'regular' || isHigherTf) {
+      return isOptRthOpen;
+    }
+    if (isGthCurbEligibleSymbol(symbol)) {
+      return isOptRthOpen || optSession.state === 'EXTENDED_CURB';
+    }
+    return isOptRthOpen;
   }
-  if (isOptionContract && isGthCurbEligibleSymbol(symbol)) {
-    return isRthOpen || session.state === 'EXTENDED_CURB';
+
+  const eqSession = getEquityMarketSessionStatus(nowMs);
+  const isEqRthOpen =
+    eqSession.state === 'REGULAR_OPEN' || eqSession.state === 'EARLY_CLOSE_SOON';
+
+  if (isCashIndexSymbol(symbol)) {
+    return isEqRthOpen;
   }
-  if (CASH_INDEX_SYMBOLS.has(resolveIndexQuoteSymbol(symbol))) {
-    return isRthOpen;
+  if (bounds === 'regular' || isHigherTf) {
+    return isEqRthOpen;
   }
   if (bounds === '24_5') {
-    return isRthOpen || is24HourMarketOpen(nowMs);
+    return isEqRthOpen || is24HourMarketOpen(nowMs);
   }
   // bounds === 'extended': US pre-market + after-hours (Mon–Fri 04:00–20:00 ET, non-holidays)
   return isUsEquityExtendedSessionOpen(nowMs);
+}
+
+function mapTimestampToLogicalIndex(bars: readonly CandleBar[], targetSec: number): number {
+  const n = bars.length;
+  if (n <= 1) return 0;
+  const firstSec = bars[0]!.timeSec;
+  const lastSec = bars[n - 1]!.timeSec;
+  if (targetSec <= firstSec) return 0;
+  if (targetSec >= lastSec) return n - 1;
+
+  let lo = 0;
+  let hi = n - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (bars[mid]!.timeSec < targetSec) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  if (bars[lo]!.timeSec === targetSec || lo === 0) return lo;
+  const prevSec = bars[lo - 1]!.timeSec;
+  const span = bars[lo]!.timeSec - prevSec;
+  if (span <= 0) return lo;
+  return lo - 1 + (targetSec - prevSec) / span;
+}
+
+/**
+ * Computes a target tile's visible logical range when synced from a source chart.
+ * When `timeRange` is valid and overlaps `ownBars`, maps `timeRange.from..to` onto `ownBars`
+ * via binary search and preserves any right-margin overshoot (`max(0, logicalRange.to - sourceLastIdx)`),
+ * so tiles with different bar densities (e.g. SPY 24H vs SPX RTH or sparse option contracts) stay
+ * timestamp-aligned instead of drifting by raw bar count.
+ */
+export function computeSyncedLogicalRange(
+  ownBars: readonly CandleBar[],
+  timeRange: IRange<Time> | null,
+  logicalRange: LogicalRange | null,
+  sourceLastIdx: number,
+): LogicalRange | null {
+  const n = ownBars.length;
+  if (n === 0) return null;
+  const ownLastIdx = n - 1;
+
+  const hasValidLogical = Boolean(
+    logicalRange &&
+      Number.isFinite(logicalRange.from) &&
+      Number.isFinite(logicalRange.to) &&
+      logicalRange.to > logicalRange.from,
+  );
+  const rightOvershoot =
+    hasValidLogical && logicalRange ? Math.max(0, logicalRange.to - sourceLastIdx) : 0;
+  const leftOvershoot =
+    hasValidLogical && logicalRange ? Math.min(0, logicalRange.from) : 0;
+
+  if (
+    timeRange &&
+    typeof timeRange.from === 'number' &&
+    typeof timeRange.to === 'number' &&
+    Number.isFinite(timeRange.from) &&
+    Number.isFinite(timeRange.to) &&
+    timeRange.to > timeRange.from
+  ) {
+    const ownFirstSec = ownBars[0]!.timeSec;
+    const ownLastSec = ownBars[ownLastIdx]!.timeSec;
+    const overlaps = ownFirstSec <= timeRange.to && ownLastSec >= timeRange.from;
+    if (overlaps) {
+      let from = mapTimestampToLogicalIndex(ownBars, timeRange.from);
+      let to = mapTimestampToLogicalIndex(ownBars, timeRange.to);
+
+      if (timeRange.from <= ownFirstSec && leftOvershoot < 0) {
+        from += leftOvershoot;
+      }
+      if (rightOvershoot > 0 && (timeRange.to >= ownLastSec || (hasValidLogical && logicalRange!.to > sourceLastIdx))) {
+        to += rightOvershoot;
+      }
+      if (to <= from) {
+        to = from + Math.max(1, rightOvershoot);
+      }
+      if (Number.isFinite(from) && Number.isFinite(to) && to > from) {
+        return { from, to } as LogicalRange;
+      }
+    }
+  }
+
+  if (hasValidLogical && logicalRange) {
+    const fromRel = logicalRange.from - sourceLastIdx;
+    const toRel = logicalRange.to - sourceLastIdx;
+    return {
+      from: ownLastIdx + fromRel,
+      to: ownLastIdx + toRel,
+    } as LogicalRange;
+  }
+
+  return null;
+}
+
+export interface ChartWheelInteractionsOptions {
+  el: HTMLElement;
+  getChart: () => IChartApi | null;
+  hasBars: () => boolean;
+  onPinchOrScrollStart?: () => void;
+  onBeforeHorizontalShift?: () => void;
+}
+
+/**
+ * Attaches smooth macOS two-finger horizontal trackpad pan and TradingView-style vertical
+ * price-scale wheel zoom (scrolling over any pane's right price axis expands/compacts that axis)
+ * to a lightweight-charts v5 container. Returns a cleanup disposer.
+ */
+export function attachChartWheelInteractions(
+  options: ChartWheelInteractionsOptions,
+): () => void {
+  const { el, getChart, hasBars, onPinchOrScrollStart, onBeforeHorizontalShift } = options;
+  let wheelRaf: number | null = null;
+  let pendingWheelDx = 0;
+
+  const handleWheel = (e: WheelEvent) => {
+    if (e.ctrlKey || e.metaKey) {
+      onPinchOrScrollStart?.();
+      return; // Allow trackpad pinch-to-zoom through to lightweight-charts
+    }
+
+    // 1. Vertical price-scale scroll zoom when hovering any pane's right price axis
+    const activeChart = getChart();
+    if (
+      activeChart &&
+      hasBars() &&
+      e.deltaY !== 0 &&
+      Math.abs(e.deltaY) >= Math.abs(e.deltaX)
+    ) {
+      const panes = typeof activeChart.panes === 'function' ? activeChart.panes() : [];
+      let paneIndex = 0;
+      let paneRect: DOMRect | null = null;
+      if (panes.length > 0) {
+        for (let i = 0; i < panes.length; i++) {
+          const p = panes[i];
+          if (!p) continue;
+          const pEl = typeof p.getHTMLElement === 'function' ? p.getHTMLElement() : null;
+          const r = pEl?.getBoundingClientRect?.();
+          if (r && r.height > 0 && e.clientY >= r.top && e.clientY <= r.bottom) {
+            paneIndex = typeof p.paneIndex === 'function' ? p.paneIndex() : i;
+            paneRect = r;
+            break;
+          }
+        }
+      } else {
+        paneRect = el.getBoundingClientRect();
+      }
+      if (paneRect && paneRect.width > 0) {
+        const rps = activeChart.priceScale('right', paneIndex);
+        const rw = typeof rps?.width === 'function' ? Number(rps.width()) : 0;
+        if (rw > 0 && e.clientX >= paneRect.right - rw && e.clientX <= paneRect.right) {
+          const range = rps.getVisibleRange();
+          if (
+            range &&
+            Number.isFinite(range.from) &&
+            Number.isFinite(range.to) &&
+            range.to > range.from
+          ) {
+            if (e.cancelable) e.preventDefault();
+            e.stopImmediatePropagation();
+            const unit = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? 120 : 1;
+            const dy = Math.max(-120, Math.min(120, e.deltaY * unit));
+            const factor = Math.exp(dy * 0.0022);
+            const mid = (range.from + range.to) / 2;
+            const half = (range.to - range.from) / 2;
+            const minHalf = Math.max(Math.abs(mid) * 1e-6, 1e-6);
+            const nextHalf = Math.max(minHalf, half * factor);
+            if (Number.isFinite(nextHalf) && nextHalf <= 1e12) {
+              rps.setVisibleRange({ from: mid - nextHalf, to: mid + nextHalf });
+            }
+            return;
+          }
+        }
+      }
+    }
+
+    onPinchOrScrollStart?.();
+    const absX = Math.abs(e.deltaX);
+    const absY = Math.abs(e.deltaY);
+    if (absX === 0 || absX < absY * 0.6) return;
+
+    e.preventDefault();
+    e.stopPropagation();
+
+    pendingWheelDx += e.deltaX;
+    if (wheelRaf === null) {
+      wheelRaf = window.requestAnimationFrame(() => {
+        wheelRaf = null;
+        const totalDx = pendingWheelDx;
+        pendingWheelDx = 0;
+        if (!Number.isFinite(totalDx) || totalDx === 0) return;
+
+        const chartNow = getChart();
+        if (!chartNow) return;
+
+        const ts = chartNow.timeScale();
+        const cur = ts.getVisibleLogicalRange();
+        if (!cur || !Number.isFinite(cur.from) || !Number.isFinite(cur.to)) return;
+        const visibleBars = Math.max(5, cur.to - cur.from);
+        const plotWidthPx = Math.max(100, el.clientWidth - 58);
+        const pxPerBar = plotWidthPx / visibleBars;
+        const shiftBars = totalDx / pxPerBar;
+        if (!Number.isFinite(shiftBars) || shiftBars === 0) return;
+
+        onBeforeHorizontalShift?.();
+        try {
+          ts.setVisibleLogicalRange({
+            from: cur.from + shiftBars,
+            to: cur.to + shiftBars,
+          });
+        } catch {
+          // ignore transient range errors if chart cleared mid-frame
+        }
+      });
+    }
+  };
+
+  el.addEventListener('wheel', handleWheel, { passive: false, capture: true });
+
+  return () => {
+    if (wheelRaf !== null) {
+      window.cancelAnimationFrame(wheelRaf);
+      wheelRaf = null;
+    }
+    pendingWheelDx = 0;
+    el.removeEventListener('wheel', handleWheel, { capture: true });
+  };
 }
 
 /**

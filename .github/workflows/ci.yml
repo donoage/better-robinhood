@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   build-and-test:
-    name: Build & Vitest (PNAP Linux)
+    name: Build & Vitest (Linux)
     # Never run untrusted fork PR code on the self-hosted runner
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, better-robinhood]

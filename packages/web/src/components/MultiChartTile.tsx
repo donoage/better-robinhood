@@ -34,10 +34,15 @@ import {
   type ChartInterval,
 } from '../lib/chartsAndAnalytics';
 import {
+  attachChartWheelInteractions,
   canMutateLiveCandle,
+  CHART_INTERVAL_STEP_SEC,
   computeSessionReferenceOpen,
+  computeSyncedLogicalRange,
+  EXCLUDE_FROM_PRICE_AUTOSCALE,
   getOpenMarketChartPalette,
   isTickInCandleBucket,
+  sanitizeTickerSymbol,
   type OpenMarketChartPalette,
 } from '../lib/chartUtils';
 import { useIsPaperTheme } from '../hooks/useIsPaperTheme';
@@ -235,8 +240,10 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
   const suppressCrosshairEmitRef = useRef<boolean>(false);
   const hasHoveredOwnPlotRef = useRef<boolean>(false);
   const fitSkipRafRef = useRef<number | null>(null);
-  const wheelRafRef = useRef<number | null>(null);
-  const pendingWheelDxRef = useRef<number>(0);
+  const showVwapRef = useRef<boolean>(showVwap);
+  showVwapRef.current = showVwap;
+  const showEmaRef = useRef<boolean>(showEma);
+  showEmaRef.current = showEma;
 
   // Latest prop/state refs for imperative chart event handlers
   const slotIndexRef = useRef(slotIndex);
@@ -435,6 +442,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       priceLineVisible: false,
       lastValueVisible: false,
       crosshairMarkerVisible: false,
+      autoscaleInfoProvider: EXCLUDE_FROM_PRICE_AUTOSCALE,
     });
 
     chartRef.current = chart;
@@ -583,112 +591,18 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       }
     };
 
-    // Smooth macOS two-finger horizontal trackpad drag + TradingView-style vertical zoom
-    // when scrolling over the right price scale (scroll down compacts, scroll up expands).
-    const handleTrackpadHorizontalWheel = (e: WheelEvent) => {
-      if (e.ctrlKey || e.metaKey) {
+    const detachWheelInteractions = attachChartWheelInteractions({
+      el,
+      getChart: () => chartRef.current,
+      hasBars: () => barsRef.current.length > 0,
+      onPinchOrScrollStart: () => {
         userHasInteractedRef.current = true;
         syncBusRef.current?.claimWheelLeader(slotIndexRef.current);
-        return; // Allow trackpad pinch-to-zoom through to lightweight-charts
-      }
-
-      // 1. Vertical price-scale scroll zoom when hovering the right price axis
-      const activeChart = chartRef.current;
-      if (
-        activeChart &&
-        barsRef.current.length > 0 &&
-        e.deltaY !== 0 &&
-        Math.abs(e.deltaY) >= Math.abs(e.deltaX)
-      ) {
-        const panes = typeof activeChart.panes === 'function' ? activeChart.panes() : [];
-        let paneIndex = 0;
-        let paneRect: DOMRect | null = null;
-        if (panes.length > 0) {
-          for (let i = 0; i < panes.length; i++) {
-            const p = panes[i];
-            if (!p) continue;
-            const pEl = typeof p.getHTMLElement === 'function' ? p.getHTMLElement() : null;
-            const r = pEl?.getBoundingClientRect?.();
-            if (r && r.height > 0 && e.clientY >= r.top && e.clientY <= r.bottom) {
-              paneIndex = typeof p.paneIndex === 'function' ? p.paneIndex() : i;
-              paneRect = r;
-              break;
-            }
-          }
-        } else {
-          paneRect = el.getBoundingClientRect();
-        }
-        if (paneRect && paneRect.width > 0) {
-          const rps = activeChart.priceScale('right', paneIndex);
-          const rw = typeof rps?.width === 'function' ? Number(rps.width()) : 0;
-          if (rw > 0 && e.clientX >= paneRect.right - rw && e.clientX <= paneRect.right) {
-            const range = rps.getVisibleRange();
-            if (
-              range &&
-              Number.isFinite(range.from) &&
-              Number.isFinite(range.to) &&
-              range.to > range.from
-            ) {
-              if (e.cancelable) e.preventDefault();
-              e.stopImmediatePropagation();
-              const unit = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? 120 : 1;
-              const dy = Math.max(-120, Math.min(120, e.deltaY * unit));
-              const factor = Math.exp(dy * 0.0022);
-              const mid = (range.from + range.to) / 2;
-              const half = (range.to - range.from) / 2;
-              const minHalf = Math.max(Math.abs(mid) * 1e-6, 1e-6);
-              const nextHalf = Math.max(minHalf, half * factor);
-              if (Number.isFinite(nextHalf) && nextHalf <= 1e12) {
-                rps.setVisibleRange({ from: mid - nextHalf, to: mid + nextHalf });
-              }
-              return;
-            }
-          }
-        }
-      }
-
-      userHasInteractedRef.current = true;
-      syncBusRef.current?.claimWheelLeader(slotIndexRef.current);
-      const absX = Math.abs(e.deltaX);
-      const absY = Math.abs(e.deltaY);
-      if (absX === 0 || absX < absY * 0.6) return;
-
-      e.preventDefault();
-      e.stopPropagation();
-
-      pendingWheelDxRef.current += e.deltaX;
-      if (wheelRafRef.current === null) {
-        wheelRafRef.current = window.requestAnimationFrame(() => {
-          wheelRafRef.current = null;
-          const totalDx = pendingWheelDxRef.current;
-          pendingWheelDxRef.current = 0;
-          if (!Number.isFinite(totalDx) || totalDx === 0) return;
-
-          const activeChart = chartRef.current;
-          const activeEl = containerRef.current;
-          if (!activeChart || !activeEl) return;
-
-          const ts = activeChart.timeScale();
-          const cur = ts.getVisibleLogicalRange();
-          if (!cur || !Number.isFinite(cur.from) || !Number.isFinite(cur.to)) return;
-          const visibleBars = Math.max(5, cur.to - cur.from);
-          const plotWidthPx = Math.max(100, activeEl.clientWidth - 58);
-          const pxPerBar = plotWidthPx / visibleBars;
-          const shiftBars = totalDx / pxPerBar;
-          if (!Number.isFinite(shiftBars) || shiftBars === 0) return;
-
-          syncBusRef.current?.claimWheelLeader(slotIndexRef.current);
-          try {
-            ts.setVisibleLogicalRange({
-              from: cur.from + shiftBars,
-              to: cur.to + shiftBars,
-            });
-          } catch {
-            // ignore transient range errors if chart cleared mid-frame
-          }
-        });
-      }
-    };
+      },
+      onBeforeHorizontalShift: () => {
+        syncBusRef.current?.claimWheelLeader(slotIndexRef.current);
+      },
+    });
 
     const resetChartView = () => {
       if (chartRef.current !== chart) return;
@@ -741,7 +655,11 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       ) {
         return;
       }
-      resetChartView();
+      if (syncBusRef.current?.isEnabled()) {
+        syncBusRef.current.fitAll();
+      } else {
+        resetChartView();
+      }
     };
 
     el.addEventListener('pointerdown', handleStartDrag, { capture: true, passive: true });
@@ -751,7 +669,6 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     window.addEventListener('touchend', handleEndDrag, { passive: true });
     window.addEventListener('blur', handleEndDrag, { passive: true });
     el.addEventListener('pointerleave', handlePointerLeave, { passive: true });
-    el.addEventListener('wheel', handleTrackpadHorizontalWheel, { passive: false, capture: true });
     el.addEventListener('dblclick', handleDoubleClick);
 
     const handleClick = (param: MouseEventParams<Time>) => {
@@ -819,10 +736,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
 
     return () => {
       resizeObs?.disconnect();
-      if (wheelRafRef.current !== null) {
-        window.cancelAnimationFrame(wheelRafRef.current);
-        wheelRafRef.current = null;
-      }
+      detachWheelInteractions();
       if (resizeRafRef.current !== null) {
         window.cancelAnimationFrame(resizeRafRef.current);
         resizeRafRef.current = null;
@@ -831,7 +745,6 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
         window.cancelAnimationFrame(fitSkipRafRef.current);
         fitSkipRafRef.current = null;
       }
-      pendingWheelDxRef.current = 0;
       el.removeEventListener('pointerdown', handleStartDrag, { capture: true });
       el.removeEventListener('touchstart', handleStartDrag, { capture: true });
       window.removeEventListener('pointerup', handleEndDrag);
@@ -839,7 +752,6 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       window.removeEventListener('touchend', handleEndDrag);
       window.removeEventListener('blur', handleEndDrag);
       el.removeEventListener('pointerleave', handlePointerLeave);
-      el.removeEventListener('wheel', handleTrackpadHorizontalWheel, { capture: true });
       el.removeEventListener('dblclick', handleDoubleClick);
       chart.unsubscribeCrosshairMove(handleCrosshairMove);
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(handleVisibleLogicalRangeChange);
@@ -873,26 +785,14 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
         const chart = chartRef.current;
         if (!chart) return;
         const ownBars = barsRef.current;
+        if (ownBars.length === 0) return;
         userHasInteractedRef.current = true;
         suppressRangeEmitRef.current = true;
         try {
-          // Align relative to each tile's live right edge so right-side breathing room & pan/zoom
-          // stay 100% pixel-locked across all synced tiles (even when dragging into future right margin!)
-          if (
-            logicalRange &&
-            Number.isFinite(logicalRange.from) &&
-            Number.isFinite(logicalRange.to) &&
-            logicalRange.to > logicalRange.from &&
-            ownBars.length > 0
-          ) {
-            const ownLastIdx = ownBars.length - 1;
-            const fromRel = logicalRange.from - sourceLastIdx;
-            const toRel = logicalRange.to - sourceLastIdx;
+          const mapped = computeSyncedLogicalRange(ownBars, timeRange, logicalRange, sourceLastIdx);
+          if (mapped) {
             try {
-              chart.timeScale().setVisibleLogicalRange({
-                from: ownLastIdx + fromRel,
-                to: ownLastIdx + toRel,
-              });
+              chart.timeScale().setVisibleLogicalRange(mapped);
               return;
             } catch {
               // fall through to timeRange
@@ -903,7 +803,6 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
             typeof timeRange.from === 'number' &&
             typeof timeRange.to === 'number' &&
             timeRange.from < timeRange.to &&
-            ownBars.length > 0 &&
             ownBars[0]!.timeSec <= timeRange.to &&
             ownBars[ownBars.length - 1]!.timeSec >= timeRange.from
           ) {
@@ -1151,24 +1050,46 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
           // ignore if out of order
         }
       }
-    } else if (!isArea && barsRef.current.length > 0) {
-      const latest = lastBarRef.current;
-      if (latest) {
+    } else if (!isArea) {
+      if (areaSeries && areaHydratedRef.current) {
+        suppressRangeEmitRef.current = true;
         try {
-          candleSeries.update({
-            time: latest.timeSec as UTCTimestamp,
-            open: latest.open,
-            high: latest.high,
-            low: latest.low,
-            close: latest.close,
-          });
-        } catch {
-          // ignore if out of order
+          areaSeries.setData([]);
+        } finally {
+          suppressRangeEmitRef.current = false;
+        }
+        areaHydratedRef.current = false;
+      }
+      if (barsRef.current.length > 0) {
+        const src = barsRef.current;
+        const candleData: CandlestickData<UTCTimestamp>[] = new Array(src.length);
+        for (let i = 0; i < src.length; i++) {
+          const b = src[i]!;
+          candleData[i] = {
+            time: b.timeSec as UTCTimestamp,
+            open: b.open,
+            high: b.high,
+            low: b.low,
+            close: b.close,
+          };
+        }
+        suppressRangeEmitRef.current = true;
+        try {
+          candleSeries.setData(candleData);
+        } finally {
+          suppressRangeEmitRef.current = false;
         }
       }
     }
-    candleSeries.applyOptions({ visible: !isArea });
-    areaSeries?.applyOptions({ visible: isArea });
+    // Scale price chart only: exclude inactive price series from right price-scale autoscale
+    candleSeries.applyOptions({
+      visible: !isArea,
+      autoscaleInfoProvider: isArea ? EXCLUDE_FROM_PRICE_AUTOSCALE : null,
+    });
+    areaSeries?.applyOptions({
+      visible: isArea,
+      autoscaleInfoProvider: isArea ? null : EXCLUDE_FROM_PRICE_AUTOSCALE,
+    });
   }, [chartStyle]);
 
   // Dynamically tint AreaSeries teal-jade (>=0%) vs terracotta-coral (<0%) for active theme
@@ -1215,14 +1136,21 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     if (!candleSeries || !volumeSeries || !chart) return;
 
     if (sanitizedBars.length === 0) {
-      candleSeries.setData([]);
-      if (areaSeries && areaHydratedRef.current) {
-        areaSeries.setData([]);
-        areaHydratedRef.current = false;
+      suppressRangeEmitRef.current = true;
+      try {
+        candleSeries.setData([]);
+        if (areaSeries) {
+          areaSeries.setData([]);
+          areaHydratedRef.current = false;
+        }
+        volumeSeries.setData([]);
+      } finally {
+        suppressRangeEmitRef.current = false;
       }
-      volumeSeries.setData([]);
       lastBarRef.current = null;
       barsRef.current = [];
+      fittedContextKeyRef.current = '';
+      userHasInteractedRef.current = false;
       if (ohlcvRef.current) ohlcvRef.current.textContent = '';
       return;
     }
@@ -1299,6 +1227,9 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
         areaSeries.setData(areaData);
         areaHydratedRef.current = true;
       } else {
+        if (areaSeries) {
+          areaSeries.setData([]);
+        }
         areaHydratedRef.current = false;
       }
       volumeSeries.setData(volumeData);
@@ -1347,21 +1278,17 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
 
       suppressRangeEmitRef.current = true;
       try {
-        if (
-          syncedRange?.logicalRange &&
-          Number.isFinite(syncedRange.logicalRange.from) &&
-          Number.isFinite(syncedRange.logicalRange.to) &&
-          syncedRange.logicalRange.to > syncedRange.logicalRange.from &&
-          normalizedForSync.length > 0
-        ) {
+        const mappedSynced = syncedRange
+          ? computeSyncedLogicalRange(
+              normalizedForSync,
+              syncedRange.timeRange,
+              syncedRange.logicalRange,
+              syncedRange.sourceLastIdx,
+            )
+          : null;
+        if (mappedSynced) {
           userHasInteractedRef.current = true;
-          const ownLastIdx = normalizedForSync.length - 1;
-          const fromRel = syncedRange.logicalRange.from - syncedRange.sourceLastIdx;
-          const toRel = syncedRange.logicalRange.to - syncedRange.sourceLastIdx;
-          chart.timeScale().setVisibleLogicalRange({
-            from: ownLastIdx + fromRel,
-            to: ownLastIdx + toRel,
-          });
+          chart.timeScale().setVisibleLogicalRange(mappedSynced);
         } else {
           userHasInteractedRef.current = false;
           const fromIdx =
@@ -1381,38 +1308,54 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     }
   }, [sanitizedBars, symbol, effectiveSeriesKey, interval, bounds]);
 
-  // Compute & apply VWAP only when toggled on
+  // Compute & apply VWAP only when toggled on (uses live-merged barsRef when populated)
   useEffect(() => {
     const vwapSeries = vwapSeriesRef.current;
     if (!vwapSeries) return;
     if (!showVwap || sanitizedBars.length === 0) {
-      vwapSeries.applyOptions({ visible: false });
-      vwapSeries.setData([]);
+      suppressRangeEmitRef.current = true;
+      try {
+        vwapSeries.applyOptions({ visible: false });
+        vwapSeries.setData([]);
+      } finally {
+        suppressRangeEmitRef.current = false;
+      }
       return;
     }
-    const pts = computeIntradayVwap(sanitizedBars, interval);
+    const sourceBars = barsRef.current.length > 0 ? barsRef.current : sanitizedBars;
+    const pts = computeIntradayVwap(sourceBars, interval);
     const lineData: LineData<UTCTimestamp>[] = [];
     for (const p of pts) {
       if (Number.isFinite(p.value)) {
         lineData.push({ time: p.timeSec as UTCTimestamp, value: p.value });
       }
     }
-    vwapSeries.setData(lineData);
-    vwapSeries.applyOptions({ visible: lineData.length > 0 });
+    suppressRangeEmitRef.current = true;
+    try {
+      vwapSeries.setData(lineData);
+      vwapSeries.applyOptions({ visible: lineData.length > 0 });
+    } finally {
+      suppressRangeEmitRef.current = false;
+    }
   }, [showVwap, sanitizedBars, interval]);
 
-  // Lazily create & apply EMA9 + EMA20 ONLY when toggled on
+  // Lazily create & apply EMA9 + EMA20 ONLY when toggled on (uses live-merged barsRef when populated)
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
     if (!showEma || sanitizedBars.length === 0) {
-      if (ema9SeriesRef.current) {
-        ema9SeriesRef.current.applyOptions({ visible: false });
-        ema9SeriesRef.current.setData([]);
-      }
-      if (ema20SeriesRef.current) {
-        ema20SeriesRef.current.applyOptions({ visible: false });
-        ema20SeriesRef.current.setData([]);
+      suppressRangeEmitRef.current = true;
+      try {
+        if (ema9SeriesRef.current) {
+          ema9SeriesRef.current.applyOptions({ visible: false });
+          ema9SeriesRef.current.setData([]);
+        }
+        if (ema20SeriesRef.current) {
+          ema20SeriesRef.current.applyOptions({ visible: false });
+          ema20SeriesRef.current.setData([]);
+        }
+      } finally {
+        suppressRangeEmitRef.current = false;
       }
       return;
     }
@@ -1424,6 +1367,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
         priceLineVisible: false,
         lastValueVisible: false,
         crosshairMarkerVisible: false,
+        autoscaleInfoProvider: EXCLUDE_FROM_PRICE_AUTOSCALE,
       });
     }
     if (!ema20SeriesRef.current) {
@@ -1433,24 +1377,31 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
         priceLineVisible: false,
         lastValueVisible: false,
         crosshairMarkerVisible: false,
+        autoscaleInfoProvider: EXCLUDE_FROM_PRICE_AUTOSCALE,
       });
     }
-    const e9 = computeEma(sanitizedBars, 9)
+    const sourceBars = barsRef.current.length > 0 ? barsRef.current : sanitizedBars;
+    const e9 = computeEma(sourceBars, 9)
       .filter((p) => Number.isFinite(p.value))
       .map((p) => ({
         time: p.timeSec as UTCTimestamp,
         value: p.value,
       }));
-    const e20 = computeEma(sanitizedBars, 20)
+    const e20 = computeEma(sourceBars, 20)
       .filter((p) => Number.isFinite(p.value))
       .map((p) => ({
         time: p.timeSec as UTCTimestamp,
         value: p.value,
       }));
-    ema9SeriesRef.current.setData(e9);
-    ema20SeriesRef.current.setData(e20);
-    ema9SeriesRef.current.applyOptions({ visible: e9.length > 0 });
-    ema20SeriesRef.current.applyOptions({ visible: e20.length > 0 });
+    suppressRangeEmitRef.current = true;
+    try {
+      ema9SeriesRef.current.setData(e9);
+      ema20SeriesRef.current.setData(e20);
+      ema9SeriesRef.current.applyOptions({ visible: e9.length > 0 });
+      ema20SeriesRef.current.applyOptions({ visible: e20.length > 0 });
+    } finally {
+      suppressRangeEmitRef.current = false;
+    }
   }, [showEma, sanitizedBars]);
 
   // Catch up latest live tick immediately when returning from a hidden browser tab
@@ -1494,26 +1445,59 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     const candleSeries = candleSeriesRef.current;
     const lastBar = lastBarRef.current;
     if (!candleSeries || !lastBar) return;
-    if (!isTickInCandleBucket(lastBar.timeSec, intervalRef.current, nowMs)) {
-      return;
-    }
 
     const spot = liveSpotSubCents / SUBCENTS_PER_DOLLAR;
     if (!Number.isFinite(spot) || spot <= 0) return;
 
-    const prevUp = lastBar.close >= lastBar.open;
-    const updated: CandleBar = {
-      ...lastBar,
-      high: Math.max(lastBar.high, spot),
-      low: Math.min(lastBar.low, spot),
-      close: spot,
-    };
-    const nextUp = updated.close >= updated.open;
-    lastBarRef.current = updated;
-    if (barsRef.current.length > 0) {
-      barsRef.current[barsRef.current.length - 1] = updated;
+    const curInterval = intervalRef.current;
+    const inBucket = isTickInCandleBucket(lastBar.timeSec, curInterval, nowMs);
+    let updated: CandleBar;
+    let isRollover = false;
+    let prevUp = lastBar.close >= lastBar.open;
+
+    if (inBucket) {
+      updated = {
+        ...lastBar,
+        high: Math.max(lastBar.high, spot),
+        low: Math.min(lastBar.low, spot),
+        close: spot,
+      };
+      lastBarRef.current = updated;
+      if (barsRef.current.length > 0) {
+        barsRef.current[barsRef.current.length - 1] = updated;
+      }
+    } else {
+      const stepSec = CHART_INTERVAL_STEP_SEC[curInterval];
+      if (
+        curInterval === 'day' ||
+        curInterval === 'week' ||
+        curInterval === 'month' ||
+        !stepSec ||
+        stepSec <= 0
+      ) {
+        return;
+      }
+      const bucketSec = Math.floor(Math.floor(nowMs / 1000) / stepSec) * stepSec;
+      if (bucketSec <= lastBar.timeSec) {
+        return;
+      }
+      isRollover = true;
+      prevUp = false;
+      updated = {
+        timeSec: bucketSec,
+        open: spot,
+        high: spot,
+        low: spot,
+        close: spot,
+        volume: 0,
+      };
+      lastBarRef.current = updated;
+      barsRef.current = [...barsRef.current, updated];
     }
 
+    const nextUp = updated.close >= updated.open;
+
+    suppressRangeEmitRef.current = true;
     try {
       if (chartStyleRef.current === 'area') {
         areaSeriesRef.current?.update({
@@ -1529,7 +1513,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
           close: updated.close,
         });
       }
-      if (prevUp !== nextUp) {
+      if (isRollover || prevUp !== nextUp) {
         const livePalette = getOpenMarketChartPalette(isPaperRef.current);
         volumeSeriesRef.current?.update({
           time: updated.timeSec as UTCTimestamp,
@@ -1537,8 +1521,46 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
           color: nextUp ? livePalette.upVolume : livePalette.downVolume,
         });
       }
+      // Keep active overlay indicator tails synced with live close & rolled-over synthetic bars
+      const curBars = barsRef.current;
+      if (curBars.length > 0) {
+        if (showVwapRef.current && vwapSeriesRef.current) {
+          const vwapPts = computeIntradayVwap(curBars, curInterval);
+          const vwapTail = vwapPts[vwapPts.length - 1];
+          if (vwapTail && Number.isFinite(vwapTail.value)) {
+            vwapSeriesRef.current.update({
+              time: vwapTail.timeSec as UTCTimestamp,
+              value: vwapTail.value,
+            });
+          }
+        }
+        if (showEmaRef.current) {
+          if (ema9SeriesRef.current) {
+            const e9Pts = computeEma(curBars, 9);
+            const e9Tail = e9Pts[e9Pts.length - 1];
+            if (e9Tail && Number.isFinite(e9Tail.value)) {
+              ema9SeriesRef.current.update({
+                time: e9Tail.timeSec as UTCTimestamp,
+                value: e9Tail.value,
+              });
+            }
+          }
+          if (ema20SeriesRef.current) {
+            const e20Pts = computeEma(curBars, 20);
+            const e20Tail = e20Pts[e20Pts.length - 1];
+            if (e20Tail && Number.isFinite(e20Tail.value)) {
+              ema20SeriesRef.current.update({
+                time: e20Tail.timeSec as UTCTimestamp,
+                value: e20Tail.value,
+              });
+            }
+          }
+        }
+      }
     } catch {
       // ignore out-of-order update race during rapid symbol/interval transitions
+    } finally {
+      suppressRangeEmitRef.current = false;
     }
 
     if (!isCrosshairActiveRef.current && ohlcvRef.current) {
@@ -1587,7 +1609,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
   }, [priceLinesSignature, chartStyle]);
 
   const commitSymbolEdit = () => {
-    const cleaned = symbolDraft.trim().toUpperCase().replace(/[^A-Z0-9.]/g, '');
+    const cleaned = sanitizeTickerSymbol(symbolDraft);
     setEditingSymbol(false);
     if (cleaned && cleaned !== symbol.toUpperCase()) {
       onChangeSymbol(slotIndex, cleaned);

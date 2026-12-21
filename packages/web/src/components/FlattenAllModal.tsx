@@ -59,16 +59,18 @@ export const FlattenAllModal: React.FC<FlattenAllModalProps> = ({
 
   return (
     <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Confirm Flatten All Options and Stocks"
-      data-testid="flatten-all-modal"
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget && !isFlattening) onCancel();
       }}
     >
-      <div className="w-full max-w-lg rounded-lg border border-[#D1594D]/45 bg-[#141517] shadow-2xl overflow-hidden">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Confirm Flatten All Options and Stocks"
+        data-testid="flatten-all-modal"
+        className="w-full max-w-lg rounded-lg border border-[#D1594D]/45 bg-[#141517] shadow-2xl overflow-hidden"
+      >
         {/* Header */}
         <div className="flex items-center justify-between px-4 py-3 border-b border-white/[0.08] bg-[#D1594D]/12">
           <div className="flex items-center gap-2">

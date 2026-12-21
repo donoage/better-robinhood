@@ -566,7 +566,7 @@ class CockpitApiClient {
     const uniqueSymbols = Array.from(
       new Set(
         symbols
-          .map((s) => s.trim().toUpperCase().replace(/[^A-Z0-9.]/g, ''))
+          .map((s) => s.trim().toUpperCase().replace(/[^A-Z0-9.\-^]/g, '').slice(0, 12))
           .filter((s) => s.length > 0),
       ),
     );

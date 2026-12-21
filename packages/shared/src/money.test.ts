@@ -3,6 +3,7 @@ import {
   PENNY_MIN_TICKS,
   STANDARD_MIN_TICKS,
   parseDecimalToSubCents,
+  formatSubCentsDisplay,
   formatSubCentsToBrokerPrice,
   formatIntegerWithCommas,
   formatCentsDisplay,
@@ -584,5 +585,25 @@ describe('money & 3-field min_ticks math', () => {
     expect(formatCentsDisplay(-123456, true)).toBe('-$1,234.56');
     expect(formatCentsDisplay(123456789)).toBe('$1,234,567.89');
     expect(formatCentsDisplay(Number.POSITIVE_INFINITY)).toBe('$0.00');
+  });
+
+  it('formatSubCentsDisplay guards non-finite inputs, preserves 4 decimals below $1, and uses integer cent rounding', () => {
+    expect(formatSubCentsDisplay(Number.NaN)).toBe('$0.00');
+    expect(formatSubCentsDisplay(Number.POSITIVE_INFINITY)).toBe('$0.00');
+    expect(formatSubCentsDisplay(Number.NEGATIVE_INFINITY)).toBe('$0.00');
+    expect(formatSubCentsDisplay(0)).toBe('$0.00');
+    expect(formatSubCentsDisplay(-0)).toBe('$0.00');
+    // Sub-$1.00 with sub-penny digits preserves 4 decimals
+    expect(formatSubCentsDisplay(4_525)).toBe('$0.4525');
+    expect(formatSubCentsDisplay(-4_525)).toBe('-$0.4525');
+    expect(formatSubCentsDisplay(5)).toBe('$0.0005');
+    expect(formatSubCentsDisplay(9_999)).toBe('$0.9999');
+    // Sub-$1.00 exact cents stays 2 decimals
+    expect(formatSubCentsDisplay(4_500)).toBe('$0.45');
+    // >= $1.00 uses integer cent rounding (avoids IEEE-754 (1.005).toFixed(2) === '1.00')
+    expect(formatSubCentsDisplay(10_000)).toBe('$1.00');
+    expect(formatSubCentsDisplay(10_050)).toBe('$1.01');
+    expect(formatSubCentsDisplay(-10_050)).toBe('-$1.01');
+    expect(formatSubCentsDisplay(26_000)).toBe('$2.60');
   });
 });

@@ -3,6 +3,7 @@ import {
   computeSpreadBps,
   CONTRACT_LOCKING_STATES,
   formatCentsDisplay,
+  formatSubCentsDisplay,
   getMarketSessionStatus,
   isAllHoursIndexOrderEligible,
   PENNY_MIN_TICKS,
@@ -1158,12 +1159,12 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                       <span className="text-[#7D8492] uppercase">{eo.orderType}</span>
                       {eo.limitPriceSubCents ? (
                         <span className="text-[#E8EAEE]">
-                          @${formatSubCentsPlain(eo.limitPriceSubCents)}
+                          @{formatSubCentsDisplay(eo.limitPriceSubCents)}
                         </span>
                       ) : null}
                       {eo.stopPriceSubCents ? (
                         <span className="text-[#E5B869]">
-                          STP ${formatSubCentsPlain(eo.stopPriceSubCents)}
+                          STP {formatSubCentsDisplay(eo.stopPriceSubCents)}
                         </span>
                       ) : null}
                     </div>
@@ -1252,8 +1253,8 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                     </div>
                     <div className="flex items-center justify-between gap-2 font-mono-num text-compact text-[#7D8492]">
                       <span>
-                        Avg <span className="text-[#9BA1AE]">${formatSubCentsPlain(eq.averageCostSubCents)}</span>
-                        {' · '}Last <span className="text-[#D1D5DB]">${formatSubCentsPlain(eq.lastPriceSubCents)}</span>
+                        Avg <span className="text-[#9BA1AE]">{formatSubCentsDisplay(eq.averageCostSubCents)}</span>
+                        {' · '}Last <span className="text-[#D1D5DB]">{formatSubCentsDisplay(eq.lastPriceSubCents)}</span>
                       </span>
                       <span className="text-[#9BA1AE] shrink-0">
                         {privacyMode

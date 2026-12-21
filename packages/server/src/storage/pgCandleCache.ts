@@ -1,11 +1,15 @@
 import {
   getEasternParts,
-  getMarketSessionStatus,
+  getEquityMarketSessionStatus,
   getMostRecentRegularSessionCloseMs,
   type CandleBar,
   type ChartBounds,
   type ChartInterval,
 } from '@better-robinhood/shared';
+import {
+  getEquityHistoryAnchorEndMs,
+  getMaxSafeEquityLookbackMs,
+} from '../mcp/officialMcpClient.js';
 import type { PgSettingsStore } from './pgSettingsStore.js';
 
 export interface CandleCoverage {
@@ -121,27 +125,36 @@ export function getTargetHistoryStartSec(
 }
 
 /**
- * Mirrors `getIndexHistoricals`'s outside-RTH anchor: intraday index queries outside regular
- * market hours anchor to the most recent regular session close (16:00 ET) instead of wall-clock
- * `nowMs`, so short-window index intervals (`15second`/`30second`) stay anchored to real bars.
+ * Anchors intraday historical queries during closed sessions to the most recent completed
+ * session close for the requested asset class and `bounds`:
+ * - Cash indexes: anchored to the most recent regular session close (16:00 ET / 13:00 ET early close)
+ *   whenever outside RTH.
+ * - Equities: anchored to the most recent completed session close for `bounds` (`regular` -> 16:00 ET /
+ *   13:00 ET early close; `extended` -> prior trading day 20:00 ET; `24_5` -> prior trading day 20:00 ET
+ *   during weekend/holiday closures).
+ * Interday intervals (`day`/`week`/`month`) always stay at `nowMs`.
  */
 export function getHistoryAnchorEndMs(
   nowMs: number,
   isIndex: boolean,
   interval: ChartInterval,
+  bounds: ChartBounds = 'regular',
 ): number {
   const isInterday = interval === 'day' || interval === 'week' || interval === 'month';
-  if (isIndex && !isInterday && getMarketSessionStatus(nowMs).state === 'CLOSED') {
-    return getMostRecentRegularSessionCloseMs(nowMs);
+  if (isInterday) return nowMs;
+  if (isIndex) {
+    return getEquityMarketSessionStatus(nowMs).isRegularHours
+      ? nowMs
+      : getMostRecentRegularSessionCloseMs(nowMs);
   }
-  return nowMs;
+  return getEquityHistoryAnchorEndMs(nowMs, interval, bounds);
 }
 
 /**
- * Effective target start (epoch seconds) for a specific symbol (equity vs index),
- * clamped so index intervals whose per-call wall-clock cap limits total backfill
- * (e.g., 15second/30second/minute) converge cleanly into incremental mode instead
- * of re-triggering cold backfills on every TTL expiry.
+ * Effective target start (epoch seconds) for a specific symbol (equity or index),
+ * clamped to `plan.maxTotalChunks` steps so intervals whose per-call wall-clock cap
+ * limits total backfill always converge cleanly into incremental mode instead of
+ * re-triggering cold backfills on every TTL expiry.
  */
 export function getEffectiveTargetHistoryStartSec(
   nowMs: number,
@@ -149,10 +162,9 @@ export function getEffectiveTargetHistoryStartSec(
   interval: ChartInterval,
   bounds: ChartBounds,
 ): number {
-  const anchorMs = getHistoryAnchorEndMs(nowMs, isIndex, interval);
+  const anchorMs = getHistoryAnchorEndMs(nowMs, isIndex, interval, bounds);
   const baseTargetSec = getTargetHistoryStartSec(anchorMs, interval, bounds);
-  if (!isIndex) return baseTargetSec;
-  const plan = getHistoryChunkPlan(true, interval, bounds);
+  const plan = getHistoryChunkPlan(isIndex, interval, bounds);
   let cursorMs = anchorMs;
   for (let i = 0; i < plan.maxTotalChunks; i++) {
     const nextMs = plan.stepBackFrom(cursorMs);
@@ -190,7 +202,7 @@ export function getMaxReturnedBars(interval: ChartInterval, bounds: ChartBounds)
 }
 
 export interface HistoryChunkPlan {
-  /** Advance window backwards by this many weekdays (equities) OR calendar ms (indexes/interday). */
+  /** Advance window backwards by one MCP-safe wall-clock chunk (ms). */
   stepBackFrom: (endMs: number) => number;
   /** Maximum chunks to fetch synchronously before returning to the HTTP caller. */
   maxSyncChunks: number;
@@ -235,52 +247,55 @@ export function getHistoryChunkPlan(
     }
   }
 
+  const equitySpanMs = getMaxSafeEquityLookbackMs(interval, bounds);
+  const stepBackFrom = (e: number): number => e - equitySpanMs;
+
   switch (interval) {
     case '15second':
       return {
-        stepBackFrom: (e) =>
-          bounds === '24_5'
-            ? subtractWeekdayHoursMs(e, 16)
-            : subtractWeekdaysMs(e, bounds === 'extended' ? 1 : 2),
+        stepBackFrom,
         maxSyncChunks: 1,
-        maxTotalChunks: 1,
+        maxTotalChunks: bounds === '24_5' ? 4 : bounds === 'extended' ? 3 : 2,
       };
     case '30second':
       return {
-        stepBackFrom: (e) =>
-          subtractWeekdaysMs(e, bounds === '24_5' ? 1 : bounds === 'extended' ? 2 : 3),
+        stepBackFrom,
         maxSyncChunks: 1,
-        maxTotalChunks: 2,
+        maxTotalChunks: bounds === 'regular' ? 2 : 3,
       };
     case 'minute':
       if (bounds === '24_5') {
-        return { stepBackFrom: (e) => subtractWeekdaysMs(e, 3), maxSyncChunks: 1, maxTotalChunks: 8 };
+        return { stepBackFrom, maxSyncChunks: 1, maxTotalChunks: 11 };
       }
       if (bounds === 'extended') {
-        return { stepBackFrom: (e) => subtractWeekdaysMs(e, 4), maxSyncChunks: 1, maxTotalChunks: 6 };
+        return { stepBackFrom, maxSyncChunks: 1, maxTotalChunks: 9 };
       }
-      return { stepBackFrom: (e) => subtractWeekdaysMs(e, 11), maxSyncChunks: 2, maxTotalChunks: 2 };
+      return { stepBackFrom, maxSyncChunks: 2, maxTotalChunks: 4 };
     case '5minute':
     case '15minute':
       if (bounds === '24_5') {
-        // 13 weekdays * 288 5m bars/day = 3,744 bars (< 5,000 cap); 2 sync chunks = 22+ weekdays immediately
-        return { stepBackFrom: (e) => subtractWeekdaysMs(e, 13), maxSyncChunks: 2, maxTotalChunks: 2 };
+        // 15 calendar days * 288 5m bars/day = 4,320 bars (< 5,000 cap); 2 sync chunks = 30 cal days immediately
+        return { stepBackFrom, maxSyncChunks: 2, maxTotalChunks: 3 };
       }
-      // regular (78/day) & extended (192/day): 22 weekdays = 1,716 / 4,224 5m bars (< 5,000 cap) in 1 call!
-      return { stepBackFrom: (e) => subtractWeekdaysMs(e, 22), maxSyncChunks: 1, maxTotalChunks: 1 };
+      if (bounds === 'extended') {
+        // 22 calendar days * 192 5m bars/day = 4,224 bars (< 5,000 cap); 2 sync chunks = 44 cal days
+        return { stepBackFrom, maxSyncChunks: 2, maxTotalChunks: 2 };
+      }
+      // regular (78/day): 35 calendar days = 2,730 bars (< 5,000 cap) in 1 call!
+      return { stepBackFrom, maxSyncChunks: 1, maxTotalChunks: 1 };
     case '10minute':
-      return { stepBackFrom: (e) => subtractWeekdaysMs(e, 22), maxSyncChunks: 1, maxTotalChunks: 1 };
+      return {
+        stepBackFrom,
+        maxSyncChunks: bounds === '24_5' ? 2 : 1,
+        maxTotalChunks: bounds === '24_5' ? 2 : 1,
+      };
     case '30minute':
     case 'hour':
-      return { stepBackFrom: (e) => e - 35 * 86_400_000, maxSyncChunks: 1, maxTotalChunks: 1 };
     case '4hour':
-      return { stepBackFrom: (e) => e - 120 * 86_400_000, maxSyncChunks: 1, maxTotalChunks: 1 };
     case 'day':
-      return { stepBackFrom: (e) => e - 220 * 86_400_000, maxSyncChunks: 1, maxTotalChunks: 1 };
     case 'week':
-      return { stepBackFrom: (e) => e - 1095 * 86_400_000, maxSyncChunks: 1, maxTotalChunks: 1 };
     case 'month':
-      return { stepBackFrom: (e) => e - 3650 * 86_400_000, maxSyncChunks: 1, maxTotalChunks: 1 };
+      return { stepBackFrom, maxSyncChunks: 1, maxTotalChunks: 1 };
   }
 }
 

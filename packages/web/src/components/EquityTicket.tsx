@@ -184,6 +184,7 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
 
   // Fetch L2 book when expanded (pauses automatically when window/tab is hidden)
   useEffect(() => {
+    setL2Book((prev) => (prev && prev.symbol.trim().toUpperCase() === sym ? prev : null));
     if (!showL2 || !sym) return;
     let alive = true;
     let inFlight = false;
@@ -203,6 +204,9 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
         }
       } catch {
         // Non-fatal: L2 book may be unavailable for some tickers or aborted on symbol switch/unmount
+        if (alive && !controller.signal.aborted) {
+          setL2Book(null);
+        }
       } finally {
         if (activeController === controller) {
           activeController = null;
@@ -275,22 +279,34 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
 
   const bpPct = eqBpCents > 0 && estNotionalCents > 0 ? (estNotionalCents / eqBpCents) * 100 : 0;
 
+  const effectiveOrderType: EquityOrderType = sizingMode === 'dollars' ? 'market' : orderType;
+  const requiresLimitPrice = effectiveOrderType === 'limit' || effectiveOrderType === 'stop_limit';
+  const requiresStopPrice = effectiveOrderType === 'stop' || effectiveOrderType === 'stop_limit';
+  const missingRequiredPrice =
+    (requiresLimitPrice && limitPriceSubCents <= 0) ||
+    (requiresStopPrice && stopPriceSubCents <= 0);
+
   const buildIntent = useCallback((): EquityOrderIntentInput | null => {
     if (!activeAccountNumber || !sym) return null;
     if (sizingMode === 'shares' && parsedShares <= 0) return null;
     if (sizingMode === 'dollars' && parsedNotionalCents <= 0) return null;
+    if (requiresLimitPrice && limitPriceSubCents <= 0) return null;
+    if (requiresStopPrice && stopPriceSubCents <= 0) return null;
+    const normalizedLimitSubCents = requiresLimitPrice
+      ? roundToTick(limitPriceSubCents, EQUITY_MIN_TICKS, 'nearest')
+      : 0;
+    const normalizedStopSubCents = requiresStopPrice
+      ? roundToTick(stopPriceSubCents, EQUITY_MIN_TICKS, 'nearest')
+      : 0;
     return {
       accountNumber: activeAccountNumber,
       symbol: sym,
       side,
-      orderType: sizingMode === 'dollars' ? 'market' : orderType,
+      orderType: effectiveOrderType,
       ...(sizingMode === 'shares' ? { quantity: parsedShares } : { notionalCents: parsedNotionalCents }),
-      limitPriceSubCents:
-        orderType === 'limit' || orderType === 'stop_limit' ? limitPriceSubCents : 0,
-      ...(orderType === 'stop' || orderType === 'stop_limit'
-        ? { stopPriceSubCents: stopPriceSubCents || spotSubCents }
-        : {}),
-      timeInForce: orderType === 'market' ? 'gfd' : timeInForce,
+      limitPriceSubCents: normalizedLimitSubCents,
+      ...(requiresStopPrice ? { stopPriceSubCents: normalizedStopSubCents } : {}),
+      timeInForce: effectiveOrderType === 'market' ? 'gfd' : timeInForce,
       marketHours,
       skipBrokerReview: true,
       ackWideSpread,
@@ -302,11 +318,12 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
     sizingMode,
     parsedShares,
     parsedNotionalCents,
+    requiresLimitPrice,
+    requiresStopPrice,
     side,
-    orderType,
+    effectiveOrderType,
     limitPriceSubCents,
     stopPriceSubCents,
-    spotSubCents,
     timeInForce,
     marketHours,
     ackWideSpread,
@@ -358,12 +375,34 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
   // Fail-closed until broker equity capabilities confirm place_equity_order is available
   const hasPlaceEquityCap = snapshot?.equityCapabilities?.hasPlaceEquityOrder ?? false;
 
+  const displayLimitSubCents =
+    limitPriceSubCents > 0
+      ? roundToTick(limitPriceSubCents, EQUITY_MIN_TICKS, 'nearest')
+      : limitPriceSubCents;
+  const displayStopSubCents =
+    stopPriceSubCents > 0
+      ? roundToTick(stopPriceSubCents, EQUITY_MIN_TICKS, 'nearest')
+      : stopPriceSubCents;
   const sizingInputKey = sizingMode === 'dollars' ? dollarText : qtyText;
-  const equitySubmitKey = `${activeAccountNumber}:${sym}:${side}:${orderType}:${sizingMode}:${sizingInputKey}:${limitPriceSubCents}:${stopPriceSubCents}:${marketHours}:${timeInForce}:${ackWideSpread ? 1 : 0}:${ackCollarOverride ? 1 : 0}`;
+  const equitySubmitKey = `${activeAccountNumber}:${sym}:${side}:${effectiveOrderType}:${sizingMode}:${sizingInputKey}:${requiresLimitPrice ? displayLimitSubCents : 0}:${requiresStopPrice ? displayStopSubCents : 0}:${marketHours}:${timeInForce}:${ackWideSpread ? 1 : 0}:${ackCollarOverride ? 1 : 0}`;
 
   const handleSubmit = async () => {
     const intent = buildIntent();
     if (!intent || submittingRef.current) return;
+    if (
+      requiresLimitPrice &&
+      intent.limitPriceSubCents !== undefined &&
+      intent.limitPriceSubCents !== limitPriceSubCents
+    ) {
+      updateLimitPrice(intent.limitPriceSubCents);
+    }
+    if (
+      requiresStopPrice &&
+      intent.stopPriceSubCents !== undefined &&
+      intent.stopPriceSubCents !== stopPriceSubCents
+    ) {
+      updateStopPrice(intent.stopPriceSubCents);
+    }
     submittingRef.current = true;
     setSubmitting(true);
     if (!refIdRef.current || refIdRef.current.key !== equitySubmitKey) {
@@ -400,14 +439,17 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
       ? 'bg-[#D4A14B]/15 text-[#E5B869] border-[#D4A14B]/30'
       : 'bg-white/[0.06] text-[#8F95A0] border-white/[0.1]';
 
+  const activeL2Book =
+    l2Book && l2Book.symbol.trim().toUpperCase() === sym ? l2Book : null;
+
   const submitLabel =
     sizingMode === 'dollars'
-      ? `${side === 'buy' ? 'BUY' : 'SELL'} ${privacyMode ? PRIVACY_MASK_AMOUNT : `$${(parsedNotionalCents / 100).toFixed(0)}`} ${sym} MKT`
+      ? `${side === 'buy' ? 'BUY' : 'SELL'} ${privacyMode ? PRIVACY_MASK_AMOUNT : formatCentsDisplay(parsedNotionalCents)} ${sym} MKT`
       : `${orderType === 'smart_chase' ? 'SMART ' : ''}${side === 'buy' ? 'BUY' : 'SELL'} ${privacyMode ? PRIVACY_MASK_QTY : estShares} ${sym}${
           orderType === 'limit' || orderType === 'stop_limit'
-            ? ` @ ${formatSubCentsDisplay(limitPriceSubCents)}`
+            ? ` @ ${formatSubCentsDisplay(displayLimitSubCents)}`
             : orderType === 'stop'
-              ? ` STP ${formatSubCentsDisplay(stopPriceSubCents)}`
+              ? ` STP ${formatSubCentsDisplay(displayStopSubCents)}`
               : ''
         }`;
 
@@ -660,7 +702,7 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
       </div>
 
       {/* Limit Price Controls (Limit / Stop-Limit) */}
-      {(orderType === 'limit' || orderType === 'stop_limit') && (
+      {(effectiveOrderType === 'limit' || effectiveOrderType === 'stop_limit') && (
         <div className="space-y-1">
           <div className="flex items-center justify-between text-2xs text-[#8F95A0]">
             <span>LIMIT PRICE</span>
@@ -733,7 +775,7 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
       )}
 
       {/* Stop Price Controls (Stop / Stop-Limit) */}
-      {(orderType === 'stop' || orderType === 'stop_limit') && (
+      {(effectiveOrderType === 'stop' || effectiveOrderType === 'stop_limit') && (
         <div className="space-y-1">
           <div className="text-2xs text-[#8F95A0]">STOP TRIGGER PRICE</div>
           <div className="flex items-center gap-1">
@@ -798,7 +840,7 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
           <span className="text-2xs text-[#8F95A0]">TIME IN FORCE</span>
           <select
             value={timeInForce}
-            disabled={orderType === 'market'}
+            disabled={effectiveOrderType === 'market'}
             onChange={(e) => setTimeInForce(e.target.value as EquityTimeInForce)}
             className="w-full px-2 py-1 rounded bg-[#111214] border border-white/[0.1] font-mono-num text-2xs text-[#E8EAEE] disabled:opacity-50"
           >
@@ -825,11 +867,12 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
           <div className="px-2 pb-2 grid grid-cols-2 gap-2 font-mono-num text-2xs border-t border-white/[0.06] pt-1.5">
             <div className="space-y-0.5">
               <div className="text-[#26A69A] font-semibold">BIDS</div>
-              {(l2Book?.bids ?? []).slice(0, 5).map((lvl, idx) => (
+              {(activeL2Book?.bids ?? []).slice(0, 5).map((lvl, idx) => (
                 <button
                   key={`b-${idx}`}
                   type="button"
                   onClick={() => {
+                    setSizingMode('shares');
                     setOrderType('limit');
                     updateLimitPrice(lvl.priceSubCents);
                   }}
@@ -842,11 +885,12 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
             </div>
             <div className="space-y-0.5">
               <div className="text-[#D1594D] font-semibold">ASKS</div>
-              {(l2Book?.asks ?? []).slice(0, 5).map((lvl, idx) => (
+              {(activeL2Book?.asks ?? []).slice(0, 5).map((lvl, idx) => (
                 <button
                   key={`a-${idx}`}
                   type="button"
                   onClick={() => {
+                    setSizingMode('shares');
                     setOrderType('limit');
                     updateLimitPrice(lvl.priceSubCents);
                   }}
@@ -933,6 +977,7 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
           isFrozenQuotes ||
           submitting ||
           estShares <= 0 ||
+          missingRequiredPrice ||
           blockingChecks.length > 0
         }
         disabledTitle={
@@ -944,7 +989,9 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
                 ? 'Equity orders not supported on this MCP server'
                 : isFrozenQuotes
                   ? 'Quotes are frozen — refresh telemetry first'
-                  : undefined
+                  : missingRequiredPrice
+                    ? 'Enter a valid limit/stop price before submitting'
+                    : undefined
         }
         onExecute={() => handleSubmit()}
         dataTestId="equity-ticket-submit"

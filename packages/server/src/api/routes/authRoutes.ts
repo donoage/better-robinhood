@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { CockpitSnapshot } from '@better-robinhood/shared';
 import type { OAuthManager } from '../../auth/oauthManager.js';
+import type { EquityExecutionEngine } from '../../execution/equityExecutionEngine.js';
 import type { ExecutionEngine, ToastPayload } from '../../execution/executionEngine.js';
 import type { TriggerEngine } from '../../execution/triggerEngine.js';
 import type { OfficialRobinhoodMcpClient } from '../../mcp/officialMcpClient.js';
@@ -17,6 +18,7 @@ export interface RegisterAuthRoutesDeps {
   oauthManager: OAuthManager;
   mcpClient: OfficialRobinhoodMcpClient;
   executionEngine: ExecutionEngine;
+  equityExecutionEngine?: EquityExecutionEngine;
   triggerEngine: TriggerEngine;
   clock: { now(): number };
   isSimServer: boolean;
@@ -54,6 +56,7 @@ export function registerAuthRoutes(
     oauthManager,
     mcpClient,
     executionEngine,
+    equityExecutionEngine,
     triggerEngine,
     clock,
     isSimServer,
@@ -171,6 +174,7 @@ export function registerAuthRoutes(
       const schemaRes = await mcpClient.connect();
       if (schemaRes.valid) {
         await executionEngine.reconcileOnStartup();
+        await equityExecutionEngine?.reconcileOnStartup();
         triggerEngine.reconcileOnStartup();
         await refreshAll(RequestLane.INTERACTIVE);
       }

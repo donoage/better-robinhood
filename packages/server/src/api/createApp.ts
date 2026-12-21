@@ -2955,14 +2955,22 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     const polledAcct = activeAccountNumber;
     const accountLoaded = Boolean(polledAcct && loadedPositionsAccountNumber === polledAcct);
 
-    const armedSymbols = accountLoaded ? triggerEngine.getArmedUnderlyingSymbols(polledAcct) : [];
+    const armedOptionUnderlyingSymbols = accountLoaded
+      ? triggerEngine.getArmedOptionUnderlyingSymbols(polledAcct)
+      : [];
+    const armedEquitySymbols = accountLoaded
+      ? triggerEngine.getArmedEquitySymbols(polledAcct)
+      : [];
     const armedEvalOptionIds = accountLoaded
       ? new Set(triggerEngine.getArmedOptionIds(polledAcct))
       : new Set<string>();
     const armedWarmOptionIds = accountLoaded
       ? triggerEngine.getArmedOptionIdsForWarmth(polledAcct)
       : [];
-    const hasArmedTriggers = armedSymbols.length > 0 || armedWarmOptionIds.length > 0;
+    const hasArmedTriggers =
+      armedOptionUnderlyingSymbols.length > 0 ||
+      armedEquitySymbols.length > 0 ||
+      armedWarmOptionIds.length > 0;
 
     const ignoreClosed = opts.ignoreMarketClosed ?? isSimServer;
     const nowMs = clock.now();
@@ -2988,12 +2996,34 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       return { q, sym, exp, settle };
     };
 
-    const rthSymbols = ignoreClosed
-      ? armedSymbols
-      : armedSymbols.filter((sym) => {
-          const st = getMarketSessionStatus(nowMs, sym).state;
-          return st === 'REGULAR_OPEN' || st === 'EARLY_CLOSE_SOON';
-        });
+    const liveSymbolSet = new Set<string>();
+    if (ignoreClosed) {
+      for (const sym of armedOptionUnderlyingSymbols) liveSymbolSet.add(sym);
+      for (const sym of armedEquitySymbols) liveSymbolSet.add(sym);
+    } else {
+      for (const sym of armedOptionUnderlyingSymbols) {
+        const st = getMarketSessionStatus(nowMs, sym).state;
+        if (st === 'REGULAR_OPEN' || st === 'EARLY_CLOSE_SOON') {
+          liveSymbolSet.add(sym);
+        }
+      }
+      if (armedEquitySymbols.length > 0) {
+        const eqSession = getEquityMarketSessionStatus(nowMs);
+        const policy = ledger.getRiskPolicy();
+        const equitySessionLive =
+          eqSession.state === 'REGULAR_OPEN' ||
+          eqSession.state === 'EARLY_CLOSE_SOON' ||
+          ((eqSession.state === 'PRE_MARKET' || eqSession.state === 'AFTER_HOURS') &&
+            policy.allowEquityExtendedHours) ||
+          (eqSession.state === 'OVERNIGHT_24H' && policy.allow24HourMarket);
+        if (equitySessionLive) {
+          for (const sym of armedEquitySymbols) {
+            liveSymbolSet.add(sym);
+          }
+        }
+      }
+    }
+    const rthSymbols = [...liveSymbolSet];
 
     const rthOptionIdSet = new Set<string>();
     for (const optId of armedWarmOptionIds) {
@@ -3910,6 +3940,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     oauthManager,
     mcpClient,
     executionEngine,
+    equityExecutionEngine,
     triggerEngine,
     clock,
     isSimServer,
@@ -3929,6 +3960,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       authSessionEpoch += 1;
       accountSwitchSeq += 1;
       (executionEngine as { abortAllActiveChases?: () => void }).abortAllActiveChases?.();
+      equityExecutionEngine.abortAllActiveChases();
       if (activeChainLoadAbort) {
         activeChainLoadAbort.abort();
         activeChainLoadAbort = null;

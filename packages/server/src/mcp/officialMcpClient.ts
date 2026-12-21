@@ -8,6 +8,7 @@ import {
 import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import {
   getEasternParts,
+  getEquityMarketSessionStatus,
   getMarketSessionStatus,
   getMostRecentRegularSessionCloseMs,
   is24HourMarketOpen,
@@ -580,71 +581,128 @@ export function aggregateFiveMinuteBarsTo15Minute(bars: readonly CandleBar[]): C
 }
 
 /**
- * Computes a minute-floored ISO start_time for historical candle queries that stays
- * under Robinhood MCP's 5,000-bar cap while walking past weekends onto Friday's session.
+ * Returns the maximum wall-clock lookback span (in ms) for an equity/option historicals
+ * request that stays strictly below Robinhood MCP's 5,000-bar hard cap on every day of the
+ * week (including Mondays and holiday weekends).
+ *
+ * Robinhood MCP estimates bar counts from the wall-clock calendar span `(end - start)`
+ * rather than trading weekdays, so stepping back by weekdays inflates the span by +48h/+72h
+ * across weekends and trips the 5,000-bar cap on short intraday intervals.
+ */
+export function getMaxSafeEquityLookbackMs(
+  interval: ChartInterval,
+  bounds: ChartBounds | '24_5' = 'regular',
+): number {
+  const HOUR_MS = 3_600_000;
+  const DAY_MS = 86_400_000;
+  const is24x5 = bounds === '24_5';
+  const isExtended = bounds === 'extended';
+
+  switch (interval) {
+    case '15second':
+      // 24_5: 5,760/day -> 18h = 4,320; extended: 3,840/day -> 24h = 3,840; regular: 1,560/day -> 72h = 4,680 (reaches Fri RTH on Mon pre-market)
+      return is24x5 ? 18 * HOUR_MS : isExtended ? 24 * HOUR_MS : 72 * HOUR_MS;
+    case '30second':
+      // 24_5: 2,880/day -> 36h = 4,320; extended: 1,920/day -> 48h = 3,840; regular: 780/day -> 5d = 3,900
+      return is24x5 ? 36 * HOUR_MS : isExtended ? 48 * HOUR_MS : 5 * DAY_MS;
+    case 'minute':
+      // 24_5: 1,440/day -> 3d = 4,320; extended: 960/day -> 4d = 3,840; regular: 390/day -> 10d = 3,900
+      return is24x5 ? 3 * DAY_MS : isExtended ? 4 * DAY_MS : 10 * DAY_MS;
+    case '5minute':
+    case '15minute':
+      // 15minute is fetched upstream as 5minute and aggregated 3:1
+      // 24_5: 288/day -> 15d = 4,320; extended: 192/day -> 22d = 4,224; regular: 78/day -> 35d = 2,730
+      return is24x5 ? 15 * DAY_MS : isExtended ? 22 * DAY_MS : 35 * DAY_MS;
+    case '10minute':
+      // 24_5: 144/day -> 30d = 4,320; extended: 96/day -> 35d = 3,360; regular: 39/day -> 35d = 1,365
+      return is24x5 ? 30 * DAY_MS : 35 * DAY_MS;
+    case '30minute':
+    case 'hour':
+      return 35 * DAY_MS;
+    case '4hour':
+      return 120 * DAY_MS;
+    case 'day':
+      return 220 * DAY_MS;
+    case 'week':
+      return 1095 * DAY_MS;
+    case 'month':
+      return 3650 * DAY_MS;
+  }
+}
+
+function getMostRecentExtendedSessionCloseMs(nowMs: number): number {
+  const todayEt = getEasternParts(nowMs).dateStr;
+  const [y0, m0, d0] = todayEt.split('-').map(Number);
+  if (!y0 || !m0 || !d0) return nowMs;
+
+  for (let daysBack = 0; daysBack <= 10; daysBack++) {
+    // 16:00 UTC is 11:00 EST / 12:00 EDT — strictly inside RTH even on 13:00 ET early-close days.
+    const probeMiddayUtc = Date.UTC(y0, m0 - 1, d0 - daysBack, 16, 0, 0);
+    if (!getEquityMarketSessionStatus(probeMiddayUtc).isRegularHours) continue;
+
+    const et = getEasternParts(probeMiddayUtc);
+    const closeMin = 20 * 60; // 20:00 ET
+    let candidateMs = probeMiddayUtc + (closeMin - et.minutesFromMidnight) * 60_000;
+    const verify = getEasternParts(candidateMs);
+    if (verify.dateStr === et.dateStr && verify.minutesFromMidnight !== closeMin) {
+      candidateMs += (closeMin - verify.minutesFromMidnight) * 60_000;
+    }
+    if (candidateMs <= nowMs) {
+      return candidateMs;
+    }
+  }
+  return nowMs;
+}
+
+/**
+ * Anchors intraday equity historical queries to the most recent completed session close for
+ * `bounds` when that session is currently closed (weekends, US holidays, or off-hours for
+ * `regular`/`extended`), so short intraday lookbacks (`15second`, `30second`, `minute`) never
+ * fall wholly inside empty closed hours.
+ * Interday intervals (`day`/`week`/`month`) always stay at `nowMs`.
+ */
+export function getEquityHistoryAnchorEndMs(
+  nowMs: number,
+  interval: ChartInterval,
+  bounds: ChartBounds | '24_5' = 'regular',
+): number {
+  const isInterday = interval === 'day' || interval === 'week' || interval === 'month';
+  if (isInterday) return nowMs;
+
+  if (bounds === '24_5') {
+    return is24HourMarketOpen(nowMs) ? nowMs : getMostRecentExtendedSessionCloseMs(nowMs);
+  }
+  const eqStatus = getEquityMarketSessionStatus(nowMs);
+  if (bounds === 'regular') {
+    return eqStatus.isRegularHours ? nowMs : getMostRecentRegularSessionCloseMs(nowMs);
+  }
+  // Market-data `extended` bars span 04:00–20:00 ET on trading weekdays (even though
+  // Robinhood's extended-order entry starts at 07:00 ET, where eqStatus is OVERNIGHT_24H).
+  const et = getEasternParts(nowMs);
+  const isExtendedDataWindow =
+    eqStatus.state !== 'CLOSED' &&
+    et.minutesFromMidnight >= 4 * 60 &&
+    et.minutesFromMidnight < 20 * 60;
+  if (eqStatus.isRegularHours || eqStatus.isExtendedHours || isExtendedDataWindow) {
+    return nowMs;
+  }
+  return getMostRecentExtendedSessionCloseMs(nowMs);
+}
+
+/**
+ * Computes a minute-floored (or 15-minute-floored for `15minute`) ISO `start_time`
+ * using the cap-safe wall-clock lookback from `getMaxSafeEquityLookbackMs`.
  */
 export function computeHistoricalStartIso(
   nowMs: number,
   interval: ChartInterval,
   bounds: ChartBounds | '24_5' = 'regular',
 ): string {
-  const is24x5 = bounds === '24_5';
-  if (interval === '15second' && is24x5) {
-    // 16 weekday hours = ~3,840 15-second bars (< Robinhood's 5,000-bar hard cap)
-    let cursorMs = nowMs;
-    let weekdayHoursLeft = 16;
-    let guard = 0;
-    while (weekdayHoursLeft > 0 && guard < 120) {
-      cursorMs -= 3_600_000;
-      const dow = getEasternParts(cursorMs).dayOfWeek;
-      if (dow !== 0 && dow !== 6) {
-        weekdayHoursLeft -= 1;
-      }
-      guard += 1;
-    }
-    return floorIsoToMinute(cursorMs);
+  const startMs = nowMs - getMaxSafeEquityLookbackMs(interval, bounds);
+  if (interval === '15minute') {
+    return floorIsoTo15Minute(startMs);
   }
-  const lookbackTradingDays: Record<ChartInterval, number> = {
-    '15second': bounds === 'extended' ? 1 : 2,
-    '30second': is24x5 ? 1 : bounds === 'extended' ? 2 : 3,
-    minute: is24x5 ? 3 : bounds === 'extended' ? 4 : 11,
-    '5minute': is24x5 ? 13 : 22,
-    '10minute': 22,
-    // 15minute is fetched upstream as 5minute and aggregated 3:1, so match 5minute's cap-safe window
-    '15minute': is24x5 ? 13 : 22,
-    '30minute': 35,
-    hour: 35,
-    '4hour': 120,
-    day: 220,
-    week: 1095,
-    month: 3650,
-  };
-  if (
-    interval === '15second' ||
-    interval === '30second' ||
-    interval === 'minute' ||
-    interval === '5minute' ||
-    interval === '10minute' ||
-    interval === '15minute'
-  ) {
-    let cursorMs = nowMs;
-    let tradingDaysLeft = lookbackTradingDays[interval];
-    const maxGuard = tradingDaysLeft * 2 + 10;
-    let guard = 0;
-    while (tradingDaysLeft > 0 && guard < maxGuard) {
-      cursorMs -= 86_400_000;
-      const dow = getEasternParts(cursorMs).dayOfWeek;
-      if (dow !== 0 && dow !== 6) {
-        tradingDaysLeft -= 1;
-      }
-      guard += 1;
-    }
-    if (interval === '15minute') {
-      return floorIsoTo15Minute(cursorMs);
-    }
-    return floorIsoToMinute(cursorMs);
-  }
-  return floorIsoToMinute(nowMs - lookbackTradingDays[interval] * 86_400_000);
+  return floorIsoToMinute(startMs);
 }
 
 function calendarDaysBetween(fromYmd: string, toYmd: string): number | null {
@@ -1180,10 +1238,10 @@ export class OfficialRobinhoodMcpClient {
       }
 
       const deterministic =
-        /\binsufficient\b|\binvalid\b|\brejected\b|\bnot allowed\b|\bforbidden\b|\bbuying power\b|\bticks?\b|\bnot found\b|\balready cancel|\bcannot cancel|\b(?:market|account|option|position)\s+(?:is\s+)?closed\b|\bexpired\b|\bdisabled\b|\bhttp\s*(?:400|403|404|422)\b|\bstatus\s*:?\s*(?:400|403|404|422)\b|(?<![\d$])\b(?:400|403|404|422)\b(?!\.\d)/i.test(
+        /\binsufficient\b|\binvalid\b|\brejected\b|\bnot allowed\b|\bforbidden\b|\bbuying power\b|\bticks?\b|\bnot found\b|\balready cancel|\bcannot cancel|\b(?:market|account|option|position)\s+(?:is\s+)?closed\b|\bexpired\b|\bdisabled\b|\b(?:http(?:\/\d(?:\.\d)?)?|status(?:[_\s]?code)?|error(?:[_\s]?code)?)\s*["']?\s*[:=]?\s*["']?(?:400|403|404|422)\b/i.test(
           errorText,
         ) &&
-        !/\btimeout\b|\btimed out\b|\btemporarily\b|\bhttp\s*5\d\d\b|\bstatus\s*:?\s*5\d\d\b|(?<![\d$])\b(?:500|502|503|504)\b(?!\.\d)|\bgateway\b|\bunavailable\b/i.test(
+        !/\btimeout\b|\btimed out\b|\btemporarily\b|\bhttp(?:\/\d(?:\.\d)?)?\s*5\d\d\b|\bstatus(?:[_\s]?code)?\s*["']?\s*[:=]?\s*["']?5\d\d\b|(?<![\d$])\b(?:500|502|503|504)\b(?!\.\d)|\bgateway\b|\bunavailable\b/i.test(
           errorText,
         );
 
@@ -2202,16 +2260,28 @@ export class OfficialRobinhoodMcpClient {
 
   private extractIndexSymbolsFromError(err: unknown, candidates: string[]): string[] {
     const msg = err instanceof Error ? err.message : String(err);
-    if (!/market index|get_index_quotes/i.test(msg)) return [];
+    if (!/market index|get_index_(?:quotes|historicals)/i.test(msg)) return [];
     const candidateSet = new Set(candidates.map((c) => c.trim().toUpperCase()));
     const found = new Set<string>();
-    const callMatch = /get_index_quotes[^[]*\[([^\]]+)\]/i.exec(msg);
+    const callMatch = /get_index_(?:quotes|historicals)[^[]*\[([^\]]+)\]/i.exec(msg);
     if (callMatch?.[1]) {
       for (const m of callMatch[1].matchAll(/["']([A-Z0-9.\-^]+)["']/gi)) {
         const sym = m[1]?.trim().toUpperCase();
         if (sym && candidateSet.has(sym)) {
           found.add(sym);
         }
+      }
+    }
+    if (found.size === 0 && /market index/i.test(msg)) {
+      for (const m of msg.matchAll(/["']([A-Z0-9.\-^]+)["']/gi)) {
+        const sym = m[1]?.trim().toUpperCase();
+        if (sym && candidateSet.has(sym)) {
+          found.add(sym);
+        }
+      }
+      if (found.size === 0 && candidates.length === 1) {
+        const only = candidates[0]?.trim().toUpperCase();
+        if (only) found.add(only);
       }
     }
     return [...found];
@@ -2766,20 +2836,89 @@ export class OfficialRobinhoodMcpClient {
       : [];
     const eqSyms = unique.filter((s) => !indexSyms.includes(s));
 
-    const fetchEquities = async (): Promise<void> => {
-      if (eqSyms.length === 0) return;
+    const fetchIndexesIntoOut = async (
+      requestedIdxSyms: string[],
+      confirmKnown = false,
+    ): Promise<void> => {
+      if (requestedIdxSyms.length === 0 || !this.hasTool('get_index_historicals')) return;
+      if (confirmKnown) {
+        for (const sym of requestedIdxSyms) {
+          this.knownIndexSymbols.add(sym);
+          this.knownIndexSymbols.add(resolveIndexQuoteSymbol(sym));
+        }
+      }
+      // When dynamically falling back from an equity query, an equity-sized startTimeIso can
+      // exceed Robinhood's stricter 1,500-interval index cap; clamp or let getIndexHistoricals compute it.
+      let indexStartTimeIso = params.startTimeIso;
+      if (confirmKnown && params.startTimeIso) {
+        if (!params.endTimeIso) {
+          indexStartTimeIso = undefined;
+        } else {
+          const endMs = Date.parse(params.endTimeIso) || this.clock.now();
+          const capStartIso = this.computeIndexHistoricalStartIso(endMs, params.interval);
+          const reqStartMs = Date.parse(params.startTimeIso);
+          const capStartMs = Date.parse(capStartIso);
+          if (Number.isFinite(reqStartMs) && Number.isFinite(capStartMs) && reqStartMs < capStartMs) {
+            indexStartTimeIso = capStartIso;
+          }
+        }
+      }
+      const idxMap = await this.getIndexHistoricals(
+        {
+          symbols: requestedIdxSyms,
+          interval: params.interval,
+          bounds: params.bounds,
+          startTimeIso: indexStartTimeIso,
+          endTimeIso: params.endTimeIso,
+        },
+        lane,
+      );
+      for (const [sym, series] of idxMap.entries()) {
+        this.unknownEquitySymbolsUntil.delete(sym);
+        out.set(sym, series);
+      }
+    };
+
+    const fetchEquitiesIntoOut = async (
+      rawEqSyms: string[],
+      allowIndexFallback: boolean,
+    ): Promise<void> => {
+      if (rawEqSyms.length === 0) return;
       if (this.capabilities && !this.capabilities.hasEquityHistoricals) return;
+
+      const nowBeforeFetch = this.clock.now();
+      // For multi-symbol batches, skip recently confirmed bad symbols (10m negative cache)
+      // so one bad ticker never fails or slows down a batch; single-symbol lookups still probe live.
+      const batchEqSyms =
+        rawEqSyms.length > 1
+          ? rawEqSyms.filter((s) => {
+              const until = this.unknownEquitySymbolsUntil.get(s);
+              if (until !== undefined && nowBeforeFetch < until) return false;
+              if (until !== undefined) this.unknownEquitySymbolsUntil.delete(s);
+              return true;
+            })
+          : rawEqSyms;
+      if (batchEqSyms.length === 0) return;
 
       const bounds = (params.bounds ?? 'regular') as ChartBounds;
       const wants15Min = params.interval === '15minute';
       const upstreamInterval: ChartInterval = wants15Min ? '5minute' : params.interval;
       const nowMs = this.clock.now();
+      const closedSessionAnchorMs =
+        !params.startTimeIso && !params.endTimeIso
+          ? getEquityHistoryAnchorEndMs(nowMs, params.interval, bounds)
+          : nowMs;
+      const isClosedSessionAnchored = closedSessionAnchorMs < nowMs;
       const endTimeIso = params.endTimeIso
         ? wants15Min
           ? ceilIsoTo15Minute(params.endTimeIso, nowMs)
           : floorIsoToMinute(params.endTimeIso)
-        : undefined;
-      const anchorEndMs = endTimeIso ? Date.parse(endTimeIso) || nowMs : nowMs;
+        : isClosedSessionAnchored
+          ? wants15Min
+            ? floorIsoTo15Minute(closedSessionAnchorMs)
+            : floorIsoToMinute(closedSessionAnchorMs)
+          : undefined;
+      const anchorEndMs = endTimeIso ? Date.parse(endTimeIso) || closedSessionAnchorMs : nowMs;
       let startTimeIso = params.startTimeIso
         ? wants15Min
           ? floorIsoTo15Minute(params.startTimeIso)
@@ -2794,7 +2933,7 @@ export class OfficialRobinhoodMcpClient {
       }
 
       const rawArgs: Record<string, unknown> = {
-        symbols: eqSyms,
+        symbols: batchEqSyms,
         start_time: startTimeIso,
         ...(endTimeIso ? { end_time: endTimeIso } : {}),
         interval: upstreamInterval,
@@ -2802,13 +2941,62 @@ export class OfficialRobinhoodMcpClient {
       };
       const args = this.filterArgsBySchema('get_equity_historicals', rawArgs);
       const safeLane = lane === RequestLane.URGENT_TRADING ? RequestLane.INTERACTIVE : lane;
-      const sortedKey = [...eqSyms].sort().join(',');
+      const sortedKey = [...batchEqSyms].sort().join(',');
 
-      const raw = await this.callToolRaw('get_equity_historicals', args, {
-        lane: safeLane,
-        coalesceKey: `get_equity_historicals:${sortedKey}:${upstreamInterval}:${bounds}:${startTimeIso}:${endTimeIso ?? 'now'}`,
-        idempotent: true,
-      });
+      let raw: unknown;
+      try {
+        raw = await this.callToolRaw('get_equity_historicals', args, {
+          lane: safeLane,
+          coalesceKey: `get_equity_historicals:${sortedKey}:${upstreamInterval}:${bounds}:${startTimeIso}:${endTimeIso ?? 'now'}`,
+          idempotent: true,
+        });
+      } catch (err) {
+        if (allowIndexFallback && this.hasTool('get_index_historicals')) {
+          const discoveredIdx = this.extractIndexSymbolsFromError(err, batchEqSyms);
+          if (discoveredIdx.length > 0) {
+            const discoveredSet = new Set(discoveredIdx);
+            const remainingEq = batchEqSyms.filter((s) => !discoveredSet.has(s));
+            const fallbackBranches: Array<Promise<void>> = [
+              fetchIndexesIntoOut(discoveredIdx, true),
+            ];
+            if (remainingEq.length > 0) {
+              fallbackBranches.push(fetchEquitiesIntoOut(remainingEq, false));
+            }
+            await this.runSettledBranches(fallbackBranches);
+            return;
+          }
+        }
+        if (this.isConfirmedUnknownSymbolError(err)) {
+          const failNowMs = this.clock.now();
+          const until = failNowMs + OfficialRobinhoodMcpClient.UNKNOWN_EQUITY_TTL_MS;
+          if (batchEqSyms.length === 1) {
+            this.markUnknownEquitySymbol(batchEqSyms[0]!, until, failNowMs);
+            throw err;
+          }
+          const namedBad = this.extractBadSymbolsFromError(err, batchEqSyms);
+          if (namedBad.length > 0 && namedBad.length < batchEqSyms.length) {
+            for (const b of namedBad) {
+              this.markUnknownEquitySymbol(b, until, failNowMs);
+            }
+            const badSet = new Set(namedBad);
+            const remaining = batchEqSyms.filter((s) => !badSet.has(s));
+            if (remaining.length > 0) {
+              await fetchEquitiesIntoOut(remaining, allowIndexFallback);
+            }
+            return;
+          }
+          // Isolate unknown symbol(s) via binary bisection (O(log N) vs N-way fanout)
+          const mid = Math.ceil(batchEqSyms.length / 2);
+          const left = batchEqSyms.slice(0, mid);
+          const right = batchEqSyms.slice(mid);
+          await this.runSettledBranches([
+            fetchEquitiesIntoOut(left, allowIndexFallback),
+            fetchEquitiesIntoOut(right, allowIndexFallback),
+          ]);
+          return;
+        }
+        throw err;
+      }
 
       const asOfMs = this.clock.now();
       const items = extractArray(raw, ['results', 'historicals', 'data']);
@@ -2819,6 +3007,7 @@ export class OfficialRobinhoodMcpClient {
         const r = item as Record<string, unknown>;
         const symbol = String(r['symbol'] ?? '').trim().toUpperCase();
         if (!symbol) continue;
+        this.unknownEquitySymbolsUntil.delete(symbol);
 
         const rawBars = r['bars'] ?? r['historicals'] ?? r['data_points'] ?? r['candles'];
         if (!Array.isArray(rawBars)) continue;
@@ -2885,26 +3074,9 @@ export class OfficialRobinhoodMcpClient {
       }
     };
 
-    const fetchIndexes = async (): Promise<void> => {
-      if (indexSyms.length === 0) return;
-      const idxMap = await this.getIndexHistoricals(
-        {
-          symbols: indexSyms,
-          interval: params.interval,
-          bounds: params.bounds,
-          startTimeIso: params.startTimeIso,
-          endTimeIso: params.endTimeIso,
-        },
-        lane,
-      );
-      for (const [sym, series] of idxMap.entries()) {
-        out.set(sym, series);
-      }
-    };
-
     const histBranches: Array<Promise<void>> = [];
-    if (eqSyms.length > 0) histBranches.push(fetchEquities());
-    if (indexSyms.length > 0) histBranches.push(fetchIndexes());
+    if (eqSyms.length > 0) histBranches.push(fetchEquitiesIntoOut(eqSyms, true));
+    if (indexSyms.length > 0) histBranches.push(fetchIndexesIntoOut(indexSyms));
     await this.runSettledBranches(histBranches);
     return out;
   }
@@ -3642,6 +3814,7 @@ export class OfficialRobinhoodMcpClient {
     lane: RequestLane = RequestLane.INTERACTIVE,
     bounds: ChartBounds = 'regular',
     signal?: AbortSignal,
+    endTime?: string,
   ): Promise<CandleBar[]> {
     const trimmed = optionId.trim();
     if (!trimmed || !this.hasTool('get_option_historicals')) return [];
@@ -3654,19 +3827,26 @@ export class OfficialRobinhoodMcpClient {
     const fetchForBounds = async (
       reqBounds: ChartBounds,
       reqStartTime: string,
+      reqEndTime?: string,
     ): Promise<CandleBar[]> => {
       const flooredStartTime = wants15Min
         ? floorIsoTo15Minute(reqStartTime)
         : floorIsoToMinute(reqStartTime);
+      const flooredEndTime = reqEndTime
+        ? wants15Min
+          ? floorIsoTo15Minute(reqEndTime)
+          : floorIsoToMinute(reqEndTime)
+        : undefined;
       const args = this.filterArgsBySchema('get_option_historicals', {
         instrument_ids: [trimmed],
         start_time: flooredStartTime,
+        ...(flooredEndTime ? { end_time: flooredEndTime } : {}),
         interval: upstreamInterval,
         bounds: reqBounds,
       });
       const raw = await this.callToolRaw('get_option_historicals', args, {
         lane: safeLane,
-        coalesceKey: `get_option_historicals:${trimmed}:${upstreamInterval}:${reqBounds}:${flooredStartTime}`,
+        coalesceKey: `get_option_historicals:${trimmed}:${upstreamInterval}:${reqBounds}:${flooredStartTime}:${flooredEndTime ?? 'now'}`,
         idempotent: true,
         signal,
       });
@@ -3741,7 +3921,7 @@ export class OfficialRobinhoodMcpClient {
     };
 
     try {
-      const primary = await fetchForBounds(bounds, startTime);
+      const primary = await fetchForBounds(bounds, startTime, endTime);
       if (primary.length > 0 || bounds === 'regular') {
         return primary;
       }
@@ -3758,12 +3938,20 @@ export class OfficialRobinhoodMcpClient {
       // Fall through to 'regular' bounds if upstream rejects extended/24_5 on standard equity options
     }
 
-    const fallbackStart = computeHistoricalStartIso(
-      this.clock.now(),
+    const fallbackNowMs = this.clock.now();
+    const fallbackAnchorMs = getEquityHistoryAnchorEndMs(
+      fallbackNowMs,
       interval as ChartInterval,
       'regular',
     );
-    return fetchForBounds('regular', fallbackStart);
+    const fallbackStart = computeHistoricalStartIso(
+      fallbackAnchorMs,
+      interval as ChartInterval,
+      'regular',
+    );
+    const fallbackEnd =
+      fallbackAnchorMs < fallbackNowMs ? new Date(fallbackAnchorMs).toISOString() : undefined;
+    return fetchForBounds('regular', fallbackStart, fallbackEnd);
   }
 
   async getPendingTradeApprovalsCount(

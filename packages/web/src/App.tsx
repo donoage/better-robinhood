@@ -43,7 +43,10 @@ import {
   type StrikeRadius,
 } from './components/StrikeLadder';
 import { TopBar, type ThemeMode, type WorkspaceView } from './components/TopBar';
-import { useCockpitWebSocket } from './hooks/useCockpitWebSocket';
+import {
+  mergeFresherQuotesIntoIncomingSnapshot,
+  useCockpitWebSocket,
+} from './hooks/useCockpitWebSocket';
 import { useOrderActions } from './hooks/useOrderActions';
 import type { ExecutionSafetyMode } from './hooks/useHoldAction';
 import { useHotkeys } from './hooks/useHotkeys';
@@ -453,7 +456,7 @@ export const App: React.FC = () => {
   const chainCacheRef = useRef<Map<string, CachedChainEntry>>(new Map());
   const chainAbortRef = useRef<AbortController | null>(null);
   const chainReqSeqRef = useRef<number>(0);
-  const snapshotSeqRef = useRef<number>(0);
+  const fullSnapshotSeqRef = useRef<number>(0);
   const pendingAccountOverrideRef = useRef<{ accountNumber: string; untilMs: number } | null>(null);
   const pendingModeOverrideRef = useRef<{ mode: 'READ_ONLY' | 'LIVE'; untilMs: number } | null>(null);
   const recentToastTsRef = useRef<Map<string, number>>(new Map());
@@ -842,11 +845,11 @@ export const App: React.FC = () => {
       if (
         opts.source === 'http' &&
         opts.startSeq !== undefined &&
-        opts.startSeq < snapshotSeqRef.current
+        opts.startSeq < fullSnapshotSeqRef.current
       ) {
         return;
       }
-      snapshotSeqRef.current += 1;
+      fullSnapshotSeqRef.current += 1;
 
       const now = Date.now();
       let next: CockpitSnapshot = incoming;
@@ -966,11 +969,13 @@ export const App: React.FC = () => {
       }
 
       setSnapshot((cur) => {
+        const merged =
+          opts.source === 'http' ? mergeFresherQuotesIntoIncomingSnapshot(cur, next) : next;
         if (preserveCurrentActiveChain && cur?.activeChain) {
-          const heldMap = buildHeldQtyByOptionId(next.optionPositions, next.activeAccountNumber);
-          return { ...next, activeChain: rehydrateChainHeldQty(cur.activeChain, heldMap) };
+          const heldMap = buildHeldQtyByOptionId(merged.optionPositions, merged.activeAccountNumber);
+          return { ...merged, activeChain: rehydrateChainHeldQty(cur.activeChain, heldMap) };
         }
-        return next;
+        return merged;
       });
     },
     [cacheChainSnapshot],
@@ -1017,7 +1022,7 @@ export const App: React.FC = () => {
   const bootstrapSession = useCallback(async () => {
     setAuthState('loading');
     setAuthError(null);
-    const startSeq = snapshotSeqRef.current;
+    const startSeq = fullSnapshotSeqRef.current;
     try {
       const res = await cockpitApi.initSession();
       if (!res.authenticated) {
@@ -1030,7 +1035,7 @@ export const App: React.FC = () => {
         applyIncomingSnapshot(res.snapshot, { source: 'http', startSeq });
       } else {
         try {
-          const snapStartSeq = snapshotSeqRef.current;
+          const snapStartSeq = fullSnapshotSeqRef.current;
           const snap = await cockpitApi.getSnapshot();
           applyIncomingSnapshot(snap, { source: 'http', startSeq: snapStartSeq });
         } catch {
@@ -1071,7 +1076,7 @@ export const App: React.FC = () => {
     authState,
     serverWatchdogGap: snapshot?.serverWatchdogGap,
     snapshotRef,
-    snapshotSeqRef,
+    fullSnapshotSeqRef,
     selectedOptionIdRef,
     focusedOptionIdsRef,
     applyIncomingSnapshot,
@@ -1299,6 +1304,24 @@ export const App: React.FC = () => {
     [snapshot?.optionPositions, snapshot?.activeAccountNumber],
   );
 
+  const activeAccountOptionPositions = useMemo(() => {
+    const list = snapshot?.optionPositions;
+    if (!list || list.length === 0) return EMPTY_OPTION_POSITIONS;
+    const acct = snapshot?.activeAccountNumber;
+    if (!acct) return list;
+    const filtered = list.filter((p) => p.accountNumber === acct);
+    return filtered.length === 0 ? EMPTY_OPTION_POSITIONS : filtered;
+  }, [snapshot?.optionPositions, snapshot?.activeAccountNumber]);
+
+  const activeAccountPriceTriggers = useMemo(() => {
+    const list = snapshot?.priceTriggers;
+    if (!list || list.length === 0) return EMPTY_PRICE_TRIGGERS;
+    const acct = snapshot?.activeAccountNumber;
+    if (!acct) return list;
+    const filtered = list.filter((t) => t.accountNumber === acct);
+    return filtered.length === 0 ? EMPTY_PRICE_TRIGGERS : filtered;
+  }, [snapshot?.priceTriggers, snapshot?.activeAccountNumber]);
+
   const liveActiveChain = useMemo(() => {
     if (!snapshot?.activeChain) return null;
     return rehydrateChainHeldQty(snapshot.activeChain, heldQtyByOptionId);
@@ -1495,7 +1518,7 @@ export const App: React.FC = () => {
   const handleRefresh = useCallback(async () => {
     setIsRefreshing(true);
     setPreviewRefreshNonce((n) => n + 1);
-    const startSeq = snapshotSeqRef.current;
+    const startSeq = fullSnapshotSeqRef.current;
     try {
       const updated = await cockpitApi.refreshNow();
       if (updated) {
@@ -3203,8 +3226,8 @@ export const App: React.FC = () => {
                         activeChainSymbol={snapshot?.activeChain?.symbol ?? 'SPY'}
                         underlyingQuotes={snapshot?.underlyingQuotes}
                         marketPulse={snapshot?.marketPulse}
-                        optionPositions={snapshot?.optionPositions ?? EMPTY_OPTION_POSITIONS}
-                        priceTriggers={snapshot?.priceTriggers ?? EMPTY_PRICE_TRIGGERS}
+                        optionPositions={activeAccountOptionPositions}
+                        priceTriggers={activeAccountPriceTriggers}
                         selectedContractLevels={selectedContractLevels}
                         selectedQuote={liveSelectedQuote}
                         workingOrders={snapshot?.brokerOrders ?? EMPTY_BROKER_ORDERS}

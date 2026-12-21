@@ -489,7 +489,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
       if (transportState === 'READY' && wsStatus === 'open') {
         return {
           label: 'MCP LIVE',
-          dotClass: 'bg-[#26A69A]',
+          dotClass: 'bg-[#26A69A] ring-2 ring-[#26A69A]/25',
           labelClass: 'text-[#F4F5F7]',
           pillClass: 'border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15]',
         };
@@ -497,7 +497,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
       if (transportState === 'AUTH_REQUIRED') {
         return {
           label: 'AUTH',
-          dotClass: 'bg-[#D4A14B]',
+          dotClass: 'bg-[#D4A14B] ring-2 ring-[#D4A14B]/25',
           labelClass: 'text-[#E9D7B2]',
           pillClass: 'border-[#D4A14B]/40 bg-[#D4A14B]/12 hover:bg-[#D4A14B]/18',
         };
@@ -509,7 +509,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
       ) {
         return {
           label: 'RECONNECT',
-          dotClass: 'bg-[#F4F5F7]',
+          dotClass: 'bg-[#F4F5F7] ring-2 ring-white/20',
           labelClass: 'text-[#F4F5F7]',
           pillClass: 'border-white/[0.12] bg-[#1B1D21] hover:bg-white/[0.07]',
         };
@@ -517,14 +517,14 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
       if (transportState === 'DEGRADED' || transportState === 'SCHEMA_MISMATCH') {
         return {
           label: transportState === 'SCHEMA_MISMATCH' ? 'SCHEMA' : 'DEGRADED',
-          dotClass: 'bg-[#D4A14B]',
+          dotClass: 'bg-[#D4A14B] ring-2 ring-[#D4A14B]/25',
           labelClass: 'text-[#D4A14B]',
           pillClass: 'border-[#D4A14B]/40 bg-[#D4A14B]/12 hover:bg-[#D4A14B]/18',
         };
       }
       return {
         label: 'OFFLINE',
-        dotClass: 'bg-[#D1594D]',
+        dotClass: 'bg-[#D1594D] ring-2 ring-[#D1594D]/25',
         labelClass: 'text-[#E06D61]',
         pillClass: 'border-[#D1594D]/45 bg-[#D1594D]/14 hover:bg-[#D1594D]/20',
       };
@@ -581,21 +581,21 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                 setConfirmLiveStep(false);
                 setOpenMenu((m) => (m === 'mode' ? null : 'mode'));
               }}
-              className={`h-7 px-1.5 min-[1120px]:px-2 rounded-md flex items-center gap-1.5 text-data min-[1120px]:text-data font-medium tracking-tight transition-colors whitespace-nowrap ${
+              className={`h-7 px-1.5 min-[1120px]:px-2 rounded-md border flex items-center gap-1.5 text-data font-medium tracking-tight active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 whitespace-nowrap ${
                 openMenu === 'mode'
-                  ? 'bg-white/[0.1] text-[#F4F5F7]'
+                  ? 'border-white/[0.2] bg-white/[0.1] text-[#F4F5F7]'
                   : canRouteLive
-                    ? 'bg-[#26A69A]/[0.1] hover:bg-[#26A69A]/[0.16] text-[#F4F5F7]'
-                    : 'hover:bg-white/[0.06] text-[#F4F5F7]'
+                    ? 'border-[#26A69A]/35 bg-[#26A69A]/[0.1] hover:bg-[#26A69A]/[0.16] hover:border-[#26A69A]/50 text-[#F4F5F7]'
+                    : 'border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#F4F5F7]'
               }`}
             >
               <span
                 aria-hidden="true"
                 className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                   canRouteLive
-                    ? 'bg-[#26A69A]'
+                    ? 'bg-[#26A69A] ring-2 ring-[#26A69A]/25'
                     : isSim
-                      ? 'bg-[#D4A14B]'
+                      ? 'bg-[#D4A14B] ring-2 ring-[#D4A14B]/25'
                       : 'bg-[#9BA1AE]'
                 }`}
               />
@@ -619,7 +619,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                       : 'READ-ONLY'}
               </span>
               <span className="hidden min-[1120px]:inline text-[#7A8190] font-normal">·</span>
-              <span className="hidden min-[1120px]:inline font-mono-num text-data text-[#9BA1AE]">
+              <span className="hidden min-[1120px]:inline font-mono-num tabular-nums text-data text-[#9BA1AE]">
                 {isSwitchingAccount ? (
                   <span className="text-[#D4A14B] animate-pulse">Switching…</span>
                 ) : (
@@ -928,7 +928,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
 
             <div className="leading-tight text-right whitespace-nowrap">
               <div
-                className={`font-mono-num text-xs font-semibold ${
+                className={`font-mono-num tabular-nums text-xs font-semibold ${
                   dayPnlPositive ? 'text-[#26A69A]' : 'text-[#D1594D]'
                 }`}
               >
@@ -939,7 +939,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   : '—'}
               </div>
               <div
-                className={`font-mono-num text-compact ${
+                className={`font-mono-num tabular-nums text-compact ${
                   dayPnlPositive ? 'text-[#26A69A]' : 'text-[#D1594D]'
                 }`}
               >
@@ -948,7 +948,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             </div>
           </div>
 
-          <div className="w-px h-5 bg-white/[0.08] shrink-0" aria-hidden="true" />
+          <div className="w-px h-6 bg-white/[0.08] shrink-0" aria-hidden="true" />
 
           {/* Open Hero OPT BP */}
           <div
@@ -968,7 +968,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             </div>
             <div
               data-testid="topbar-opt-bp"
-              className="font-mono-num text-xs min-[920px]:text-sm min-[1120px]:text-sm font-bold tracking-tight text-[#F4F5F7]"
+              className="font-mono-num tabular-nums text-xs min-[920px]:text-sm min-[1120px]:text-sm font-bold tracking-tight text-[#F4F5F7]"
             >
               {isSwitchingAccount && !portfolio ? (
                 <span className="text-data text-[#9BA1AE] font-medium animate-pulse">
@@ -1004,7 +1004,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             if (!vix && !spx) return null;
             return (
               <div className="hidden min-[1520px]:flex items-center gap-3 shrink-0 whitespace-nowrap">
-                <div className="w-px h-5 bg-white/[0.08] shrink-0" aria-hidden="true" />
+                <div className="w-px h-6 bg-white/[0.08] shrink-0" aria-hidden="true" />
                 {vix && (
                   <div
                     className="leading-none"
@@ -1014,7 +1014,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                       <TickerLogo symbol={vix.symbol} size={13} />
                       <span>VIX</span>
                     </div>
-                    <div className="font-mono-num text-xs font-bold flex items-baseline gap-1">
+                    <div className="font-mono-num tabular-nums text-xs font-bold flex items-baseline gap-1">
                       <span className="text-[#F4F5F7]">
                         {(vix.priceSubCents / SUBCENTS_PER_DOLLAR).toFixed(2)}
                       </span>
@@ -1037,7 +1037,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                       <TickerLogo symbol={spx.symbol} size={13} />
                       <span>SPX</span>
                     </div>
-                    <div className="font-mono-num text-xs font-bold flex items-baseline gap-1">
+                    <div className="font-mono-num tabular-nums text-xs font-bold flex items-baseline gap-1">
                       <span className="text-[#F4F5F7]">
                         {formatIntegerWithCommas(Math.round(spx.priceSubCents / SUBCENTS_PER_DOLLAR))}
                       </span>
@@ -1057,12 +1057,12 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
 
           {/* Open CASH (shown on >=1740px) */}
           <div className="hidden min-[1740px]:flex items-center gap-4 shrink-0 whitespace-nowrap">
-            <div className="w-px h-5 bg-white/[0.08] shrink-0" aria-hidden="true" />
+            <div className="w-px h-6 bg-white/[0.08] shrink-0" aria-hidden="true" />
             <div className="leading-none">
               <div className="text-2xs uppercase tracking-[0.08em] text-[#7A8190] font-semibold mb-0.5">
                 CASH
               </div>
-              <div className="font-mono-num text-sm font-semibold text-[#9BA1AE]">
+              <div className="font-mono-num tabular-nums text-sm font-semibold text-[#9BA1AE]">
                 {portfolio
                   ? privacyMode
                     ? PRIVACY_MASK_AMOUNT
@@ -1162,7 +1162,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             }}
             aria-label="Open keyboard shortcuts guide"
             title="Keyboard Shortcuts Guide (Press ?)"
-            className="hidden min-[1240px]:flex h-7 w-7 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7] items-center justify-center font-mono-num text-xs font-bold active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 shrink-0"
+            className="hidden min-[1240px]:flex h-7 w-7 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7] items-center justify-center font-mono-num text-data font-bold active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 shrink-0"
           >
             ?
           </button>
@@ -1180,10 +1180,12 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
           >
             <Search className="w-3 h-3 shrink-0" strokeWidth={1.65} aria-hidden="true" />
             <span className="hidden lg:inline">Search</span>
-            <kbd className="hidden lg:inline font-mono-num text-compact leading-none px-1 py-0.5 rounded bg-[#141517] border border-white/[0.1] text-[#9BA1AE]">
+            <kbd className="hidden lg:inline-flex items-center justify-center font-mono-num text-2xs font-semibold leading-none px-1.5 py-[3px] rounded-[4px] bg-[#141517] border border-white/[0.11] text-[#8F95A0] shadow-[inset_0_-1px_0_rgba(255,255,255,0.06)]">
               ⌘K
             </kbd>
           </button>
+
+          <div className="hidden min-[1360px]:block w-px h-4 bg-white/[0.08] shrink-0" aria-hidden="true" />
 
           {/* Unified Live Status & Utilities Pill + Popover */}
           <div className="relative shrink-0">
@@ -1481,13 +1483,13 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                     disabled={!policy}
                     onClick={() => setOpenMenu('settings')}
                     aria-label="Risk settings"
-                    className="w-full px-2.5 py-2 rounded-lg hover:bg-white/[0.06] text-[#F4F5F7] flex items-center justify-between transition-colors disabled:opacity-50"
+                    className="w-full px-2.5 py-2 rounded-[6px] hover:bg-white/[0.06] text-[#F4F5F7] flex items-center justify-between transition-colors disabled:opacity-50"
                   >
                     <span className="inline-flex items-center gap-2">
                       <SlidersHorizontal className="w-3.5 h-3.5 text-[#9BA1AE]" />
                       <span>Risk Policy &amp; Caps</span>
                     </span>
-                    <span className="inline-flex items-center gap-1 text-data font-mono-num text-[#9BA1AE]">
+                    <span className="inline-flex items-center gap-1 text-data font-mono-num tabular-nums text-[#9BA1AE]">
                       {effectiveCapCents > 0 &&
                         `≤ ${privacyMode ? PRIVACY_MASK_AMOUNT : formatCentsDisplay(effectiveCapCents)}`}
                       <ChevronRight className="w-3.5 h-3.5 text-[#7A8190]" />
@@ -1501,7 +1503,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                       onOpenAuditDrawer();
                     }}
                     aria-label="Audit log"
-                    className="w-full px-2.5 py-2 rounded-lg hover:bg-white/[0.06] text-[#F4F5F7] flex items-center justify-between transition-colors"
+                    className="w-full px-2.5 py-2 rounded-[6px] hover:bg-white/[0.06] text-[#F4F5F7] flex items-center justify-between transition-colors"
                   >
                     <span className="inline-flex items-center gap-2">
                       <ScrollText className="w-3.5 h-3.5 text-[#9BA1AE]" />
@@ -1517,7 +1519,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                       onOpenAuthModal();
                     }}
                     aria-label="Setup guide and connection"
-                    className="w-full px-2.5 py-2 rounded-lg hover:bg-white/[0.06] text-[#F4F5F7] flex items-center justify-between transition-colors"
+                    className="w-full px-2.5 py-2 rounded-[6px] hover:bg-white/[0.06] text-[#F4F5F7] flex items-center justify-between transition-colors"
                   >
                     <span className="inline-flex items-center gap-2">
                       <BookOpen className="w-3.5 h-3.5 text-[#26A69A]" />
@@ -1533,7 +1535,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                       onOpenHelpModal();
                     }}
                     aria-label="Keyboard shortcuts"
-                    className="w-full px-2.5 py-2 rounded-lg hover:bg-white/[0.06] text-[#F4F5F7] flex items-center justify-between transition-colors"
+                    className="w-full px-2.5 py-2 rounded-[6px] hover:bg-white/[0.06] text-[#F4F5F7] flex items-center justify-between transition-colors"
                   >
                     <span className="inline-flex items-center gap-2">
                       <Keyboard className="w-3.5 h-3.5 text-[#9BA1AE]" />
@@ -1584,7 +1586,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                         .catch(() => {});
                     }}
                     aria-label="Copy redacted diagnostics"
-                    className="w-full px-2.5 py-2 rounded-lg hover:bg-white/[0.06] text-[#F4F5F7] flex items-center justify-between transition-colors"
+                    className="w-full px-2.5 py-2 rounded-[6px] hover:bg-white/[0.06] text-[#F4F5F7] flex items-center justify-between transition-colors"
                   >
                     <span className="inline-flex items-center gap-2">
                       <ClipboardCopy className="w-3.5 h-3.5 text-[#9BA1AE]" />
@@ -1914,7 +1916,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               )}
             </span>
             {!cancelling && (
-              <span className="font-mono-num text-data px-1 py-px rounded bg-black/45 text-[#F4F5F7]">
+              <span className="min-w-[18px] text-center font-mono-num tabular-nums text-compact font-bold px-1 py-[1px] rounded-[4px] bg-black/45 text-[#F4F5F7]">
                 {workingOrderCount}
               </span>
             )}

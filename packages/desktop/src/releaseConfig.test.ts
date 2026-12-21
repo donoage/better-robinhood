@@ -239,11 +239,30 @@ describe('Desktop release & packaging configuration', () => {
     expect(hook).toMatch(/version:\s*FuseVersion\.V1/);
     expect(hook).toMatch(/\[FuseV1Options\.EnableNodeOptionsEnvironmentVariable\]:\s*false/);
     expect(hook).toMatch(/\[FuseV1Options\.EnableNodeCliInspectArguments\]:\s*false/);
+    expect(hook).toMatch(/\[FuseV1Options\.GrantFileProtocolExtraPrivileges\]:\s*false/);
     expect(hook).toMatch(/\[FuseV1Options\.EnableCookieEncryption\]:\s*true/);
     // main.ts spawns the BFF with ELECTRON_RUN_AS_NODE=1, so RunAsNode must stay on.
     expect(hook).toMatch(/\[FuseV1Options\.RunAsNode\]:\s*true/);
     // The staged runtime lives in extraResources, outside asar.
     expect(hook).not.toMatch(/\[FuseV1Options\.OnlyLoadAppFromAsar\]/);
     expect(hook).not.toMatch(/\[FuseV1Options\.EnableEmbeddedAsarIntegrityValidation\]/);
+
+    const smokeSrc = readFileSync(smokeScriptPath, 'utf8');
+    expect(smokeSrc).toContain('GrantFileProtocolExtraPrivileges');
+  });
+
+  it('enforces release tag-to-package.json version parity in packaging and publish jobs', () => {
+    for (const jobName of ['package-mac', 'package-win', 'package-linux', 'publish-release']) {
+      const job = workflow.jobs[jobName];
+      expect(job, `${jobName} must exist`).toBeDefined();
+      const parityStep = (job.steps ?? []).find(
+        (s) => s.name === 'Verify release tag matches package versions',
+      );
+      expect(parityStep, `${jobName} must verify tag/package version parity`).toBeDefined();
+      expect(parityStep?.run).toContain('packages/desktop/package.json');
+    }
+
+    const ciRaw = readFileSync(resolve(workflowsDir, 'ci.yml'), 'utf8');
+    expect(ciRaw).toContain('name: Build & Vitest (Linux)');
   });
 });

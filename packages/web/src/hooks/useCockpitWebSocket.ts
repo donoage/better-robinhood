@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  resolveIndexQuoteSymbol,
   WORKING_ORDER_STATE_SET,
   type CockpitSnapshot,
+  type EquityPosition,
   type OptionContractQuote,
+  type OptionPosition,
   type ServerWatchdogGap,
   type WsServerMessage,
 } from '@better-robinhood/shared';
@@ -35,7 +38,7 @@ export interface UseCockpitWebSocketOptions {
   authState: 'loading' | 'authenticated' | 'unauthorized';
   serverWatchdogGap?: ServerWatchdogGap | null;
   snapshotRef: React.RefObject<CockpitSnapshot | null>;
-  snapshotSeqRef: React.RefObject<number>;
+  fullSnapshotSeqRef: React.RefObject<number>;
   selectedOptionIdRef: React.RefObject<string | null>;
   focusedOptionIdsRef: React.RefObject<string[]>;
   applyIncomingSnapshot: (
@@ -81,6 +84,163 @@ export function recordBoundedFillSoundKey(
 }
 
 /**
+ * Merges an incoming full HTTP snapshot against current client state without regressing
+ * fresher per-contract or per-equity quotes that arrived via WS QUOTE_DELTA while the HTTP
+ * request was in flight.
+ */
+export function mergeFresherQuotesIntoIncomingSnapshot(
+  cur: CockpitSnapshot | null,
+  incoming: CockpitSnapshot,
+): CockpitSnapshot {
+  if (!cur) return incoming;
+
+  let nextActiveChain = incoming.activeChain;
+  if (
+    cur.activeChain &&
+    incoming.activeChain &&
+    resolveIndexQuoteSymbol(cur.activeChain.symbol.trim().toUpperCase()) ===
+      resolveIndexQuoteSymbol(incoming.activeChain.symbol.trim().toUpperCase()) &&
+    cur.activeChain.selectedExpiration === incoming.activeChain.selectedExpiration
+  ) {
+    const curQuotes = new Map<string, OptionContractQuote>();
+    for (const row of cur.activeChain.strikes) {
+      if (row.call) curQuotes.set(row.call.optionId, row.call);
+      if (row.put) curQuotes.set(row.put.optionId, row.put);
+    }
+    let chainChanged = false;
+    let maxAsOfMs = incoming.activeChain.asOfMs;
+    const mergedStrikes = incoming.activeChain.strikes.map((row) => {
+      const curCall = row.call ? curQuotes.get(row.call.optionId) : undefined;
+      const curPut = row.put ? curQuotes.get(row.put.optionId) : undefined;
+      const keepCall =
+        Boolean(curCall && row.call && curCall.quoteAsOfMs > row.call.quoteAsOfMs);
+      const keepPut =
+        Boolean(curPut && row.put && curPut.quoteAsOfMs > row.put.quoteAsOfMs);
+      if (!keepCall && !keepPut) return row;
+      chainChanged = true;
+      if (keepCall && curCall) maxAsOfMs = Math.max(maxAsOfMs, curCall.quoteAsOfMs);
+      if (keepPut && curPut) maxAsOfMs = Math.max(maxAsOfMs, curPut.quoteAsOfMs);
+      return {
+        ...row,
+        call: keepCall && curCall ? curCall : row.call,
+        put: keepPut && curPut ? curPut : row.put,
+      };
+    });
+    if (chainChanged) {
+      nextActiveChain = {
+        ...incoming.activeChain,
+        strikes: mergedStrikes,
+        asOfMs: maxAsOfMs,
+      };
+    }
+  }
+
+  let nextOptionPositions = incoming.optionPositions;
+  if (
+    cur.activeAccountNumber === incoming.activeAccountNumber &&
+    cur.optionPositions.length > 0 &&
+    incoming.optionPositions.length > 0
+  ) {
+    const curOptMap = new Map<string, OptionPosition>();
+    for (const p of cur.optionPositions) {
+      curOptMap.set(`${p.accountNumber}:${p.optionId}`, p);
+    }
+    let optChanged = false;
+    const mergedOpt = incoming.optionPositions.map((pos) => {
+      const curPos = curOptMap.get(`${pos.accountNumber}:${pos.optionId}`);
+      if (
+        !curPos ||
+        curPos.quoteAsOfMs <= pos.quoteAsOfMs ||
+        curPos.quantity !== pos.quantity ||
+        curPos.positionType !== pos.positionType ||
+        curPos.averageCostPerShareSubCents !== pos.averageCostPerShareSubCents
+      ) {
+        return pos;
+      }
+      optChanged = true;
+      return {
+        ...pos,
+        bidSubCents: curPos.bidSubCents,
+        askSubCents: curPos.askSubCents,
+        markSubCents: curPos.markSubCents,
+        lastTradeSubCents: curPos.lastTradeSubCents,
+        marketValueCents: curPos.marketValueCents,
+        unrealizedPnlCents: curPos.unrealizedPnlCents,
+        unrealizedPnlPct: curPos.unrealizedPnlPct,
+        delta: curPos.delta,
+        gamma: curPos.gamma,
+        theta: curPos.theta,
+        vega: curPos.vega,
+        impliedVolatility: curPos.impliedVolatility,
+        quoteAsOfMs: curPos.quoteAsOfMs,
+        overnightMarkOnly: curPos.overnightMarkOnly,
+        overnightStaleRth: curPos.overnightStaleRth,
+      };
+    });
+    if (optChanged) nextOptionPositions = mergedOpt;
+  }
+
+  let nextEquityPositions = incoming.equityPositions;
+  if (
+    cur.activeAccountNumber === incoming.activeAccountNumber &&
+    cur.equityPositions.length > 0 &&
+    incoming.equityPositions.length > 0
+  ) {
+    const curEqMap = new Map<string, EquityPosition>();
+    for (const eq of cur.equityPositions) {
+      curEqMap.set(`${eq.accountNumber}:${eq.symbol.trim().toUpperCase()}`, eq);
+    }
+    let eqChanged = false;
+    const mergedEq = incoming.equityPositions.map((eq) => {
+      const curEq = curEqMap.get(`${eq.accountNumber}:${eq.symbol.trim().toUpperCase()}`);
+      if (
+        !curEq ||
+        (curEq.quoteAsOfMs ?? 0) <= (eq.quoteAsOfMs ?? 0) ||
+        curEq.quantity !== eq.quantity ||
+        curEq.averageCostSubCents !== eq.averageCostSubCents
+      ) {
+        return eq;
+      }
+      eqChanged = true;
+      return {
+        ...eq,
+        lastPriceSubCents: curEq.lastPriceSubCents,
+        bidSubCents: curEq.bidSubCents,
+        askSubCents: curEq.askSubCents,
+        marketValueCents: curEq.marketValueCents,
+        totalPnlCents: curEq.totalPnlCents,
+        totalPnlPct: curEq.totalPnlPct,
+        dayPnlCents: curEq.dayPnlCents,
+        quoteAsOfMs: curEq.quoteAsOfMs,
+      };
+    });
+    if (eqChanged) nextEquityPositions = mergedEq;
+  }
+
+  const nextLastQuotePollMs =
+    (cur.lastQuotePollSuccessMs ?? 0) > (incoming.lastQuotePollSuccessMs ?? 0)
+      ? cur.lastQuotePollSuccessMs
+      : incoming.lastQuotePollSuccessMs;
+
+  if (
+    nextActiveChain === incoming.activeChain &&
+    nextOptionPositions === incoming.optionPositions &&
+    nextEquityPositions === incoming.equityPositions &&
+    nextLastQuotePollMs === incoming.lastQuotePollSuccessMs
+  ) {
+    return incoming;
+  }
+
+  return {
+    ...incoming,
+    activeChain: nextActiveChain,
+    optionPositions: nextOptionPositions,
+    equityPositions: nextEquityPositions,
+    lastQuotePollSuccessMs: nextLastQuotePollMs,
+  };
+}
+
+/**
  * Owns the live WebSocket subscription (`SNAPSHOT`, `QUOTE_DELTA`, `ORDER_UPDATE`, `TOAST`, `HEARTBEAT`,
  * reconnect & auth-lost hooks) and the 35s sleep/disconnect armed-trigger watchdog (both client-side
  * feed/timer stall detection and server-reported `snapshot.serverWatchdogGap` surfacing).
@@ -92,7 +252,7 @@ export function useCockpitWebSocket(
     authState,
     serverWatchdogGap,
     snapshotRef,
-    snapshotSeqRef,
+    fullSnapshotSeqRef,
     selectedOptionIdRef,
     focusedOptionIdsRef,
     applyIncomingSnapshot,
@@ -267,7 +427,6 @@ export function useCockpitWebSocket(
       }
       if (msg.type === 'QUOTE_DELTA') {
         const delta = msg.data;
-        snapshotSeqRef.current += 1;
         lastHeartbeatMsRef.current = delta.serverNowMs;
         setSnapshot((cur) => applyQuoteDeltaToSnapshot(cur, delta));
         if (delta.optionQuotes.length > 0 && selectedOptionIdRef.current) {
@@ -278,8 +437,8 @@ export function useCockpitWebSocket(
       }
       if (msg.type === 'ORDER_STATE_DELTA') {
         const delta = msg.data;
-        snapshotSeqRef.current += 1;
         lastHeartbeatMsRef.current = delta.serverNowMs;
+        fullSnapshotSeqRef.current += 1;
         const curAcct = snapshotRef.current?.activeAccountNumber ?? null;
         if (delta.activeAccountNumber === curAcct) {
           prunePendingCancels(delta.brokerOrders);
@@ -471,7 +630,7 @@ export function useCockpitWebSocket(
         lastWsWallMsRef.current = Date.now();
         alertArmedTriggersAfterGap('WebSocket reconnected', reconnectGapSec);
         // Immediately re-sync live activeChain quotes and server quote focus after WS reconnect
-        const reconnectStartSeq = snapshotSeqRef.current;
+        const reconnectStartSeq = fullSnapshotSeqRef.current;
         void cockpitApi
           .getSnapshot()
           .then((fresh) =>
@@ -503,7 +662,7 @@ export function useCockpitWebSocket(
     setSnapshot,
     setSelectedQuoteFallback,
     setPendingCancels,
-    snapshotSeqRef,
+    fullSnapshotSeqRef,
     selectedOptionIdRef,
     focusedOptionIdsRef,
     privacyModeRef,
@@ -523,7 +682,7 @@ export function useCockpitWebSocket(
       const lastSuccess = snapshotRef.current?.lastPollSuccessMs ?? 0;
       const isWatchdogGap = wsGapMs > ARMED_TRIGGER_WATCHDOG_GAP_MS;
       if (now - lastSuccess > 4_000 || isWatchdogGap) {
-        const startSeq = snapshotSeqRef.current;
+        const startSeq = fullSnapshotSeqRef.current;
         void cockpitApi
           .getSnapshot()
           .then((fresh) =>
@@ -573,7 +732,7 @@ export function useCockpitWebSocket(
     alertArmedTriggersAfterGap,
     pushToast,
     snapshotRef,
-    snapshotSeqRef,
+    fullSnapshotSeqRef,
   ]);
 
   return {

@@ -336,10 +336,30 @@ export function formatSubCentsDisplay(priceSubCents: number): string {
   return `${sign}$${(abs / SUBCENTS_PER_DOLLAR).toFixed(2)}`;
 }
 
+export function formatIntegerWithCommas(n: number): string {
+  if (!Number.isFinite(n)) return '0';
+  const rounded = Math.round(n);
+  const neg = rounded < 0;
+  const s = String(Math.abs(rounded));
+  const len = s.length;
+  if (len <= 3) return neg ? `-${s}` : s;
+  let out = '';
+  const firstGroup = len % 3 || 3;
+  out = s.slice(0, firstGroup);
+  for (let i = firstGroup; i < len; i += 3) {
+    out += ',' + s.slice(i, i + 3);
+  }
+  return neg ? `-${out}` : out;
+}
+
 export function formatCentsDisplay(cents: number, signed = false): string {
-  const abs = Math.abs(cents) / 100;
+  if (!Number.isFinite(cents)) return '$0.00';
   const prefix = cents < 0 ? '-' : signed && cents > 0 ? '+' : '';
-  return `${prefix}$${abs.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const absCents = Math.round(Math.abs(cents));
+  const dollars = Math.floor(absCents / 100);
+  const rem = absCents % 100;
+  const centsStr = rem < 10 ? `0${rem}` : String(rem);
+  return `${prefix}$${formatIntegerWithCommas(dollars)}.${centsStr}`;
 }
 
 /**

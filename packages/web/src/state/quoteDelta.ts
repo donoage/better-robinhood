@@ -2,9 +2,11 @@ import {
   resolveIndexQuoteSymbol,
   type ChainSnapshot,
   type CockpitSnapshot,
+  type EquityPosition,
   type OptionContractQuote,
   type OptionPosition,
   type OrderStateDeltaPayload,
+  type PriceTrigger,
   type QuoteDeltaPayload,
 } from '@better-robinhood/shared';
 
@@ -36,6 +38,135 @@ function isSameOptionQuote(cur: OptionContractQuote, next: OptionContractQuote):
     Boolean(cur.overnightMarkOnly) === Boolean(next.overnightMarkOnly) &&
     Boolean(cur.overnightStaleRth) === Boolean(next.overnightStaleRth)
   );
+}
+
+function isSameOptionPosition(a: OptionPosition, b: OptionPosition): boolean {
+  return (
+    a.optionId === b.optionId &&
+    a.accountNumber === b.accountNumber &&
+    a.dte === b.dte &&
+    a.settleOnOpen === b.settleOnOpen &&
+    a.minTicks.belowTickSubCents === b.minTicks.belowTickSubCents &&
+    a.minTicks.aboveTickSubCents === b.minTicks.aboveTickSubCents &&
+    a.minTicks.cutoffPriceSubCents === b.minTicks.cutoffPriceSubCents &&
+    a.quantity === b.quantity &&
+    a.availableQty === b.availableQty &&
+    a.workingCloseQty === b.workingCloseQty &&
+    a.collateralHeldQty === b.collateralHeldQty &&
+    a.pendingExerciseQty === b.pendingExerciseQty &&
+    a.positionType === b.positionType &&
+    a.averageCostPerShareSubCents === b.averageCostPerShareSubCents &&
+    a.bidSubCents === b.bidSubCents &&
+    a.askSubCents === b.askSubCents &&
+    a.markSubCents === b.markSubCents &&
+    a.lastTradeSubCents === b.lastTradeSubCents &&
+    a.priorCloseSubCents === b.priorCloseSubCents &&
+    a.marketValueCents === b.marketValueCents &&
+    a.unrealizedPnlCents === b.unrealizedPnlCents &&
+    a.unrealizedPnlPct === b.unrealizedPnlPct &&
+    a.delta === b.delta &&
+    a.gamma === b.gamma &&
+    a.theta === b.theta &&
+    a.vega === b.vega &&
+    a.impliedVolatility === b.impliedVolatility &&
+    a.openInterest === b.openInterest &&
+    a.volume === b.volume &&
+    a.quoteAsOfMs === b.quoteAsOfMs &&
+    a.tradable === b.tradable &&
+    Boolean(a.overnightMarkOnly) === Boolean(b.overnightMarkOnly) &&
+    Boolean(a.overnightStaleRth) === Boolean(b.overnightStaleRth)
+  );
+}
+
+function areOptionPositionsEqual(
+  cur: readonly OptionPosition[],
+  next: readonly OptionPosition[],
+): boolean {
+  if (cur === next) return true;
+  if (cur.length !== next.length) return false;
+  for (let i = 0; i < cur.length; i++) {
+    if (!isSameOptionPosition(cur[i]!, next[i]!)) return false;
+  }
+  return true;
+}
+
+function isSameEquityPosition(a: EquityPosition, b: EquityPosition): boolean {
+  return (
+    a.symbol === b.symbol &&
+    a.accountNumber === b.accountNumber &&
+    a.quantity === b.quantity &&
+    a.availableQty === b.availableQty &&
+    a.workingCloseQty === b.workingCloseQty &&
+    a.collateralHeldQty === b.collateralHeldQty &&
+    a.pendingOptionsEventsQty === b.pendingOptionsEventsQty &&
+    a.averageCostSubCents === b.averageCostSubCents &&
+    a.lastPriceSubCents === b.lastPriceSubCents &&
+    a.bidSubCents === b.bidSubCents &&
+    a.askSubCents === b.askSubCents &&
+    a.marketValueCents === b.marketValueCents &&
+    a.totalPnlCents === b.totalPnlCents &&
+    a.totalPnlPct === b.totalPnlPct &&
+    a.dayPnlCents === b.dayPnlCents &&
+    a.quoteAsOfMs === b.quoteAsOfMs &&
+    a.tradable === b.tradable
+  );
+}
+
+function areEquityPositionsEqual(
+  cur: readonly EquityPosition[],
+  next: readonly EquityPosition[],
+): boolean {
+  if (cur === next) return true;
+  if (cur.length !== next.length) return false;
+  for (let i = 0; i < cur.length; i++) {
+    if (!isSameEquityPosition(cur[i]!, next[i]!)) return false;
+  }
+  return true;
+}
+
+function isSamePriceTrigger(a: PriceTrigger, b: PriceTrigger): boolean {
+  return (
+    a.id === b.id &&
+    a.status === b.status &&
+    a.condition === b.condition &&
+    a.priceBasis === b.priceBasis &&
+    a.triggerRole === b.triggerRole &&
+    a.ocoGroupId === b.ocoGroupId &&
+    a.quantity === b.quantity &&
+    a.exitPercent === b.exitPercent &&
+    a.exitStyle === b.exitStyle &&
+    a.confirmTicks === b.confirmTicks &&
+    a.targetUnderlyingSubCents === b.targetUnderlyingSubCents &&
+    a.trailOffsetSubCents === b.trailOffsetSubCents &&
+    a.trailPercentBps === b.trailPercentBps &&
+    a.trailWatermarkSubCents === b.trailWatermarkSubCents &&
+    a.consecutiveHits === b.consecutiveHits &&
+    a.lastObservedUnderlyingSubCents === b.lastObservedUnderlyingSubCents &&
+    a.firedOrderId === b.firedOrderId &&
+    a.statusReason === b.statusReason &&
+    a.updatedAtMs === b.updatedAtMs
+  );
+}
+
+function arePriceTriggersEqual(
+  cur: readonly PriceTrigger[],
+  next: readonly PriceTrigger[],
+): boolean {
+  if (cur === next) return true;
+  if (cur.length !== next.length) return false;
+  for (let i = 0; i < cur.length; i++) {
+    if (!isSamePriceTrigger(cur[i]!, next[i]!)) return false;
+  }
+  return true;
+}
+
+function areNumbersEqual(a: readonly number[], b: readonly number[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 /**
@@ -101,20 +232,38 @@ export function applyQuoteDeltaToSnapshot(
       const nextAsOf = chainMetaMatches
         ? Math.max(cur.activeChain.asOfMs, delta.activeChainUpdate!.asOfMs)
         : Math.max(cur.activeChain.asOfMs, delta.serverNowMs);
-      nextActiveChain = {
-        ...cur.activeChain,
-        strikes: nextStrikes,
-        asOfMs: nextAsOf,
-        ...(chainMetaMatches && delta.activeChainUpdate!.underlyingPriceSubCents !== undefined
-          ? { underlyingPriceSubCents: delta.activeChainUpdate!.underlyingPriceSubCents }
-          : {}),
-        ...(chainMetaMatches && delta.activeChainUpdate!.underlyingChangePct !== undefined
-          ? { underlyingChangePct: delta.activeChainUpdate!.underlyingChangePct }
-          : {}),
-        ...(chainMetaMatches && delta.activeChainUpdate!.underlyingSparkline !== undefined
-          ? { underlyingSparkline: delta.activeChainUpdate!.underlyingSparkline }
-          : {}),
-      };
+      const nextUnderlyingPrice =
+        chainMetaMatches && delta.activeChainUpdate!.underlyingPriceSubCents !== undefined
+          ? delta.activeChainUpdate!.underlyingPriceSubCents
+          : cur.activeChain.underlyingPriceSubCents;
+      const nextUnderlyingChangePct =
+        chainMetaMatches && delta.activeChainUpdate!.underlyingChangePct !== undefined
+          ? delta.activeChainUpdate!.underlyingChangePct
+          : cur.activeChain.underlyingChangePct;
+      const incomingSpark =
+        chainMetaMatches && delta.activeChainUpdate!.underlyingSparkline !== undefined
+          ? delta.activeChainUpdate!.underlyingSparkline
+          : cur.activeChain.underlyingSparkline;
+      const nextSparkline = areNumbersEqual(cur.activeChain.underlyingSparkline, incomingSpark)
+        ? cur.activeChain.underlyingSparkline
+        : incomingSpark;
+
+      const metaChanged =
+        nextAsOf !== cur.activeChain.asOfMs ||
+        nextUnderlyingPrice !== cur.activeChain.underlyingPriceSubCents ||
+        nextUnderlyingChangePct !== cur.activeChain.underlyingChangePct ||
+        nextSparkline !== cur.activeChain.underlyingSparkline;
+
+      if (strikesChanged || metaChanged) {
+        nextActiveChain = {
+          ...cur.activeChain,
+          strikes: nextStrikes,
+          asOfMs: nextAsOf,
+          underlyingPriceSubCents: nextUnderlyingPrice,
+          underlyingChangePct: nextUnderlyingChangePct,
+          underlyingSparkline: nextSparkline,
+        };
+      }
     }
   }
 
@@ -133,6 +282,25 @@ export function applyQuoteDeltaToSnapshot(
     delta.activeAccountNumber === undefined ||
     delta.activeAccountNumber === cur.activeAccountNumber;
 
+  const nextOptionPositions =
+    accountMatches &&
+    delta.optionPositions &&
+    !areOptionPositionsEqual(cur.optionPositions, delta.optionPositions)
+      ? delta.optionPositions
+      : cur.optionPositions;
+  const nextEquityPositions =
+    accountMatches &&
+    delta.equityPositions &&
+    !areEquityPositionsEqual(cur.equityPositions, delta.equityPositions)
+      ? delta.equityPositions
+      : cur.equityPositions;
+  const nextPriceTriggers =
+    accountMatches &&
+    delta.priceTriggers &&
+    !arePriceTriggersEqual(cur.priceTriggers, delta.priceTriggers)
+      ? delta.priceTriggers
+      : cur.priceTriggers;
+
   return {
     ...cur,
     serverNowMs: delta.serverNowMs,
@@ -140,9 +308,9 @@ export function applyQuoteDeltaToSnapshot(
     lastQuotePollSuccessMs: delta.lastQuotePollSuccessMs ?? cur.lastQuotePollSuccessMs,
     activeChain: nextActiveChain,
     underlyingQuotes: nextUnderlyingQuotes,
-    ...(accountMatches && delta.optionPositions ? { optionPositions: delta.optionPositions } : {}),
-    ...(accountMatches && delta.equityPositions ? { equityPositions: delta.equityPositions } : {}),
-    ...(accountMatches && delta.priceTriggers ? { priceTriggers: delta.priceTriggers } : {}),
+    optionPositions: nextOptionPositions,
+    equityPositions: nextEquityPositions,
+    priceTriggers: nextPriceTriggers,
   };
 }
 

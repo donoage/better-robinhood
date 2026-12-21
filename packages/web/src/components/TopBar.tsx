@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { BetterRobinhoodMark } from './BrandMark';
 import {
   formatCentsDisplay,
+  formatIntegerWithCommas,
   SUBCENTS_PER_DOLLAR,
   type CockpitSnapshot,
   type RiskPolicy,
@@ -118,11 +119,43 @@ const FreshnessTicker: React.FC<{
   }, [lastPollSuccessMs]);
 
   useEffect(() => {
-    const id = setInterval(() => {
+    if (lastPollSuccessMs <= 0) return;
+    let id: ReturnType<typeof setInterval> | null = null;
+    const tick = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       setNowMs(Date.now());
-    }, 1_000);
-    return () => clearInterval(id);
-  }, []);
+    };
+    const start = () => {
+      if (id !== null) return;
+      id = setInterval(tick, 1_000);
+    };
+    const stop = () => {
+      if (id !== null) {
+        clearInterval(id);
+        id = null;
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        setNowMs(Date.now());
+        start();
+      } else {
+        stop();
+      }
+    };
+    if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+      start();
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
+    return () => {
+      stop();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
+    };
+  }, [lastPollSuccessMs]);
 
   const freshness = computeFreshness(lastPollSuccessMs, nowMs, staleMs, frozenMs);
 
@@ -172,10 +205,40 @@ const ArmedCountdown: React.FC<{
   useEffect(() => {
     if (isOneClick || expiresAtMs <= 0) return;
     setNowMs(Date.now());
-    const id = setInterval(() => {
-      setNowMs(Date.now());
-    }, 1_000);
-    return () => clearInterval(id);
+    let id: ReturnType<typeof setInterval> | null = null;
+    const start = () => {
+      if (id !== null) return;
+      id = setInterval(() => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+        setNowMs(Date.now());
+      }, 1_000);
+    };
+    const stop = () => {
+      if (id !== null) {
+        clearInterval(id);
+        id = null;
+      }
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        setNowMs(Date.now());
+        start();
+      } else {
+        stop();
+      }
+    };
+    if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+      start();
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibility);
+    }
+    return () => {
+      stop();
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibility);
+      }
+    };
   }, [expiresAtMs, isOneClick]);
 
   const hasTimer = expiresAtMs > 0 && !isOneClick;
@@ -848,9 +911,9 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                       <span className="min-[920px]:hidden">
                         {Math.abs(portfolio.totalValueCents) >= 10_000_000
                           ? formatCompactDollars(portfolio.totalValueCents)
-                          : `${portfolio.totalValueCents < 0 ? '-' : ''}$${Math.round(
-                              Math.abs(portfolio.totalValueCents) / 100,
-                            ).toLocaleString('en-US')}`}
+                          : `${portfolio.totalValueCents < 0 ? '-' : ''}$${formatIntegerWithCommas(
+                              Math.round(Math.abs(portfolio.totalValueCents) / 100),
+                            )}`}
                       </span>
                       <span className="hidden min-[920px]:inline">
                         {formatCompactDollars(portfolio.totalValueCents)}
@@ -919,9 +982,9 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                     <span className="min-[920px]:hidden">
                       {Math.abs(portfolio.optionsBuyingPowerCents) >= 10_000_000
                         ? formatCompactDollars(portfolio.optionsBuyingPowerCents)
-                        : `${portfolio.optionsBuyingPowerCents < 0 ? '-' : ''}$${Math.round(
-                            Math.abs(portfolio.optionsBuyingPowerCents) / 100,
-                          ).toLocaleString('en-US')}`}
+                        : `${portfolio.optionsBuyingPowerCents < 0 ? '-' : ''}$${formatIntegerWithCommas(
+                            Math.round(Math.abs(portfolio.optionsBuyingPowerCents) / 100),
+                          )}`}
                     </span>
                     <span className="hidden min-[920px]:inline">
                       {formatCompactDollars(portfolio.optionsBuyingPowerCents)}
@@ -976,9 +1039,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                     </div>
                     <div className="font-mono-num text-xs font-bold flex items-baseline gap-1">
                       <span className="text-[#F4F5F7]">
-                        {(spx.priceSubCents / SUBCENTS_PER_DOLLAR).toLocaleString('en-US', {
-                          maximumFractionDigits: 0,
-                        })}
+                        {formatIntegerWithCommas(Math.round(spx.priceSubCents / SUBCENTS_PER_DOLLAR))}
                       </span>
                       <span
                         className={`text-compact font-semibold ${
@@ -1147,11 +1208,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             >
               <span
                 aria-hidden="true"
-                className={`inline-flex rounded-full h-2 w-2 shrink-0 ${mcpStatusMeta.dotClass} ${
-                  transportState === 'READY' && wsStatus === 'open'
-                    ? 'motion-safe:animate-pulse'
-                    : ''
-                }`}
+                className={`inline-flex rounded-full h-2 w-2 shrink-0 ${mcpStatusMeta.dotClass}`}
               />
               <span className={`font-mono-num font-semibold ${mcpStatusMeta.labelClass}`}>
                 {mcpStatusMeta.label}
@@ -1864,6 +1921,37 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
           </button>
         </div>
       </header>
+    );
+  },
+  (prev, next) => {
+    for (const k of Object.keys(prev) as Array<keyof TopBarProps>) {
+      if (k === 'snapshot') continue;
+      if (!Object.is(prev[k], next[k])) return false;
+    }
+    for (const k of Object.keys(next) as Array<keyof TopBarProps>) {
+      if (k === 'snapshot' || k in prev) continue;
+      if (!Object.is(prev[k], next[k])) return false;
+    }
+    if (prev.snapshot === next.snapshot) return true;
+    if (!prev.snapshot || !next.snapshot) return false;
+    const ps = prev.snapshot;
+    const ns = next.snapshot;
+    return (
+      ps.accounts === ns.accounts &&
+      ps.activeAccountNumber === ns.activeAccountNumber &&
+      ps.effectiveCaps === ns.effectiveCaps &&
+      ps.isSimServer === ns.isSimServer &&
+      ps.lastPollSuccessMs === ns.lastPollSuccessMs &&
+      ps.lastQuotePollSuccessMs === ns.lastQuotePollSuccessMs &&
+      ps.marketPulse === ns.marketPulse &&
+      ps.marketSessionLabel === ns.marketSessionLabel &&
+      ps.pendingApprovalsCount === ns.pendingApprovalsCount &&
+      ps.policy === ns.policy &&
+      ps.portfolio === ns.portfolio &&
+      ps.priceTriggers === ns.priceTriggers &&
+      ps.rateLimitedUntilMs === ns.rateLimitedUntilMs &&
+      ps.transportMessage === ns.transportMessage &&
+      ps.transportState === ns.transportState
     );
   },
 );

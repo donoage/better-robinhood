@@ -4,6 +4,8 @@ import {
   STANDARD_MIN_TICKS,
   parseDecimalToSubCents,
   formatSubCentsToBrokerPrice,
+  formatIntegerWithCommas,
+  formatCentsDisplay,
   isValidTickPrice,
   roundToTick,
   stepPriceByTicks,
@@ -563,5 +565,24 @@ describe('money & 3-field min_ticks math', () => {
     // AM-settled contract expiring Fri 2026-12-18 stops trading Thu 16:15 ET -> false at Thu 20:06 ET, true for Mon 12/21
     expect(isAllHoursIndexOrderEligible(thu2006Et, 'SPX', '2026-12-18', true)).toBe(false);
     expect(isAllHoursIndexOrderEligible(thu2006Et, 'SPX', '2026-12-21', true)).toBe(true);
+  });
+
+  it('formatIntegerWithCommas and formatCentsDisplay match exact en-US formatting without Intl overhead', () => {
+    expect(formatIntegerWithCommas(0)).toBe('0');
+    expect(formatIntegerWithCommas(999)).toBe('999');
+    expect(formatIntegerWithCommas(1000)).toBe('1,000');
+    expect(formatIntegerWithCommas(1234567)).toBe('1,234,567');
+    expect(formatIntegerWithCommas(-42500)).toBe('-42,500');
+    expect(formatIntegerWithCommas(Number.NaN)).toBe('0');
+
+    expect(formatCentsDisplay(0)).toBe('$0.00');
+    expect(formatCentsDisplay(0, true)).toBe('$0.00');
+    expect(formatCentsDisplay(5)).toBe('$0.05');
+    expect(formatCentsDisplay(123456)).toBe('$1,234.56');
+    expect(formatCentsDisplay(123456, true)).toBe('+$1,234.56');
+    expect(formatCentsDisplay(-123456)).toBe('-$1,234.56');
+    expect(formatCentsDisplay(-123456, true)).toBe('-$1,234.56');
+    expect(formatCentsDisplay(123456789)).toBe('$1,234,567.89');
+    expect(formatCentsDisplay(Number.POSITIVE_INFINITY)).toBe('$0.00');
   });
 });

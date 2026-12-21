@@ -302,4 +302,125 @@ describe('quoteDelta client reducers', () => {
     expect(snapWithQuotePoll.activeChain!.strikes[0]!.call!.overnightStaleRth).toBe(true);
     expect(fallbackWithStaleRth.overnightStaleRth).toBe(true);
   });
+
+  it('preserves referential identity of optionPositions, equityPositions, and priceTriggers on unchanged QUOTE_DELTA and updates on change', () => {
+    const pos = {
+      optionId: 'opt-spy-700c',
+      chainId: 'chain-spy',
+      accountNumber: 'ACCT-B',
+      symbol: 'SPY',
+      strikeSubCents: 7_000_000,
+      expirationDate: '2026-12-17',
+      dte: 1,
+      optionType: 'call' as const,
+      positionType: 'long' as const,
+      quantity: 2,
+      availableQty: 2,
+      workingCloseQty: 0,
+      multiplier: 100,
+      minTicks: PENNY_MIN_TICKS,
+      averageCostPerShareSubCents: 15_000,
+      bidSubCents: 15_000,
+      askSubCents: 15_500,
+      markSubCents: 15_250,
+      lastTradeSubCents: 15_200,
+      priorCloseSubCents: 14_000,
+      marketValueCents: 30_500,
+      unrealizedPnlCents: 500,
+      unrealizedPnlPct: 1.67,
+      delta: 0.48,
+      gamma: 0.05,
+      theta: -0.1,
+      vega: 0.08,
+      impliedVolatility: 0.2,
+      openInterest: 500,
+      volume: 100,
+      quoteAsOfMs: 2_000,
+      tradable: true,
+    };
+    const eqPos = {
+      symbol: 'SPY',
+      accountNumber: 'ACCT-B',
+      quantity: 10,
+      availableQty: 10,
+      workingCloseQty: 0,
+      collateralHeldQty: 0,
+      averageCostSubCents: 6_900_000,
+      lastPriceSubCents: 7_000_000,
+      bidSubCents: 6_999_900,
+      askSubCents: 7_000_100,
+      marketValueCents: 700_000,
+      totalPnlCents: 10_000,
+      totalPnlPct: 1.45,
+      dayPnlCents: 2_000,
+      quoteAsOfMs: 2_000,
+      tradable: true,
+    };
+    const trig = {
+      id: 'trig-1',
+      ocoGroupId: null,
+      accountNumber: 'ACCT-B',
+      optionId: 'opt-spy-700c',
+      contractLabel: 'SPY 12/17 $700C',
+      underlyingSymbol: 'SPY',
+      positionType: 'long' as const,
+      priceBasis: 'UNDERLYING' as const,
+      triggerRole: 'EXIT' as const,
+      quantity: null,
+      condition: 'GTE' as const,
+      targetUnderlyingSubCents: 7_100_000,
+      trailOffsetSubCents: null,
+      trailPercentBps: null,
+      trailWatermarkSubCents: null,
+      exitPercent: 100,
+      exitStyle: 'SMART' as const,
+      confirmTicks: 1,
+      consecutiveHits: 0,
+      lastObservedUnderlyingSubCents: 7_000_000,
+      status: 'ARMED' as const,
+      firedOrderId: null,
+      statusReason: null,
+      createdAtMs: 1_000,
+      updatedAtMs: 2_000,
+    };
+
+    const snap: CockpitSnapshot = {
+      ...makeSnapshot(),
+      optionPositions: [pos],
+      equityPositions: [eqPos],
+      priceTriggers: [trig],
+    };
+
+    const sameDelta: QuoteDeltaPayload = {
+      serverNowMs: 2_500,
+      lastPollSuccessMs: 2_500,
+      activeAccountNumber: 'ACCT-B',
+      optionQuotes: [],
+      underlyingQuotes: { SPY: 7_000_000 },
+      optionPositions: [{ ...pos }],
+      equityPositions: [{ ...eqPos }],
+      priceTriggers: [{ ...trig }],
+    };
+
+    const afterSame = applyQuoteDeltaToSnapshot(snap, sameDelta)!;
+    expect(afterSame.optionPositions).toBe(snap.optionPositions);
+    expect(afterSame.equityPositions).toBe(snap.equityPositions);
+    expect(afterSame.priceTriggers).toBe(snap.priceTriggers);
+
+    const changedDelta: QuoteDeltaPayload = {
+      ...sameDelta,
+      serverNowMs: 3_000,
+      optionPositions: [{ ...pos, markSubCents: 16_000, unrealizedPnlCents: 2_000 }],
+      equityPositions: [{ ...eqPos, lastPriceSubCents: 7_050_000 }],
+      priceTriggers: [{ ...trig, lastObservedUnderlyingSubCents: 7_050_000, updatedAtMs: 3_000 }],
+    };
+
+    const afterChanged = applyQuoteDeltaToSnapshot(afterSame, changedDelta)!;
+    expect(afterChanged.optionPositions).not.toBe(snap.optionPositions);
+    expect(afterChanged.optionPositions[0]!.markSubCents).toBe(16_000);
+    expect(afterChanged.equityPositions).not.toBe(snap.equityPositions);
+    expect(afterChanged.equityPositions[0]!.lastPriceSubCents).toBe(7_050_000);
+    expect(afterChanged.priceTriggers).not.toBe(snap.priceTriggers);
+    expect(afterChanged.priceTriggers[0]!.lastObservedUnderlyingSubCents).toBe(7_050_000);
+  });
 });

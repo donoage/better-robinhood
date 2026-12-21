@@ -222,7 +222,11 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     Array<{ series: ISeriesApi<'Candlestick'> | ISeriesApi<'Area'>; line: IPriceLine }>
   >([]);
   const lastBarRef = useRef<CandleBar | null>(null);
-  const barsRef = useRef<readonly CandleBar[]>([]);
+  const barsRef = useRef<CandleBar[]>([]);
+  const areaHydratedRef = useRef<boolean>(false);
+  const missedHiddenTickRef = useRef<boolean>(false);
+  const [visResumeNonce, setVisResumeNonce] = useState<number>(0);
+  const resizeRafRef = useRef<number | null>(null);
   const isCrosshairActiveRef = useRef<boolean>(false);
   const fittedContextKeyRef = useRef<string>('');
   const userHasInteractedRef = useRef<boolean>(false);
@@ -414,20 +418,6 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       priceLineStyle: LineStyle.Dotted,
     });
 
-    const initPos = isPositiveRef.current;
-    const areaSeries = chart.addSeries(AreaSeries, {
-      visible: false,
-      lineColor: initPos ? palette.upCandle : palette.downCandle,
-      topColor: initPos ? palette.areaTopUp : palette.areaTopDown,
-      bottomColor: initPos ? palette.areaBottomUp : palette.areaBottomDown,
-      lineWidth: 2,
-      priceLineColor: palette.priceLine,
-      priceLineWidth: 1,
-      priceLineStyle: LineStyle.Dotted,
-      crosshairMarkerVisible: true,
-      crosshairMarkerRadius: 3.5,
-    });
-
     const volumeSeries = chart.addSeries(HistogramSeries, {
       priceFormat: { type: 'volume' },
       priceScaleId: '',
@@ -447,29 +437,13 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       crosshairMarkerVisible: false,
     });
 
-    const ema9Series = chart.addSeries(LineSeries, {
-      color: palette.ema9,
-      lineWidth: 1,
-      priceLineVisible: false,
-      lastValueVisible: false,
-      crosshairMarkerVisible: false,
-    });
-
-    const ema20Series = chart.addSeries(LineSeries, {
-      color: palette.ema20,
-      lineWidth: 1,
-      priceLineVisible: false,
-      lastValueVisible: false,
-      crosshairMarkerVisible: false,
-    });
-
     chartRef.current = chart;
     candleSeriesRef.current = candleSeries;
-    areaSeriesRef.current = areaSeries;
+    areaSeriesRef.current = null;
     volumeSeriesRef.current = volumeSeries;
     vwapSeriesRef.current = vwapSeries;
-    ema9SeriesRef.current = ema9Series;
-    ema20SeriesRef.current = ema20Series;
+    ema9SeriesRef.current = null;
+    ema20SeriesRef.current = null;
 
     const handleCrosshairMove = (param: MouseEventParams<Time>) => {
       const targetEl = ohlcvRef.current;
@@ -507,7 +481,10 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
             return;
           }
         } else {
-          const aData = param.seriesData.get(areaSeries) as AreaData<Time> | undefined;
+          const curAreaSeries = areaSeriesRef.current;
+          const aData = curAreaSeries
+            ? (param.seriesData.get(curAreaSeries) as AreaData<Time> | undefined)
+            : undefined;
           if (aData && typeof aData.value === 'number' && typeof param.time === 'number') {
             isCrosshairActiveRef.current = true;
             const bar = findBarAtOrBefore(barsRef.current, param.time);
@@ -780,7 +757,10 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     const handleClick = (param: MouseEventParams<Time>) => {
       const wantPick = pickModeRef.current || Boolean(param.sourceEvent?.shiftKey);
       if (!wantPick || !hasTradablePosRef.current || !param.point) return;
-      const activePriceSeries = chartStyleRef.current === 'area' ? areaSeries : candleSeries;
+      const activePriceSeries =
+        chartStyleRef.current === 'area' && areaSeriesRef.current
+          ? areaSeriesRef.current
+          : candleSeries;
       const price = activePriceSeries.coordinateToPrice(param.point.y);
       if (price === null || !Number.isFinite(price) || price <= 0) return;
       setPickMode(false);
@@ -799,29 +779,36 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
             if (chartRef.current !== chart) return;
             const w = entries[0]?.contentRect?.width ?? 0;
             if (!Number.isFinite(w) || w <= 0) return;
-            const roundedW = Math.round(w);
-            setTileWidth((prev) => (Math.abs(prev - roundedW) >= 8 ? roundedW : prev));
-            const prevW = lastContainerWidthRef.current;
-            if (Math.abs(w - prevW) > 32) {
-              lastContainerWidthRef.current = w;
-              const count = barsRef.current.length;
-              if (!userHasInteractedRef.current && count > 0) {
-                scheduleFitSkipRaf();
-                suppressRangeEmitRef.current = true;
-                try {
-                  const fromIdx =
-                    count > DEFAULT_INITIAL_VISIBLE_BARS ? count - DEFAULT_INITIAL_VISIBLE_BARS : -1;
-                  chart.timeScale().setVisibleLogicalRange({
-                    from: fromIdx,
-                    to: count - 1 + RIGHT_OFFSET_BARS,
-                  });
-                } catch {
-                  // ignore if chart is tearing down or empty
-                } finally {
-                  suppressRangeEmitRef.current = false;
+            if (resizeRafRef.current !== null) {
+              window.cancelAnimationFrame(resizeRafRef.current);
+            }
+            resizeRafRef.current = window.requestAnimationFrame(() => {
+              resizeRafRef.current = null;
+              if (chartRef.current !== chart) return;
+              const roundedW = Math.round(w);
+              setTileWidth((prev) => (Math.abs(prev - roundedW) >= 8 ? roundedW : prev));
+              const prevW = lastContainerWidthRef.current;
+              if (Math.abs(w - prevW) > 32) {
+                lastContainerWidthRef.current = w;
+                const count = barsRef.current.length;
+                if (!userHasInteractedRef.current && count > 0) {
+                  scheduleFitSkipRaf();
+                  suppressRangeEmitRef.current = true;
+                  try {
+                    const fromIdx =
+                      count > DEFAULT_INITIAL_VISIBLE_BARS ? count - DEFAULT_INITIAL_VISIBLE_BARS : -1;
+                    chart.timeScale().setVisibleLogicalRange({
+                      from: fromIdx,
+                      to: count - 1 + RIGHT_OFFSET_BARS,
+                    });
+                  } catch {
+                    // ignore if chart is tearing down or empty
+                  } finally {
+                    suppressRangeEmitRef.current = false;
+                  }
                 }
               }
-            }
+            });
           })
         : null;
     if (resizeObs) resizeObs.observe(el);
@@ -835,6 +822,10 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       if (wheelRafRef.current !== null) {
         window.cancelAnimationFrame(wheelRafRef.current);
         wheelRafRef.current = null;
+      }
+      if (resizeRafRef.current !== null) {
+        window.cancelAnimationFrame(resizeRafRef.current);
+        resizeRafRef.current = null;
       }
       if (fitSkipRafRef.current !== null) {
         window.cancelAnimationFrame(fitSkipRafRef.current);
@@ -1014,7 +1005,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
-    const palette = getOpenMarketChartPalette(isPaper);
+    const palette = getOpenMarketChartPalette(isPaperRef.current);
     chart.applyOptions({
       layout: {
         background: { type: ColorType.Solid, color: palette.canvasBg },
@@ -1056,6 +1047,25 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     vwapSeriesRef.current?.applyOptions({ color: palette.vwap });
     ema9SeriesRef.current?.applyOptions({ color: palette.ema9 });
     ema20SeriesRef.current?.applyOptions({ color: palette.ema20 });
+    const volumeSeries = volumeSeriesRef.current;
+    const curBars = barsRef.current;
+    if (volumeSeries && curBars.length > 0) {
+      const volData: HistogramData<UTCTimestamp>[] = new Array(curBars.length);
+      for (let i = 0; i < curBars.length; i++) {
+        const b = curBars[i]!;
+        volData[i] = {
+          time: b.timeSec as UTCTimestamp,
+          value: b.volume,
+          color: b.close >= b.open ? palette.upVolume : palette.downVolume,
+        };
+      }
+      suppressRangeEmitRef.current = true;
+      try {
+        volumeSeries.setData(volData);
+      } finally {
+        suppressRangeEmitRef.current = false;
+      }
+    }
     watermarkRef.current?.applyOptions({
       lines: [
         {
@@ -1090,21 +1100,82 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     });
   }, [symbol, effectiveSeriesKey, effectiveWatermark]);
 
-  // Toggle Candles | Area series visibility with zero chart rebuild
+  // Toggle Candles | Area series visibility with lazy Area creation & hydration
   useEffect(() => {
+    const chart = chartRef.current;
     const candleSeries = candleSeriesRef.current;
-    const areaSeries = areaSeriesRef.current;
-    if (!candleSeries || !areaSeries) return;
+    if (!chart || !candleSeries) return;
     const isArea = chartStyle === 'area';
+    let areaSeries = areaSeriesRef.current;
+    if (isArea && !areaSeries) {
+      const palette = getOpenMarketChartPalette(isPaperRef.current);
+      const initPos = isPositiveRef.current;
+      areaSeries = chart.addSeries(AreaSeries, {
+        visible: true,
+        lineColor: initPos ? palette.upCandle : palette.downCandle,
+        topColor: initPos ? palette.areaTopUp : palette.areaTopDown,
+        bottomColor: initPos ? palette.areaBottomUp : palette.areaBottomDown,
+        lineWidth: 2,
+        priceLineColor: palette.priceLine,
+        priceLineWidth: 1,
+        priceLineStyle: LineStyle.Dotted,
+        crosshairMarkerVisible: true,
+        crosshairMarkerRadius: 3.5,
+      });
+      areaSeriesRef.current = areaSeries;
+      areaHydratedRef.current = false;
+    }
+    if (isArea && areaSeries && !areaHydratedRef.current && barsRef.current.length > 0) {
+      const src = barsRef.current;
+      const areaData: AreaData<UTCTimestamp>[] = new Array(src.length);
+      for (let i = 0; i < src.length; i++) {
+        const b = src[i]!;
+        areaData[i] = { time: b.timeSec as UTCTimestamp, value: b.close };
+      }
+      suppressRangeEmitRef.current = true;
+      try {
+        areaSeries.setData(areaData);
+      } finally {
+        suppressRangeEmitRef.current = false;
+      }
+      areaHydratedRef.current = true;
+    } else if (isArea && areaSeries && areaHydratedRef.current && barsRef.current.length > 0) {
+      const latest = lastBarRef.current;
+      if (latest) {
+        try {
+          areaSeries.update({
+            time: latest.timeSec as UTCTimestamp,
+            value: latest.close,
+          });
+        } catch {
+          // ignore if out of order
+        }
+      }
+    } else if (!isArea && barsRef.current.length > 0) {
+      const latest = lastBarRef.current;
+      if (latest) {
+        try {
+          candleSeries.update({
+            time: latest.timeSec as UTCTimestamp,
+            open: latest.open,
+            high: latest.high,
+            low: latest.low,
+            close: latest.close,
+          });
+        } catch {
+          // ignore if out of order
+        }
+      }
+    }
     candleSeries.applyOptions({ visible: !isArea });
-    areaSeries.applyOptions({ visible: isArea });
+    areaSeries?.applyOptions({ visible: isArea });
   }, [chartStyle]);
 
   // Dynamically tint AreaSeries teal-jade (>=0%) vs terracotta-coral (<0%) for active theme
   useEffect(() => {
     const areaSeries = areaSeriesRef.current;
     if (!areaSeries) return;
-    const palette = getOpenMarketChartPalette(isPaper);
+    const palette = getOpenMarketChartPalette(isPaperRef.current);
     areaSeries.applyOptions(
       isPositive
         ? {
@@ -1141,11 +1212,14 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     const areaSeries = areaSeriesRef.current;
     const volumeSeries = volumeSeriesRef.current;
     const chart = chartRef.current;
-    if (!candleSeries || !areaSeries || !volumeSeries || !chart) return;
+    if (!candleSeries || !volumeSeries || !chart) return;
 
     if (sanitizedBars.length === 0) {
       candleSeries.setData([]);
-      areaSeries.setData([]);
+      if (areaSeries && areaHydratedRef.current) {
+        areaSeries.setData([]);
+        areaHydratedRef.current = false;
+      }
       volumeSeries.setData([]);
       lastBarRef.current = null;
       barsRef.current = [];
@@ -1153,12 +1227,15 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       return;
     }
 
+    const isAreaMode = chartStyleRef.current === 'area' && Boolean(areaSeries);
     const candleData: CandlestickData<UTCTimestamp>[] = new Array(sanitizedBars.length);
-    const areaData: AreaData<UTCTimestamp>[] = new Array(sanitizedBars.length);
+    const areaData: AreaData<UTCTimestamp>[] | null = isAreaMode
+      ? new Array(sanitizedBars.length)
+      : null;
     const volumeData: HistogramData<UTCTimestamp>[] = new Array(sanitizedBars.length);
     const normalizedForSync: CandleBar[] = new Array(sanitizedBars.length);
 
-    const palette = getOpenMarketChartPalette(isPaper);
+    const palette = getOpenMarketChartPalette(isPaperRef.current);
     const isContractSeries = Boolean(seriesKey?.startsWith('opt:'));
     const liveMutationBounds: ChartBounds =
       isContractSeries && !isGthCurbEligibleSymbol(symbol) ? 'regular' : bounds;
@@ -1194,10 +1271,12 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
         low,
         close,
       };
-      areaData[i] = {
-        time: t,
-        value: close,
-      };
+      if (areaData) {
+        areaData[i] = {
+          time: t,
+          value: close,
+        };
+      }
       volumeData[i] = {
         time: t,
         value: b.volume,
@@ -1216,7 +1295,12 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     suppressRangeEmitRef.current = true;
     try {
       candleSeries.setData(candleData);
-      areaSeries.setData(areaData);
+      if (areaData && areaSeries) {
+        areaSeries.setData(areaData);
+        areaHydratedRef.current = true;
+      } else {
+        areaHydratedRef.current = false;
+      }
       volumeSeries.setData(volumeData);
     } finally {
       suppressRangeEmitRef.current = false;
@@ -1295,7 +1379,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
         suppressRangeEmitRef.current = false;
       }
     }
-  }, [sanitizedBars, symbol, effectiveSeriesKey, interval, bounds, isPaper]);
+  }, [sanitizedBars, symbol, effectiveSeriesKey, interval, bounds]);
 
   // Compute & apply VWAP only when toggled on
   useEffect(() => {
@@ -1317,17 +1401,39 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     vwapSeries.applyOptions({ visible: lineData.length > 0 });
   }, [showVwap, sanitizedBars, interval]);
 
-  // Compute & apply EMA9 + EMA20 only when toggled on
+  // Lazily create & apply EMA9 + EMA20 ONLY when toggled on
   useEffect(() => {
-    const ema9Series = ema9SeriesRef.current;
-    const ema20Series = ema20SeriesRef.current;
-    if (!ema9Series || !ema20Series) return;
+    const chart = chartRef.current;
+    if (!chart) return;
     if (!showEma || sanitizedBars.length === 0) {
-      ema9Series.applyOptions({ visible: false });
-      ema20Series.applyOptions({ visible: false });
-      ema9Series.setData([]);
-      ema20Series.setData([]);
+      if (ema9SeriesRef.current) {
+        ema9SeriesRef.current.applyOptions({ visible: false });
+        ema9SeriesRef.current.setData([]);
+      }
+      if (ema20SeriesRef.current) {
+        ema20SeriesRef.current.applyOptions({ visible: false });
+        ema20SeriesRef.current.setData([]);
+      }
       return;
+    }
+    const palette = getOpenMarketChartPalette(isPaperRef.current);
+    if (!ema9SeriesRef.current) {
+      ema9SeriesRef.current = chart.addSeries(LineSeries, {
+        color: palette.ema9,
+        lineWidth: 1,
+        priceLineVisible: false,
+        lastValueVisible: false,
+        crosshairMarkerVisible: false,
+      });
+    }
+    if (!ema20SeriesRef.current) {
+      ema20SeriesRef.current = chart.addSeries(LineSeries, {
+        color: palette.ema20,
+        lineWidth: 1,
+        priceLineVisible: false,
+        lastValueVisible: false,
+        crosshairMarkerVisible: false,
+      });
     }
     const e9 = computeEma(sanitizedBars, 9)
       .filter((p) => Number.isFinite(p.value))
@@ -1341,15 +1447,33 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
         time: p.timeSec as UTCTimestamp,
         value: p.value,
       }));
-    ema9Series.setData(e9);
-    ema20Series.setData(e20);
-    ema9Series.applyOptions({ visible: e9.length > 0 });
-    ema20Series.applyOptions({ visible: e20.length > 0 });
+    ema9SeriesRef.current.setData(e9);
+    ema20SeriesRef.current.setData(e20);
+    ema9SeriesRef.current.applyOptions({ visible: e9.length > 0 });
+    ema20SeriesRef.current.applyOptions({ visible: e20.length > 0 });
   }, [showEma, sanitizedBars]);
+
+  // Catch up latest live tick immediately when returning from a hidden browser tab
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVis = () => {
+      if (document.visibilityState === 'visible' && missedHiddenTickRef.current) {
+        missedHiddenTickRef.current = false;
+        setVisResumeNonce((n) => n + 1);
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, []);
 
   // Realtime quote ticks: update ONLY the latest active-session bar via candleSeries.update() (120fps, preserves zoom/pan!)
   useEffect(() => {
     if (!liveSpotSubCents || liveSpotSubCents <= 0) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      missedHiddenTickRef.current = true;
+      return;
+    }
+    missedHiddenTickRef.current = false;
     const nowMs = Date.now();
     const isContractSeries = Boolean(seriesKey?.startsWith('opt:'));
     const liveMutationBounds: ChartBounds =
@@ -1377,37 +1501,42 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     const spot = liveSpotSubCents / SUBCENTS_PER_DOLLAR;
     if (!Number.isFinite(spot) || spot <= 0) return;
 
+    const prevUp = lastBar.close >= lastBar.open;
     const updated: CandleBar = {
       ...lastBar,
       high: Math.max(lastBar.high, spot),
       low: Math.min(lastBar.low, spot),
       close: spot,
     };
+    const nextUp = updated.close >= updated.open;
     lastBarRef.current = updated;
     if (barsRef.current.length > 0) {
-      const copy = barsRef.current.slice();
-      copy[copy.length - 1] = updated;
-      barsRef.current = copy;
+      barsRef.current[barsRef.current.length - 1] = updated;
     }
 
     try {
-      candleSeries.update({
-        time: updated.timeSec as UTCTimestamp,
-        open: updated.open,
-        high: updated.high,
-        low: updated.low,
-        close: updated.close,
-      });
-      areaSeriesRef.current?.update({
-        time: updated.timeSec as UTCTimestamp,
-        value: updated.close,
-      });
-      const livePalette = getOpenMarketChartPalette(isPaperRef.current);
-      volumeSeriesRef.current?.update({
-        time: updated.timeSec as UTCTimestamp,
-        value: updated.volume,
-        color: updated.close >= updated.open ? livePalette.upVolume : livePalette.downVolume,
-      });
+      if (chartStyleRef.current === 'area') {
+        areaSeriesRef.current?.update({
+          time: updated.timeSec as UTCTimestamp,
+          value: updated.close,
+        });
+      } else {
+        candleSeries.update({
+          time: updated.timeSec as UTCTimestamp,
+          open: updated.open,
+          high: updated.high,
+          low: updated.low,
+          close: updated.close,
+        });
+      }
+      if (prevUp !== nextUp) {
+        const livePalette = getOpenMarketChartPalette(isPaperRef.current);
+        volumeSeriesRef.current?.update({
+          time: updated.timeSec as UTCTimestamp,
+          value: updated.volume,
+          color: nextUp ? livePalette.upVolume : livePalette.downVolume,
+        });
+      }
     } catch {
       // ignore out-of-order update race during rapid symbol/interval transitions
     }
@@ -1421,7 +1550,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
         updated.volume,
       );
     }
-  }, [liveSpotSubCents]);
+  }, [liveSpotSubCents, visResumeNonce]);
 
   // Sync horizontal price lines (armed triggers & position breakevens) onto the active visible series!
   useEffect(() => {
@@ -1501,7 +1630,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       onPointerCancel={() => {
         tilePointerDownRef.current = null;
       }}
-      className={`relative h-full w-full min-h-0 min-w-0 flex flex-col rounded-[4px] overflow-hidden transition-colors ${
+      className={`relative h-full w-full min-h-0 min-w-0 flex flex-col rounded-[4px] overflow-hidden [contain:style] transition-colors ${
         isPaper ? 'bg-[#F6F3EB]' : 'bg-[#141517]'
       } ${
         pickMode
@@ -1815,7 +1944,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       </div>
 
       {/* Chart Canvas Surface */}
-      <div className={`relative flex-1 min-h-0 w-full overscroll-x-none ${pickMode ? 'cursor-crosshair' : ''}`}>
+      <div className={`relative flex-1 min-h-0 w-full overscroll-x-none [contain:layout_style_paint] ${pickMode ? 'cursor-crosshair' : ''}`}>
         <div ref={containerRef} className="absolute inset-0 overscroll-x-none touch-pan-y" />
 
         {/* Pick-on-chart active banner */}

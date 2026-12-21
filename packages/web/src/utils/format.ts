@@ -1,10 +1,24 @@
 import type React from 'react';
 import { useEffect, useRef, useState } from 'react';
 import {
+  formatCentsDisplay,
+  formatIntegerWithCommas,
   SUBCENTS_PER_DOLLAR,
   type OptionAction,
   type OptionType,
 } from '@better-robinhood/shared';
+
+const enUsMax4Formatter = new Intl.NumberFormat('en-US', { maximumFractionDigits: 4 });
+
+export function formatIntEnUs(value: number): string {
+  return formatIntegerWithCommas(value);
+}
+
+export function formatMax4EnUs(value: number): string {
+  if (!Number.isFinite(value)) return '0';
+  if (Number.isInteger(value)) return formatIntegerWithCommas(value);
+  return enUsMax4Formatter.format(value);
+}
 
 /** RFC 4122 UUIDv4 generator for per-order idempotency `refId` */
 export function generateUuidV4(): string {
@@ -48,10 +62,7 @@ export function formatCompactDollars(cents: number, signed = false): string {
   const prefix = cents < 0 ? '-' : signed && cents > 0 ? '+' : '';
   if (abs >= 1_000_000) return `${prefix}$${(abs / 1_000_000).toFixed(2)}M`;
   if (abs >= 100_000) return `${prefix}$${(abs / 1_000).toFixed(1)}k`;
-  return `${prefix}$${abs.toLocaleString('en-US', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  })}`;
+  return formatCentsDisplay(cents, signed);
 }
 
 export function formatPct(pct: number, signed = true, decimals = 2): string {
@@ -228,6 +239,24 @@ const FLASH_DOWN_BG =
   'radial-gradient(circle at center, rgba(244, 63, 94, 0.38) 0%, rgba(244, 63, 94, 0.08) 100%)';
 const FLASH_DOWN_SHADOW = 'inset 0 0 0 1px rgba(251, 113, 133, 0.52)';
 
+let cachedReducedMotion: boolean | null = null;
+
+function isReducedMotionPreferred(): boolean {
+  if (cachedReducedMotion !== null) return cachedReducedMotion;
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return false;
+  }
+  const mql = window.matchMedia('(prefers-reduced-motion: reduce)');
+  cachedReducedMotion = mql.matches;
+  const onChange = (ev: MediaQueryListEvent) => {
+    cachedReducedMotion = ev.matches;
+  };
+  if (typeof mql.addEventListener === 'function') {
+    mql.addEventListener('change', onChange);
+  }
+  return cachedReducedMotion;
+}
+
 /**
  * Zero-rerender Web Animations API price tick flash hook.
  * Attach the returned ref to a `.tick-flash-overlay` span (or inline price span).
@@ -266,11 +295,8 @@ export function usePriceFlashRef(
 
     const el = elRef.current;
     if (!el || typeof el.animate !== 'function') return;
-    if (
-      typeof window !== 'undefined' &&
-      typeof window.matchMedia === 'function' &&
-      window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    ) {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (isReducedMotionPreferred()) {
       return;
     }
 

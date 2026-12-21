@@ -452,7 +452,8 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
 
   function mergeQuotesIntoEquityPositions(rawPositions: EquityPosition[]): EquityPosition[] {
     if (rawPositions.length === 0) return rawPositions;
-    return rawPositions.map((p) => {
+    let anyChanged = false;
+    const next = rawPositions.map((p) => {
       const upperSym = p.symbol.toUpperCase();
       const eq = equityQuoteCache.get(upperSym);
       const spotSubCents = eq?.lastPriceSubCents ?? underlyingQuotesCache.get(upperSym) ?? 0;
@@ -469,6 +470,18 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         eq && eq.priorCloseSubCents > 0
           ? Math.round(((lastPriceSubCents - eq.priorCloseSubCents) * p.quantity) / 100)
           : p.dayPnlCents;
+      if (
+        p.lastPriceSubCents === lastPriceSubCents &&
+        p.bidSubCents === bidSubCents &&
+        p.askSubCents === askSubCents &&
+        p.marketValueCents === marketValueCents &&
+        p.totalPnlCents === totalPnlCents &&
+        p.totalPnlPct === totalPnlPct &&
+        p.dayPnlCents === dayPnlCents
+      ) {
+        return p;
+      }
+      anyChanged = true;
       return {
         ...p,
         lastPriceSubCents,
@@ -480,6 +493,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         dayPnlCents,
       };
     });
+    return anyChanged ? next : rawPositions;
   }
 
   const MAX_CHART_CACHE_ENTRIES = 200;
@@ -1121,10 +1135,26 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
   let hasEverHadWsClient = false;
   let lastIdleBackgroundTickMs = 0;
   let lastClosedBackgroundTickMs = 0;
+  let lastBroadcastOptionPositions: readonly OptionPosition[] | null = null;
+  let lastBroadcastEquityPositions: readonly EquityPosition[] | null = null;
+  let lastBroadcastPriceTriggersVersion: number | null = null;
+  let lastBroadcastAccountNumber: string | null = null;
+
+  function resetBroadcastDeltaRefs(): void {
+    lastBroadcastOptionPositions = null;
+    lastBroadcastEquityPositions = null;
+    lastBroadcastPriceTriggersVersion = null;
+    lastBroadcastAccountNumber = null;
+  }
 
   function broadcastSnapshot(): void {
     if (wsClients.size === 0) return;
-    broadcastWs({ type: 'SNAPSHOT', data: buildSnapshot() });
+    const snap = buildSnapshot();
+    lastBroadcastOptionPositions = snap.optionPositions;
+    lastBroadcastEquityPositions = snap.equityPositions;
+    lastBroadcastPriceTriggersVersion = ledger.getPriceTriggersVersion();
+    lastBroadcastAccountNumber = snap.activeAccountNumber;
+    broadcastWs({ type: 'SNAPSHOT', data: snap });
   }
 
   function broadcastOrderStateDelta(): void {
@@ -1183,6 +1213,26 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
           }
         : undefined;
 
+    if (lastBroadcastAccountNumber !== activeAccountNumber) {
+      resetBroadcastDeltaRefs();
+      lastBroadcastAccountNumber = activeAccountNumber;
+    }
+
+    const sendOptionPositions =
+      Boolean(params.includeOptionPositions) && optionPositions !== lastBroadcastOptionPositions;
+    const sendEquityPositions =
+      Boolean(params.includeEquityPositions) && equityPositions !== lastBroadcastEquityPositions;
+    const curTriggersVersion = ledger.getPriceTriggersVersion();
+    const sendTriggers =
+      Boolean(params.includeTriggers) && curTriggersVersion !== lastBroadcastPriceTriggersVersion;
+    const latestTriggers = sendTriggers
+      ? triggerEngine.listTriggers(100, activeAccountNumber)
+      : null;
+
+    if (sendOptionPositions) lastBroadcastOptionPositions = optionPositions;
+    if (sendEquityPositions) lastBroadcastEquityPositions = equityPositions;
+    if (sendTriggers) lastBroadcastPriceTriggersVersion = curTriggersVersion;
+
     const data: QuoteDeltaPayload = {
       serverNowMs: clock.now(),
       lastPollSuccessMs,
@@ -1191,11 +1241,9 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       optionQuotes: latestOptionQuotes,
       underlyingQuotes: latestUnderlyingQuotes,
       ...(chainMeta ? { activeChainUpdate: chainMeta } : {}),
-      ...(params.includeOptionPositions ? { optionPositions } : {}),
-      ...(params.includeEquityPositions ? { equityPositions } : {}),
-      ...(params.includeTriggers
-        ? { priceTriggers: triggerEngine.listTriggers(100, activeAccountNumber) }
-        : {}),
+      ...(sendOptionPositions ? { optionPositions } : {}),
+      ...(sendEquityPositions ? { equityPositions } : {}),
+      ...(sendTriggers && latestTriggers ? { priceTriggers: latestTriggers } : {}),
     };
     broadcastWs({ type: 'QUOTE_DELTA', data });
   }
@@ -1928,25 +1976,44 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       }
     }
     let touchedActiveChain = false;
+    let anyRowChanged = false;
     const nextStrikes = activeChain.strikes.map((row) => {
       const freshCall = row.call ? mergedFreshQuotes.get(row.call.optionId) : undefined;
       const freshPut = row.put ? mergedFreshQuotes.get(row.put.optionId) : undefined;
       if (freshCall || freshPut) touchedActiveChain = true;
-      return heldByOptionId
-        ? {
-            ...row,
-            call: freshCall ?? row.call,
-            put: freshPut ?? row.put,
-            heldCallQty: row.call ? (heldByOptionId.get(row.call.optionId) ?? 0) : 0,
-            heldPutQty: row.put ? (heldByOptionId.get(row.put.optionId) ?? 0) : 0,
-          }
-        : {
-            ...row,
-            call: freshCall ?? row.call,
-            put: freshPut ?? row.put,
-          };
+      const nextCall = freshCall ?? row.call;
+      const nextPut = freshPut ?? row.put;
+      const nextHeldCall = heldByOptionId
+        ? (row.call ? (heldByOptionId.get(row.call.optionId) ?? 0) : 0)
+        : row.heldCallQty;
+      const nextHeldPut = heldByOptionId
+        ? (row.put ? (heldByOptionId.get(row.put.optionId) ?? 0) : 0)
+        : row.heldPutQty;
+      if (
+        nextCall === row.call &&
+        nextPut === row.put &&
+        nextHeldCall === row.heldCallQty &&
+        nextHeldPut === row.heldPutQty
+      ) {
+        return row;
+      }
+      anyRowChanged = true;
+      return {
+        ...row,
+        call: nextCall,
+        put: nextPut,
+        heldCallQty: nextHeldCall,
+        heldPutQty: nextHeldPut,
+      };
     });
     if (!touchedActiveChain) return false;
+    if (!anyRowChanged) {
+      activeChain = {
+        ...activeChain,
+        asOfMs: clock.now(),
+      };
+      return true;
+    }
     activeChain = {
       ...activeChain,
       strikes: nextStrikes,
@@ -1991,50 +2058,140 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     const activeAcct = accounts.find((a) => a.accountNumber === activeAccountNumber) ?? null;
     const acctByNum = new Map(accounts.map((a) => [a.accountNumber, a]));
     const nowMs = clock.now();
-    return rawPositions.map((p) => {
+    let anyChanged = rawPositions.length !== optionPositions.length;
+    const prevByKey =
+      rawPositions === optionPositions
+        ? null
+        : new Map(optionPositions.map((p) => [`${p.accountNumber}:${p.optionId}`, p]));
+
+    const next = rawPositions.map((p, idx) => {
+      const prev =
+        rawPositions === optionPositions
+          ? p
+          : prevByKey?.get(`${p.accountNumber}:${p.optionId}`) ?? optionPositions[idx];
       const posAcct = acctByNum.get(p.accountNumber) ?? activeAcct;
       const tradable = Boolean(posAcct?.agenticAllowed && p.tradable);
       const inst = instrumentCache.get(p.optionId);
       const expirationDate = inst?.expirationDate || p.expirationDate;
-      const enrichedBase: OptionPosition = inst
-        ? {
-            ...p,
-            symbol: inst.symbol && inst.symbol !== 'UNKNOWN' ? inst.symbol : p.symbol,
-            strikeSubCents: inst.strikeSubCents > 0 ? inst.strikeSubCents : p.strikeSubCents,
-            optionType: inst.optionType,
-            expirationDate,
-            dte: computeDte(expirationDate, nowMs),
-            minTicks: inst.minTicks,
-            multiplier: inst.multiplier || p.multiplier,
-            tradable,
-            ...(inst.settleOnOpen !== undefined
-              ? { settleOnOpen: inst.settleOnOpen }
-              : p.settleOnOpen !== undefined
-                ? { settleOnOpen: p.settleOnOpen }
-                : {}),
-          }
-        : { ...p, tradable };
+      const dte = inst ? computeDte(expirationDate, nowMs) : p.dte;
       const q = quoteCache.get(p.optionId);
-      if (!q) return enrichedBase;
-      if (q.settleOnOpen !== undefined && enrichedBase.settleOnOpen === undefined) {
-        enrichedBase.settleOnOpen = q.settleOnOpen;
+      const nextMinTicks = inst ? inst.minTicks : p.minTicks;
+      const sameMinTicks =
+        prev !== undefined &&
+        prev.minTicks.belowTickSubCents === nextMinTicks.belowTickSubCents &&
+        prev.minTicks.aboveTickSubCents === nextMinTicks.aboveTickSubCents &&
+        prev.minTicks.cutoffPriceSubCents === nextMinTicks.cutoffPriceSubCents;
+      const noQuoteSettle =
+        inst?.settleOnOpen !== undefined ? inst.settleOnOpen : p.settleOnOpen;
+      if (!q) {
+        if (
+          prev &&
+          prev === p &&
+          prev.tradable === tradable &&
+          sameMinTicks &&
+          prev.settleOnOpen === noQuoteSettle &&
+          (!inst ||
+            (prev.symbol === (inst.symbol && inst.symbol !== 'UNKNOWN' ? inst.symbol : p.symbol) &&
+              prev.strikeSubCents === (inst.strikeSubCents > 0 ? inst.strikeSubCents : p.strikeSubCents) &&
+              prev.optionType === inst.optionType &&
+              prev.expirationDate === expirationDate &&
+              prev.dte === dte &&
+              prev.multiplier === (inst.multiplier || p.multiplier)))
+        ) {
+          return prev;
+        }
+        anyChanged = true;
+        return inst
+          ? {
+              ...p,
+              symbol: inst.symbol && inst.symbol !== 'UNKNOWN' ? inst.symbol : p.symbol,
+              strikeSubCents: inst.strikeSubCents > 0 ? inst.strikeSubCents : p.strikeSubCents,
+              optionType: inst.optionType,
+              expirationDate,
+              dte,
+              minTicks: inst.minTicks,
+              multiplier: inst.multiplier || p.multiplier,
+              tradable,
+              ...(inst.settleOnOpen !== undefined
+                ? { settleOnOpen: inst.settleOnOpen }
+                : p.settleOnOpen !== undefined
+                  ? { settleOnOpen: p.settleOnOpen }
+                  : {}),
+            }
+          : { ...p, tradable };
       }
-      const grossMv = Math.round((q.markSubCents * enrichedBase.quantity * enrichedBase.multiplier) / 100);
-      const signedMv = enrichedBase.positionType === 'long' ? grossMv : -grossMv;
-      const costTotal = Math.round(
-        (enrichedBase.averageCostPerShareSubCents * enrichedBase.quantity * enrichedBase.multiplier) / 100,
-      );
-      const unrealizedPnlCents =
-        enrichedBase.positionType === 'long' ? grossMv - costTotal : costTotal - grossMv;
+
+      const symbol = inst && inst.symbol && inst.symbol !== 'UNKNOWN' ? inst.symbol : p.symbol;
+      const strikeSubCents = inst && inst.strikeSubCents > 0 ? inst.strikeSubCents : p.strikeSubCents;
+      const optionType = inst ? inst.optionType : p.optionType;
+      const multiplier = inst ? inst.multiplier || p.multiplier : p.multiplier;
+      const settleOnOpen =
+        inst?.settleOnOpen !== undefined
+          ? inst.settleOnOpen
+          : p.settleOnOpen !== undefined
+            ? p.settleOnOpen
+            : q.settleOnOpen;
+      const grossMv = Math.round((q.markSubCents * p.quantity * multiplier) / 100);
+      const signedMv = p.positionType === 'long' ? grossMv : -grossMv;
+      const costTotal = Math.round((p.averageCostPerShareSubCents * p.quantity * multiplier) / 100);
+      const unrealizedPnlCents = p.positionType === 'long' ? grossMv - costTotal : costTotal - grossMv;
       const unrealizedPnlPct =
         costTotal > 0 ? Number(((unrealizedPnlCents / costTotal) * 100).toFixed(2)) : 0;
+      const priorCloseSubCents = q.priorCloseSubCents > 0 ? q.priorCloseSubCents : p.priorCloseSubCents;
+      const overnightMarkOnly = q.overnightMarkOnly ? true : undefined;
+      const overnightStaleRth = q.overnightStaleRth ? true : undefined;
+
+      if (
+        prev &&
+        prev === p &&
+        prev.symbol === symbol &&
+        prev.strikeSubCents === strikeSubCents &&
+        prev.optionType === optionType &&
+        prev.expirationDate === expirationDate &&
+        prev.dte === dte &&
+        sameMinTicks &&
+        prev.multiplier === multiplier &&
+        prev.tradable === tradable &&
+        prev.settleOnOpen === settleOnOpen &&
+        prev.bidSubCents === q.bidSubCents &&
+        prev.askSubCents === q.askSubCents &&
+        prev.markSubCents === q.markSubCents &&
+        prev.lastTradeSubCents === q.lastTradeSubCents &&
+        prev.priorCloseSubCents === priorCloseSubCents &&
+        prev.delta === q.delta &&
+        prev.gamma === q.gamma &&
+        prev.theta === q.theta &&
+        prev.vega === q.vega &&
+        prev.impliedVolatility === q.impliedVolatility &&
+        prev.openInterest === q.openInterest &&
+        prev.volume === q.volume &&
+        prev.marketValueCents === signedMv &&
+        prev.unrealizedPnlCents === unrealizedPnlCents &&
+        prev.unrealizedPnlPct === unrealizedPnlPct &&
+        prev.quoteAsOfMs === q.quoteAsOfMs &&
+        prev.overnightMarkOnly === overnightMarkOnly &&
+        prev.overnightStaleRth === overnightStaleRth
+      ) {
+        return prev;
+      }
+
+      anyChanged = true;
       return {
-        ...enrichedBase,
+        ...p,
+        symbol,
+        strikeSubCents,
+        optionType,
+        expirationDate,
+        dte,
+        minTicks: inst ? inst.minTicks : p.minTicks,
+        multiplier,
+        tradable,
+        ...(settleOnOpen !== undefined ? { settleOnOpen } : {}),
         bidSubCents: q.bidSubCents,
         askSubCents: q.askSubCents,
         markSubCents: q.markSubCents,
         lastTradeSubCents: q.lastTradeSubCents,
-        priorCloseSubCents: q.priorCloseSubCents > 0 ? q.priorCloseSubCents : enrichedBase.priorCloseSubCents,
+        priorCloseSubCents,
         delta: q.delta,
         gamma: q.gamma,
         theta: q.theta,
@@ -2046,10 +2203,12 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         unrealizedPnlCents,
         unrealizedPnlPct,
         quoteAsOfMs: q.quoteAsOfMs,
-        ...(q.overnightMarkOnly ? { overnightMarkOnly: true } : { overnightMarkOnly: undefined }),
-        ...(q.overnightStaleRth ? { overnightStaleRth: true } : { overnightStaleRth: undefined }),
+        ...(overnightMarkOnly ? { overnightMarkOnly: true } : { overnightMarkOnly: undefined }),
+        ...(overnightStaleRth ? { overnightStaleRth: true } : { overnightStaleRth: undefined }),
       };
     });
+
+    return anyChanged || rawPositions !== optionPositions ? next : optionPositions;
   }
 
   async function loadChain(
@@ -2787,6 +2946,10 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       rateGovernor.isUrgentSagaActive() ||
       rateGovernor.getRateLimitedUntilMs() !== null
     ) {
+      return;
+    }
+    // O(1) memory fast-path when no browser tabs are connected and no triggers are armed
+    if (wsClients.size === 0 && ledger.findArmedPriceTriggers().length === 0) {
       return;
     }
     const polledAcct = activeAccountNumber;
@@ -4077,7 +4240,8 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     }
     wsClients.add(socket);
     hasEverHadWsClient = true;
-    // Send immediate snapshot on connect
+    // Send immediate snapshot on connect & reset delta refs so existing clients never miss pending updates
+    resetBroadcastDeltaRefs();
     try {
       socket.send(JSON.stringify({ type: 'SNAPSHOT', data: buildSnapshot() } satisfies WsServerMessage));
     } catch {
@@ -4149,18 +4313,29 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       const state = mcpClient.getTransportState();
       if (state === 'READY') {
         void runFastBackgroundTick();
-        void Promise.allSettled([
-          (
-            executionEngine as { retryStuckReconcilingOrders?: () => Promise<void> }
-          ).retryStuckReconcilingOrders?.() ?? Promise.resolve(),
-          equityExecutionEngine.retryStuckReconcilingOrders(),
-        ]).then(() => {
-          try {
-            triggerEngine.reconcileOnStartup();
-          } catch {
-            // Best-effort trigger startup reconciliation
-          }
-        });
+        // O(1) cached fast-path: skip reconciliation promises & SQLite scans when nothing is reconciling/triggered
+        const hasReconciling = ledger.findReconcilingOrSubmittingOrders().length > 0;
+        const hasTriggered = ledger.findTriggeredPriceTriggers().length > 0;
+        if (hasReconciling || hasTriggered) {
+          void Promise.allSettled([
+            hasReconciling
+              ? ((
+                  executionEngine as { retryStuckReconcilingOrders?: () => Promise<void> }
+                ).retryStuckReconcilingOrders?.() ?? Promise.resolve())
+              : Promise.resolve(),
+            hasReconciling
+              ? equityExecutionEngine.retryStuckReconcilingOrders()
+              : Promise.resolve(),
+          ]).then(() => {
+            if (hasTriggered) {
+              try {
+                triggerEngine.reconcileOnStartup();
+              } catch {
+                // Best-effort trigger startup reconciliation
+              }
+            }
+          });
+        }
       } else if (state === 'DEGRADED' && !reconnectInFlight && clock.now() >= nextDegradedReconnectMs) {
         void initializeConnection();
       }

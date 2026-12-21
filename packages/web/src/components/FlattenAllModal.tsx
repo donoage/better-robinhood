@@ -7,7 +7,7 @@ import {
 } from '@better-robinhood/shared';
 import { AlertTriangle, X } from 'lucide-react';
 import { PRIVACY_MASK_AMOUNT, PRIVACY_MASK_QTY, usePrivacyMode } from '../state/privacyMode';
-import { formatStrikeCompact } from '../utils/format';
+import { formatMax4EnUs, formatStrikeCompact } from '../utils/format';
 
 export interface FlattenAllModalProps {
   open: boolean;
@@ -156,7 +156,7 @@ export const FlattenAllModal: React.FC<FlattenAllModalProps> = ({
                       <span className="text-[#33B8AB]">
                         {privacyMode
                           ? `${PRIVACY_MASK_QTY} sh`
-                          : `${p.quantity.toLocaleString('en-US', { maximumFractionDigits: 4 })} sh`}
+                          : `${formatMax4EnUs(p.quantity)} sh`}
                       </span>
                       {(p.collateralHeldQty ?? 0) > 0 && (
                         <span className="ml-1.5 text-2xs text-[#E5B869]">

@@ -24,8 +24,6 @@ import { BetterRobinhoodMark } from './components/BrandMark';
 import { BootSplash } from './components/BootSplash';
 import { ApiError, cockpitApi } from './api/client';
 import { ChainPanel, PINNED_WATCHLIST } from './components/ChainPanel';
-import { EquityTicket } from './components/EquityTicket';
-import { FlattenAllModal } from './components/FlattenAllModal';
 import {
   HoldingsPanel,
   type HoldingsTab,
@@ -98,6 +96,12 @@ const PriceTriggerPopover = React.lazy(() =>
 );
 const RollPositionModal = React.lazy(() =>
   import('./components/RollPositionModal').then((m) => ({ default: m.RollPositionModal })),
+);
+const EquityTicket = React.lazy(() =>
+  import('./components/EquityTicket').then((m) => ({ default: m.EquityTicket })),
+);
+const FlattenAllModal = React.lazy(() =>
+  import('./components/FlattenAllModal').then((m) => ({ default: m.FlattenAllModal })),
 );
 const loadTradeLadder = () =>
   import('./components/TradeLadder').then((m) => ({ default: m.TradeLadder }));
@@ -1200,28 +1204,38 @@ export const App: React.FC = () => {
   );
 
   // Opposite Call/Put quote at same strike for 1-click C ↔ P flip pill (handles SPXW→SPX index aliases)
+  const activeChainSymbolForSibling = snapshot?.activeChain?.symbol ?? null;
+  const activeChainExpForSibling = snapshot?.activeChain?.selectedExpiration ?? null;
+  const activeChainStrikesForSibling = snapshot?.activeChain?.strikes ?? null;
   const siblingQuote: OptionContractQuote | null = useMemo(() => {
-    if (!liveSelectedQuote || !snapshot?.activeChain) return null;
+    if (!liveSelectedQuote || !activeChainSymbolForSibling || !activeChainStrikesForSibling) {
+      return null;
+    }
     if (
-      normalizeIndexSymbol(snapshot.activeChain.symbol) !==
+      normalizeIndexSymbol(activeChainSymbolForSibling) !==
       normalizeIndexSymbol(liveSelectedQuote.symbol)
     ) {
       return null;
     }
-    if (snapshot.activeChain.selectedExpiration !== liveSelectedQuote.expirationDate) {
+    if (activeChainExpForSibling !== liveSelectedQuote.expirationDate) {
       return null;
     }
-    const row = snapshot.activeChain.strikes.find(
+    const row = activeChainStrikesForSibling.find(
       (s) => s.strikeSubCents === liveSelectedQuote.strikeSubCents,
     );
     if (!row) return null;
     return liveSelectedQuote.optionType === 'call' ? row.put : row.call;
-  }, [liveSelectedQuote, snapshot?.activeChain]);
+  }, [
+    liveSelectedQuote,
+    activeChainSymbolForSibling,
+    activeChainExpForSibling,
+    activeChainStrikesForSibling,
+  ]);
 
   const selectedPosition: OptionPosition | null = useMemo(() => {
-    if (!selectedOptionId || !snapshot) return null;
+    if (!selectedOptionId || !snapshot?.optionPositions) return null;
     return snapshot.optionPositions.find((p) => p.optionId === selectedOptionId) ?? null;
-  }, [selectedOptionId, snapshot]);
+  }, [selectedOptionId, snapshot?.optionPositions]);
 
   // Fulfill initial ATM selection or pending chain auto-retarget when WS pushes activeChain
   useEffect(() => {
@@ -3325,17 +3339,25 @@ export const App: React.FC = () => {
                       onToggleTradingMode={handleToggleTradingMode}
                     />
                   ) : (
-                    <EquityTicket
-                      snapshot={snapshot}
-                      symbol={equityTicketSymbol}
-                      spotSubCents={equityTicketSpotSubCents}
-                      position={equityTicketPosition}
-                      safetyMode={safetyMode}
-                      isFrozenQuotes={isFrozenQuotes}
-                      isLiveMode={isLiveMode}
-                      onSubmitEquityOrder={handleSubmitEquityOrder}
-                      onToggleTradingMode={handleToggleTradingMode}
-                    />
+                    <Suspense
+                      fallback={
+                        <div className="h-full w-full flex items-center justify-center text-xs font-mono-num text-[#9BA1AE]">
+                          Loading Shares Ticket…
+                        </div>
+                      }
+                    >
+                      <EquityTicket
+                        snapshot={snapshot}
+                        symbol={equityTicketSymbol}
+                        spotSubCents={equityTicketSpotSubCents}
+                        position={equityTicketPosition}
+                        safetyMode={safetyMode}
+                        isFrozenQuotes={isFrozenQuotes}
+                        isLiveMode={isLiveMode}
+                        onSubmitEquityOrder={handleSubmitEquityOrder}
+                        onToggleTradingMode={handleToggleTradingMode}
+                      />
+                    </Suspense>
                   )}
                 </div>
               </div>
@@ -3383,25 +3405,27 @@ export const App: React.FC = () => {
         </main>
         )}
         {flattenAllModalOpen && (
-          <FlattenAllModal
-            open={flattenAllModalOpen}
-            optionPositions={
-              snapshot?.optionPositions.filter(
-                (p) => !snapshot.activeAccountNumber || p.accountNumber === snapshot.activeAccountNumber,
-              ) ?? []
-            }
-            equityPositions={
-              snapshot?.equityPositions.filter(
-                (p) => !snapshot.activeAccountNumber || p.accountNumber === snapshot.activeAccountNumber,
-              ) ?? []
-            }
-            isFlattening={isFlatteningAll}
-            isLiveMode={isLiveMode}
-            isFrozenQuotes={isFrozenQuotes}
-            serverNowMs={snapshot?.serverNowMs}
-            onCancel={() => setFlattenAllModalOpen(false)}
-            onConfirm={handleConfirmFlattenAll}
-          />
+          <Suspense fallback={null}>
+            <FlattenAllModal
+              open={flattenAllModalOpen}
+              optionPositions={
+                snapshot?.optionPositions.filter(
+                  (p) => !snapshot.activeAccountNumber || p.accountNumber === snapshot.activeAccountNumber,
+                ) ?? []
+              }
+              equityPositions={
+                snapshot?.equityPositions.filter(
+                  (p) => !snapshot.activeAccountNumber || p.accountNumber === snapshot.activeAccountNumber,
+                ) ?? []
+              }
+              isFlattening={isFlatteningAll}
+              isLiveMode={isLiveMode}
+              isFrozenQuotes={isFrozenQuotes}
+              serverNowMs={snapshot?.serverNowMs}
+              onCancel={() => setFlattenAllModalOpen(false)}
+              onConfirm={handleConfirmFlattenAll}
+            />
+          </Suspense>
         )}
         <ToastStack toasts={toasts} onDismiss={dismissToast} />
       </div>

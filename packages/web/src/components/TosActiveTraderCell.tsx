@@ -1,7 +1,6 @@
 import React, {
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -14,6 +13,7 @@ import {
   getEasternParts,
   getEquityMarketSessionStatus,
   getMarketSessionStatus,
+  getTickForPrice,
   isAllHoursIndexOrderEligible,
   PENNY_MIN_TICKS,
   roundToTick,
@@ -52,6 +52,7 @@ import {
   formatCompactDollars,
   formatContractLabel,
   formatDteBadge,
+  formatIntEnUs,
   formatPct,
   formatSubCentsPlain,
   generateUuidV4,
@@ -162,6 +163,8 @@ interface EquityLadderRow {
 const OPTION_QTY_PRESETS = [1, 5, 10, 25] as const;
 const EQUITY_QTY_PRESETS = [100, 300, 500] as const;
 const LADDER_HALF_ROWS = 80; // 161 tick-aligned option rungs: deep range above & below mark in 2×1, 2×2, 2×3, and maximized views
+const DOM_ROW_HEIGHT_PX = 20;
+const DOM_OVERSCAN_ROWS = 8;
 const EQUITY_L2_MAX_LEVELS = 40; // Keep L2 depth-bar normalization & imbalance telemetry capped at 40 levels per side
 const DEFAULT_DOM_SPLIT_PCT = 62;
 const MIN_DOM_SPLIT_PCT = 35;
@@ -197,7 +200,7 @@ function formatCompactTelemetryDollars(cents: number, signed = false): string {
   if (abs >= 1_000_000) return `${prefix}$${(abs / 1_000_000).toFixed(1)}M`;
   if (abs >= 10_000) return `${prefix}$${(abs / 1_000).toFixed(1)}k`;
   if (abs >= 100 || Math.abs(abs - Math.round(abs)) < 0.005) {
-    return `${prefix}$${Math.round(abs).toLocaleString('en-US')}`;
+    return `${prefix}$${formatIntEnUs(Math.round(abs))}`;
   }
   return formatCompactDollars(cents, signed);
 }
@@ -246,7 +249,8 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
     );
     const isAccountTradable = Boolean(activeAccount?.agenticAllowed);
 
-    const nowMs = snapshot?.serverNowMs ?? Date.now();
+    const rawNowMs = snapshot?.serverNowMs ?? Date.now();
+    const nowMs = Math.floor(rawNowMs / 60_000) * 60_000;
     const todayDate = useMemo(() => getEasternParts(nowMs).dateStr, [nowMs]);
 
     const [qty, setQty] = useState<number>(() => (mode === 'equity' ? 100 : 1));
@@ -273,11 +277,16 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
     const [symbolDraft, setSymbolDraft] = useState<string>(equitySymbol);
     const symbolInputRef = useRef<HTMLInputElement | null>(null);
 
-    // Anchor price & DOM scroll refs for auto-centering
+    // Anchor price & virtualized DOM scroll state for zero-reflow auto-centering
     const [anchorSubCents, setAnchorSubCents] = useState<number>(0);
     const [isHoveringDom, setIsHoveringDom] = useState<boolean>(false);
+    const [domScrollTop, setDomScrollTop] = useState<number>(0);
+    const [domViewportHeight, setDomViewportHeight] = useState<number>(320);
     const domScrollRef = useRef<HTMLDivElement | null>(null);
-    const centerRowRef = useRef<HTMLDivElement | null>(null);
+    const domScrollTopRef = useRef<number>(0);
+    const domViewportHeightRef = useRef<number>(320);
+    const domScrollRafRef = useRef<number | null>(null);
+    const lastCenteredKeyRef = useRef<string>('');
     const splitContainerRef = useRef<HTMLDivElement | null>(null);
     const lastOptionIdRef = useRef<string | null>(null);
     const lastEquitySymRef = useRef<string>(equitySymbol);
@@ -316,6 +325,10 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       return () => {
         if (statusTimerRef.current !== null) {
           clearTimeout(statusTimerRef.current);
+        }
+        if (domScrollRafRef.current !== null) {
+          window.cancelAnimationFrame(domScrollRafRef.current);
+          domScrollRafRef.current = null;
         }
         dragCleanupRef.current?.();
       };
@@ -449,7 +462,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         ? roundToTick(position.averageCostPerShareSubCents, minTicks, 'nearest')
         : 0;
 
-    // Keep anchor centered on option switch or when not hovering
+    // Keep anchor stable unless switching contracts, initializing, or mark drifts outside the middle band
     useEffect(() => {
       if (mode !== 'option') return;
       const optId = quote?.optionId ?? null;
@@ -469,7 +482,14 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         setAnchorSubCents(targetCenter);
         return;
       }
-      if (!isHoveringDom && targetCenter > 0) {
+      if (isHoveringDom || targetCenter <= 0) return;
+      if (anchorSubCents <= 0) {
+        setAnchorSubCents(targetCenter);
+        return;
+      }
+      const tickStep = Math.max(minTickFloor, getTickForPrice(anchorSubCents, minTicks));
+      const halfBand = Math.floor(LADDER_HALF_ROWS / 2) * tickStep;
+      if (Math.abs(targetCenter - anchorSubCents) > halfBand) {
         setAnchorSubCents(targetCenter);
       }
     }, [
@@ -481,6 +501,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       minTicks,
       minTickFloor,
       isHoveringDom,
+      anchorSubCents,
     ]);
 
     const dte = quote ? computeDte(quote.expirationDate, nowMs) : 1;
@@ -825,35 +846,75 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
     const isHoveringDomRef = useRef(isHoveringDom);
     isHoveringDomRef.current = isHoveringDom;
 
-    // Auto-center DOM scroll container on Mark / Bid-Ask / Last row
-    const scrollDomToCenter = useCallback(() => {
+    const optionCenterIdx = useMemo(() => {
+      if (mode !== 'option' || optionLadderPrices.length === 0) return -1;
+      const idx = optionLadderPrices.indexOf(optionCenterPrice);
+      return idx >= 0 ? idx : Math.floor(optionLadderPrices.length / 2);
+    }, [mode, optionLadderPrices, optionCenterPrice]);
+
+    const equityCenterIdx = useMemo(() => {
+      if (mode !== 'equity' || equityLadderRows.length === 0) return -1;
+      const idx = equityLadderRows.findIndex((r) => r.key === equityCenterKey);
+      return idx >= 0 ? idx : Math.floor(equityLadderRows.length / 2);
+    }, [mode, equityLadderRows, equityCenterKey]);
+
+    const activeCenterIdx = mode === 'option' ? optionCenterIdx : equityCenterIdx;
+    const activeCenterIdxRef = useRef(activeCenterIdx);
+    activeCenterIdxRef.current = activeCenterIdx;
+    const totalRowsRef = useRef<number>(0);
+    totalRowsRef.current = mode === 'option' ? optionLadderPrices.length : equityLadderRows.length;
+
+    // O(1) arithmetic DOM centering — zero offsetTop / clientHeight / scrollTop forced synchronous layouts
+    const scrollDomToCenter = useCallback((forceWrite = false) => {
       const container = domScrollRef.current;
-      const row = centerRowRef.current;
-      if (!container || !row) return;
+      const idx = activeCenterIdxRef.current;
+      if (!container || idx < 0) return;
+      const viewH = domViewportHeightRef.current > 0 ? domViewportHeightRef.current : 320;
+      const maxScroll = Math.max(0, totalRowsRef.current * DOM_ROW_HEIGHT_PX - viewH);
       const targetTop = Math.max(
         0,
-        row.offsetTop - container.clientHeight / 2 + row.clientHeight / 2,
+        Math.min(maxScroll, Math.round(idx * DOM_ROW_HEIGHT_PX - viewH / 2 + DOM_ROW_HEIGHT_PX / 2)),
       );
-      container.scrollTop = targetTop;
+      if (forceWrite || Math.abs(domScrollTopRef.current - targetTop) >= 1) {
+        domScrollTopRef.current = targetTop;
+        container.scrollTop = targetTop;
+        setDomScrollTop(targetTop);
+      }
     }, []);
 
-    // Re-center automatically when DOM container height changes (e.g. 2x1 <-> 2x2 <-> 2x3 or splitter drag)
+    const handleDomScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+      const nextTop = e.currentTarget.scrollTop;
+      domScrollTopRef.current = nextTop;
+      if (domScrollRafRef.current !== null) return;
+      domScrollRafRef.current = window.requestAnimationFrame(() => {
+        domScrollRafRef.current = null;
+        setDomScrollTop(domScrollTopRef.current);
+      });
+    }, []);
+
+    // Track DOM viewport height & re-center only on actual height changes (2x1 <-> 2x2 <-> 2x3 or splitter drag)
     useEffect(() => {
       if (!showAt || mainView !== 'AT') return;
       const container = domScrollRef.current;
-      if (!container || typeof ResizeObserver === 'undefined') return;
-      let lastH = container.clientHeight;
+      if (!container) return;
+      const initH = Math.round(container.clientHeight);
+      if (initH > 0 && Math.abs(initH - domViewportHeightRef.current) >= 4) {
+        domViewportHeightRef.current = initH;
+        setDomViewportHeight(initH);
+      }
+      if (typeof ResizeObserver === 'undefined') return;
+      let lastH = domViewportHeightRef.current;
       let rafId = 0;
       const ro = new ResizeObserver((entries) => {
         const h = Math.round(entries[0]?.contentRect.height ?? container.clientHeight);
         if (h > 0 && Math.abs(h - lastH) >= 4) {
           lastH = h;
-          if (!isHoveringDomRef.current) {
-            window.cancelAnimationFrame(rafId);
-            rafId = window.requestAnimationFrame(() => {
-              if (!isHoveringDomRef.current) scrollDomToCenter();
-            });
-          }
+          domViewportHeightRef.current = h;
+          window.cancelAnimationFrame(rafId);
+          rafId = window.requestAnimationFrame(() => {
+            setDomViewportHeight(h);
+            if (!isHoveringDomRef.current) scrollDomToCenter();
+          });
         }
       });
       ro.observe(container);
@@ -863,28 +924,42 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       };
     }, [showAt, mainView, scrollDomToCenter]);
 
-    useLayoutEffect(() => {
-      if (!showAt || mainView !== 'AT') return;
+    // Auto-center only on contract/symbol/view switch, AT remount, or when active price drifts outside middle band
+    useEffect(() => {
+      if (!showAt || mainView !== 'AT') {
+        lastCenteredKeyRef.current = '';
+        domScrollTopRef.current = -1;
+        return;
+      }
+      if (activeCenterIdx < 0) return;
       const symChanged = mode === 'equity' && lastEquitySymRef.current !== equitySymbol;
       if (symChanged) {
         lastEquitySymRef.current = equitySymbol;
       }
-      if (isHoveringDom && !symChanged) return;
+      const contextKey = `${mode}|${mode === 'option' ? (quote?.optionId ?? '') : equitySymbol}`;
+      const isNewContext = lastCenteredKeyRef.current !== contextKey;
+      if (isHoveringDom && !symChanged && !isNewContext) return;
 
-      scrollDomToCenter();
-      const rafId = window.requestAnimationFrame(() => {
-        scrollDomToCenter();
-      });
-      return () => window.cancelAnimationFrame(rafId);
+      if (isNewContext || symChanged) {
+        lastCenteredKeyRef.current = contextKey;
+        scrollDomToCenter(true);
+        return;
+      }
+
+      const viewH = domViewportHeightRef.current || 320;
+      const rowY = activeCenterIdx * DOM_ROW_HEIGHT_PX;
+      const curTop = domScrollTopRef.current;
+      const margin = viewH * 0.2;
+      if (curTop < 0 || rowY < curTop + margin || rowY > curTop + viewH - margin) {
+        scrollDomToCenter(curTop < 0);
+      }
     }, [
       mode,
       showAt,
       mainView,
       quote?.optionId,
       equitySymbol,
-      optionCenterPrice,
-      anchorSubCents,
-      equityCenterKey,
+      activeCenterIdx,
       isHoveringDom,
       scrollDomToCenter,
     ]);
@@ -1735,7 +1810,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
     return (
       <div
         data-testid={`tos-at-cell-${slotId}`}
-        className="@container h-full w-full min-w-0 flex flex-col overflow-hidden bg-[#141517] border border-white/[0.075] text-[#D8DDE6] select-none"
+        className="@container h-full w-full min-w-0 flex flex-col overflow-hidden [contain:style] bg-[#141517] border border-white/[0.075] text-[#D8DDE6] select-none"
       >
         {/* 1. Top Header Bar — locked to exact h-[28px] px-2 matching TosChartTile */}
         <div className="shrink-0 h-[28px] px-2 flex items-center justify-between gap-1.5 bg-[#181A1E] border-b border-white/[0.075] min-w-0 overflow-hidden">
@@ -2450,10 +2525,34 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                       <span className="text-center whitespace-nowrap text-[#DE6E62]/90">SELL</span>
                     </div>
 
-                    {/* DOM Rows (relative so centerRowRef.offsetTop is relative to this scroller) */}
+                    {/* Virtualized DOM Rows with delegated click/pointerDown handlers */}
                     <div
                       ref={domScrollRef}
-                      className="relative flex-1 min-h-0 overflow-y-auto cockpit-scroll divide-y divide-white/[0.04]"
+                      onScroll={handleDomScroll}
+                      onPointerDown={(e) => {
+                        const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>(
+                          'button[data-dom-side]',
+                        );
+                        if (btn) handleIntentWarmQuote();
+                      }}
+                      onClick={(e) => {
+                        const target = e.target as HTMLElement | null;
+                        const cancelBtn = target?.closest<HTMLButtonElement>('button[data-dom-cancel-order]');
+                        if (cancelBtn) {
+                          const orderId = cancelBtn.dataset.domCancelOrder;
+                          if (orderId) void handleCancelSingleOrder(e, orderId);
+                          return;
+                        }
+                        const cellBtn = target?.closest<HTMLButtonElement>('button[data-dom-side]');
+                        if (cellBtn) {
+                          const px = Number(cellBtn.dataset.domPrice);
+                          const side = cellBtn.dataset.domSide;
+                          if (Number.isFinite(px) && px > 0 && (side === 'buy' || side === 'sell')) {
+                            handleDomCellClick(e, px, side);
+                          }
+                        }
+                      }}
+                      className="relative flex-1 min-h-0 overflow-y-auto cockpit-scroll [contain:layout_style_paint]"
                     >
                       {mode === 'option' ? (
                         !quote ? (
@@ -2461,318 +2560,350 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                             Select an option contract to load DOM ladder
                           </div>
                         ) : (
-                          optionLadderPrices.map((rowPrice) => {
-                            const rowPriceText = formatSubCentsPlain(rowPrice);
-                            const isBid =
-                              !quote.overnightMarkOnly &&
-                              safeBidSubCents > 0 &&
-                              rowPrice === safeBidSubCents;
-                            const isAsk =
-                              !quote.overnightMarkOnly &&
-                              safeAskSubCents > 0 &&
-                              rowPrice === safeAskSubCents;
-                            const isMark =
-                              roundedMarkSubCents > 0 && rowPrice === roundedMarkSubCents;
-                            const isLast =
-                              roundedLastSubCents > 0 && rowPrice === roundedLastSubCents;
-                            const isAvg =
-                              roundedAvgCostSubCents > 0 && rowPrice === roundedAvgCostSubCents;
-                            const isCenterTarget = rowPrice === optionCenterPrice;
-                            const rowBuyOrders = buyOrdersByPrice.get(rowPrice);
-                            const rowSellOrders = sellOrdersByPrice.get(rowPrice);
-                            const bidSize = isBid ? (quote.bidSize ?? 0) : 0;
-                            const askSize = isAsk ? (quote.askSize ?? 0) : 0;
-                            const bidPct =
-                              bidSize > 0 ? Math.min(100, (bidSize / optionMaxBookSize) * 100) : 0;
-                            const askPct =
-                              askSize > 0 ? Math.min(100, (askSize / optionMaxBookSize) * 100) : 0;
-
+                          (() => {
+                            const totalRows = optionLadderPrices.length;
+                            const startIdx = Math.max(
+                              0,
+                              Math.floor(domScrollTop / DOM_ROW_HEIGHT_PX) - DOM_OVERSCAN_ROWS,
+                            );
+                            const endIdx = Math.min(
+                              totalRows,
+                              Math.ceil((domScrollTop + domViewportHeight) / DOM_ROW_HEIGHT_PX) +
+                                DOM_OVERSCAN_ROWS,
+                            );
+                            const visiblePrices = optionLadderPrices.slice(startIdx, endIdx);
                             return (
-                              <div
-                                key={rowPrice}
-                                ref={isCenterTarget ? centerRowRef : undefined}
-                                className={`grid ${
-                                  showTs
-                                    ? 'grid-cols-[minmax(28px,1fr)_36px_46px_36px_minmax(28px,1fr)]'
-                                    : 'grid-cols-[44px_minmax(0,1fr)_52px_54px_52px_minmax(0,1fr)]'
-                                } h-[20px] items-stretch font-mono-num text-compact tabular-nums transition-colors ${
-                                  isAvg
-                                    ? 'bg-[#D4A14B]/12 ring-1 ring-inset ring-[#D4A14B]/35'
-                                    : isMark
-                                      ? 'bg-white/[0.06]'
-                                      : 'hover:bg-white/[0.025]'
-                                }`}
-                              >
-                                {/* Volume / Marker (omitted in compact Tape-split layout to preserve BUY/SELL width) */}
-                                {!showTs && (
-                                  <div className="flex items-center justify-end pr-1.5 text-2xs text-[#686F7B] whitespace-nowrap">
-                                    {isLast && quote.volume ? (
-                                      <span className="text-[#858C98]">
-                                        {formatCompactSize(quote.volume)}
-                                      </span>
-                                    ) : isAvg ? (
-                                      <span className="text-[#E6C27D] font-semibold">AVG</span>
-                                    ) : null}
-                                  </div>
-                                )}
-
-                                {/* Buy Order Click Cell */}
-                                <div className="relative flex items-center justify-center border-l border-white/[0.045]">
-                                  {rowBuyOrders && rowBuyOrders.length > 0 ? (
-                                    <button
-                                      type="button"
-                                      title="Click to cancel working buy order"
-                                      onClick={(e) =>
-                                        void handleCancelSingleOrder(
-                                          e,
-                                          rowBuyOrders[0]!.brokerOrderId,
-                                        )
-                                      }
-                                      className="w-[92%] h-[16px] rounded-[3px] bg-[#163834] hover:bg-[#4C2623] border border-[#26A69A]/45 text-[#A7E6DF] text-2xs font-semibold inline-flex items-center justify-center transition-colors whitespace-nowrap"
-                                    >
-                                      B
-                                      {privacyMode
-                                        ? '•'
-                                        : rowBuyOrders.reduce(
-                                            (acc, o) => acc + (o.remainingQuantity || o.quantity),
-                                            0,
-                                          )}
-                                    </button>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      aria-label={`Buy limit at ${rowPriceText}`}
-                                      onPointerDown={handleIntentWarmQuote}
-                                      onClick={(e) => handleDomCellClick(e, rowPrice, 'buy')}
-                                      className="w-full h-full hover:bg-[#26A69A]/18 text-transparent hover:text-[#64CFC4] text-2xs font-semibold transition-colors"
-                                    >
-                                      BUY
-                                    </button>
-                                  )}
-                                </div>
-
-                                {/* Bid Size + Translucent Teal Depth Bar */}
-                                <div className="relative flex items-center justify-end pr-1.5 border-l border-white/[0.045] overflow-hidden">
-                                  {bidPct > 0 && (
-                                    <span
-                                      aria-hidden="true"
-                                      style={{
-                                        width: `${bidPct}%`,
-                                        backgroundColor: 'rgba(38, 166, 154, 0.22)',
-                                      }}
-                                      className="pointer-events-none absolute inset-y-0 right-0"
-                                    />
-                                  )}
-                                  <span
-                                    className={`relative z-10 text-2xs whitespace-nowrap ${
-                                      isBid ? 'text-[#64CFC4] font-semibold' : 'text-[#858C98]'
-                                    }`}
-                                  >
-                                    {bidSize > 0 ? formatCompactSize(bidSize) : ''}
-                                  </span>
-                                </div>
-
-                                {/* Center Price */}
+                              <div style={{ height: totalRows * DOM_ROW_HEIGHT_PX, position: 'relative' }}>
                                 <div
-                                  className={`flex items-center justify-center border-x border-white/[0.07] font-semibold whitespace-nowrap ${
-                                    isMark
-                                      ? 'bg-[#22252C] text-[#E8EAEE]'
-                                      : isBid
-                                        ? 'text-[#33B8AB]'
-                                        : isAsk
-                                          ? 'text-[#DE6E62]'
-                                          : 'text-[#B8BFC9]'
-                                  }`}
+                                  style={{ transform: `translateY(${startIdx * DOM_ROW_HEIGHT_PX}px)` }}
+                                  className="divide-y divide-white/[0.04]"
                                 >
-                                  {rowPriceText}
-                                </div>
+                                  {visiblePrices.map((rowPrice) => {
+                                    const rowPriceText = formatSubCentsPlain(rowPrice);
+                                    const isBid =
+                                      !quote.overnightMarkOnly &&
+                                      safeBidSubCents > 0 &&
+                                      rowPrice === safeBidSubCents;
+                                    const isAsk =
+                                      !quote.overnightMarkOnly &&
+                                      safeAskSubCents > 0 &&
+                                      rowPrice === safeAskSubCents;
+                                    const isMark =
+                                      roundedMarkSubCents > 0 && rowPrice === roundedMarkSubCents;
+                                    const isLast =
+                                      roundedLastSubCents > 0 && rowPrice === roundedLastSubCents;
+                                    const isAvg =
+                                      roundedAvgCostSubCents > 0 && rowPrice === roundedAvgCostSubCents;
+                                    const rowBuyOrders = buyOrdersByPrice.get(rowPrice);
+                                    const rowSellOrders = sellOrdersByPrice.get(rowPrice);
+                                    const bidSize = isBid ? (quote.bidSize ?? 0) : 0;
+                                    const askSize = isAsk ? (quote.askSize ?? 0) : 0;
+                                    const bidPct =
+                                      bidSize > 0 ? Math.min(100, (bidSize / optionMaxBookSize) * 100) : 0;
+                                    const askPct =
+                                      askSize > 0 ? Math.min(100, (askSize / optionMaxBookSize) * 100) : 0;
 
-                                {/* Ask Size + Translucent Coral Depth Bar */}
-                                <div className="relative flex items-center justify-start pl-1.5 border-r border-white/[0.045] overflow-hidden">
-                                  {askPct > 0 && (
-                                    <span
-                                      aria-hidden="true"
-                                      style={{
-                                        width: `${askPct}%`,
-                                        backgroundColor: 'rgba(209, 89, 77, 0.22)',
-                                      }}
-                                      className="pointer-events-none absolute inset-y-0 left-0"
-                                    />
-                                  )}
-                                  <span
-                                    className={`relative z-10 text-2xs whitespace-nowrap ${
-                                      isAsk ? 'text-[#EDA199] font-semibold' : 'text-[#858C98]'
-                                    }`}
-                                  >
-                                    {askSize > 0 ? formatCompactSize(askSize) : ''}
-                                  </span>
-                                </div>
+                                    return (
+                                      <div
+                                        key={rowPrice}
+                                        className={`grid ${
+                                          showTs
+                                            ? 'grid-cols-[minmax(28px,1fr)_36px_46px_36px_minmax(28px,1fr)]'
+                                            : 'grid-cols-[44px_minmax(0,1fr)_52px_54px_52px_minmax(0,1fr)]'
+                                        } h-[20px] items-stretch font-mono-num text-compact tabular-nums ${
+                                          isAvg
+                                            ? 'bg-[#D4A14B]/12 ring-1 ring-inset ring-[#D4A14B]/35'
+                                            : isMark
+                                              ? 'bg-white/[0.06]'
+                                              : 'hover:bg-white/[0.025]'
+                                        }`}
+                                      >
+                                        {/* Volume / Marker (omitted in compact Tape-split layout to preserve BUY/SELL width) */}
+                                        {!showTs && (
+                                          <div className="flex items-center justify-end pr-1.5 text-2xs text-[#686F7B] whitespace-nowrap">
+                                            {isLast && quote.volume ? (
+                                              <span className="text-[#858C98]">
+                                                {formatCompactSize(quote.volume)}
+                                              </span>
+                                            ) : isAvg ? (
+                                              <span className="text-[#E6C27D] font-semibold">AVG</span>
+                                            ) : null}
+                                          </div>
+                                        )}
 
-                                {/* Sell Order Click Cell */}
-                                <div className="relative flex items-center justify-center">
-                                  {rowSellOrders && rowSellOrders.length > 0 ? (
-                                    <button
-                                      type="button"
-                                      title="Click to cancel working sell order"
-                                      onClick={(e) =>
-                                        void handleCancelSingleOrder(
-                                          e,
-                                          rowSellOrders[0]!.brokerOrderId,
-                                        )
-                                      }
-                                      className="w-[92%] h-[16px] rounded-[3px] bg-[#3B1E1C] hover:bg-[#4C2623] border border-[#D1594D]/45 text-[#F2BCB6] text-2xs font-semibold inline-flex items-center justify-center transition-colors whitespace-nowrap"
-                                    >
-                                      S
-                                      {privacyMode
-                                        ? '•'
-                                        : rowSellOrders.reduce(
-                                            (acc, o) => acc + (o.remainingQuantity || o.quantity),
-                                            0,
+                                        {/* Buy Order Click Cell */}
+                                        <div className="relative flex items-center justify-center border-l border-white/[0.045]">
+                                          {rowBuyOrders && rowBuyOrders.length > 0 ? (
+                                            <button
+                                              type="button"
+                                              title="Click to cancel working buy order"
+                                              data-dom-cancel-order={rowBuyOrders[0]!.brokerOrderId}
+                                              className="w-[92%] h-[16px] rounded-[3px] bg-[#163834] hover:bg-[#4C2623] border border-[#26A69A]/45 text-[#A7E6DF] text-2xs font-semibold inline-flex items-center justify-center whitespace-nowrap"
+                                            >
+                                              B
+                                              {privacyMode
+                                                ? '•'
+                                                : rowBuyOrders.reduce(
+                                                    (acc, o) => acc + (o.remainingQuantity || o.quantity),
+                                                    0,
+                                                  )}
+                                            </button>
+                                          ) : (
+                                            <button
+                                              type="button"
+                                              aria-label={`Buy limit at ${rowPriceText}`}
+                                              data-dom-side="buy"
+                                              data-dom-price={rowPrice}
+                                              className="w-full h-full hover:bg-[#26A69A]/18 text-transparent hover:text-[#64CFC4] text-2xs font-semibold"
+                                            >
+                                              BUY
+                                            </button>
                                           )}
-                                    </button>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      aria-label={`Sell limit at ${rowPriceText}`}
-                                      onPointerDown={handleIntentWarmQuote}
-                                      onClick={(e) => handleDomCellClick(e, rowPrice, 'sell')}
-                                      className="w-full h-full hover:bg-[#D1594D]/18 text-transparent hover:text-[#EDA199] text-2xs font-semibold transition-colors"
-                                    >
-                                      SELL
-                                    </button>
-                                  )}
+                                        </div>
+
+                                        {/* Bid Size + Translucent Teal Depth Bar */}
+                                        <div className="relative flex items-center justify-end pr-1.5 border-l border-white/[0.045] overflow-hidden">
+                                          {bidPct > 0 && (
+                                            <span
+                                              aria-hidden="true"
+                                              style={{
+                                                width: `${bidPct}%`,
+                                                backgroundColor: 'rgba(38, 166, 154, 0.22)',
+                                              }}
+                                              className="pointer-events-none absolute inset-y-0 right-0"
+                                            />
+                                          )}
+                                          <span
+                                            className={`relative z-10 text-2xs whitespace-nowrap ${
+                                              isBid ? 'text-[#64CFC4] font-semibold' : 'text-[#858C98]'
+                                            }`}
+                                          >
+                                            {bidSize > 0 ? formatCompactSize(bidSize) : ''}
+                                          </span>
+                                        </div>
+
+                                        {/* Center Price */}
+                                        <div
+                                          className={`flex items-center justify-center border-x border-white/[0.07] font-semibold whitespace-nowrap ${
+                                            isMark
+                                              ? 'bg-[#22252C] text-[#E8EAEE]'
+                                              : isBid
+                                                ? 'text-[#33B8AB]'
+                                                : isAsk
+                                                  ? 'text-[#DE6E62]'
+                                                  : 'text-[#B8BFC9]'
+                                          }`}
+                                        >
+                                          {rowPriceText}
+                                        </div>
+
+                                        {/* Ask Size + Translucent Coral Depth Bar */}
+                                        <div className="relative flex items-center justify-start pl-1.5 border-r border-white/[0.045] overflow-hidden">
+                                          {askPct > 0 && (
+                                            <span
+                                              aria-hidden="true"
+                                              style={{
+                                                width: `${askPct}%`,
+                                                backgroundColor: 'rgba(209, 89, 77, 0.22)',
+                                              }}
+                                              className="pointer-events-none absolute inset-y-0 left-0"
+                                            />
+                                          )}
+                                          <span
+                                            className={`relative z-10 text-2xs whitespace-nowrap ${
+                                              isAsk ? 'text-[#EDA199] font-semibold' : 'text-[#858C98]'
+                                            }`}
+                                          >
+                                            {askSize > 0 ? formatCompactSize(askSize) : ''}
+                                          </span>
+                                        </div>
+
+                                        {/* Sell Order Click Cell */}
+                                        <div className="relative flex items-center justify-center">
+                                          {rowSellOrders && rowSellOrders.length > 0 ? (
+                                            <button
+                                              type="button"
+                                              title="Click to cancel working sell order"
+                                              data-dom-cancel-order={rowSellOrders[0]!.brokerOrderId}
+                                              className="w-[92%] h-[16px] rounded-[3px] bg-[#3B1E1C] hover:bg-[#4C2623] border border-[#D1594D]/45 text-[#F2BCB6] text-2xs font-semibold inline-flex items-center justify-center whitespace-nowrap"
+                                            >
+                                              S
+                                              {privacyMode
+                                                ? '•'
+                                                : rowSellOrders.reduce(
+                                                    (acc, o) => acc + (o.remainingQuantity || o.quantity),
+                                                    0,
+                                                  )}
+                                            </button>
+                                          ) : (
+                                            <button
+                                              type="button"
+                                              aria-label={`Sell limit at ${rowPriceText}`}
+                                              data-dom-side="sell"
+                                              data-dom-price={rowPrice}
+                                              className="w-full h-full hover:bg-[#D1594D]/18 text-transparent hover:text-[#EDA199] text-2xs font-semibold"
+                                            >
+                                              SELL
+                                            </button>
+                                          )}
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
                                 </div>
                               </div>
                             );
-                          })
+                          })()
                         )
                       ) : equityLadderRows.length === 0 ? (
                         <div className="h-full flex items-center justify-center p-3 text-center text-compact text-[#686F7B]">
                           Waiting for {equitySymbol} L2 / quote ticks…
                         </div>
                       ) : (
-                        <>
-                          {equityLadderRows.map((row) => {
-                            const bidPct =
-                              row.bidQty > 0
-                                ? Math.min(100, (row.bidQty / equityMaxDepthQty) * 100)
-                                : 0;
-                            const askPct =
-                              row.askQty > 0
-                                ? Math.min(100, (row.askQty / equityMaxDepthQty) * 100)
-                                : 0;
-                            const isCenterTarget = row.key === equityCenterKey;
-
-                            return (
-                              <div
-                                key={row.key}
-                                ref={isCenterTarget ? centerRowRef : undefined}
-                                className={`grid ${
-                                  showTs
-                                    ? 'grid-cols-[minmax(28px,1fr)_36px_46px_36px_minmax(28px,1fr)]'
-                                    : 'grid-cols-[44px_minmax(0,1fr)_52px_54px_52px_minmax(0,1fr)]'
-                                } h-[20px] items-stretch font-mono-num text-compact tabular-nums transition-colors ${
-                                  row.isAvg
-                                    ? 'bg-[#D4A14B]/12 ring-1 ring-inset ring-[#D4A14B]/35'
-                                    : row.isLast
-                                      ? 'bg-white/[0.055]'
-                                      : 'hover:bg-white/[0.025]'
-                                }`}
-                              >
-                                {!showTs && (
-                                  <div className="flex items-center justify-end pr-1.5 text-2xs text-[#686F7B] whitespace-nowrap">
-                                    {row.isAvg ? (
-                                      <span className="text-[#E6C27D] font-semibold">AVG</span>
-                                    ) : row.isLast ? (
-                                      <span className="text-[#E8EAEE] font-semibold">LAST</span>
-                                    ) : null}
-                                  </div>
-                                )}
-
-                                <div className="flex items-center justify-center border-l border-white/[0.045]">
-                                  <button
-                                    type="button"
-                                    aria-label={`Equity buy cell ${formatSubCentsPlain(row.priceSubCents)}`}
-                                    onClick={(e) => handleDomCellClick(e, row.priceSubCents, 'buy')}
-                                    className="w-full h-full hover:bg-[#26A69A]/14 text-transparent hover:text-[#64CFC4]/85 text-2xs font-semibold transition-colors"
-                                  >
-                                    {hasPlaceEquityCap ? 'BUY' : 'VIEW'}
-                                  </button>
-                                </div>
-
-                                <div className="relative flex items-center justify-end pr-1.5 border-l border-white/[0.045] overflow-hidden">
-                                  {bidPct > 0 && (
-                                    <span
-                                      aria-hidden="true"
-                                      style={{
-                                        width: `${bidPct}%`,
-                                        backgroundColor: 'rgba(38, 166, 154, 0.22)',
-                                      }}
-                                      className="pointer-events-none absolute inset-y-0 right-0"
-                                    />
-                                  )}
-                                  <span
-                                    className={`relative z-10 text-2xs whitespace-nowrap ${
-                                      row.isBid ? 'text-[#64CFC4] font-semibold' : 'text-[#64CFC4]/75'
-                                    }`}
-                                  >
-                                    {row.bidQty > 0 ? formatCompactSize(row.bidQty) : ''}
-                                  </span>
-                                </div>
-
+                        (() => {
+                          const totalRows = equityLadderRows.length;
+                          const startIdx = Math.max(
+                            0,
+                            Math.floor(domScrollTop / DOM_ROW_HEIGHT_PX) - DOM_OVERSCAN_ROWS,
+                          );
+                          const endIdx = Math.min(
+                            totalRows,
+                            Math.ceil((domScrollTop + domViewportHeight) / DOM_ROW_HEIGHT_PX) +
+                              DOM_OVERSCAN_ROWS,
+                          );
+                          const visibleEquityRows = equityLadderRows.slice(startIdx, endIdx);
+                          return (
+                            <>
+                              <div style={{ height: totalRows * DOM_ROW_HEIGHT_PX, position: 'relative' }}>
                                 <div
-                                  className={`flex items-center justify-center border-x border-white/[0.07] font-semibold whitespace-nowrap ${
-                                    row.isLast
-                                      ? 'bg-[#22252C] text-[#E8EAEE]'
-                                      : row.isBid
-                                        ? 'text-[#33B8AB]'
-                                        : row.isAsk
-                                          ? 'text-[#DE6E62]'
-                                          : 'text-[#B8BFC9]'
-                                  }`}
+                                  style={{ transform: `translateY(${startIdx * DOM_ROW_HEIGHT_PX}px)` }}
+                                  className="divide-y divide-white/[0.04]"
                                 >
-                                  {formatSubCentsPlain(row.priceSubCents)}
-                                </div>
+                                  {visibleEquityRows.map((row) => {
+                                    const bidPct =
+                                      row.bidQty > 0
+                                        ? Math.min(100, (row.bidQty / equityMaxDepthQty) * 100)
+                                        : 0;
+                                    const askPct =
+                                      row.askQty > 0
+                                        ? Math.min(100, (row.askQty / equityMaxDepthQty) * 100)
+                                        : 0;
 
-                                <div className="relative flex items-center justify-start pl-1.5 border-r border-white/[0.045] overflow-hidden">
-                                  {askPct > 0 && (
-                                    <span
-                                      aria-hidden="true"
-                                      style={{
-                                        width: `${askPct}%`,
-                                        backgroundColor: 'rgba(209, 89, 77, 0.22)',
-                                      }}
-                                      className="pointer-events-none absolute inset-y-0 left-0"
-                                    />
-                                  )}
-                                  <span
-                                    className={`relative z-10 text-2xs whitespace-nowrap ${
-                                      row.isAsk ? 'text-[#EDA199] font-semibold' : 'text-[#EDA199]/75'
-                                    }`}
-                                  >
-                                    {row.askQty > 0 ? formatCompactSize(row.askQty) : ''}
-                                  </span>
-                                </div>
+                                    return (
+                                      <div
+                                        key={row.key}
+                                        className={`grid ${
+                                          showTs
+                                            ? 'grid-cols-[minmax(28px,1fr)_36px_46px_36px_minmax(28px,1fr)]'
+                                            : 'grid-cols-[44px_minmax(0,1fr)_52px_54px_52px_minmax(0,1fr)]'
+                                        } h-[20px] items-stretch font-mono-num text-compact tabular-nums ${
+                                          row.isAvg
+                                            ? 'bg-[#D4A14B]/12 ring-1 ring-inset ring-[#D4A14B]/35'
+                                            : row.isLast
+                                              ? 'bg-white/[0.055]'
+                                              : 'hover:bg-white/[0.025]'
+                                        }`}
+                                      >
+                                        {!showTs && (
+                                          <div className="flex items-center justify-end pr-1.5 text-2xs text-[#686F7B] whitespace-nowrap">
+                                            {row.isAvg ? (
+                                              <span className="text-[#E6C27D] font-semibold">AVG</span>
+                                            ) : row.isLast ? (
+                                              <span className="text-[#E8EAEE] font-semibold">LAST</span>
+                                            ) : null}
+                                          </div>
+                                        )}
 
-                                <div className="flex items-center justify-center">
-                                  <button
-                                    type="button"
-                                    aria-label={`Equity sell cell ${formatSubCentsPlain(row.priceSubCents)}`}
-                                    onClick={(e) => handleDomCellClick(e, row.priceSubCents, 'sell')}
-                                    className="w-full h-full hover:bg-[#D1594D]/14 text-transparent hover:text-[#EDA199]/85 text-2xs font-semibold transition-colors"
-                                  >
-                                    {hasPlaceEquityCap ? 'SELL' : 'VIEW'}
-                                  </button>
+                                        <div className="flex items-center justify-center border-l border-white/[0.045]">
+                                          <button
+                                            type="button"
+                                            aria-label={`Equity buy cell ${formatSubCentsPlain(row.priceSubCents)}`}
+                                            data-dom-side="buy"
+                                            data-dom-price={row.priceSubCents}
+                                            className="w-full h-full hover:bg-[#26A69A]/14 text-transparent hover:text-[#64CFC4]/85 text-2xs font-semibold"
+                                          >
+                                            {hasPlaceEquityCap ? 'BUY' : 'VIEW'}
+                                          </button>
+                                        </div>
+
+                                        <div className="relative flex items-center justify-end pr-1.5 border-l border-white/[0.045] overflow-hidden">
+                                          {bidPct > 0 && (
+                                            <span
+                                              aria-hidden="true"
+                                              style={{
+                                                width: `${bidPct}%`,
+                                                backgroundColor: 'rgba(38, 166, 154, 0.22)',
+                                              }}
+                                              className="pointer-events-none absolute inset-y-0 right-0"
+                                            />
+                                          )}
+                                          <span
+                                            className={`relative z-10 text-2xs whitespace-nowrap ${
+                                              row.isBid ? 'text-[#64CFC4] font-semibold' : 'text-[#64CFC4]/75'
+                                            }`}
+                                          >
+                                            {row.bidQty > 0 ? formatCompactSize(row.bidQty) : ''}
+                                          </span>
+                                        </div>
+
+                                        <div
+                                          className={`flex items-center justify-center border-x border-white/[0.07] font-semibold whitespace-nowrap ${
+                                            row.isLast
+                                              ? 'bg-[#22252C] text-[#E8EAEE]'
+                                              : row.isBid
+                                                ? 'text-[#33B8AB]'
+                                                : row.isAsk
+                                                  ? 'text-[#DE6E62]'
+                                                  : 'text-[#B8BFC9]'
+                                          }`}
+                                        >
+                                          {formatSubCentsPlain(row.priceSubCents)}
+                                        </div>
+
+                                        <div className="relative flex items-center justify-start pl-1.5 border-r border-white/[0.045] overflow-hidden">
+                                          {askPct > 0 && (
+                                            <span
+                                              aria-hidden="true"
+                                              style={{
+                                                width: `${askPct}%`,
+                                                backgroundColor: 'rgba(209, 89, 77, 0.22)',
+                                              }}
+                                              className="pointer-events-none absolute inset-y-0 left-0"
+                                            />
+                                          )}
+                                          <span
+                                            className={`relative z-10 text-2xs whitespace-nowrap ${
+                                              row.isAsk ? 'text-[#EDA199] font-semibold' : 'text-[#EDA199]/75'
+                                            }`}
+                                          >
+                                            {row.askQty > 0 ? formatCompactSize(row.askQty) : ''}
+                                          </span>
+                                        </div>
+
+                                        <div className="flex items-center justify-center">
+                                          <button
+                                            type="button"
+                                            aria-label={`Equity sell cell ${formatSubCentsPlain(row.priceSubCents)}`}
+                                            data-dom-side="sell"
+                                            data-dom-price={row.priceSubCents}
+                                            className="w-full h-full hover:bg-[#D1594D]/14 text-transparent hover:text-[#EDA199]/85 text-2xs font-semibold"
+                                          >
+                                            {hasPlaceEquityCap ? 'SELL' : 'VIEW'}
+                                          </button>
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
                                 </div>
                               </div>
-                            );
-                          })}
-                          {!hasRealEquityBook && (
-                            <div className="px-2 py-1 text-center font-mono-num text-2xs text-[#686F7B] bg-[#111214]">
-                              L2 Depth Unavailable · Centered on Last
-                            </div>
-                          )}
-                        </>
+                              {!hasRealEquityBook && (
+                                <div className="px-2 py-1 text-center font-mono-num text-2xs text-[#686F7B] bg-[#111214]">
+                                  L2 Depth Unavailable · Centered on Last
+                                </div>
+                              )}
+                            </>
+                          );
+                        })()
                       )}
                     </div>
 
@@ -2977,14 +3108,14 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                           <div className="p-1.5 rounded-[4px] bg-[#181A1E] border border-white/[0.075]">
                             <div className="text-2xs text-[#858C98]">VOLUME</div>
                             <div className="text-[#C6CCD5] font-medium">
-                              {quote.volume != null ? quote.volume.toLocaleString('en-US') : '—'}
+                              {quote.volume != null ? formatIntEnUs(quote.volume) : '—'}
                             </div>
                           </div>
                           <div className="p-1.5 rounded-[4px] bg-[#181A1E] border border-white/[0.075]">
                             <div className="text-2xs text-[#858C98]">OPEN INT</div>
                             <div className="text-[#C6CCD5] font-medium">
                               {quote.openInterest != null
-                                ? quote.openInterest.toLocaleString('en-US')
+                                ? formatIntEnUs(quote.openInterest)
                                 : '—'}
                             </div>
                           </div>

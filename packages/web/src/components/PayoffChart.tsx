@@ -3,6 +3,7 @@ import {
   computeEstimatedShortCollateralCents,
   computeOptionPayoffCurve,
   formatCentsDisplay,
+  formatIntegerWithCommas,
   SUBCENTS_PER_DOLLAR,
   type OptionAction,
   type OptionType,
@@ -306,10 +307,7 @@ export const PayoffChart: React.FC<PayoffChartProps> = React.memo(
       if (v === null || !Number.isFinite(v)) return unlimitedLabel;
       if (privacyMode) return PRIVACY_MASK_AMOUNT;
       const sign = v > 0 ? '+' : v < 0 ? '-' : '';
-      return `${sign}$${Math.abs(v).toLocaleString('en-US', {
-        minimumFractionDigits: 0,
-        maximumFractionDigits: 0,
-      })}`;
+      return `${sign}$${formatIntegerWithCommas(Math.round(Math.abs(v)))}`;
     };
 
     const isShortProfile = action === 'STO' || action === 'BTC';
@@ -778,7 +776,6 @@ export const PayoffChart: React.FC<PayoffChartProps> = React.memo(
                   stroke={isPaper ? 'rgba(24, 26, 30, 0.50)' : 'rgba(232, 234, 238, 0.50)'}
                   strokeWidth={1.1}
                   strokeDasharray="3 3"
-                  className="svg-dash-flow"
                   opacity={0.85}
                 />
                 <circle
@@ -820,7 +817,7 @@ export const PayoffChart: React.FC<PayoffChartProps> = React.memo(
                 transition: 'transform 200ms cubic-bezier(0.22, 1, 0.36, 1)',
               }}
             >
-              <circle r={6.4} fill={inkColor} opacity={0.14} className="animate-radar-ping" />
+              <circle r={5.5} fill={inkColor} opacity={0.18} />
               <circle r={4.2} fill={inkColor} opacity={0.16} />
               <circle r={2.6} fill={inkColor} stroke={canvasBg} strokeWidth={1.1} />
             </g>

@@ -39,7 +39,7 @@ import {
   sanitizeGuardrailMessage,
   usePrivacyMode,
 } from '../state/privacyMode';
-import { generateUuidV4 } from '../utils/format';
+import { formatMax4EnUs, generateUuidV4 } from '../utils/format';
 import { HoldConfirmButton } from './HoldConfirmButton';
 import { TickerLogo } from './TickerLogo';
 
@@ -58,17 +58,18 @@ export interface EquityTicketProps {
 const SHARE_PRESETS = [1, 5, 10, 25, 100] as const;
 const DOLLAR_PRESETS = [100, 500, 1000, 2500] as const;
 
-export const EquityTicket: React.FC<EquityTicketProps> = ({
-  snapshot,
-  symbol,
-  spotSubCents,
-  position,
-  safetyMode,
-  isFrozenQuotes,
-  isLiveMode,
-  onSubmitEquityOrder,
-  onToggleTradingMode,
-}) => {
+export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
+  ({
+    snapshot,
+    symbol,
+    spotSubCents,
+    position,
+    safetyMode,
+    isFrozenQuotes,
+    isLiveMode,
+    onSubmitEquityOrder,
+    onToggleTradingMode,
+  }) => {
   const privacyMode = usePrivacyMode();
   const sym = symbol.trim().toUpperCase();
   const [side, setSide] = useState<OptionSide>('buy');
@@ -135,9 +136,12 @@ export const EquityTicket: React.FC<EquityTicketProps> = ({
     }
   };
 
+  const serverNowMinuteMs = snapshot?.serverNowMs
+    ? Math.floor(snapshot.serverNowMs / 60_000) * 60_000
+    : 0;
   const session = useMemo(
-    () => getEquityMarketSessionStatus(snapshot?.serverNowMs ?? Date.now()),
-    [snapshot?.serverNowMs],
+    () => getEquityMarketSessionStatus(serverNowMinuteMs || Date.now()),
+    [serverNowMinuteMs],
   );
 
   // Sync default marketHours with current session when symbol changes
@@ -208,6 +212,7 @@ export const EquityTicket: React.FC<EquityTicketProps> = ({
     };
     void load();
     const id = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       void load();
     }, 3_000);
     const onVis = () => {
@@ -424,7 +429,7 @@ export const EquityTicket: React.FC<EquityTicketProps> = ({
                 <>
                   Held:{' '}
                   <span className="text-[#E8EAEE] font-semibold">
-                    {privacyMode ? PRIVACY_MASK_QTY : `${position.quantity.toLocaleString('en-US', { maximumFractionDigits: 4 })} sh`}
+                    {privacyMode ? PRIVACY_MASK_QTY : `${formatMax4EnUs(position.quantity)} sh`}
                   </span>
                   {(position.collateralHeldQty ?? 0) > 0 && (
                     <span className="ml-1 text-[#E5B869]">
@@ -947,4 +952,30 @@ export const EquityTicket: React.FC<EquityTicketProps> = ({
       />
     </div>
   );
-};
+  },
+  (prev, next) => {
+    for (const k of Object.keys(prev) as Array<keyof EquityTicketProps>) {
+      if (k === 'snapshot') continue;
+      if (!Object.is(prev[k], next[k])) return false;
+    }
+    for (const k of Object.keys(next) as Array<keyof EquityTicketProps>) {
+      if (k === 'snapshot' || k in prev) continue;
+      if (!Object.is(prev[k], next[k])) return false;
+    }
+    if (prev.snapshot === next.snapshot) return true;
+    if (!prev.snapshot || !next.snapshot) return false;
+    const ps = prev.snapshot;
+    const ns = next.snapshot;
+    return (
+      ps.accounts === ns.accounts &&
+      ps.activeAccountNumber === ns.activeAccountNumber &&
+      ps.equityCapabilities === ns.equityCapabilities &&
+      ps.isSimServer === ns.isSimServer &&
+      ps.policy === ns.policy &&
+      ps.portfolio === ns.portfolio &&
+      ps.transportState === ns.transportState &&
+      Math.floor((ps.serverNowMs ?? 0) / 60_000) === Math.floor((ns.serverNowMs ?? 0) / 60_000)
+    );
+  },
+);
+EquityTicket.displayName = 'EquityTicket';

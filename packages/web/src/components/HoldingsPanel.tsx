@@ -36,6 +36,7 @@ import { TickerLogo } from './TickerLogo';
 import {
   formatDteBadge,
   formatExpNumeric,
+  formatMax4EnUs,
   formatPct,
   formatStrikeCompact,
   formatSubCentsPlain,
@@ -1217,7 +1218,7 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                         <span className="font-mono-num text-compact text-[#8F95A0]">
                           {privacyMode
                             ? `${PRIVACY_MASK_QTY} sh`
-                            : `${eq.quantity.toLocaleString('en-US', { maximumFractionDigits: 4 })} sh`}
+                            : `${formatMax4EnUs(eq.quantity)} sh`}
                         </span>
                         {collateralHeld > 0 && (
                           <span
@@ -2263,7 +2264,9 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
             realizedPnlYtdCents={realizedPnlYtdCents}
             spreadWarningBps={spreadWarningBps}
             allowMarketOrders={allowMarketOrders}
-            serverNowMs={snapshot?.serverNowMs ?? 0}
+            serverNowMs={
+              snapshot?.serverNowMs ? Math.floor(snapshot.serverNowMs / 60_000) * 60_000 : 0
+            }
             safetyMode={safetyMode}
             isLiveMode={isLiveMode}
             isFrozenQuotes={isFrozenQuotes}
@@ -2388,6 +2391,44 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
             );
           })()}
       </section>
+    );
+  },
+  (prev, next) => {
+    for (const k of Object.keys(prev) as Array<keyof HoldingsPanelProps>) {
+      if (k === 'snapshot') continue;
+      if (!Object.is(prev[k], next[k])) return false;
+    }
+    for (const k of Object.keys(next) as Array<keyof HoldingsPanelProps>) {
+      if (k === 'snapshot' || k in prev) continue;
+      if (!Object.is(prev[k], next[k])) return false;
+    }
+    if (prev.snapshot === next.snapshot) return true;
+    if (!prev.snapshot || !next.snapshot) return false;
+    const ps = prev.snapshot;
+    const ns = next.snapshot;
+    const hasWorkingOrders =
+      ps.brokerOrders.length > 0 || ns.brokerOrders.length > 0;
+    return (
+      ps.accounts === ns.accounts &&
+      ps.activeAccountNumber === ns.activeAccountNumber &&
+      ps.brokerOrders === ns.brokerOrders &&
+      ps.equityOrders === ns.equityOrders &&
+      ps.equityPositions === ns.equityPositions &&
+      ps.isSimServer === ns.isSimServer &&
+      ps.localOrders === ns.localOrders &&
+      ps.marketPulse === ns.marketPulse &&
+      ps.optionPositions === ns.optionPositions &&
+      ps.policy === ns.policy &&
+      ps.priceTriggers === ns.priceTriggers &&
+      ps.realizedPnl === ns.realizedPnl &&
+      ps.underlyingQuotes === ns.underlyingQuotes &&
+      ps.watchlistSymbols === ns.watchlistSymbols &&
+      ps.activeChain?.symbol === ns.activeChain?.symbol &&
+      ps.activeChain?.underlyingPriceSubCents === ns.activeChain?.underlyingPriceSubCents &&
+      ps.activeChain?.underlyingChangePct === ns.activeChain?.underlyingChangePct &&
+      ps.activeChain?.underlyingSparkline === ns.activeChain?.underlyingSparkline &&
+      (!hasWorkingOrders || ps.activeChain?.strikes === ns.activeChain?.strikes) &&
+      Math.floor((ps.serverNowMs ?? 0) / 60_000) === Math.floor((ns.serverNowMs ?? 0) / 60_000)
     );
   },
 );

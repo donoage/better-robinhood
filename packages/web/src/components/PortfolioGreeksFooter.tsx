@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import {
   formatCentsDisplay,
+  formatIntegerWithCommas,
   type EquityPosition,
   type OptionPosition,
 } from '@better-robinhood/shared';
@@ -46,7 +47,7 @@ function formatFooterPnl(cents: number): string {
   const sign = cents < 0 ? '-' : cents > 0 ? '+' : '';
   if (abs >= 1_000_000) return `${sign}$${(abs / 1_000_000).toFixed(2)}M`;
   if (abs >= 10_000) return `${sign}$${(abs / 1_000).toFixed(1)}k`;
-  if (abs >= 1_000) return `${sign}$${Math.round(abs).toLocaleString('en-US')}`;
+  if (abs >= 1_000) return `${sign}$${formatIntegerWithCommas(Math.round(abs))}`;
   return formatCompactDollars(cents, true);
 }
 

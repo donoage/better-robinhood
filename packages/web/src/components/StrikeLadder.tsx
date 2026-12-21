@@ -291,7 +291,22 @@ interface TickCellButtonProps {
   onDirectFire: (quote: OptionContractQuote, action: OptionAction) => Promise<void>;
 }
 
-const TickCellButton = React.memo<TickCellButtonProps>(
+const TickCellSelectButton = React.memo<{
+  quote: OptionContractQuote | null;
+  contractKey: string;
+  priceSubCents: number;
+  sizeRatio: number;
+  side: 'bid' | 'ask';
+  action: OptionAction;
+  heldQty: number;
+  rowIndex: number;
+  onSelectSide: (
+    quote: OptionContractQuote | null,
+    heldQty: number,
+    side: 'bid' | 'ask',
+    rowIndex: number,
+  ) => void;
+}>(
   ({
     quote,
     contractKey,
@@ -299,15 +314,9 @@ const TickCellButton = React.memo<TickCellButtonProps>(
     sizeRatio,
     side,
     action,
-    directFireActive,
-    isLiveMode,
-    safetyMode,
-    ticketQty,
-    orderType,
     heldQty,
     rowIndex,
     onSelectSide,
-    onDirectFire,
   }) => {
     const overnightLiveMarkSubCents =
       priceSubCents <= 0 &&
@@ -318,19 +327,6 @@ const TickCellButton = React.memo<TickCellButtonProps>(
         : 0;
     const displayPriceSubCents = priceSubCents > 0 ? priceSubCents : overnightLiveMarkSubCents;
     const flashRef = usePriceFlashRef(displayPriceSubCents, contractKey);
-    const canDirectFire =
-      directFireActive &&
-      Boolean(quote) &&
-      priceSubCents > 0 &&
-      !quote?.overnightMarkOnly &&
-      !quote?.overnightStaleRth;
-    const isShortEntry = action === 'STO';
-    const isOpeningMarket = (action === 'BTO' || action === 'STO') && orderType === 'market';
-
-    const handleDirectExecute = useCallback(() => {
-      if (!quote) return;
-      return onDirectFire(quote, action);
-    }, [quote, action, onDirectFire]);
 
     const handleSelectClick = useCallback(
       (e: React.MouseEvent) => {
@@ -340,42 +336,11 @@ const TickCellButton = React.memo<TickCellButtonProps>(
       [onSelectSide, quote, heldQty, side, rowIndex],
     );
 
-    const handleHoverWarm = useCallback(() => {
-      if (canDirectFire && isLiveMode && quote?.optionId) {
-        void cockpitApi.warmQuote(quote.optionId, { source: 'hover' });
-      }
-    }, [canDirectFire, isLiveMode, quote?.optionId]);
-
-    const handleWarmStart = useCallback(() => {
-      if (isLiveMode && quote?.optionId) {
-        void cockpitApi.warmQuote(quote.optionId, { source: 'intent' });
-      }
-    }, [isLiveMode, quote?.optionId]);
-
-    const directHoldMs = isShortEntry || isOpeningMarket ? 220 : 160;
-    const hold = useHoldAction({
-      mode: canDirectFire ? safetyMode : 'SAFE',
-      disabled: !canDirectFire,
-      // STO and opening MKT (BTO Market) ALWAYS enforce Hold 220ms even in ARMED_ONE_CLICK;
-      // closing MKT/SMART exits (STC/BTC) allow 1-click!
-      requireHoldEvenWhenOneClick: isShortEntry || isOpeningMarket,
-      holdDurationMs: directHoldMs,
-      onExecute: handleDirectExecute,
-      onWarmStart: canDirectFire ? handleWarmStart : undefined,
-    });
-
-    const modeTag =
-      orderType === 'smart_chase' ? 'SMART' : orderType === 'market' ? 'MKT' : 'LMT';
-
-    const tooltip = canDirectFire
-      ? `⚡ DIRECT ${modeTag} ${action} ${ticketQty}× @ $${formatSubCentsPlain(priceSubCents)} (${
-          hold.effectiveMode === 'ARMED_HOLD' ? `Hold ${directHoldMs}ms` : '1-Click'
-        })`
-      : quote?.overnightStaleRth
-        ? `Overnight GTH quote stale (awaiting live 24/5 mark) — click to inspect`
-        : quote?.overnightMarkOnly
-          ? `GTH 15s Mark $${formatSubCentsPlain(quote.markSubCents)} (NBBO paused overnight) — click to load ${action}`
-          : side === 'bid'
+    const tooltip = quote?.overnightStaleRth
+      ? `Overnight GTH quote stale (awaiting live 24/5 mark) — click to inspect`
+      : quote?.overnightMarkOnly
+        ? `GTH 15s Mark $${formatSubCentsPlain(quote.markSubCents)} (NBBO paused overnight) — click to load ${action}`
+        : side === 'bid'
           ? action === 'STC'
             ? 'Load STC (Sell to Close) @ BID'
             : 'Load STO (Sell to Open SHORT) @ BID'
@@ -385,52 +350,17 @@ const TickCellButton = React.memo<TickCellButtonProps>(
 
     const baseColorClass =
       side === 'bid'
-        ? canDirectFire
-          ? isShortEntry
-            ? 'bg-[#C96240]/12 hover:bg-[#C96240]/22 text-[#DE7A5B] border border-[#C96240]/45 hover:border-[#C96240]/80'
-            : 'bg-[#26A69A]/12 hover:bg-[#26A69A]/22 text-[#2EB5A8] border border-[#D4A14B]/35 hover:border-[#26A69A]/70'
-          : 'bg-transparent hover:bg-white/[0.07] text-[#26A69A] border border-transparent hover:border-white/[0.09]'
-        : canDirectFire
-          ? 'bg-[#D1594D]/12 hover:bg-[#D1594D]/22 text-[#DE6E62] border border-[#D4A14B]/35 hover:border-[#D1594D]/70'
-          : 'bg-transparent hover:bg-white/[0.07] text-[#D1594D] border border-transparent hover:border-white/[0.09]';
-
-    const sweepGradient =
-      action === 'STO'
-        ? 'bg-gradient-to-r from-[#C96240]/80 via-[#D1594D]/85 to-[#D4A14B]/90'
-        : side === 'bid'
-          ? 'bg-gradient-to-r from-[#D1594D]/75 via-[#DE6E62]/85 to-[#D4A14B]/85'
-          : 'bg-gradient-to-r from-[#26A69A]/75 via-[#2EB5A8]/85 to-[#6ED2C8]/90';
-
-    const pointerHandlers = canDirectFire
-      ? {
-          onPointerDown: (e: React.PointerEvent) => {
-            e.stopPropagation();
-            hold.handlers.onPointerDown(e);
-          },
-          onPointerUp: hold.handlers.onPointerUp,
-          onPointerLeave: hold.handlers.onPointerLeave,
-          onPointerCancel: hold.handlers.onPointerCancel,
-          onBlur: hold.handlers.onBlur,
-          onKeyDown: hold.handlers.onKeyDown,
-          onKeyUp: hold.handlers.onKeyUp,
-          onClick: hold.handlers.onClick,
-        }
-      : {
-          onClick: handleSelectClick,
-        };
+        ? 'bg-transparent hover:bg-white/[0.07] text-[#26A69A] border border-transparent hover:border-white/[0.09]'
+        : 'bg-transparent hover:bg-white/[0.07] text-[#D1594D] border border-transparent hover:border-white/[0.09]';
 
     return (
       <button
         type="button"
         data-cell={side}
         title={tooltip}
-        onMouseEnter={canDirectFire ? handleHoverWarm : undefined}
-        className={`relative w-full h-[21px] rounded-[4px] font-mono-num tabular-nums text-data @[560px]:text-xs leading-none font-semibold transition-colors overflow-hidden flex items-center justify-center shrink-0 select-none ${baseColorClass} ${
-          hold.isHolding ? 'border-white/75' : ''
-        }`}
-        {...pointerHandlers}
+        onClick={handleSelectClick}
+        className={`relative w-full h-[21px] rounded-[4px] font-mono-num tabular-nums text-data @[560px]:text-xs leading-none font-semibold overflow-hidden flex items-center justify-center shrink-0 select-none ${baseColorClass}`}
       >
-        {/* Subtle Proportional Bid/Ask Liquidity Depth Bar (GPU scaleX, CLS = 0) */}
         {sizeRatio > 0 && priceSubCents > 0 && (
           <span
             aria-hidden="true"
@@ -439,30 +369,12 @@ const TickCellButton = React.memo<TickCellButtonProps>(
                 ? 'origin-right bg-[#26A69A]/[0.08]'
                 : 'origin-left bg-[#D1594D]/[0.08]'
             }`}
-            style={{
-              transform: `scaleX(${sizeRatio})`,
-              willChange: 'transform',
-            }}
+            style={{ transform: `scaleX(${sizeRatio})` }}
           />
         )}
-
         <span ref={flashRef} aria-hidden="true" className="tick-flash-overlay" />
-
-        {/* Direct-Fire Hold 220ms Pure-CSS GPU Charge Bar */}
-        {canDirectFire && hold.effectiveMode === 'ARMED_HOLD' && hold.isHolding && (
-          <span
-            aria-hidden="true"
-            className={`pointer-events-none absolute inset-0 hold-sweep-active ${sweepGradient}`}
-            style={{ '--hold-ms': `${hold.holdDurationMs}ms` } as React.CSSProperties}
-          />
-        )}
-
         <span className="relative z-10">
-          {hold.isExecuting ? (
-            <span className="text-compact font-bold text-white tracking-tight">…</span>
-          ) : hold.isHolding ? (
-            <span className="text-compact font-bold text-white tracking-tight">{action}</span>
-          ) : priceSubCents > 0 ? (
+          {priceSubCents > 0 ? (
             formatSubCentsPlain(priceSubCents)
           ) : overnightLiveMarkSubCents > 0 ? (
             <span className="opacity-70">{formatSubCentsPlain(overnightLiveMarkSubCents)}</span>
@@ -474,7 +386,834 @@ const TickCellButton = React.memo<TickCellButtonProps>(
     );
   },
 );
+TickCellSelectButton.displayName = 'TickCellSelectButton';
+
+const TickCellDirectFireButton = React.memo<TickCellButtonProps>(
+  ({
+    quote,
+    contractKey,
+    priceSubCents,
+    sizeRatio,
+    side,
+    action,
+    isLiveMode,
+    safetyMode,
+    ticketQty,
+    orderType,
+    onDirectFire,
+  }) => {
+    const flashRef = usePriceFlashRef(priceSubCents, contractKey);
+    const isShortEntry = action === 'STO';
+    const isOpeningMarket = (action === 'BTO' || action === 'STO') && orderType === 'market';
+
+    const handleDirectExecute = useCallback(() => {
+      if (!quote) return;
+      return onDirectFire(quote, action);
+    }, [quote, action, onDirectFire]);
+
+    const handleHoverWarm = useCallback(() => {
+      if (isLiveMode && quote?.optionId) {
+        void cockpitApi.warmQuote(quote.optionId, { source: 'hover' });
+      }
+    }, [isLiveMode, quote?.optionId]);
+
+    const handleWarmStart = useCallback(() => {
+      if (isLiveMode && quote?.optionId) {
+        void cockpitApi.warmQuote(quote.optionId, { source: 'intent' });
+      }
+    }, [isLiveMode, quote?.optionId]);
+
+    const directHoldMs = isShortEntry || isOpeningMarket ? 220 : 160;
+    const hold = useHoldAction({
+      mode: safetyMode,
+      disabled: false,
+      // STO and opening MKT (BTO Market) ALWAYS enforce Hold 220ms even in ARMED_ONE_CLICK;
+      // closing MKT/SMART exits (STC/BTC) allow 1-click!
+      requireHoldEvenWhenOneClick: isShortEntry || isOpeningMarket,
+      holdDurationMs: directHoldMs,
+      onExecute: handleDirectExecute,
+      onWarmStart: handleWarmStart,
+    });
+
+    const modeTag =
+      orderType === 'smart_chase' ? 'SMART' : orderType === 'market' ? 'MKT' : 'LMT';
+
+    const tooltip = `⚡ DIRECT ${modeTag} ${action} ${ticketQty}× @ $${formatSubCentsPlain(priceSubCents)} (${
+      hold.effectiveMode === 'ARMED_HOLD' ? `Hold ${directHoldMs}ms` : '1-Click'
+    })`;
+
+    const baseColorClass =
+      side === 'bid'
+        ? isShortEntry
+          ? 'bg-[#C96240]/12 hover:bg-[#C96240]/22 text-[#DE7A5B] border border-[#C96240]/45 hover:border-[#C96240]/80'
+          : 'bg-[#26A69A]/12 hover:bg-[#26A69A]/22 text-[#2EB5A8] border border-[#D4A14B]/35 hover:border-[#26A69A]/70'
+        : 'bg-[#D1594D]/12 hover:bg-[#D1594D]/22 text-[#DE6E62] border border-[#D4A14B]/35 hover:border-[#D1594D]/70';
+
+    const sweepGradient =
+      action === 'STO'
+        ? 'bg-gradient-to-r from-[#C96240]/80 via-[#D1594D]/85 to-[#D4A14B]/90'
+        : side === 'bid'
+          ? 'bg-gradient-to-r from-[#D1594D]/75 via-[#DE6E62]/85 to-[#D4A14B]/85'
+          : 'bg-gradient-to-r from-[#26A69A]/75 via-[#2EB5A8]/85 to-[#6ED2C8]/90';
+
+    return (
+      <button
+        type="button"
+        data-cell={side}
+        title={tooltip}
+        onMouseEnter={handleHoverWarm}
+        className={`relative w-full h-[21px] rounded-[4px] font-mono-num tabular-nums text-data @[560px]:text-xs leading-none font-semibold overflow-hidden flex items-center justify-center shrink-0 select-none ${baseColorClass} ${
+          hold.isHolding ? 'border-white/75' : ''
+        }`}
+        onPointerDown={(e: React.PointerEvent) => {
+          e.stopPropagation();
+          hold.handlers.onPointerDown(e);
+        }}
+        onPointerUp={hold.handlers.onPointerUp}
+        onPointerLeave={hold.handlers.onPointerLeave}
+        onPointerCancel={hold.handlers.onPointerCancel}
+        onBlur={hold.handlers.onBlur}
+        onKeyDown={hold.handlers.onKeyDown}
+        onKeyUp={hold.handlers.onKeyUp}
+        onClick={hold.handlers.onClick}
+      >
+        {sizeRatio > 0 && priceSubCents > 0 && (
+          <span
+            aria-hidden="true"
+            className={`pointer-events-none absolute inset-0 ${
+              side === 'bid'
+                ? 'origin-right bg-[#26A69A]/[0.08]'
+                : 'origin-left bg-[#D1594D]/[0.08]'
+            }`}
+            style={{ transform: `scaleX(${sizeRatio})` }}
+          />
+        )}
+        <span ref={flashRef} aria-hidden="true" className="tick-flash-overlay" />
+        {hold.effectiveMode === 'ARMED_HOLD' && hold.isHolding && (
+          <span
+            aria-hidden="true"
+            className={`pointer-events-none absolute inset-0 hold-sweep-active ${sweepGradient}`}
+            style={{ '--hold-ms': `${hold.holdDurationMs}ms` } as React.CSSProperties}
+          />
+        )}
+        <span className="relative z-10">
+          {hold.isExecuting ? (
+            <span className="text-compact font-bold text-white tracking-tight">…</span>
+          ) : hold.isHolding ? (
+            <span className="text-compact font-bold text-white tracking-tight">{action}</span>
+          ) : (
+            formatSubCentsPlain(priceSubCents)
+          )}
+        </span>
+      </button>
+    );
+  },
+);
+TickCellDirectFireButton.displayName = 'TickCellDirectFireButton';
+
+const TickCellButton = React.memo<TickCellButtonProps>((props) => {
+  const canDirectFire =
+    props.directFireActive &&
+    Boolean(props.quote) &&
+    props.priceSubCents > 0 &&
+    !props.quote?.overnightMarkOnly &&
+    !props.quote?.overnightStaleRth;
+
+  if (canDirectFire) {
+    return <TickCellDirectFireButton {...props} />;
+  }
+  return (
+    <TickCellSelectButton
+      quote={props.quote}
+      contractKey={props.contractKey}
+      priceSubCents={props.priceSubCents}
+      sizeRatio={props.sizeRatio}
+      side={props.side}
+      action={props.action}
+      heldQty={props.heldQty}
+      rowIndex={props.rowIndex}
+      onSelectSide={props.onSelectSide}
+    />
+  );
+});
 TickCellButton.displayName = 'TickCellButton';
+
+function isSameStrikeQuoteDisplay(
+  a: OptionContractQuote | null,
+  b: OptionContractQuote | null,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.optionId === b.optionId &&
+    a.bidSubCents === b.bidSubCents &&
+    a.askSubCents === b.askSubCents &&
+    a.markSubCents === b.markSubCents &&
+    a.lastTradeSubCents === b.lastTradeSubCents &&
+    a.bidSize === b.bidSize &&
+    a.askSize === b.askSize &&
+    a.delta === b.delta &&
+    a.gamma === b.gamma &&
+    a.openInterest === b.openInterest &&
+    a.impliedVolatility === b.impliedVolatility &&
+    Boolean(a.overnightMarkOnly) === Boolean(b.overnightMarkOnly) &&
+    Boolean(a.overnightStaleRth) === Boolean(b.overnightStaleRth)
+  );
+}
+
+interface StrikeLadderRowProps {
+  row: StrikeRow;
+  rowKey: string;
+  idx: number;
+  viewMode: ChainViewMode;
+  callItm: boolean;
+  putItm: boolean;
+  isFocused: boolean;
+  callSelected: boolean;
+  putSelected: boolean;
+  callOiRatio: number;
+  putOiRatio: number;
+  callGammaRatio: number;
+  putGammaRatio: number;
+  callBidSizeRatio: number;
+  callAskSizeRatio: number;
+  putBidSizeRatio: number;
+  putAskSizeRatio: number;
+  heldCallQty: number;
+  heldPutQty: number;
+  callPopPct: number | null;
+  callBreakevenDollars: number | null;
+  putPopPct: number | null;
+  putBreakevenDollars: number | null;
+  emBoundarySide: 'upper' | 'lower' | null;
+  directFireActive: boolean;
+  directHintPrefix: string;
+  isLiveMode: boolean;
+  safetyMode: ExecutionSafetyMode;
+  isFrozenQuotes: boolean;
+  isStaleTransition: boolean;
+  ticketQty: number;
+  orderType: OrderExecutionType;
+  privacyMode: boolean;
+  callTradable: boolean;
+  putTradable: boolean;
+  callFlattening: boolean;
+  putFlattening: boolean;
+  callLocked: boolean;
+  putLocked: boolean;
+  onSelectSide: (
+    quote: OptionContractQuote | null,
+    heldQty: number,
+    clicked: 'bid' | 'ask' | 'body',
+    rowIndex?: number,
+  ) => void;
+  onDirectFire: (quote: OptionContractQuote, action: OptionAction) => Promise<void>;
+  onFlattenContract?: (quote: OptionContractQuote, heldQty: number) => Promise<void>;
+}
+
+const StrikeLadderRow = React.memo<StrikeLadderRowProps>(
+  ({
+    row,
+    rowKey,
+    idx,
+    viewMode,
+    callItm,
+    putItm,
+    isFocused,
+    callSelected,
+    putSelected,
+    callOiRatio,
+    putOiRatio,
+    callGammaRatio,
+    putGammaRatio,
+    callBidSizeRatio,
+    callAskSizeRatio,
+    putBidSizeRatio,
+    putAskSizeRatio,
+    heldCallQty,
+    heldPutQty,
+    callPopPct,
+    callBreakevenDollars,
+    putPopPct,
+    putBreakevenDollars,
+    emBoundarySide,
+    directFireActive,
+    directHintPrefix,
+    isLiveMode,
+    safetyMode,
+    isFrozenQuotes,
+    isStaleTransition,
+    ticketQty,
+    orderType,
+    privacyMode,
+    callTradable,
+    putTradable,
+    callFlattening,
+    putFlattening,
+    callLocked,
+    putLocked,
+    onSelectSide,
+    onDirectFire,
+    onFlattenContract,
+  }) => {
+    const callBidAction: OptionAction = heldCallQty > 0 ? 'STC' : 'STO';
+    const callAskAction: OptionAction = heldCallQty < 0 ? 'BTC' : 'BTO';
+    const putBidAction: OptionAction = heldPutQty > 0 ? 'STC' : 'STO';
+    const putAskAction: OptionAction = heldPutQty < 0 ? 'BTC' : 'BTO';
+
+    if (viewMode === 'straddle') {
+      const callMidHint =
+        heldCallQty > 0 ? 'STC @ MID' : heldCallQty < 0 ? 'BTC @ MID' : 'BTO @ MID';
+      const putMidHint =
+        heldPutQty > 0 ? 'STC @ MID' : heldPutQty < 0 ? 'BTC @ MID' : 'BTO @ MID';
+      return (
+        <div
+          data-strike-idx={idx}
+          className={`grid grid-cols-[minmax(0,1fr)_54px_minmax(0,1fr)] @[500px]:grid-cols-[minmax(0,1fr)_58px_minmax(0,1fr)] @[560px]:grid-cols-[minmax(0,1fr)_68px_minmax(0,1fr)] items-center gap-0.5 px-1 py-[1px] border-b border-white/[0.04] hover:bg-white/[0.02] [contain:layout_style] ${
+            isFocused ? 'bg-white/[0.04]' : ''
+          }`}
+        >
+          {/* CALL HALF: Γ | Δ | POP | [Pos/FLAT] | BID | ASK */}
+          <div
+            onClick={() => onSelectSide(row.call, heldCallQty, 'body', idx)}
+            className={`group/half relative grid grid-cols-[26px_26px_25px_minmax(22px,1fr)_39px_39px] @[500px]:grid-cols-[30px_29px_28px_minmax(24px,1fr)_41px_41px] @[560px]:grid-cols-[36px_32px_32px_minmax(0,1fr)_48px_48px] items-center gap-0.5 px-0.5 py-[0.5px] rounded-[5px] cursor-pointer overflow-hidden ${
+              callSelected
+                ? 'ring-1 ring-inset ring-[#26A69A]/70 bg-[#26A69A]/[0.11] shadow-[inset_2px_0_0_#26A69A]'
+                : callItm
+                  ? 'bg-white/[0.025] hover:bg-white/[0.055]'
+                  : 'bg-transparent hover:bg-white/[0.03]'
+            }`}
+          >
+            {/* GPU scaleX OI Depth Bar */}
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 origin-right bg-gradient-to-l from-[#26A69A]/[0.07] to-transparent"
+              style={{ transform: `scaleX(${callOiRatio})` }}
+            />
+
+            {/* GPU scaleX Subtle Gamma Hairline */}
+            {callGammaRatio > 0.08 && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute bottom-0 left-0 right-0 h-[1px] origin-right bg-gradient-to-l from-white/25 via-white/8 to-transparent"
+                style={{ transform: `scaleX(${callGammaRatio})` }}
+              />
+            )}
+
+            <span
+              title={
+                row.call?.gamma != null ? `Call Gamma: ${row.call.gamma.toFixed(4)}` : undefined
+              }
+              className="relative z-10 col-start-1 row-start-1 min-w-[28px] pl-1 font-mono-num tabular-nums text-compact @[560px]:text-compact leading-none text-[#7A8190]/80 text-left whitespace-nowrap"
+            >
+              {formatGammaCell(row.call?.gamma)}
+            </span>
+
+            <span
+              title={
+                row.call?.delta != null ? `Call Delta: ${row.call.delta.toFixed(3)}` : undefined
+              }
+              className="relative z-10 col-start-2 row-start-1 font-mono-num tabular-nums text-compact @[560px]:text-data leading-none text-[#9BA1AE] text-right whitespace-nowrap"
+            >
+              {formatDeltaCell(row.call?.delta)}
+            </span>
+
+            <span
+              data-testid="call-pop-cell"
+              title={
+                callPopPct != null && callBreakevenDollars != null
+                  ? `Live Call POP · Long BTO: ${callPopPct}% · Short STO: ${100 - callPopPct}% · Breakeven $${callBreakevenDollars.toFixed(2)}`
+                  : 'Probability unavailable'
+              }
+              className={`relative z-10 col-start-3 row-start-1 font-mono-num tabular-nums text-compact @[560px]:text-compact leading-none font-medium text-right whitespace-nowrap ${popTextClass(callPopPct)}`}
+            >
+              {callPopPct != null ? `${callPopPct}%` : '—'}
+            </span>
+
+            {/* BID & ASK placed before col-start-4 hint in DOM order so pure-CSS ~ sibling hover works without :has() */}
+            <div data-cell-wrap="bid" className="relative z-10 col-start-5 row-start-1 min-w-0">
+              <TickCellButton
+                quote={row.call}
+                contractKey={`${row.call?.optionId ?? rowKey}:bid`}
+                priceSubCents={row.call?.bidSubCents ?? 0}
+                sizeRatio={callBidSizeRatio}
+                side="bid"
+                action={callBidAction}
+                directFireActive={directFireActive}
+                isLiveMode={isLiveMode}
+                safetyMode={safetyMode}
+                ticketQty={ticketQty}
+                orderType={orderType}
+                heldQty={heldCallQty}
+                rowIndex={idx}
+                onSelectSide={onSelectSide}
+                onDirectFire={onDirectFire}
+              />
+            </div>
+            <div data-cell-wrap="ask" className="relative z-10 col-start-6 row-start-1 min-w-0">
+              <TickCellButton
+                quote={row.call}
+                contractKey={`${row.call?.optionId ?? rowKey}:ask`}
+                priceSubCents={row.call?.askSubCents ?? 0}
+                sizeRatio={callAskSizeRatio}
+                side="ask"
+                action={callAskAction}
+                directFireActive={directFireActive}
+                isLiveMode={isLiveMode}
+                safetyMode={safetyMode}
+                ticketQty={ticketQty}
+                orderType={orderType}
+                heldQty={heldCallQty}
+                rowIndex={idx}
+                onSelectSide={onSelectSide}
+                onDirectFire={onDirectFire}
+              />
+            </div>
+
+            {/* Held Position Flatten Button OR Pure-CSS Hover Action Hint (visually col 4) */}
+            {heldCallQty !== 0 && row.call && onFlattenContract ? (
+              <div className="relative z-10 col-start-4 row-start-1 min-w-0 h-[20px] flex items-center justify-center overflow-hidden">
+                <StrikeFlattenButton
+                  quote={row.call}
+                  heldQty={heldCallQty}
+                  safetyMode={safetyMode}
+                  isLiveMode={isLiveMode}
+                  isFrozenQuotes={isFrozenQuotes}
+                  isTradable={callTradable}
+                  isStaleTransition={isStaleTransition}
+                  isFlattening={callFlattening}
+                  isLocked={callLocked}
+                  compact
+                  onFlattenContract={onFlattenContract}
+                />
+              </div>
+            ) : heldCallQty !== 0 ? (
+              <div className="relative z-10 col-start-4 row-start-1 min-w-0 h-[20px] flex items-center justify-center overflow-hidden">
+                <span
+                  title={
+                    privacyMode
+                      ? `Held ${heldCallQty > 0 ? 'LONG' : 'SHORT'} Call (Privacy Mode)`
+                      : `Held ${heldCallQty > 0 ? 'LONG' : 'SHORT'} ${Math.abs(heldCallQty)}x Call`
+                  }
+                  className={`px-0.5 @[500px]:px-1 py-px rounded font-mono-num tabular-nums text-2xs @[500px]:text-2xs leading-none font-bold whitespace-nowrap ${
+                    heldCallQty > 0
+                      ? 'bg-[#26A69A]/18 text-[#2EB5A8]'
+                      : 'hazard-stripe-short text-[#FFD1C9]'
+                  }`}
+                >
+                  {privacyMode
+                    ? heldCallQty > 0
+                      ? `+${PRIVACY_MASK_QTY}`
+                      : `-${PRIVACY_MASK_QTY}`
+                    : heldCallQty > 0
+                      ? `+${heldCallQty}`
+                      : `${heldCallQty}`}
+                  <span className="hidden @[500px]:inline">x</span>
+                </span>
+              </div>
+            ) : (
+              <div
+                aria-hidden="true"
+                data-mid-hint={callMidHint}
+                data-bid-hint={`${directHintPrefix}${callBidAction} @ BID`}
+                data-ask-hint={`${directHintPrefix}${callAskAction} @ ASK`}
+                data-bid-sto={callBidAction === 'STO' ? '1' : undefined}
+                className="sl-hover-hint relative z-10 col-start-4 row-start-1 min-w-0 h-[20px] hidden @[540px]:block pointer-events-none overflow-hidden"
+              />
+            )}
+          </div>
+
+          {/* CENTER STRIKE COLUMN (Fits 4-digit SPX strikes like $6975 + 1σ cleanly!) */}
+          <div
+            data-strike-subcents={row.strikeSubCents}
+            className="flex items-center justify-center gap-0.5 font-mono-num tabular-nums text-data @[560px]:text-xs leading-none font-bold text-[#F4F5F7] select-none whitespace-nowrap"
+          >
+            <span>{formatStrike(row.strikeSubCents)}</span>
+            {emBoundarySide !== null && (
+              <span
+                title={
+                  emBoundarySide === 'upper'
+                    ? 'Upper 1σ Expected Move boundary'
+                    : 'Lower 1σ Expected Move boundary'
+                }
+                className="px-0.5 py-px rounded bg-[#D4A14B]/[0.16] text-2xs font-bold text-[#D4A14B] leading-none shrink-0"
+              >
+                1σ
+              </span>
+            )}
+          </div>
+
+          {/* PUT HALF: BID | ASK | [Pos/FLAT] | POP | Δ | Γ */}
+          <div
+            onClick={() => onSelectSide(row.put, heldPutQty, 'body', idx)}
+            className={`group/half relative grid grid-cols-[39px_39px_minmax(22px,1fr)_25px_26px_26px] @[500px]:grid-cols-[41px_41px_minmax(24px,1fr)_28px_29px_30px] @[560px]:grid-cols-[48px_48px_minmax(0,1fr)_32px_32px_36px] items-center gap-0.5 px-0.5 py-[0.5px] rounded-[5px] cursor-pointer overflow-hidden ${
+              putSelected
+                ? 'ring-1 ring-inset ring-[#D1594D]/70 bg-[#D1594D]/[0.11] shadow-[inset_-2px_0_0_#D1594D]'
+                : putItm
+                  ? 'bg-white/[0.025] hover:bg-white/[0.055]'
+                  : 'bg-transparent hover:bg-white/[0.03]'
+            }`}
+          >
+            {/* GPU scaleX OI Depth Bar */}
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 origin-left bg-gradient-to-r from-[#D1594D]/[0.07] to-transparent"
+              style={{ transform: `scaleX(${putOiRatio})` }}
+            />
+
+            {/* GPU scaleX Subtle Gamma Hairline */}
+            {putGammaRatio > 0.08 && (
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute bottom-0 left-0 right-0 h-[1px] origin-left bg-gradient-to-r from-white/25 via-white/8 to-transparent"
+                style={{ transform: `scaleX(${putGammaRatio})` }}
+              />
+            )}
+
+            <div data-cell-wrap="bid" className="relative z-10 min-w-0">
+              <TickCellButton
+                quote={row.put}
+                contractKey={`${row.put?.optionId ?? rowKey}:bid`}
+                priceSubCents={row.put?.bidSubCents ?? 0}
+                sizeRatio={putBidSizeRatio}
+                side="bid"
+                action={putBidAction}
+                directFireActive={directFireActive}
+                isLiveMode={isLiveMode}
+                safetyMode={safetyMode}
+                ticketQty={ticketQty}
+                orderType={orderType}
+                heldQty={heldPutQty}
+                rowIndex={idx}
+                onSelectSide={onSelectSide}
+                onDirectFire={onDirectFire}
+              />
+            </div>
+            <div data-cell-wrap="ask" className="relative z-10 min-w-0">
+              <TickCellButton
+                quote={row.put}
+                contractKey={`${row.put?.optionId ?? rowKey}:ask`}
+                priceSubCents={row.put?.askSubCents ?? 0}
+                sizeRatio={putAskSizeRatio}
+                side="ask"
+                action={putAskAction}
+                directFireActive={directFireActive}
+                isLiveMode={isLiveMode}
+                safetyMode={safetyMode}
+                ticketQty={ticketQty}
+                orderType={orderType}
+                heldQty={heldPutQty}
+                rowIndex={idx}
+                onSelectSide={onSelectSide}
+                onDirectFire={onDirectFire}
+              />
+            </div>
+
+            {/* Held Position Flatten Button OR Pure-CSS Hover Action Hint */}
+            {heldPutQty !== 0 && row.put && onFlattenContract ? (
+              <div className="relative z-10 min-w-0 h-[20px] flex items-center justify-center overflow-hidden">
+                <StrikeFlattenButton
+                  quote={row.put}
+                  heldQty={heldPutQty}
+                  safetyMode={safetyMode}
+                  isLiveMode={isLiveMode}
+                  isFrozenQuotes={isFrozenQuotes}
+                  isTradable={putTradable}
+                  isStaleTransition={isStaleTransition}
+                  isFlattening={putFlattening}
+                  isLocked={putLocked}
+                  compact
+                  onFlattenContract={onFlattenContract}
+                />
+              </div>
+            ) : heldPutQty !== 0 ? (
+              <div className="relative z-10 min-w-0 h-[20px] flex items-center justify-center overflow-hidden">
+                <span
+                  title={
+                    privacyMode
+                      ? `Held ${heldPutQty > 0 ? 'LONG' : 'SHORT'} Put (Privacy Mode)`
+                      : `Held ${heldPutQty > 0 ? 'LONG' : 'SHORT'} ${Math.abs(heldPutQty)}x Put`
+                  }
+                  className={`px-0.5 @[500px]:px-1 py-px rounded font-mono-num tabular-nums text-2xs @[500px]:text-2xs leading-none font-bold whitespace-nowrap ${
+                    heldPutQty > 0
+                      ? 'bg-[#26A69A]/18 text-[#2EB5A8]'
+                      : 'hazard-stripe-short text-[#FFD1C9]'
+                  }`}
+                >
+                  {privacyMode
+                    ? heldPutQty > 0
+                      ? `+${PRIVACY_MASK_QTY}`
+                      : `-${PRIVACY_MASK_QTY}`
+                    : heldPutQty > 0
+                      ? `+${heldPutQty}`
+                      : `${heldPutQty}`}
+                  <span className="hidden @[500px]:inline">x</span>
+                </span>
+              </div>
+            ) : (
+              <div
+                aria-hidden="true"
+                data-mid-hint={putMidHint}
+                data-bid-hint={`${directHintPrefix}${putBidAction} @ BID`}
+                data-ask-hint={`${directHintPrefix}${putAskAction} @ ASK`}
+                data-bid-sto={putBidAction === 'STO' ? '1' : undefined}
+                className="sl-hover-hint relative z-10 min-w-0 h-[20px] hidden @[540px]:block pointer-events-none overflow-hidden"
+              />
+            )}
+
+            <span
+              data-testid="put-pop-cell"
+              title={
+                putPopPct != null && putBreakevenDollars != null
+                  ? `Live Put POP · Long BTO: ${putPopPct}% · Short STO: ${100 - putPopPct}% · Breakeven $${putBreakevenDollars.toFixed(2)}`
+                  : 'Probability unavailable'
+              }
+              className={`relative z-10 font-mono-num tabular-nums text-compact @[560px]:text-compact leading-none font-medium text-left whitespace-nowrap ${popTextClass(putPopPct)}`}
+            >
+              {putPopPct != null ? `${putPopPct}%` : '—'}
+            </span>
+
+            <span
+              title={
+                row.put?.delta != null ? `Put Delta: ${row.put.delta.toFixed(3)}` : undefined
+              }
+              className="relative z-10 font-mono-num tabular-nums text-compact @[560px]:text-data leading-none text-[#9BA1AE] text-left whitespace-nowrap"
+            >
+              {formatDeltaCell(row.put?.delta)}
+            </span>
+
+            <span
+              title={
+                row.put?.gamma != null ? `Put Gamma: ${row.put.gamma.toFixed(4)}` : undefined
+              }
+              className="relative z-10 min-w-[28px] pr-1 font-mono-num tabular-nums text-compact @[560px]:text-compact leading-none text-[#7A8190]/80 text-right whitespace-nowrap"
+            >
+              {formatGammaCell(row.put?.gamma)}
+            </span>
+          </div>
+        </div>
+      );
+    }
+
+    /* SINGLE-SIDE VIEW (Calls Only or Puts Only): STRIKE | POP | Δ | Γ | OI | POS | BID | ASK */
+    const isCalls = viewMode === 'calls';
+    const q = isCalls ? row.call : row.put;
+    const held = isCalls ? heldCallQty : heldPutQty;
+    const itm = isCalls ? callItm : putItm;
+    const selected = isCalls ? callSelected : putSelected;
+    const oiRatio = isCalls ? callOiRatio : putOiRatio;
+    const gammaRatio = isCalls ? callGammaRatio : putGammaRatio;
+    const bidSizeRatio = isCalls ? callBidSizeRatio : putBidSizeRatio;
+    const askSizeRatio = isCalls ? callAskSizeRatio : putAskSizeRatio;
+    const bidAction: OptionAction = held > 0 ? 'STC' : 'STO';
+    const askAction: OptionAction = held < 0 ? 'BTC' : 'BTO';
+    const singlePopPct = isCalls ? callPopPct : putPopPct;
+    const singleBeDollars = isCalls ? callBreakevenDollars : putBreakevenDollars;
+    const singleTradable = isCalls ? callTradable : putTradable;
+    const singleFlattening = isCalls ? callFlattening : putFlattening;
+    const singleLocked = isCalls ? callLocked : putLocked;
+
+    return (
+      <div
+        data-strike-idx={idx}
+        onClick={() => onSelectSide(q, held, 'body', idx)}
+        className={`group/half relative grid grid-cols-[72px_36px_40px_38px_46px_minmax(0,1fr)_52px_52px] items-center gap-1 px-2 py-[1.5px] border-b border-white/[0.04] cursor-pointer overflow-hidden [contain:layout_style] ${
+          selected
+            ? isCalls
+              ? 'bg-[#26A69A]/[0.11] ring-1 ring-inset ring-[#26A69A]/70 shadow-[inset_2px_0_0_#26A69A]'
+              : 'bg-[#D1594D]/[0.11] ring-1 ring-inset ring-[#D1594D]/70 shadow-[inset_2px_0_0_#D1594D]'
+            : itm
+              ? 'bg-white/[0.025] hover:bg-white/[0.055]'
+              : 'bg-transparent hover:bg-white/[0.03]'
+        } ${isFocused && !selected ? 'bg-white/[0.04]' : ''}`}
+      >
+        <div
+          aria-hidden="true"
+          className={`pointer-events-none absolute inset-0 origin-left ${
+            isCalls
+              ? 'bg-gradient-to-r from-[#26A69A]/[0.07] to-transparent'
+              : 'bg-gradient-to-r from-[#D1594D]/[0.07] to-transparent'
+          }`}
+          style={{ transform: `scaleX(${oiRatio})` }}
+        />
+        {gammaRatio > 0.08 && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute bottom-0 left-0 right-0 h-[1px] origin-left bg-gradient-to-r from-white/25 via-white/8 to-transparent"
+            style={{ transform: `scaleX(${gammaRatio})` }}
+          />
+        )}
+        <span className="relative z-10 font-mono-num tabular-nums text-xs leading-none font-bold text-[#E8EAEE] inline-flex items-center gap-0.5 whitespace-nowrap">
+          <span>{formatStrike(row.strikeSubCents)}</span>
+          <span className={`text-compact ${isCalls ? 'text-[#26A69A]' : 'text-[#D1594D]'}`}>
+            {isCalls ? 'C' : 'P'}
+          </span>
+          {emBoundarySide !== null && (
+            <span
+              title={
+                emBoundarySide === 'upper'
+                  ? 'Upper 1σ Expected Move boundary'
+                  : 'Lower 1σ Expected Move boundary'
+              }
+              className="px-0.5 py-px rounded bg-[#D4A14B]/[0.16] text-2xs font-bold text-[#D4A14B] leading-none"
+            >
+              1σ
+            </span>
+          )}
+        </span>
+        <span
+          title={
+            singlePopPct != null && singleBeDollars != null
+              ? `Live POP · Long BTO: ${singlePopPct}% · Short STO: ${100 - singlePopPct}% · Breakeven $${singleBeDollars.toFixed(2)}`
+              : 'Probability unavailable'
+          }
+          className={`relative z-10 font-mono-num tabular-nums text-compact leading-none font-medium text-right whitespace-nowrap ${popTextClass(singlePopPct)}`}
+        >
+          {singlePopPct != null ? `${singlePopPct}%` : '—'}
+        </span>
+        <span className="relative z-10 font-mono-num tabular-nums text-data leading-none text-[#9BA1AE] text-right whitespace-nowrap">
+          {formatDeltaCell(q?.delta)}
+        </span>
+        <span className="relative z-10 font-mono-num tabular-nums text-compact leading-none text-[#7A8190]/80 text-right whitespace-nowrap">
+          {formatGammaCell(q?.gamma)}
+        </span>
+        <span className="relative z-10 font-mono-num tabular-nums text-compact leading-none text-[#5E6472] text-right whitespace-nowrap">
+          {q?.openInterest != null ? `${(q.openInterest / 1000).toFixed(1)}k` : '—'}
+        </span>
+        <div className="relative z-10 flex items-center justify-center gap-1 min-w-0">
+          {held !== 0 && (
+            <span
+              className={`px-1 py-px rounded font-mono-num tabular-nums text-2xs leading-none font-bold whitespace-nowrap ${
+                held > 0
+                  ? 'bg-[#26A69A]/16 text-[#2EB5A8]'
+                  : 'hazard-stripe-short text-[#FFD1C9]'
+              }`}
+            >
+              {privacyMode
+                ? held > 0
+                  ? `+${PRIVACY_MASK_QTY}`
+                  : `-${PRIVACY_MASK_QTY}`
+                : held > 0
+                  ? `+${held}x`
+                  : `${held}x`}
+            </span>
+          )}
+          {held !== 0 && q && onFlattenContract && (
+            <StrikeFlattenButton
+              quote={q}
+              heldQty={held}
+              safetyMode={safetyMode}
+              isLiveMode={isLiveMode}
+              isFrozenQuotes={isFrozenQuotes}
+              isTradable={singleTradable}
+              isStaleTransition={isStaleTransition}
+              isFlattening={singleFlattening}
+              isLocked={singleLocked}
+              onFlattenContract={onFlattenContract}
+            />
+          )}
+          {held === 0 && (
+            <span className="font-mono-num text-2xs font-semibold text-[#9BA1AE] opacity-0 group-hover/half:opacity-90 truncate">
+              {directHintPrefix}
+              BTO / STO
+            </span>
+          )}
+        </div>
+        <div className="relative z-10 min-w-0">
+          <TickCellButton
+            quote={q}
+            contractKey={`${q?.optionId ?? rowKey}:bid`}
+            priceSubCents={q?.bidSubCents ?? 0}
+            sizeRatio={bidSizeRatio}
+            side="bid"
+            action={bidAction}
+            directFireActive={directFireActive}
+            isLiveMode={isLiveMode}
+            safetyMode={safetyMode}
+            ticketQty={ticketQty}
+            orderType={orderType}
+            heldQty={held}
+            rowIndex={idx}
+            onSelectSide={onSelectSide}
+            onDirectFire={onDirectFire}
+          />
+        </div>
+        <div className="relative z-10 min-w-0">
+          <TickCellButton
+            quote={q}
+            contractKey={`${q?.optionId ?? rowKey}:ask`}
+            priceSubCents={q?.askSubCents ?? 0}
+            sizeRatio={askSizeRatio}
+            side="ask"
+            action={askAction}
+            directFireActive={directFireActive}
+            isLiveMode={isLiveMode}
+            safetyMode={safetyMode}
+            ticketQty={ticketQty}
+            orderType={orderType}
+            heldQty={held}
+            rowIndex={idx}
+            onSelectSide={onSelectSide}
+            onDirectFire={onDirectFire}
+          />
+        </div>
+      </div>
+    );
+  },
+  (prev, next) => {
+    if (
+      prev.rowKey !== next.rowKey ||
+      prev.idx !== next.idx ||
+      prev.viewMode !== next.viewMode ||
+      prev.callItm !== next.callItm ||
+      prev.putItm !== next.putItm ||
+      prev.isFocused !== next.isFocused ||
+      prev.callSelected !== next.callSelected ||
+      prev.putSelected !== next.putSelected ||
+      prev.callOiRatio !== next.callOiRatio ||
+      prev.putOiRatio !== next.putOiRatio ||
+      prev.callGammaRatio !== next.callGammaRatio ||
+      prev.putGammaRatio !== next.putGammaRatio ||
+      prev.callBidSizeRatio !== next.callBidSizeRatio ||
+      prev.callAskSizeRatio !== next.callAskSizeRatio ||
+      prev.putBidSizeRatio !== next.putBidSizeRatio ||
+      prev.putAskSizeRatio !== next.putAskSizeRatio ||
+      prev.heldCallQty !== next.heldCallQty ||
+      prev.heldPutQty !== next.heldPutQty ||
+      prev.callPopPct !== next.callPopPct ||
+      prev.callBreakevenDollars !== next.callBreakevenDollars ||
+      prev.putPopPct !== next.putPopPct ||
+      prev.putBreakevenDollars !== next.putBreakevenDollars ||
+      prev.emBoundarySide !== next.emBoundarySide ||
+      prev.directFireActive !== next.directFireActive ||
+      prev.directHintPrefix !== next.directHintPrefix ||
+      prev.isLiveMode !== next.isLiveMode ||
+      prev.safetyMode !== next.safetyMode ||
+      prev.isFrozenQuotes !== next.isFrozenQuotes ||
+      prev.isStaleTransition !== next.isStaleTransition ||
+      prev.ticketQty !== next.ticketQty ||
+      prev.orderType !== next.orderType ||
+      prev.privacyMode !== next.privacyMode ||
+      prev.callTradable !== next.callTradable ||
+      prev.putTradable !== next.putTradable ||
+      prev.callFlattening !== next.callFlattening ||
+      prev.putFlattening !== next.putFlattening ||
+      prev.callLocked !== next.callLocked ||
+      prev.putLocked !== next.putLocked ||
+      prev.onSelectSide !== next.onSelectSide ||
+      prev.onDirectFire !== next.onDirectFire ||
+      prev.onFlattenContract !== next.onFlattenContract
+    ) {
+      return false;
+    }
+    if (prev.row.strikeSubCents !== next.row.strikeSubCents) return false;
+    return (
+      isSameStrikeQuoteDisplay(prev.row.call, next.row.call) &&
+      isSameStrikeQuoteDisplay(prev.row.put, next.row.put)
+    );
+  },
+);
+StrikeLadderRow.displayName = 'StrikeLadderRow';
 
 export const StrikeLadder = React.memo<StrikeLadderProps>(
   ({
@@ -733,18 +1472,12 @@ export const StrikeLadder = React.memo<StrikeLadderProps>(
         className="atm-laser-bar px-2 py-0.5 flex items-center justify-between gap-1.5 select-none text-compact"
       >
         <div className="flex items-center gap-1.5 min-w-0">
-          <span className="relative flex h-1.5 w-1.5 shrink-0">
-            <span
-              className={`animate-radar-ping absolute inline-flex h-full w-full rounded-full opacity-65 ${
-                upUnderlying ? 'bg-[#26A69A]' : 'bg-[#D1594D]'
-              }`}
-            />
-            <span
-              className={`relative inline-flex rounded-full h-1.5 w-1.5 ${
-                upUnderlying ? 'bg-[#26A69A]' : 'bg-[#D1594D]'
-              }`}
-            />
-          </span>
+          <span
+            aria-hidden="true"
+            className={`inline-flex rounded-full h-1.5 w-1.5 shrink-0 ${
+              upUnderlying ? 'bg-[#26A69A]' : 'bg-[#D1594D]'
+            }`}
+          />
           <span className="font-display font-bold text-data tracking-wider text-[#E8EAEE]">
             {chain.symbol}
           </span>
@@ -832,7 +1565,7 @@ export const StrikeLadder = React.memo<StrikeLadderProps>(
         {/* Scrollable Strike Rows */}
         <div
           ref={scrollContainerRef}
-          className="relative flex-1 overflow-y-auto overflow-x-hidden cockpit-scroll bg-[#141517]"
+          className="relative flex-1 overflow-y-auto overflow-x-hidden cockpit-scroll [contain:layout_style_paint] bg-[#141517]"
         >
           {atmSplitAfterIndex === -1 && renderAtmLaser()}
 
@@ -887,563 +1620,65 @@ export const StrikeLadder = React.memo<StrikeLadderProps>(
                 : row.heldPutQty;
             const effectiveFlattenLocks = flattenLockedOptionIds ?? lockedOptionIds;
 
-            const callBidAction: OptionAction = heldCallQty > 0 ? 'STC' : 'STO';
-            const callAskAction: OptionAction = heldCallQty < 0 ? 'BTC' : 'BTO';
-            const putBidAction: OptionAction = heldPutQty > 0 ? 'STC' : 'STO';
-            const putAskAction: OptionAction = heldPutQty < 0 ? 'BTC' : 'BTO';
-            const isEmBoundary =
-              row.strikeSubCents === emLowerStrikeSubCents ||
-              row.strikeSubCents === emUpperStrikeSubCents;
+            const emBoundarySide: 'upper' | 'lower' | null =
+              row.strikeSubCents === emUpperStrikeSubCents
+                ? 'upper'
+                : row.strikeSubCents === emLowerStrikeSubCents
+                  ? 'lower'
+                  : null;
             const callPop = row.call ? (popByOptionId.get(row.call.optionId) ?? null) : null;
             const putPop = row.put ? (popByOptionId.get(row.put.optionId) ?? null) : null;
 
             return (
               <React.Fragment key={rowKey}>
-                {viewMode === 'straddle' ? (
-                  <div
-                    data-strike-idx={idx}
-                    className={`grid grid-cols-[minmax(0,1fr)_54px_minmax(0,1fr)] @[500px]:grid-cols-[minmax(0,1fr)_58px_minmax(0,1fr)] @[560px]:grid-cols-[minmax(0,1fr)_68px_minmax(0,1fr)] items-center gap-0.5 px-1 py-[1px] border-b border-white/[0.04] transition-colors hover:bg-white/[0.02] ${
-                      isFocused ? 'bg-white/[0.04]' : ''
-                    }`}
-                  >
-                    {/* CALL HALF: Γ | Δ | POP | [Pos/FLAT] | BID | ASK */}
-                    <div
-                      onClick={() => handleClickSide(row.call, heldCallQty, 'body', idx)}
-                      className={`group/half relative grid grid-cols-[26px_26px_25px_minmax(22px,1fr)_39px_39px] @[500px]:grid-cols-[30px_29px_28px_minmax(24px,1fr)_41px_41px] @[560px]:grid-cols-[36px_32px_32px_minmax(0,1fr)_48px_48px] items-center gap-0.5 px-0.5 py-[0.5px] rounded-[5px] cursor-pointer overflow-hidden transition-colors ${
-                        callSelected
-                          ? 'ring-1 ring-inset ring-[#26A69A]/70 bg-[#26A69A]/[0.11] shadow-[inset_2px_0_0_#26A69A]'
-                          : callItm
-                            ? 'bg-white/[0.025] hover:bg-white/[0.055]'
-                            : 'bg-transparent hover:bg-white/[0.03]'
-                      }`}
-                    >
-                      {/* GPU scaleX OI Depth Bar */}
-                      <div
-                        aria-hidden="true"
-                        className="pointer-events-none absolute inset-0 origin-right bg-gradient-to-l from-[#26A69A]/[0.07] to-transparent"
-                        style={{
-                          transform: `scaleX(${callOiRatio})`,
-                          willChange: 'transform',
-                        }}
-                      />
-
-                      {/* GPU scaleX Subtle Gamma Hairline */}
-                      {callGammaRatio > 0.08 && (
-                        <div
-                          aria-hidden="true"
-                          className="pointer-events-none absolute bottom-0 left-0 right-0 h-[1px] origin-right bg-gradient-to-l from-white/25 via-white/8 to-transparent"
-                          style={{
-                            transform: `scaleX(${callGammaRatio})`,
-                            willChange: 'transform',
-                          }}
-                        />
-                      )}
-
-                      <span
-                        title={
-                          row.call?.gamma != null ? `Call Gamma: ${row.call.gamma.toFixed(4)}` : undefined
-                        }
-                        className="relative z-10 min-w-[28px] pl-1 font-mono-num tabular-nums text-compact @[560px]:text-compact leading-none text-[#7A8190]/80 text-left whitespace-nowrap"
-                      >
-                        {formatGammaCell(row.call?.gamma)}
-                      </span>
-
-                      <span
-                        title={
-                          row.call?.delta != null ? `Call Delta: ${row.call.delta.toFixed(3)}` : undefined
-                        }
-                        className="relative z-10 font-mono-num tabular-nums text-compact @[560px]:text-data leading-none text-[#9BA1AE] text-right whitespace-nowrap"
-                      >
-                        {formatDeltaCell(row.call?.delta)}
-                      </span>
-
-                      <span
-                        data-testid="call-pop-cell"
-                        title={
-                          callPop
-                            ? `Live Call POP · Long BTO: ${callPop.popPct}% · Short STO: ${100 - callPop.popPct}% · Breakeven $${callPop.breakevenDollars.toFixed(2)}`
-                            : 'Probability unavailable'
-                        }
-                        className={`relative z-10 font-mono-num tabular-nums text-compact @[560px]:text-compact leading-none font-medium text-right whitespace-nowrap ${popTextClass(callPop?.popPct)}`}
-                      >
-                        {callPop ? `${callPop.popPct}%` : '—'}
-                      </span>
-
-                      {/* Held Position Flatten Button OR Pure-CSS Hover Action Hint */}
-                      <div className="relative z-10 min-w-0 h-[20px] flex items-center justify-center overflow-hidden">
-                        {heldCallQty !== 0 && row.call && onFlattenContract ? (
-                          <StrikeFlattenButton
-                            quote={row.call}
-                            heldQty={heldCallQty}
-                            safetyMode={safetyMode}
-                            isLiveMode={isLiveMode}
-                            isFrozenQuotes={isFrozenQuotes}
-                            isTradable={
-                              tradableOptionIds ? tradableOptionIds.has(row.call.optionId) : true
-                            }
-                            isStaleTransition={isStaleTransition}
-                            isFlattening={Boolean(flatteningOptionIds?.has(row.call.optionId))}
-                            isLocked={Boolean(effectiveFlattenLocks?.has(row.call.optionId))}
-                            compact
-                            onFlattenContract={onFlattenContract}
-                          />
-                        ) : heldCallQty !== 0 ? (
-                          <span
-                            title={
-                              privacyMode
-                                ? `Held ${heldCallQty > 0 ? 'LONG' : 'SHORT'} Call (Privacy Mode)`
-                                : `Held ${heldCallQty > 0 ? 'LONG' : 'SHORT'} ${Math.abs(heldCallQty)}x Call`
-                            }
-                            className={`px-0.5 @[500px]:px-1 py-px rounded font-mono-num tabular-nums text-2xs @[500px]:text-2xs leading-none font-bold whitespace-nowrap ${
-                              heldCallQty > 0
-                                ? 'bg-[#26A69A]/18 text-[#2EB5A8]'
-                                : 'hazard-stripe-short text-[#FFD1C9]'
-                            }`}
-                          >
-                            {privacyMode
-                              ? heldCallQty > 0
-                                ? `+${PRIVACY_MASK_QTY}`
-                                : `-${PRIVACY_MASK_QTY}`
-                              : heldCallQty > 0
-                                ? `+${heldCallQty}`
-                                : `${heldCallQty}`}
-                            <span className="hidden @[500px]:inline">x</span>
-                          </span>
-                        ) : (
-                          <div
-                            aria-hidden="true"
-                            className="relative w-full h-full hidden @[540px]:block pointer-events-none overflow-hidden"
-                          >
-                            <span className="absolute inset-0 flex items-center justify-center font-mono-num text-2xs font-semibold tracking-wide text-[#8F95A0] opacity-0 group-hover/half:opacity-90 group-has-[[data-cell=bid]:hover]/half:opacity-0 group-has-[[data-cell=ask]:hover]/half:opacity-0 transition-opacity truncate">
-                              {heldCallQty > 0
-                                ? 'STC @ MID'
-                                : heldCallQty < 0
-                                  ? 'BTC @ MID'
-                                  : 'BTO @ MID'}
-                            </span>
-                            <span
-                              className={`absolute inset-0 flex items-center justify-center font-mono-num text-2xs font-bold tracking-wide opacity-0 group-has-[[data-cell=bid]:hover]/half:opacity-100 transition-opacity truncate ${
-                                callBidAction === 'STO' ? 'text-[#DE7A5B]' : 'text-[#D1594D]'
-                              }`}
-                            >
-                              {directHintPrefix}
-                              {callBidAction} @ BID
-                            </span>
-                            <span className="absolute inset-0 flex items-center justify-center font-mono-num text-2xs font-bold tracking-wide text-[#26A69A] opacity-0 group-has-[[data-cell=ask]:hover]/half:opacity-100 transition-opacity truncate">
-                              {directHintPrefix}
-                              {callAskAction} @ ASK
-                            </span>
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="relative z-10 min-w-0">
-                        <TickCellButton
-                          quote={row.call}
-                          contractKey={`${row.call?.optionId ?? rowKey}:bid`}
-                          priceSubCents={row.call?.bidSubCents ?? 0}
-                          sizeRatio={sizeRatioOf(row.call?.bidSize)}
-                          side="bid"
-                          action={callBidAction}
-                          directFireActive={directFireActive}
-                          isLiveMode={isLiveMode}
-                          safetyMode={safetyMode}
-                          ticketQty={ticketQty}
-                          orderType={orderType}
-                          heldQty={heldCallQty}
-                          rowIndex={idx}
-                          onSelectSide={handleClickSide}
-                          onDirectFire={onDirectLadderOrder}
-                        />
-                      </div>
-                      <div className="relative z-10 min-w-0">
-                        <TickCellButton
-                          quote={row.call}
-                          contractKey={`${row.call?.optionId ?? rowKey}:ask`}
-                          priceSubCents={row.call?.askSubCents ?? 0}
-                          sizeRatio={sizeRatioOf(row.call?.askSize)}
-                          side="ask"
-                          action={callAskAction}
-                          directFireActive={directFireActive}
-                          isLiveMode={isLiveMode}
-                          safetyMode={safetyMode}
-                          ticketQty={ticketQty}
-                          orderType={orderType}
-                          heldQty={heldCallQty}
-                          rowIndex={idx}
-                          onSelectSide={handleClickSide}
-                          onDirectFire={onDirectLadderOrder}
-                        />
-                      </div>
-                    </div>
-
-                    {/* CENTER STRIKE COLUMN (Fits 4-digit SPX strikes like $6975 + 1σ cleanly!) */}
-                    <div
-                      data-strike-subcents={row.strikeSubCents}
-                      className="flex items-center justify-center gap-0.5 font-mono-num tabular-nums text-data @[560px]:text-xs leading-none font-bold text-[#F4F5F7] select-none whitespace-nowrap"
-                    >
-                      <span>{formatStrike(row.strikeSubCents)}</span>
-                      {isEmBoundary && (
-                        <span
-                          title={
-                            row.strikeSubCents === emUpperStrikeSubCents
-                              ? 'Upper 1σ Expected Move boundary'
-                              : 'Lower 1σ Expected Move boundary'
-                          }
-                          className="px-0.5 py-px rounded bg-[#D4A14B]/[0.16] text-2xs font-bold text-[#D4A14B] leading-none shrink-0"
-                        >
-                          1σ
-                        </span>
-                      )}
-                    </div>
-
-                    {/* PUT HALF: BID | ASK | [Pos/FLAT] | POP | Δ | Γ */}
-                    <div
-                      onClick={() => handleClickSide(row.put, heldPutQty, 'body', idx)}
-                      className={`group/half relative grid grid-cols-[39px_39px_minmax(22px,1fr)_25px_26px_26px] @[500px]:grid-cols-[41px_41px_minmax(24px,1fr)_28px_29px_30px] @[560px]:grid-cols-[48px_48px_minmax(0,1fr)_32px_32px_36px] items-center gap-0.5 px-0.5 py-[0.5px] rounded-[5px] cursor-pointer overflow-hidden transition-colors ${
-                        putSelected
-                          ? 'ring-1 ring-inset ring-[#D1594D]/70 bg-[#D1594D]/[0.11] shadow-[inset_-2px_0_0_#D1594D]'
-                          : putItm
-                            ? 'bg-white/[0.025] hover:bg-white/[0.055]'
-                            : 'bg-transparent hover:bg-white/[0.03]'
-                      }`}
-                    >
-                      {/* GPU scaleX OI Depth Bar */}
-                      <div
-                        aria-hidden="true"
-                        className="pointer-events-none absolute inset-0 origin-left bg-gradient-to-r from-[#D1594D]/[0.07] to-transparent"
-                        style={{
-                          transform: `scaleX(${putOiRatio})`,
-                          willChange: 'transform',
-                        }}
-                      />
-
-                      {/* GPU scaleX Subtle Gamma Hairline */}
-                      {putGammaRatio > 0.08 && (
-                        <div
-                          aria-hidden="true"
-                          className="pointer-events-none absolute bottom-0 left-0 right-0 h-[1px] origin-left bg-gradient-to-r from-white/25 via-white/8 to-transparent"
-                          style={{
-                            transform: `scaleX(${putGammaRatio})`,
-                            willChange: 'transform',
-                          }}
-                        />
-                      )}
-
-                      <div className="relative z-10 min-w-0">
-                        <TickCellButton
-                          quote={row.put}
-                          contractKey={`${row.put?.optionId ?? rowKey}:bid`}
-                          priceSubCents={row.put?.bidSubCents ?? 0}
-                          sizeRatio={sizeRatioOf(row.put?.bidSize)}
-                          side="bid"
-                          action={putBidAction}
-                          directFireActive={directFireActive}
-                          isLiveMode={isLiveMode}
-                          safetyMode={safetyMode}
-                          ticketQty={ticketQty}
-                          orderType={orderType}
-                          heldQty={heldPutQty}
-                          rowIndex={idx}
-                          onSelectSide={handleClickSide}
-                          onDirectFire={onDirectLadderOrder}
-                        />
-                      </div>
-                      <div className="relative z-10 min-w-0">
-                        <TickCellButton
-                          quote={row.put}
-                          contractKey={`${row.put?.optionId ?? rowKey}:ask`}
-                          priceSubCents={row.put?.askSubCents ?? 0}
-                          sizeRatio={sizeRatioOf(row.put?.askSize)}
-                          side="ask"
-                          action={putAskAction}
-                          directFireActive={directFireActive}
-                          isLiveMode={isLiveMode}
-                          safetyMode={safetyMode}
-                          ticketQty={ticketQty}
-                          orderType={orderType}
-                          heldQty={heldPutQty}
-                          rowIndex={idx}
-                          onSelectSide={handleClickSide}
-                          onDirectFire={onDirectLadderOrder}
-                        />
-                      </div>
-
-                      {/* Held Position Flatten Button OR Pure-CSS Hover Action Hint */}
-                      <div className="relative z-10 min-w-0 h-[20px] flex items-center justify-center overflow-hidden">
-                        {heldPutQty !== 0 && row.put && onFlattenContract ? (
-                          <StrikeFlattenButton
-                            quote={row.put}
-                            heldQty={heldPutQty}
-                            safetyMode={safetyMode}
-                            isLiveMode={isLiveMode}
-                            isFrozenQuotes={isFrozenQuotes}
-                            isTradable={
-                              tradableOptionIds ? tradableOptionIds.has(row.put.optionId) : true
-                            }
-                            isStaleTransition={isStaleTransition}
-                            isFlattening={Boolean(flatteningOptionIds?.has(row.put.optionId))}
-                            isLocked={Boolean(effectiveFlattenLocks?.has(row.put.optionId))}
-                            compact
-                            onFlattenContract={onFlattenContract}
-                          />
-                        ) : heldPutQty !== 0 ? (
-                          <span
-                            title={
-                              privacyMode
-                                ? `Held ${heldPutQty > 0 ? 'LONG' : 'SHORT'} Put (Privacy Mode)`
-                                : `Held ${heldPutQty > 0 ? 'LONG' : 'SHORT'} ${Math.abs(heldPutQty)}x Put`
-                            }
-                            className={`px-0.5 @[500px]:px-1 py-px rounded font-mono-num tabular-nums text-2xs @[500px]:text-2xs leading-none font-bold whitespace-nowrap ${
-                              heldPutQty > 0
-                                ? 'bg-[#26A69A]/18 text-[#2EB5A8]'
-                                : 'hazard-stripe-short text-[#FFD1C9]'
-                            }`}
-                          >
-                            {privacyMode
-                              ? heldPutQty > 0
-                                ? `+${PRIVACY_MASK_QTY}`
-                                : `-${PRIVACY_MASK_QTY}`
-                              : heldPutQty > 0
-                                ? `+${heldPutQty}`
-                                : `${heldPutQty}`}
-                            <span className="hidden @[500px]:inline">x</span>
-                          </span>
-                        ) : (
-                          <div
-                            aria-hidden="true"
-                            className="relative w-full h-full hidden @[540px]:block pointer-events-none overflow-hidden"
-                          >
-                            <span className="absolute inset-0 flex items-center justify-center font-mono-num text-2xs font-semibold tracking-wide text-[#8F95A0] opacity-0 group-hover/half:opacity-90 group-has-[[data-cell=bid]:hover]/half:opacity-0 group-has-[[data-cell=ask]:hover]/half:opacity-0 transition-opacity truncate">
-                              {heldPutQty > 0
-                                ? 'STC @ MID'
-                                : heldPutQty < 0
-                                  ? 'BTC @ MID'
-                                  : 'BTO @ MID'}
-                            </span>
-                            <span
-                              className={`absolute inset-0 flex items-center justify-center font-mono-num text-2xs font-bold tracking-wide opacity-0 group-has-[[data-cell=bid]:hover]/half:opacity-100 transition-opacity truncate ${
-                                putBidAction === 'STO' ? 'text-[#DE7A5B]' : 'text-[#D1594D]'
-                              }`}
-                            >
-                              {directHintPrefix}
-                              {putBidAction} @ BID
-                            </span>
-                            <span className="absolute inset-0 flex items-center justify-center font-mono-num text-2xs font-bold tracking-wide text-[#26A69A] opacity-0 group-has-[[data-cell=ask]:hover]/half:opacity-100 transition-opacity truncate">
-                              {directHintPrefix}
-                              {putAskAction} @ ASK
-                            </span>
-                          </div>
-                        )}
-                      </div>
-
-                      <span
-                        data-testid="put-pop-cell"
-                        title={
-                          putPop
-                            ? `Live Put POP · Long BTO: ${putPop.popPct}% · Short STO: ${100 - putPop.popPct}% · Breakeven $${putPop.breakevenDollars.toFixed(2)}`
-                            : 'Probability unavailable'
-                        }
-                        className={`relative z-10 font-mono-num tabular-nums text-compact @[560px]:text-compact leading-none font-medium text-left whitespace-nowrap ${popTextClass(putPop?.popPct)}`}
-                      >
-                        {putPop ? `${putPop.popPct}%` : '—'}
-                      </span>
-
-                      <span
-                        title={
-                          row.put?.delta != null ? `Put Delta: ${row.put.delta.toFixed(3)}` : undefined
-                        }
-                        className="relative z-10 font-mono-num tabular-nums text-compact @[560px]:text-data leading-none text-[#9BA1AE] text-left whitespace-nowrap"
-                      >
-                        {formatDeltaCell(row.put?.delta)}
-                      </span>
-
-                      <span
-                        title={
-                          row.put?.gamma != null ? `Put Gamma: ${row.put.gamma.toFixed(4)}` : undefined
-                        }
-                        className="relative z-10 min-w-[28px] pr-1 font-mono-num tabular-nums text-compact @[560px]:text-compact leading-none text-[#7A8190]/80 text-right whitespace-nowrap"
-                      >
-                        {formatGammaCell(row.put?.gamma)}
-                      </span>
-                    </div>
-                  </div>
-                ) : (
-                  /* SINGLE-SIDE VIEW (Calls Only or Puts Only): STRIKE | Δ | Γ | OI | POS | BID | ASK */
-                  (() => {
-                    const isCalls = viewMode === 'calls';
-                    const q = isCalls ? row.call : row.put;
-                    const held = isCalls ? heldCallQty : heldPutQty;
-                    const itm = isCalls ? callItm : putItm;
-                    const selected = isCalls ? callSelected : putSelected;
-                    const oiRatio = isCalls ? callOiRatio : putOiRatio;
-                    const gammaRatio = isCalls ? callGammaRatio : putGammaRatio;
-                    const bidAction: OptionAction = held > 0 ? 'STC' : 'STO';
-                    const askAction: OptionAction = held < 0 ? 'BTC' : 'BTO';
-
-                    const singlePop = isCalls ? callPop : putPop;
-
-                    return (
-                      <div
-                        data-strike-idx={idx}
-                        onClick={() => handleClickSide(q, held, 'body', idx)}
-                        className={`group/half relative grid grid-cols-[72px_36px_40px_38px_46px_minmax(0,1fr)_52px_52px] items-center gap-1 px-2 py-[1.5px] border-b border-white/[0.04] cursor-pointer overflow-hidden transition-colors ${
-                          selected
-                            ? isCalls
-                              ? 'bg-[#26A69A]/[0.11] ring-1 ring-inset ring-[#26A69A]/70 shadow-[inset_2px_0_0_#26A69A]'
-                              : 'bg-[#D1594D]/[0.11] ring-1 ring-inset ring-[#D1594D]/70 shadow-[inset_2px_0_0_#D1594D]'
-                            : itm
-                              ? 'bg-white/[0.025] hover:bg-white/[0.055]'
-                              : 'bg-transparent hover:bg-white/[0.03]'
-                        } ${isFocused && !selected ? 'bg-white/[0.04]' : ''}`}
-                      >
-                        <div
-                          aria-hidden="true"
-                          className={`pointer-events-none absolute inset-0 origin-left ${
-                            isCalls
-                              ? 'bg-gradient-to-r from-[#26A69A]/[0.07] to-transparent'
-                              : 'bg-gradient-to-r from-[#D1594D]/[0.07] to-transparent'
-                          }`}
-                          style={{
-                            transform: `scaleX(${oiRatio})`,
-                            willChange: 'transform',
-                          }}
-                        />
-                        {gammaRatio > 0.08 && (
-                          <div
-                            aria-hidden="true"
-                            className="pointer-events-none absolute bottom-0 left-0 right-0 h-[1px] origin-left bg-gradient-to-r from-white/25 via-white/8 to-transparent"
-                            style={{
-                              transform: `scaleX(${gammaRatio})`,
-                              willChange: 'transform',
-                            }}
-                          />
-                        )}
-                        <span className="relative z-10 font-mono-num tabular-nums text-xs leading-none font-bold text-[#E8EAEE] inline-flex items-center gap-0.5 whitespace-nowrap">
-                          <span>{formatStrike(row.strikeSubCents)}</span>
-                          <span
-                            className={`text-compact ${
-                              isCalls ? 'text-[#26A69A]' : 'text-[#D1594D]'
-                            }`}
-                          >
-                            {isCalls ? 'C' : 'P'}
-                          </span>
-                          {isEmBoundary && (
-                            <span
-                              title={
-                                row.strikeSubCents === emUpperStrikeSubCents
-                                  ? 'Upper 1σ Expected Move boundary'
-                                  : 'Lower 1σ Expected Move boundary'
-                              }
-                              className="px-0.5 py-px rounded bg-[#D4A14B]/[0.16] text-2xs font-bold text-[#D4A14B] leading-none"
-                            >
-                              1σ
-                            </span>
-                          )}
-                        </span>
-                        <span
-                          title={
-                            singlePop
-                              ? `Live POP · Long BTO: ${singlePop.popPct}% · Short STO: ${100 - singlePop.popPct}% · Breakeven $${singlePop.breakevenDollars.toFixed(2)}`
-                              : 'Probability unavailable'
-                          }
-                          className={`relative z-10 font-mono-num tabular-nums text-compact leading-none font-medium text-right whitespace-nowrap ${popTextClass(singlePop?.popPct)}`}
-                        >
-                          {singlePop ? `${singlePop.popPct}%` : '—'}
-                        </span>
-                        <span className="relative z-10 font-mono-num tabular-nums text-data leading-none text-[#9BA1AE] text-right whitespace-nowrap">
-                          {formatDeltaCell(q?.delta)}
-                        </span>
-                        <span className="relative z-10 font-mono-num tabular-nums text-compact leading-none text-[#7A8190]/80 text-right whitespace-nowrap">
-                          {formatGammaCell(q?.gamma)}
-                        </span>
-                        <span className="relative z-10 font-mono-num tabular-nums text-compact leading-none text-[#5E6472] text-right whitespace-nowrap">
-                          {q?.openInterest != null ? `${(q.openInterest / 1000).toFixed(1)}k` : '—'}
-                        </span>
-                        <div className="relative z-10 flex items-center justify-center gap-1 min-w-0">
-                          {held !== 0 && (
-                            <span
-                              className={`px-1 py-px rounded font-mono-num tabular-nums text-2xs leading-none font-bold whitespace-nowrap ${
-                                held > 0
-                                  ? 'bg-[#26A69A]/16 text-[#2EB5A8]'
-                                  : 'hazard-stripe-short text-[#FFD1C9]'
-                              }`}
-                            >
-                              {privacyMode
-                                ? held > 0
-                                  ? `+${PRIVACY_MASK_QTY}`
-                                  : `-${PRIVACY_MASK_QTY}`
-                                : held > 0
-                                  ? `+${held}x`
-                                  : `${held}x`}
-                            </span>
-                          )}
-                          {held !== 0 && q && onFlattenContract && (
-                            <StrikeFlattenButton
-                              quote={q}
-                              heldQty={held}
-                              safetyMode={safetyMode}
-                              isLiveMode={isLiveMode}
-                              isFrozenQuotes={isFrozenQuotes}
-                              isTradable={
-                                tradableOptionIds ? tradableOptionIds.has(q.optionId) : true
-                              }
-                              isStaleTransition={isStaleTransition}
-                              isFlattening={Boolean(flatteningOptionIds?.has(q.optionId))}
-                              isLocked={Boolean(effectiveFlattenLocks?.has(q.optionId))}
-                              onFlattenContract={onFlattenContract}
-                            />
-                          )}
-                          {held === 0 && (
-                            <span className="font-mono-num text-2xs font-semibold text-[#9BA1AE] opacity-0 group-hover/half:opacity-90 transition-opacity truncate">
-                              {directHintPrefix}
-                              BTO / STO
-                            </span>
-                          )}
-                        </div>
-                        <div className="relative z-10 min-w-0">
-                          <TickCellButton
-                            quote={q}
-                            contractKey={`${q?.optionId ?? rowKey}:bid`}
-                            priceSubCents={q?.bidSubCents ?? 0}
-                            sizeRatio={sizeRatioOf(q?.bidSize)}
-                            side="bid"
-                            action={bidAction}
-                            directFireActive={directFireActive}
-                            isLiveMode={isLiveMode}
-                            safetyMode={safetyMode}
-                            ticketQty={ticketQty}
-                            orderType={orderType}
-                            heldQty={held}
-                            rowIndex={idx}
-                            onSelectSide={handleClickSide}
-                            onDirectFire={onDirectLadderOrder}
-                          />
-                        </div>
-                        <div className="relative z-10 min-w-0">
-                          <TickCellButton
-                            quote={q}
-                            contractKey={`${q?.optionId ?? rowKey}:ask`}
-                            priceSubCents={q?.askSubCents ?? 0}
-                            sizeRatio={sizeRatioOf(q?.askSize)}
-                            side="ask"
-                            action={askAction}
-                            directFireActive={directFireActive}
-                            isLiveMode={isLiveMode}
-                            safetyMode={safetyMode}
-                            ticketQty={ticketQty}
-                            orderType={orderType}
-                            heldQty={held}
-                            rowIndex={idx}
-                            onSelectSide={handleClickSide}
-                            onDirectFire={onDirectLadderOrder}
-                          />
-                        </div>
-                      </div>
-                    );
-                  })()
-                )}
-
+                <StrikeLadderRow
+                  row={row}
+                  rowKey={rowKey}
+                  idx={idx}
+                  viewMode={viewMode}
+                  callItm={callItm}
+                  putItm={putItm}
+                  isFocused={isFocused}
+                  callSelected={callSelected}
+                  putSelected={putSelected}
+                  callOiRatio={callOiRatio}
+                  putOiRatio={putOiRatio}
+                  callGammaRatio={callGammaRatio}
+                  putGammaRatio={putGammaRatio}
+                  callBidSizeRatio={sizeRatioOf(row.call?.bidSize)}
+                  callAskSizeRatio={sizeRatioOf(row.call?.askSize)}
+                  putBidSizeRatio={sizeRatioOf(row.put?.bidSize)}
+                  putAskSizeRatio={sizeRatioOf(row.put?.askSize)}
+                  heldCallQty={heldCallQty}
+                  heldPutQty={heldPutQty}
+                  callPopPct={callPop?.popPct ?? null}
+                  callBreakevenDollars={callPop?.breakevenDollars ?? null}
+                  putPopPct={putPop?.popPct ?? null}
+                  putBreakevenDollars={putPop?.breakevenDollars ?? null}
+                  emBoundarySide={emBoundarySide}
+                  directFireActive={directFireActive}
+                  directHintPrefix={directHintPrefix}
+                  isLiveMode={isLiveMode}
+                  safetyMode={safetyMode}
+                  isFrozenQuotes={isFrozenQuotes}
+                  isStaleTransition={isStaleTransition}
+                  ticketQty={ticketQty}
+                  orderType={orderType}
+                  privacyMode={privacyMode}
+                  callTradable={
+                    row.call && tradableOptionIds ? tradableOptionIds.has(row.call.optionId) : true
+                  }
+                  putTradable={
+                    row.put && tradableOptionIds ? tradableOptionIds.has(row.put.optionId) : true
+                  }
+                  callFlattening={Boolean(row.call && flatteningOptionIds?.has(row.call.optionId))}
+                  putFlattening={Boolean(row.put && flatteningOptionIds?.has(row.put.optionId))}
+                  callLocked={Boolean(row.call && effectiveFlattenLocks?.has(row.call.optionId))}
+                  putLocked={Boolean(row.put && effectiveFlattenLocks?.has(row.put.optionId))}
+                  onSelectSide={handleClickSide}
+                  onDirectFire={onDirectLadderOrder}
+                  onFlattenContract={onFlattenContract}
+                />
                 {idx === atmSplitAfterIndex && renderAtmLaser()}
               </React.Fragment>
             );

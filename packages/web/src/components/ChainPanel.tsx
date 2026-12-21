@@ -100,7 +100,9 @@ export const ChainPanel = React.memo<ChainPanelProps>(
     const activeSymbol = chain?.symbol ?? 'SPY';
     const loadedExpiration = chain?.selectedExpiration ?? null;
     const displayedExpiration = pendingExpiration ?? loadedExpiration;
-    const dteRefMs = snapshot?.serverNowMs ?? Date.now();
+    const dteRefMs = snapshot?.serverNowMs
+      ? Math.floor(snapshot.serverNowMs / 60_000) * 60_000
+      : Date.now();
     const canArmDirectFire = isLiveMode && safetyMode !== 'SAFE';
     const effectiveDirectFire = directFireEnabled && canArmDirectFire;
 
@@ -785,6 +787,30 @@ export const ChainPanel = React.memo<ChainPanelProps>(
           />
         </div>
       </section>
+    );
+  },
+  (prev, next) => {
+    for (const k of Object.keys(prev) as Array<keyof ChainPanelProps>) {
+      if (k === 'snapshot') continue;
+      if (!Object.is(prev[k], next[k])) return false;
+    }
+    for (const k of Object.keys(next) as Array<keyof ChainPanelProps>) {
+      if (k === 'snapshot' || k in prev) continue;
+      if (!Object.is(prev[k], next[k])) return false;
+    }
+    if (prev.snapshot === next.snapshot) return true;
+    if (!prev.snapshot || !next.snapshot) return false;
+    const ps = prev.snapshot;
+    const ns = next.snapshot;
+    return (
+      ps.activeAccountNumber === ns.activeAccountNumber &&
+      ps.activeChain === ns.activeChain &&
+      ps.activeEarnings === ns.activeEarnings &&
+      ps.equityPositions === ns.equityPositions &&
+      ps.marketSession === ns.marketSession &&
+      ps.marketSessionLabel === ns.marketSessionLabel &&
+      ps.optionPositions === ns.optionPositions &&
+      Math.floor((ps.serverNowMs ?? 0) / 60_000) === Math.floor((ns.serverNowMs ?? 0) / 60_000)
     );
   },
 );

@@ -192,6 +192,8 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
   const lastBarRef = useRef<CandleBar | null>(null);
   const latestRsiRef = useRef<number | null>(null);
   const latestMacdRef = useRef<{ macd: number; signal: number; histogram: number } | null>(null);
+  const missedHiddenTickRef = useRef<boolean>(false);
+  const [visResumeNonce, setVisResumeNonce] = useState<number>(0);
   const isCrosshairActiveRef = useRef<boolean>(false);
   const fittedContextKeyRef = useRef<string>('');
   const userHasInteractedRef = useRef<boolean>(false);
@@ -200,6 +202,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
   const lastMeasuredWidthRef = useRef<number>(0);
   const syncStudyOverlayPositionsRef = useRef<(() => void) | null>(null);
   const overlayRafRef = useRef<number | null>(null);
+  const resizeRafRef = useRef<number | null>(null);
 
   // Latest prop refs for imperative handlers
   const symbolRef = useRef(symbol);
@@ -396,56 +399,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       scaleMargins: { top: 0.8, bottom: 0 },
     });
 
-    // Pane 0: Moving Averages & Intraday VWAP
-    const ema9Series = chart.addSeries(
-      LineSeries,
-      {
-        color: palette.ema9,
-        lineWidth: 1,
-        priceLineVisible: false,
-        lastValueVisible: false,
-        crosshairMarkerVisible: false,
-      },
-      0,
-    );
-
-    const ema20Series = chart.addSeries(
-      LineSeries,
-      {
-        color: palette.ema20,
-        lineWidth: 1,
-        priceLineVisible: false,
-        lastValueVisible: false,
-        crosshairMarkerVisible: false,
-      },
-      0,
-    );
-
-    const sma50Series = chart.addSeries(
-      LineSeries,
-      {
-        color: palette.sma50,
-        lineWidth: 1,
-        priceLineVisible: false,
-        lastValueVisible: false,
-        crosshairMarkerVisible: false,
-      },
-      0,
-    );
-
-    const vwapSeries = chart.addSeries(
-      LineSeries,
-      {
-        color: palette.vwap,
-        lineWidth: 1,
-        lineStyle: LineStyle.Dashed,
-        priceLineVisible: false,
-        lastValueVisible: false,
-        crosshairMarkerVisible: false,
-      },
-      0,
-    );
-
+    // Pane 0: Moving Averages & Intraday VWAP are created lazily when showMovingAverages is enabled
     // Optional Pane 1 (RSI 14) & Pane 2 (MACD 12, 26, 9)
     let rsiSeries: ISeriesApi<'Line'> | null = null;
     let rsiUpperLine: IPriceLine | null = null;
@@ -551,10 +505,10 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
     chartRef.current = chart;
     candleSeriesRef.current = candleSeries;
     volumeSeriesRef.current = volumeSeries;
-    ema9SeriesRef.current = ema9Series;
-    ema20SeriesRef.current = ema20Series;
-    sma50SeriesRef.current = sma50Series;
-    vwapSeriesRef.current = vwapSeries;
+    ema9SeriesRef.current = null;
+    ema20SeriesRef.current = null;
+    sma50SeriesRef.current = null;
+    vwapSeriesRef.current = null;
     rsiSeriesRef.current = rsiSeries;
     rsiUpperLineRef.current = rsiUpperLine;
     rsiLowerLineRef.current = rsiLowerLine;
@@ -744,29 +698,36 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
               return;
             }
             const roundedW = Math.round(rect.width);
-            setTileWidth((prev) => (Math.abs(prev - roundedW) >= 8 ? roundedW : prev));
-            scheduleSyncOverlayPositions();
+            if (resizeRafRef.current !== null) {
+              window.cancelAnimationFrame(resizeRafRef.current);
+            }
+            resizeRafRef.current = window.requestAnimationFrame(() => {
+              resizeRafRef.current = null;
+              if (chartRef.current !== chart) return;
+              setTileWidth((prev) => (Math.abs(prev - roundedW) >= 8 ? roundedW : prev));
+              scheduleSyncOverlayPositions();
 
-            const widthDelta = Math.abs(roundedW - lastMeasuredWidthRef.current);
-            if (widthDelta >= 24) {
-              lastMeasuredWidthRef.current = roundedW;
-              if (!userHasInteractedRef.current && barsCountRef.current > 0) {
-                const count = barsCountRef.current;
-                const maxInitial = isMaximizedRef.current ? 220 : DEFAULT_MAX_VISIBLE_BARS;
-                const fromIdx = count <= maxInitial ? -1 : count - maxInitial;
-                suppressRangeInteractionRef.current = true;
-                try {
-                  chart.timeScale().setVisibleLogicalRange({
-                    from: fromIdx,
-                    to: count - 1 + RIGHT_OFFSET_BARS,
-                  });
-                } catch {
-                  // ignore transient layout errors
-                } finally {
-                  suppressRangeInteractionRef.current = false;
+              const widthDelta = Math.abs(roundedW - lastMeasuredWidthRef.current);
+              if (widthDelta >= 24) {
+                lastMeasuredWidthRef.current = roundedW;
+                if (!userHasInteractedRef.current && barsCountRef.current > 0) {
+                  const count = barsCountRef.current;
+                  const maxInitial = isMaximizedRef.current ? 220 : DEFAULT_MAX_VISIBLE_BARS;
+                  const fromIdx = count <= maxInitial ? -1 : count - maxInitial;
+                  suppressRangeInteractionRef.current = true;
+                  try {
+                    chart.timeScale().setVisibleLogicalRange({
+                      from: fromIdx,
+                      to: count - 1 + RIGHT_OFFSET_BARS,
+                    });
+                  } catch {
+                    // ignore transient layout errors
+                  } finally {
+                    suppressRangeInteractionRef.current = false;
+                  }
                 }
               }
-            }
+            });
           })
         : null;
 
@@ -778,6 +739,10 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       if (overlayRafRef.current !== null) {
         window.cancelAnimationFrame(overlayRafRef.current);
         overlayRafRef.current = null;
+      }
+      if (resizeRafRef.current !== null) {
+        window.cancelAnimationFrame(resizeRafRef.current);
+        resizeRafRef.current = null;
       }
       syncStudyOverlayPositionsRef.current = null;
       resizeObs?.disconnect();
@@ -818,7 +783,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
-    const palette = getOpenMarketChartPalette(isPaper);
+    const palette = getOpenMarketChartPalette(isPaperRef.current);
     chart.applyOptions({
       layout: {
         background: { type: ColorType.Solid, color: palette.canvasBg },
@@ -961,7 +926,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       return;
     }
 
-    const palette = getOpenMarketChartPalette(isPaper);
+    const palette = getOpenMarketChartPalette(isPaperRef.current);
     const renderNowMs = Date.now();
     const stepSecOverride = timeframeId === '12h' ? 12 * 3_600 : undefined;
     const allowLiveMutation = canMutateTosLiveCandle(
@@ -1129,27 +1094,92 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
         suppressRangeInteractionRef.current = false;
       }
     }
-  }, [sanitizedBars, symbol, timeframeId, interval, bounds, showStudies, isPaper]);
+  }, [sanitizedBars, symbol, timeframeId, interval, bounds, showStudies]);
 
-  // Compute & apply Moving Averages (EMA 9, EMA 20, SMA 50) + intraday VWAP
+  // Lazily create & apply Moving Averages (EMA 9, EMA 20, SMA 50) + intraday VWAP
   useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+
+    if (!showMovingAverages || sanitizedBars.length === 0) {
+      if (ema9SeriesRef.current) {
+        ema9SeriesRef.current.applyOptions({ visible: false });
+        ema9SeriesRef.current.setData([]);
+      }
+      if (ema20SeriesRef.current) {
+        ema20SeriesRef.current.applyOptions({ visible: false });
+        ema20SeriesRef.current.setData([]);
+      }
+      if (sma50SeriesRef.current) {
+        sma50SeriesRef.current.applyOptions({ visible: false });
+        sma50SeriesRef.current.setData([]);
+      }
+      if (vwapSeriesRef.current) {
+        vwapSeriesRef.current.applyOptions({ visible: false });
+        vwapSeriesRef.current.setData([]);
+      }
+      return;
+    }
+
+    const palette = getOpenMarketChartPalette(isPaperRef.current);
+    if (!ema9SeriesRef.current) {
+      ema9SeriesRef.current = chart.addSeries(
+        LineSeries,
+        {
+          color: palette.ema9,
+          lineWidth: 1,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          crosshairMarkerVisible: false,
+        },
+        0,
+      );
+    }
+    if (!ema20SeriesRef.current) {
+      ema20SeriesRef.current = chart.addSeries(
+        LineSeries,
+        {
+          color: palette.ema20,
+          lineWidth: 1,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          crosshairMarkerVisible: false,
+        },
+        0,
+      );
+    }
+    if (!sma50SeriesRef.current) {
+      sma50SeriesRef.current = chart.addSeries(
+        LineSeries,
+        {
+          color: palette.sma50,
+          lineWidth: 1,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          crosshairMarkerVisible: false,
+        },
+        0,
+      );
+    }
+    if (!vwapSeriesRef.current) {
+      vwapSeriesRef.current = chart.addSeries(
+        LineSeries,
+        {
+          color: palette.vwap,
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          priceLineVisible: false,
+          lastValueVisible: false,
+          crosshairMarkerVisible: false,
+        },
+        0,
+      );
+    }
+
     const ema9Series = ema9SeriesRef.current;
     const ema20Series = ema20SeriesRef.current;
     const sma50Series = sma50SeriesRef.current;
     const vwapSeries = vwapSeriesRef.current;
-    if (!ema9Series || !ema20Series || !sma50Series || !vwapSeries) return;
-
-    if (!showMovingAverages || sanitizedBars.length === 0) {
-      ema9Series.applyOptions({ visible: false });
-      ema20Series.applyOptions({ visible: false });
-      sma50Series.applyOptions({ visible: false });
-      vwapSeries.applyOptions({ visible: false });
-      ema9Series.setData([]);
-      ema20Series.setData([]);
-      sma50Series.setData([]);
-      vwapSeries.setData([]);
-      return;
-    }
 
     const e9: LineData<UTCTimestamp>[] = computeEma(sanitizedBars, 9)
       .filter((p) => Number.isFinite(p.value))
@@ -1187,9 +1217,27 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
     }
   }, [showMovingAverages, sanitizedBars, timeframeId, interval, showStudies]);
 
+  // Catch up latest live tick immediately when returning from a hidden browser tab
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVis = () => {
+      if (document.visibilityState === 'visible' && missedHiddenTickRef.current) {
+        missedHiddenTickRef.current = false;
+        setVisResumeNonce((n) => n + 1);
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, []);
+
   // Realtime quote ticks: safely update ONLY active intraday bar (never mutate D/Wk/Mo historicals)
   useEffect(() => {
     if (!liveSpotSubCents || liveSpotSubCents <= 0) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      missedHiddenTickRef.current = true;
+      return;
+    }
+    missedHiddenTickRef.current = false;
     const nowMs = Date.now();
     if (
       !canMutateTosLiveCandle(
@@ -1214,12 +1262,14 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
     const spot = liveSpotSubCents / SUBCENTS_PER_DOLLAR;
     if (!Number.isFinite(spot) || spot <= 0) return;
 
+    const prevUp = lastBarCur.close >= lastBarCur.open;
     const updated: CandleBar = {
       ...lastBarCur,
       high: Math.max(lastBarCur.high, spot),
       low: Math.min(lastBarCur.low, spot),
       close: spot,
     };
+    const nextUp = updated.close >= updated.open;
     lastBarRef.current = updated;
 
     try {
@@ -1230,12 +1280,14 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
         low: updated.low,
         close: updated.close,
       });
-      const livePalette = getOpenMarketChartPalette(isPaperRef.current);
-      volumeSeriesRef.current?.update({
-        time: updated.timeSec as UTCTimestamp,
-        value: updated.volume,
-        color: updated.close >= updated.open ? livePalette.upVolume : livePalette.downVolume,
-      });
+      if (prevUp !== nextUp) {
+        const livePalette = getOpenMarketChartPalette(isPaperRef.current);
+        volumeSeriesRef.current?.update({
+          time: updated.timeSec as UTCTimestamp,
+          value: updated.volume,
+          color: nextUp ? livePalette.upVolume : livePalette.downVolume,
+        });
+      }
     } catch {
       // ignore out-of-order update race during rapid symbol/timeframe transitions
     }
@@ -1249,7 +1301,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
         updated.volume,
       );
     }
-  }, [liveSpotSubCents]);
+  }, [liveSpotSubCents, visResumeNonce]);
 
   const commitSymbolEdit = () => {
     const cleaned = symbolDraft.trim().toUpperCase().replace(/[^A-Z0-9.]/g, '');
@@ -1268,7 +1320,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
   return (
     <div
       data-testid={testId ?? `tos-chart-tile-${timeframeId}`}
-      className={`relative h-full w-full min-h-0 min-w-0 flex flex-col rounded-[4px] border overflow-hidden transition-colors ${
+      className={`relative h-full w-full min-h-0 min-w-0 flex flex-col rounded-[4px] border overflow-hidden [contain:style] transition-colors ${
         isPaper
           ? 'border-[#181A1E]/[0.10] hover:border-[#181A1E]/[0.18] bg-[#F6F3EB]'
           : 'border-white/[0.075] hover:border-white/[0.14] bg-[#141517]'
@@ -1498,7 +1550,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       </div>
 
       {/* Multi-Pane Chart Canvas Surface */}
-      <div className="relative flex-1 min-h-0 w-full overscroll-x-none">
+      <div className="relative flex-1 min-h-0 w-full overscroll-x-none [contain:layout_style_paint]">
         <div ref={containerRef} className="absolute inset-0 overscroll-x-none touch-pan-y" />
 
         {/* Study Pane Overlay Labels (imperatively positioned & updated — zero hover re-renders) */}

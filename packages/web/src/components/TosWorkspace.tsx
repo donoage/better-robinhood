@@ -1289,15 +1289,19 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
       >
     >(new Map());
 
+    const snapshotRef = useRef<CockpitSnapshot | null>(snapshot);
+    snapshotRef.current = snapshot;
+
     // Track real underlying quote / L2 updates for linkedSymbol + tapeSymbols + quick symbols
     useEffect(() => {
-      if (!snapshot && !matchedEquityBook) return;
+      const snap = snapshotRef.current;
+      if (!snap && !matchedEquityBook) return;
       const tracked = new Set<string>([
         linkedSymbol,
         ...tapeSymbols,
         ...QUICK_TICKER_SYMBOLS,
       ]);
-      const nowMs = snapshot?.serverNowMs && snapshot.serverNowMs > 0 ? snapshot.serverNowMs : Date.now();
+      const nowMs = snap?.serverNowMs && snap.serverNowMs > 0 ? snap.serverNowMs : Date.now();
       const latest5mBars = activeBarsByInterval['5minute'] ?? EMPTY_BARS;
       const latest5mBarVol =
         latest5mBars.length > 0 ? latest5mBars[latest5mBars.length - 1]!.volume : 0;
@@ -1309,7 +1313,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
         if (!sym) continue;
         const isLinked = sym === linkedSymbol;
         const bookForSym = isLinked ? matchedEquityBook : null;
-        const meta = getSymbolQuoteMeta(snapshot, sym, bookForSym);
+        const meta = getSymbolQuoteMeta(snap, sym, bookForSym);
         if (meta.priceSubCents <= 0) continue;
 
         const topBidSize = bookForSym?.bids[0]?.quantity ?? 0;
@@ -1434,7 +1438,16 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
           return next;
         });
       }
-    }, [snapshot, matchedEquityBook, linkedSymbol, tapeSymbols, activeBarsByInterval['5minute']]);
+    }, [
+      snapshot?.underlyingQuotes,
+      snapshot?.marketPulse,
+      snapshot?.activeChain,
+      snapshot?.equityPositions,
+      matchedEquityBook,
+      linkedSymbol,
+      tapeSymbols,
+      activeBarsByInterval['5minute'],
+    ]);
 
     // Track real option quote updates across ALL visible pods
     useEffect(() => {

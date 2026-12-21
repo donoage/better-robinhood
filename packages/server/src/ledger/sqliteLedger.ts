@@ -1,6 +1,6 @@
 import { chmodSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { DatabaseSync, type SQLInputValue, type StatementSync } from 'node:sqlite';
 import { DEFAULT_DATA_DIR } from '../storage/atomicFile.js';
 import {
   CONTRACT_LOCKING_STATES,
@@ -228,6 +228,23 @@ export class SqliteLedger {
   private transactionDepth = 0;
   private savepointSeq = 0;
   private cachedRiskPolicy: RiskPolicy | null = null;
+  private cachedArmedTriggers: PriceTrigger[] | null = null;
+  private cachedTriggeredTriggers: PriceTrigger[] | null = null;
+  private readonly cachedTriggersListByKey = new Map<string, PriceTrigger[]>();
+  private priceTriggersVersion = 0;
+  private cachedReconcilingOrders: LocalOrderRecord[] | null = null;
+  private readonly cachedRecentOrdersByKey = new Map<string, LocalOrderRecord[]>();
+  private readonly cachedDailyNotionalByKey = new Map<string, number>();
+
+  private readonly stmtFindArmedTriggers: StatementSync;
+  private readonly stmtFindTriggeredTriggers: StatementSync;
+  private readonly stmtFindReconcilingOrders: StatementSync;
+  private readonly stmtListRecentOrdersByAcct: StatementSync;
+  private readonly stmtListRecentOrdersAll: StatementSync;
+  private readonly stmtListTriggersByAcct: StatementSync;
+  private readonly stmtListTriggersAll: StatementSync;
+  private readonly stmtDailyNotionalByAcct: StatementSync;
+  private readonly stmtDailyNotionalAll: StatementSync;
 
   constructor(dbPath?: string) {
     this.dbPath = dbPath ?? join(DEFAULT_DATA_DIR, 'cockpit.sqlite');
@@ -236,6 +253,37 @@ export class SqliteLedger {
     }
     this.db = new DatabaseSync(this.dbPath);
     this.initPragmasAndSchema();
+    this.stmtFindArmedTriggers = this.db.prepare(
+      "SELECT * FROM price_triggers WHERE status = 'ARMED' ORDER BY created_at_ms ASC",
+    );
+    this.stmtFindTriggeredTriggers = this.db.prepare(
+      "SELECT * FROM price_triggers WHERE status = 'TRIGGERED' ORDER BY created_at_ms ASC",
+    );
+    this.stmtFindReconcilingOrders = this.db.prepare(
+      "SELECT * FROM orders WHERE state IN ('SUBMITTING', 'RECONCILING', 'REPLACING', 'CANCEL_REQUESTED') ORDER BY created_at_ms ASC",
+    );
+    this.stmtListRecentOrdersByAcct = this.db.prepare(
+      'SELECT * FROM orders WHERE account_number = ? ORDER BY created_at_ms DESC LIMIT ?',
+    );
+    this.stmtListRecentOrdersAll = this.db.prepare(
+      'SELECT * FROM orders ORDER BY created_at_ms DESC LIMIT ?',
+    );
+    this.stmtListTriggersByAcct = this.db.prepare(
+      'SELECT * FROM price_triggers WHERE account_number = ? ORDER BY created_at_ms DESC LIMIT ?',
+    );
+    this.stmtListTriggersAll = this.db.prepare(
+      'SELECT * FROM price_triggers ORDER BY created_at_ms DESC LIMIT ?',
+    );
+    this.stmtDailyNotionalByAcct = this.db.prepare(
+      `SELECT id, action, quantity, filled_quantity, limit_price_sub_cents, multiplier, opening_exposure_cents, state
+       FROM orders
+       WHERE created_at_ms >= ? AND account_number = ? AND (position_effect = 'open' OR opening_exposure_cents > 0)`,
+    );
+    this.stmtDailyNotionalAll = this.db.prepare(
+      `SELECT id, action, quantity, filled_quantity, limit_price_sub_cents, multiplier, opening_exposure_cents, state
+       FROM orders
+       WHERE created_at_ms >= ? AND (position_effect = 'open' OR opening_exposure_cents > 0)`,
+    );
     if (this.dbPath !== ':memory:') {
       for (const path of [this.dbPath, `${this.dbPath}-wal`, `${this.dbPath}-shm`]) {
         try {
@@ -245,6 +293,23 @@ export class SqliteLedger {
         }
       }
     }
+  }
+
+  private invalidateOrderCaches(): void {
+    this.cachedReconcilingOrders = null;
+    this.cachedRecentOrdersByKey.clear();
+    this.cachedDailyNotionalByKey.clear();
+  }
+
+  private invalidateTriggerCaches(): void {
+    this.cachedArmedTriggers = null;
+    this.cachedTriggeredTriggers = null;
+    this.cachedTriggersListByKey.clear();
+    this.priceTriggersVersion += 1;
+  }
+
+  getPriceTriggersVersion(): number {
+    return this.priceTriggersVersion;
   }
 
   private initPragmasAndSchema(): void {
@@ -440,6 +505,8 @@ export class SqliteLedger {
         return result;
       } catch (err) {
         this.cachedRiskPolicy = null;
+        this.invalidateOrderCaches();
+        this.invalidateTriggerCaches();
         try {
           this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
           this.db.exec(`RELEASE SAVEPOINT ${sp}`);
@@ -459,6 +526,8 @@ export class SqliteLedger {
       return result;
     } catch (err) {
       this.cachedRiskPolicy = null;
+      this.invalidateOrderCaches();
+      this.invalidateTriggerCaches();
       try {
         this.db.exec('ROLLBACK');
       } catch {
@@ -566,6 +635,7 @@ export class SqliteLedger {
       order.createdAtMs,
       order.updatedAtMs,
     );
+    this.invalidateOrderCaches();
     return {
       ...order,
       assetClass,
@@ -621,6 +691,7 @@ export class SqliteLedger {
 
     values.push(id);
     this.db.prepare(`UPDATE orders SET ${sets.join(', ')} WHERE id = ?`).run(...values);
+    this.invalidateOrderCaches();
     return this.findOrderById(id);
   }
 
@@ -752,12 +823,13 @@ export class SqliteLedger {
   }
 
   findReconcilingOrSubmittingOrders(): LocalOrderRecord[] {
-    const rows = this.db
-      .prepare(
-        "SELECT * FROM orders WHERE state IN ('SUBMITTING', 'RECONCILING', 'REPLACING', 'CANCEL_REQUESTED') ORDER BY created_at_ms ASC",
-      )
-      .all() as Record<string, unknown>[];
-    return rows.map(rowToOrder);
+    if (this.cachedReconcilingOrders !== null) {
+      return this.cachedReconcilingOrders.map((o) => ({ ...o }));
+    }
+    const rows = this.stmtFindReconcilingOrders.all() as Record<string, unknown>[];
+    const parsed = rows.map(rowToOrder);
+    this.cachedReconcilingOrders = parsed;
+    return parsed.map((o) => ({ ...o }));
   }
 
   findNonTerminalClosingOrdersByOptionId(
@@ -815,14 +887,20 @@ export class SqliteLedger {
   listRecentOrders(limit = 100, accountNumber?: string | null): LocalOrderRecord[] {
     if (accountNumber === null) return [];
     const safeLimit = Math.max(1, limit);
+    const cacheKey = `${accountNumber ?? '*'}|${safeLimit}`;
+    const cached = this.cachedRecentOrdersByKey.get(cacheKey);
+    if (cached !== undefined) {
+      return cached.map((o) => ({ ...o }));
+    }
     const rows = (accountNumber
-      ? this.db
-          .prepare('SELECT * FROM orders WHERE account_number = ? ORDER BY created_at_ms DESC LIMIT ?')
-          .all(accountNumber, safeLimit)
-      : this.db
-          .prepare('SELECT * FROM orders ORDER BY created_at_ms DESC LIMIT ?')
-          .all(safeLimit)) as Record<string, unknown>[];
-    return rows.map(rowToOrder);
+      ? this.stmtListRecentOrdersByAcct.all(accountNumber, safeLimit)
+      : this.stmtListRecentOrdersAll.all(safeLimit)) as Record<string, unknown>[];
+    const parsed = rows.map(rowToOrder);
+    if (this.cachedRecentOrdersByKey.size >= 16) {
+      this.cachedRecentOrdersByKey.clear();
+    }
+    this.cachedRecentOrdersByKey.set(cacheKey, parsed);
+    return parsed.map((o) => ({ ...o }));
   }
 
   /**
@@ -834,16 +912,17 @@ export class SqliteLedger {
     accountNumber?: string,
     excludeOrderIds?: ReadonlySet<string>,
   ): number {
-    const query = accountNumber
-      ? `SELECT id, action, quantity, filled_quantity, limit_price_sub_cents, multiplier, opening_exposure_cents, state
-         FROM orders
-         WHERE created_at_ms >= ? AND account_number = ? AND (position_effect = 'open' OR opening_exposure_cents > 0)`
-      : `SELECT id, action, quantity, filled_quantity, limit_price_sub_cents, multiplier, opening_exposure_cents, state
-         FROM orders
-         WHERE created_at_ms >= ? AND (position_effect = 'open' OR opening_exposure_cents > 0)`;
+    const hasExcludes = Boolean(excludeOrderIds && excludeOrderIds.size > 0);
+    const cacheKey = `${sinceMs}|${accountNumber ?? '*'}`;
+    if (!hasExcludes) {
+      const cached = this.cachedDailyNotionalByKey.get(cacheKey);
+      if (cached !== undefined) {
+        return cached;
+      }
+    }
     const rows = (accountNumber
-      ? this.db.prepare(query).all(sinceMs, accountNumber)
-      : this.db.prepare(query).all(sinceMs)) as Record<string, unknown>[];
+      ? this.stmtDailyNotionalByAcct.all(sinceMs, accountNumber)
+      : this.stmtDailyNotionalAll.all(sinceMs)) as Record<string, unknown>[];
 
     let totalCents = 0;
     for (const r of rows) {
@@ -863,6 +942,12 @@ export class SqliteLedger {
         const multiplier = Number(r['multiplier']);
         totalCents += Math.round((priceSubCents * qty * multiplier) / 100);
       }
+    }
+    if (!hasExcludes) {
+      if (this.cachedDailyNotionalByKey.size >= 16) {
+        this.cachedDailyNotionalByKey.clear();
+      }
+      this.cachedDailyNotionalByKey.set(cacheKey, totalCents);
     }
     return totalCents;
   }
@@ -1245,6 +1330,7 @@ export class SqliteLedger {
         trigger.createdAtMs,
         trigger.updatedAtMs,
       );
+    this.invalidateTriggerCaches();
   }
 
   findPriceTriggerById(id: string): PriceTrigger | null {
@@ -1255,17 +1341,23 @@ export class SqliteLedger {
   }
 
   findArmedPriceTriggers(): PriceTrigger[] {
-    const rows = this.db
-      .prepare("SELECT * FROM price_triggers WHERE status = 'ARMED' ORDER BY created_at_ms ASC")
-      .all() as Record<string, unknown>[];
-    return rows.map((r) => this.rowToPriceTrigger(r));
+    if (this.cachedArmedTriggers !== null) {
+      return this.cachedArmedTriggers.map((t) => ({ ...t }));
+    }
+    const rows = this.stmtFindArmedTriggers.all() as Record<string, unknown>[];
+    const parsed = rows.map((r) => this.rowToPriceTrigger(r));
+    this.cachedArmedTriggers = parsed;
+    return parsed.map((t) => ({ ...t }));
   }
 
   findTriggeredPriceTriggers(): PriceTrigger[] {
-    const rows = this.db
-      .prepare("SELECT * FROM price_triggers WHERE status = 'TRIGGERED' ORDER BY created_at_ms ASC")
-      .all() as Record<string, unknown>[];
-    return rows.map((r) => this.rowToPriceTrigger(r));
+    if (this.cachedTriggeredTriggers !== null) {
+      return this.cachedTriggeredTriggers.map((t) => ({ ...t }));
+    }
+    const rows = this.stmtFindTriggeredTriggers.all() as Record<string, unknown>[];
+    const parsed = rows.map((r) => this.rowToPriceTrigger(r));
+    this.cachedTriggeredTriggers = parsed;
+    return parsed.map((t) => ({ ...t }));
   }
 
   findCancelledOcoPriceTriggersForContract(
@@ -1290,16 +1382,20 @@ export class SqliteLedger {
   listPriceTriggers(limit = 100, accountNumber?: string | null): PriceTrigger[] {
     if (accountNumber === null) return [];
     const safeLimit = Math.max(1, Math.min(500, limit));
+    const cacheKey = `${accountNumber ?? '*'}|${safeLimit}`;
+    const cached = this.cachedTriggersListByKey.get(cacheKey);
+    if (cached !== undefined) {
+      return cached.map((t) => ({ ...t }));
+    }
     const rows = (accountNumber
-      ? this.db
-          .prepare(
-            'SELECT * FROM price_triggers WHERE account_number = ? ORDER BY created_at_ms DESC LIMIT ?',
-          )
-          .all(accountNumber, safeLimit)
-      : this.db
-          .prepare('SELECT * FROM price_triggers ORDER BY created_at_ms DESC LIMIT ?')
-          .all(safeLimit)) as Record<string, unknown>[];
-    return rows.map((r) => this.rowToPriceTrigger(r));
+      ? this.stmtListTriggersByAcct.all(accountNumber, safeLimit)
+      : this.stmtListTriggersAll.all(safeLimit)) as Record<string, unknown>[];
+    const parsed = rows.map((r) => this.rowToPriceTrigger(r));
+    if (this.cachedTriggersListByKey.size >= 16) {
+      this.cachedTriggersListByKey.clear();
+    }
+    this.cachedTriggersListByKey.set(cacheKey, parsed);
+    return parsed.map((t) => ({ ...t }));
   }
 
   updatePriceTrigger(
@@ -1372,6 +1468,7 @@ export class SqliteLedger {
     }
     params.push(id);
     this.db.prepare(`UPDATE price_triggers SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+    this.invalidateTriggerCaches();
     return this.findPriceTriggerById(id);
   }
 
@@ -1421,6 +1518,7 @@ export class SqliteLedger {
         }
       }
 
+      this.invalidateTriggerCaches();
       const claimed = this.findPriceTriggerById(id);
       return claimed ? { trigger: claimed, cancelledSiblingIds } : null;
     });

@@ -171,9 +171,12 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
 
     const privacyMode = usePrivacyMode();
 
+    const serverNowMinuteMs = snapshot?.serverNowMs
+      ? Math.floor(snapshot.serverNowMs / 60_000) * 60_000
+      : 0;
     const todayDate = useMemo(
-      () => getEasternParts(snapshot?.serverNowMs ?? Date.now()).dateStr,
-      [snapshot?.serverNowMs],
+      () => getEasternParts(serverNowMinuteMs || Date.now()).dateStr,
+      [serverNowMinuteMs],
     );
 
     const [clickMode, setClickMode] = useState<LadderClickMode>('AUTO');
@@ -223,6 +226,10 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const holdFiredRef = useRef<boolean>(false);
     const holdFiredResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const holdingCellRef = useRef<{ rowPrice: number; side: LadderSide } | null>(null);
+    holdingCellRef.current = holdingCell
+      ? { rowPrice: holdingCell.rowPrice, side: holdingCell.side }
+      : null;
     const movingItemRef = useRef<MovingLadderItem | null>(null);
     movingItemRef.current = movingItem;
     const draggingItemRef = useRef<MovingLadderItem | null>(null);
@@ -230,6 +237,8 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     const dragOverPriceRef = useRef<number | null>(null);
     dragOverPriceRef.current = dragOverPrice;
     const ladderScrollRef = useRef<HTMLDivElement | null>(null);
+    const ladderContainerHeightRef = useRef<number>(0);
+    const ladderScrollTopRef = useRef<number>(0);
     const centerRowRef = useRef<HTMLDivElement | null>(null);
     const isHoveringLadderRef = useRef<boolean>(false);
     isHoveringLadderRef.current = isHoveringLadder;
@@ -416,7 +425,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         ? roundToTick(position.averageCostPerShareSubCents, quote.minTicks, 'nearest')
         : 0;
 
-    const dte = quote ? computeDte(quote.expirationDate, snapshot?.serverNowMs ?? Date.now()) : 1;
+    const dte = quote ? computeDte(quote.expirationDate, serverNowMinuteMs || Date.now()) : 1;
     const is0Dte = dte <= 0;
     const requires0DteAckForOpen = is0Dte && (policy?.require0dteAck ?? true);
 
@@ -434,7 +443,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     const totalShortQty = position && position.positionType === 'short' ? position.quantity : 0;
     const allowShortOptions = policy?.allowShortOptions ?? true;
     const allowMarketOrders = policy?.allowMarketOrders ?? true;
-    const ladderNowMs = snapshot?.serverNowMs ?? Date.now();
+    const ladderNowMs = serverNowMinuteMs || Date.now();
     const ladderQuoteSession = quote
       ? getMarketSessionStatus(
           ladderNowMs,
@@ -467,6 +476,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         0,
         row.offsetTop - container.clientHeight / 2 + row.clientHeight / 2,
       );
+      ladderScrollTopRef.current = targetTop;
       container.scrollTo({ top: targetTop, behavior });
     }, []);
 
@@ -673,9 +683,14 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         };
       }
 
-      const observer = new ResizeObserver(() => {
+      const observer = new ResizeObserver((entries) => {
+        const h = entries[0]?.contentRect?.height ?? container.clientHeight;
+        if (h > 0) ladderContainerHeightRef.current = h;
         recenterIfUnpinned();
       });
+      if (container.clientHeight > 0) {
+        ladderContainerHeightRef.current = container.clientHeight;
+      }
       observer.observe(container);
 
       return () => {
@@ -704,26 +719,24 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         return;
       }
       const container = ladderScrollRef.current;
-      if (container && container.clientHeight > 0) {
-        const markEl = container.querySelector<HTMLElement>(
-          `[data-ladder-price="${roundedMarkSubCents}"]`,
-        );
-        if (markEl) {
-          const rowTop = markEl.offsetTop;
-          const rowBottom = rowTop + markEl.offsetHeight;
-          const viewTop = container.scrollTop;
-          const viewBottom = viewTop + container.clientHeight;
-          if (rowTop < viewTop + 16 || rowBottom > viewBottom - 16) {
-            if (roundedMarkSubCents === anchorSubCents) {
-              scrollToCenterRow('smooth');
-            } else {
-              setAnchorSubCents(roundedMarkSubCents);
-              pendingScrollBehaviorRef.current = 'smooth';
-            }
+      const viewH = ladderContainerHeightRef.current || container?.clientHeight || 0;
+      if (container && viewH > 0) {
+        const rowH = 22;
+        const topOffset = canExpandAbove ? 24 : 0;
+        const rowTop = topOffset + markRowIdx * rowH;
+        const rowBottom = rowTop + rowH;
+        const viewTop = ladderScrollTopRef.current;
+        const viewBottom = viewTop + viewH;
+        if (rowTop < viewTop + 16 || rowBottom > viewBottom - 16) {
+          if (roundedMarkSubCents === anchorSubCents) {
+            scrollToCenterRow('smooth');
+          } else {
+            setAnchorSubCents(roundedMarkSubCents);
+            pendingScrollBehaviorRef.current = 'smooth';
           }
         }
       }
-    }, [hasQuote, roundedMarkSubCents, anchorSubCents, isHoveringLadder, priceRows, scrollToCenterRow]);
+    }, [hasQuote, roundedMarkSubCents, anchorSubCents, isHoveringLadder, priceRows, canExpandAbove, scrollToCenterRow]);
 
     // Index working orders & armed option triggers by snapped tick row
     const {
@@ -2055,14 +2068,6 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       [],
     );
 
-    const handleRowDragLeave = useCallback(
-      (e: React.DragEvent<HTMLDivElement>, rowPrice: number) => {
-        if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
-        if (dragOverPriceRef.current === rowPrice) setDragOverPrice(null);
-      },
-      [],
-    );
-
     const handleRowDrop = useCallback((e: React.DragEvent<HTMLDivElement>, rowPrice: number) => {
       e.preventDefault();
       const item = draggingItemRef.current;
@@ -2209,6 +2214,93 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         setMovingItem((cur) => (cur?.id === item.id ? null : item));
       },
       [],
+    );
+
+    const handleDelegatedDragOver = useCallback(
+      (e: React.DragEvent<HTMLDivElement>) => {
+        if (!draggingItemRef.current) return;
+        const rowEl = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-ladder-price]');
+        if (!rowEl) {
+          if (dragOverPriceRef.current !== null) setDragOverPrice(null);
+          return;
+        }
+        const rowPrice = Number(rowEl.dataset.ladderPrice);
+        if (!Number.isFinite(rowPrice) || rowPrice <= 0) return;
+        handleRowDragOver(e, rowPrice);
+      },
+      [handleRowDragOver],
+    );
+
+    const handleDelegatedDragLeave = useCallback(
+      (e: React.DragEvent<HTMLDivElement>) => {
+        if (!draggingItemRef.current) return;
+        if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+        if (dragOverPriceRef.current !== null) setDragOverPrice(null);
+      },
+      [],
+    );
+
+    const handleDelegatedDrop = useCallback(
+      (e: React.DragEvent<HTMLDivElement>) => {
+        const rowEl = (e.target as HTMLElement | null)?.closest<HTMLElement>('[data-ladder-price]');
+        if (!rowEl) return;
+        const rowPrice = Number(rowEl.dataset.ladderPrice);
+        if (!Number.isFinite(rowPrice) || rowPrice <= 0) return;
+        handleRowDrop(e, rowPrice);
+      },
+      [handleRowDrop],
+    );
+
+    const handleDelegatedPointerDown = useCallback(
+      (e: React.PointerEvent<HTMLDivElement>) => {
+        const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('button[data-cell-side]');
+        if (!btn) return;
+        const rowEl = btn.closest<HTMLElement>('[data-ladder-price]');
+        const rowPrice = Number(rowEl?.dataset.ladderPrice);
+        const side = btn.dataset.cellSide as LadderSide | undefined;
+        if (!Number.isFinite(rowPrice) || rowPrice <= 0 || (side !== 'buy' && side !== 'sell')) return;
+        handleRowCellPointerDown(e as unknown as React.PointerEvent<HTMLButtonElement>, rowPrice, side);
+      },
+      [handleRowCellPointerDown],
+    );
+
+    const handleDelegatedPointerMove = useCallback(
+      (e: React.PointerEvent<HTMLDivElement>) => {
+        const activeHold = holdingCellRef.current;
+        if (!activeHold) return;
+        const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('button[data-cell-side]');
+        const rowEl = btn?.closest<HTMLElement>('[data-ladder-price]');
+        const rowPrice = Number(rowEl?.dataset.ladderPrice);
+        const side = btn?.dataset.cellSide as LadderSide | undefined;
+        if (!btn || rowPrice !== activeHold.rowPrice || side !== activeHold.side) {
+          handleRowCellPointerEnd();
+        }
+      },
+      [handleRowCellPointerEnd],
+    );
+
+    const handleDelegatedClick = useCallback(
+      (e: React.MouseEvent<HTMLDivElement>) => {
+        const target = e.target as HTMLElement | null;
+        const btn = target?.closest<HTMLButtonElement>('button[data-cell-side]');
+        if (btn) {
+          const rowEl = btn.closest<HTMLElement>('[data-ladder-price]');
+          const rowPrice = Number(rowEl?.dataset.ladderPrice);
+          const side = btn.dataset.cellSide as LadderSide | undefined;
+          if (Number.isFinite(rowPrice) && rowPrice > 0 && (side === 'buy' || side === 'sell')) {
+            handleRowCellClick(e as unknown as React.MouseEvent<HTMLButtonElement>, rowPrice, side);
+          }
+          return;
+        }
+        if (movingItemRef.current) {
+          const rowEl = target?.closest<HTMLElement>('[data-ladder-price]');
+          const rowPrice = Number(rowEl?.dataset.ladderPrice);
+          if (Number.isFinite(rowPrice) && rowPrice > 0) {
+            handleRowMoveClick(rowPrice);
+          }
+        }
+      },
+      [handleRowCellClick, handleRowMoveClick],
     );
 
     // Stepper tick size for OCO TP/SL & TRAIL dollar offset controls
@@ -3089,7 +3181,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
             <div className="pointer-events-none absolute top-0 inset-x-0 z-20 flex flex-col">
               {showTopFloatingGates &&
                 (show0DteAckGate ? (
-                  <div className="pointer-events-auto px-2.5 py-1.5 border-b border-[#D4A14B]/35 bg-[#241E14]/95 backdrop-blur-sm flex items-center justify-between gap-2">
+                  <div className="pointer-events-auto px-2.5 py-1.5 border-b border-[#D4A14B]/35 bg-[#241E14] flex items-center justify-between gap-2">
                     <label className="inline-flex items-center gap-1.5 text-data text-[#E8C684] cursor-pointer">
                       <input
                         type="checkbox"
@@ -3101,7 +3193,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                     </label>
                   </div>
                 ) : isWideSpread && !ackWideSpread ? (
-                  <div className="pointer-events-auto px-2.5 py-1.5 border-b border-[#D4A14B]/35 bg-[#241E14]/95 backdrop-blur-sm flex items-center justify-between gap-2">
+                  <div className="pointer-events-auto px-2.5 py-1.5 border-b border-[#D4A14B]/35 bg-[#241E14] flex items-center justify-between gap-2">
                     <label className="inline-flex items-center gap-1.5 text-data text-[#E8C684] cursor-pointer">
                       <input
                         type="checkbox"
@@ -3122,12 +3214,12 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                 <div
                   role="status"
                   data-testid="ladder-confirm-bar"
-                  className={`pointer-events-auto px-2.5 py-1.5 border-b backdrop-blur-sm flex items-center justify-between gap-2 ${
+                  className={`pointer-events-auto px-2.5 py-1.5 border-b flex items-center justify-between gap-2 ${
                     pendingConfirm.resolved.tone === 'emerald'
-                      ? 'bg-[#132C29]/95 border-[#26A69A]/50 text-[#A7E6DF]'
+                      ? 'bg-[#132C29] border-[#26A69A]/50 text-[#A7E6DF]'
                       : pendingConfirm.resolved.tone === 'crimson'
-                        ? 'bg-[#321917]/95 border-[#D1594D]/50 text-[#F2BCB6]'
-                        : 'bg-[#2B2214]/95 border-[#D4A14B]/50 text-[#E8C684]'
+                        ? 'bg-[#321917] border-[#D1594D]/50 text-[#F2BCB6]'
+                        : 'bg-[#2B2214] border-[#D4A14B]/50 text-[#E8C684]'
                   }`}
                 >
                   <span className="font-mono-num text-compact font-bold truncate">
@@ -3166,7 +3258,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
               ) : movingItem ? (
                 <div
                   role="status"
-                  className="pointer-events-auto px-2.5 py-1.5 border-b border-[#D4A14B]/40 bg-[#241E14]/95 backdrop-blur-sm flex items-center justify-between gap-2"
+                  className="pointer-events-auto px-2.5 py-1.5 border-b border-[#D4A14B]/40 bg-[#241E14] flex items-center justify-between gap-2"
                 >
                   <div className="flex items-center gap-1.5 min-w-0 text-data text-[#E8C684]">
                     <MoveVertical className="w-3.5 h-3.5 text-[#D4A14B] shrink-0" />
@@ -3189,10 +3281,10 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
               ) : notice ? (
                 <div
                   role="status"
-                  className={`pointer-events-auto px-2.5 py-1 border-b text-compact font-medium flex items-center justify-between gap-2 backdrop-blur-sm ${
+                  className={`pointer-events-auto px-2.5 py-1 border-b text-compact font-medium flex items-center justify-between gap-2 ${
                     notice.tone === 'error'
-                      ? 'bg-[#3B1E1C]/95 border-[#D1594D]/40 text-[#F2BCB6]'
-                      : 'bg-[#241E14]/95 border-[#D4A14B]/35 text-[#E8C684]'
+                      ? 'bg-[#3B1E1C] border-[#D1594D]/40 text-[#F2BCB6]'
+                      : 'bg-[#241E14] border-[#D4A14B]/35 text-[#E8C684]'
                   }`}
                 >
                   <span className="truncate">
@@ -3213,7 +3305,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                 <button
                   type="button"
                   onClick={() => handleJumpToPrice(nearestOffscreenAbovePrice)}
-                  className="pointer-events-auto w-full py-0.5 px-2 bg-[#241E14]/95 backdrop-blur-sm border-b border-[#D4A14B]/35 text-compact font-mono-num text-[#E8C684] hover:bg-[#352814] flex items-center justify-center gap-1"
+                  className="pointer-events-auto w-full py-0.5 px-2 bg-[#241E14] border-b border-[#D4A14B]/35 text-compact font-mono-num text-[#E8C684] hover:bg-[#352814] flex items-center justify-center gap-1"
                 >
                   <ArrowUp className="w-2.5 h-2.5" />
                   <span>
@@ -3224,15 +3316,29 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
             </div>
           )}
 
-          {/* 5-COLUMN SCROLLABLE PRICE LADDER BODY */}
+          {/* 5-COLUMN SCROLLABLE PRICE LADDER BODY (delegated handlers + CSS containment) */}
           <div
             ref={ladderScrollRef}
+            onScroll={(e) => {
+              ladderScrollTopRef.current = e.currentTarget.scrollTop;
+            }}
             onMouseEnter={() => {
               setIsHoveringLadder(true);
               handleHoverWarmQuote();
             }}
-            onMouseLeave={() => setIsHoveringLadder(false)}
-            className="relative flex-1 min-h-0 overflow-y-auto overflow-x-hidden cockpit-scroll [scrollbar-gutter:stable] bg-[#141517] divide-y divide-white/[0.04]"
+            onMouseLeave={() => {
+              setIsHoveringLadder(false);
+              handleRowCellPointerEnd();
+            }}
+            onDragOver={handleDelegatedDragOver}
+            onDragLeave={handleDelegatedDragLeave}
+            onDrop={handleDelegatedDrop}
+            onPointerDown={handleDelegatedPointerDown}
+            onPointerMove={handleDelegatedPointerMove}
+            onPointerUp={handleRowCellPointerEnd}
+            onPointerCancel={handleRowCellPointerEnd}
+            onClick={handleDelegatedClick}
+            className="relative flex-1 min-h-0 overflow-y-auto overflow-x-hidden cockpit-scroll [scrollbar-gutter:stable] [contain:layout_style_paint] bg-[#141517] divide-y divide-white/[0.04]"
           >
             {canExpandAbove && (
               <button
@@ -3282,6 +3388,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                 <TradeLadderRow
                   key={rowPrice}
                   rowPrice={rowPrice}
+                  privacyMode={privacyMode}
                   centerRowRef={isAnchorRow ? centerRowRef : undefined}
                   isMarkRow={isMarkRow}
                   isBidRow={isBidRow}
@@ -3317,19 +3424,11 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                       ? pendingConfirm.resolved.side
                       : null
                   }
-                  onRowDragOver={handleRowDragOver}
-                  onRowDragLeave={handleRowDragLeave}
-                  onRowDrop={handleRowDrop}
-                  onRowMoveClick={handleRowMoveClick}
-                  onCellClick={handleRowCellClick}
-                  onCellPointerDown={handleRowCellPointerDown}
-                  onCellPointerEnd={handleRowCellPointerEnd}
                   onStartDragItem={handleStartDragItem}
                   onEndDragItem={handleEndDragItem}
                   onToggleMoveItem={handleToggleMoveItem}
                   onCancelSingleOrder={handleStableCancelOrder}
                   onCancelSingleTrigger={handleStableCancelTrigger}
-                  onIntentWarm={handleIntentWarmQuote}
                 />
               );
             })}
@@ -3355,7 +3454,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
             <button
               type="button"
               onClick={() => handleJumpToPrice(nearestOffscreenBelowPrice)}
-              className="absolute bottom-0 inset-x-0 z-20 w-full py-0.5 px-2 bg-[#241E14]/95 backdrop-blur-sm border-t border-[#D4A14B]/35 text-compact font-mono-num text-[#E8C684] hover:bg-[#352814] flex items-center justify-center gap-1"
+              className="absolute bottom-0 inset-x-0 z-20 w-full py-0.5 px-2 bg-[#241E14] border-t border-[#D4A14B]/35 text-compact font-mono-num text-[#E8C684] hover:bg-[#352814] flex items-center justify-center gap-1"
             >
               <ArrowDown className="w-2.5 h-2.5" />
               <span>

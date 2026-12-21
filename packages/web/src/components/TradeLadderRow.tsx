@@ -3,7 +3,6 @@ import type { BrokerOrder } from '@better-robinhood/shared';
 import {
   PRIVACY_MASK_COMPACT,
   PRIVACY_MASK_QTY,
-  usePrivacyMode,
 } from '../state/privacyMode';
 import { formatSubCentsPlain } from '../utils/format';
 import {
@@ -23,6 +22,7 @@ const EMPTY_TRIGGERS: readonly ExtendedPriceTrigger[] = [];
 
 export interface TradeLadderRowProps {
   rowPrice: number;
+  privacyMode: boolean;
   centerRowRef?: React.Ref<HTMLDivElement>;
   isMarkRow: boolean;
   isBidRow: boolean;
@@ -54,28 +54,17 @@ export interface TradeLadderRowProps {
   holdingSide?: LadderSide | null;
   holdingDurationMs?: number;
   pendingConfirmSide?: LadderSide | null;
-  onRowDragOver: (e: React.DragEvent<HTMLDivElement>, rowPrice: number) => void;
-  onRowDragLeave: (e: React.DragEvent<HTMLDivElement>, rowPrice: number) => void;
-  onRowDrop: (e: React.DragEvent<HTMLDivElement>, rowPrice: number) => void;
-  onRowMoveClick: (rowPrice: number) => void;
-  onCellClick: (e: React.MouseEvent<HTMLButtonElement>, rowPrice: number, side: LadderSide) => void;
-  onCellPointerDown?: (
-    e: React.PointerEvent<HTMLButtonElement>,
-    rowPrice: number,
-    side: LadderSide,
-  ) => void;
-  onCellPointerEnd?: () => void;
   onStartDragItem: (e: React.DragEvent<HTMLDivElement>, item: MovingLadderItem) => void;
   onEndDragItem: () => void;
   onToggleMoveItem: (e: React.MouseEvent<HTMLDivElement>, item: MovingLadderItem) => void;
   onCancelSingleOrder: (e: React.MouseEvent<HTMLButtonElement>, brokerOrderId: string) => void;
   onCancelSingleTrigger: (e: React.MouseEvent<HTMLButtonElement>, triggerId: string) => void;
-  onIntentWarm?: () => void;
 }
 
 export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
   ({
     rowPrice,
+    privacyMode,
     centerRowRef,
     isMarkRow,
     isBidRow,
@@ -106,21 +95,12 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
     holdingSide = null,
     holdingDurationMs = 160,
     pendingConfirmSide = null,
-    onRowDragOver,
-    onRowDragLeave,
-    onRowDrop,
-    onRowMoveClick,
-    onCellClick,
-    onCellPointerDown,
-    onCellPointerEnd,
     onStartDragItem,
     onEndDragItem,
     onToggleMoveItem,
     onCancelSingleOrder,
     onCancelSingleTrigger,
-    onIntentWarm,
   }) => {
-    const privacyMode = usePrivacyMode();
     const priceText = formatSubCentsPlain(rowPrice);
     const roundedPnlDollars =
       tickOpenPnlDollars !== null && Number.isFinite(tickOpenPnlDollars)
@@ -132,20 +112,26 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
       : roundedPnlDollars !== null && roundedPnlDollars !== 0
         ? `Position Avg Cost $${formatSubCentsPlain(avgCostSubCents)} (row P&L ${formatCompactSignedDollars(roundedPnlDollars)})`
         : `Position Avg Cost $${formatSubCentsPlain(avgCostSubCents)} · Breakeven ($0)`;
+    const bidHoverTone =
+      bidHoverPreview === 'STP' ||
+      bidHoverPreview === 'TRL' ||
+      bidHoverPreview === 'OCO' ||
+      bidHoverPreview === 'MOVE'
+        ? 'amber'
+        : 'buy';
+    const askHoverTone =
+      askHoverPreview === 'STP' ||
+      askHoverPreview === 'TRL' ||
+      askHoverPreview === 'OCO' ||
+      askHoverPreview === 'MOVE'
+        ? 'amber'
+        : 'sell';
 
     return (
       <div
         ref={centerRowRef}
         data-ladder-price={rowPrice}
-        onDragOver={(e) => onRowDragOver(e, rowPrice)}
-        onDragLeave={(e) => onRowDragLeave(e, rowPrice)}
-        onDrop={(e) => onRowDrop(e, rowPrice)}
-        onClick={() => {
-          if (isMovingActive) {
-            onRowMoveClick(rowPrice);
-          }
-        }}
-        className={`grid items-stretch min-h-[22px] transition-colors ${
+        className={`grid items-stretch min-h-[22px] [contain:layout_style] ${
           isDragTarget
             ? 'bg-[#D4A14B]/20 ring-1 ring-inset ring-[#D4A14B]/65'
             : isMoveSourceRow
@@ -247,20 +233,12 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
         <button
           type="button"
           disabled={busy}
-          onPointerDown={(e) => {
-            if (onCellPointerDown) {
-              onCellPointerDown(e, rowPrice, 'buy');
-            } else {
-              onIntentWarm?.();
-            }
-          }}
-          onPointerUp={onCellPointerEnd}
-          onPointerLeave={onCellPointerEnd}
-          onPointerCancel={onCellPointerEnd}
-          onBlur={onCellPointerEnd}
-          onClick={(e) => onCellClick(e, rowPrice, 'buy')}
+          data-cell-side="buy"
+          data-hover-badge={bidHoverPreview ?? undefined}
+          data-hover-side={bidHoverPreview ? 'buy' : undefined}
+          data-hover-tone={bidHoverPreview ? bidHoverTone : undefined}
           aria-label={`Buy at $${priceText}`}
-          className={`group/bid relative flex items-center justify-end pr-2 overflow-hidden border-r border-white/[0.06] transition-colors focus:outline-none ${
+          className={`tl-hover-cell relative flex items-center justify-end pr-2 overflow-hidden border-r border-white/[0.06] focus:outline-none ${
             pendingConfirmSide === 'buy'
               ? 'bg-[#26A69A]/25 ring-1 ring-inset ring-[#26A69A]/70'
               : isBidRow
@@ -286,28 +264,11 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
               className="pointer-events-none absolute right-0 top-0.5 bottom-0.5 border-l border-[#26A69A]/45 rounded-l-[2px]"
             />
           )}
-          <span className="relative z-10 flex items-center gap-1 font-mono-num text-data">
-            {bidHoverPreview && (
-              <span
-                aria-hidden="true"
-                className={`opacity-0 group-hover/bid:opacity-100 group-focus-visible/bid:opacity-100 transition-opacity px-1 py-px rounded-[3px] text-2xs font-bold tracking-wide leading-none ${
-                  bidHoverPreview === 'STP' ||
-                  bidHoverPreview === 'TRL' ||
-                  bidHoverPreview === 'OCO' ||
-                  bidHoverPreview === 'MOVE'
-                    ? 'bg-[#352814] text-[#E8C684]'
-                    : 'bg-[#163834] text-[#A7E6DF]'
-                }`}
-              >
-                {bidHoverPreview}
-              </span>
-            )}
-            {isBidRow && (
-              <span className="font-bold text-[#33B8AB]">
-                {formatCompactSize(bidSize) || 'BID'}
-              </span>
-            )}
-          </span>
+          {isBidRow && (
+            <span className="relative z-10 font-mono-num text-data font-bold text-[#33B8AB]">
+              {formatCompactSize(bidSize) || 'BID'}
+            </span>
+          )}
         </button>
 
         {/* COL 3: CENTER PRICE COLUMN (single-line Price + P&L / AVG) */}
@@ -371,20 +332,12 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
         <button
           type="button"
           disabled={busy}
-          onPointerDown={(e) => {
-            if (onCellPointerDown) {
-              onCellPointerDown(e, rowPrice, 'sell');
-            } else {
-              onIntentWarm?.();
-            }
-          }}
-          onPointerUp={onCellPointerEnd}
-          onPointerLeave={onCellPointerEnd}
-          onPointerCancel={onCellPointerEnd}
-          onBlur={onCellPointerEnd}
-          onClick={(e) => onCellClick(e, rowPrice, 'sell')}
+          data-cell-side="sell"
+          data-hover-badge={askHoverPreview ?? undefined}
+          data-hover-side={askHoverPreview ? 'sell' : undefined}
+          data-hover-tone={askHoverPreview ? askHoverTone : undefined}
           aria-label={`Sell at $${priceText}`}
-          className={`group/ask relative flex items-center justify-start pl-2 overflow-hidden border-r border-white/[0.05] transition-colors focus:outline-none ${
+          className={`tl-hover-cell relative flex items-center justify-start pl-2 overflow-hidden border-r border-white/[0.05] focus:outline-none ${
             pendingConfirmSide === 'sell'
               ? 'bg-[#D1594D]/25 ring-1 ring-inset ring-[#D1594D]/70'
               : isAskRow
@@ -410,28 +363,11 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
               className="pointer-events-none absolute left-0 top-0.5 bottom-0.5 border-r border-[#D1594D]/45 rounded-r-[2px]"
             />
           )}
-          <span className="relative z-10 flex items-center gap-1 font-mono-num text-data">
-            {isAskRow && (
-              <span className="font-bold text-[#DE6E62]">
-                {formatCompactSize(askSize) || 'ASK'}
-              </span>
-            )}
-            {askHoverPreview && (
-              <span
-                aria-hidden="true"
-                className={`opacity-0 group-hover/ask:opacity-100 group-focus-visible/ask:opacity-100 transition-opacity px-1 py-px rounded-[3px] text-2xs font-bold tracking-wide leading-none ${
-                  askHoverPreview === 'STP' ||
-                  askHoverPreview === 'TRL' ||
-                  askHoverPreview === 'OCO' ||
-                  askHoverPreview === 'MOVE'
-                    ? 'bg-[#352814] text-[#E8C684]'
-                    : 'bg-[#3B1E1C] text-[#F2BCB6]'
-                }`}
-              >
-                {askHoverPreview}
-              </span>
-            )}
-          </span>
+          {isAskRow && (
+            <span className="relative z-10 font-mono-num text-data font-bold text-[#DE6E62]">
+              {formatCompactSize(askSize) || 'ASK'}
+            </span>
+          )}
         </button>
 
         {/* COL 5: SELL WORKING ORDERS & SELL STOPS */}

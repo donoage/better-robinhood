@@ -53,6 +53,7 @@ import { estimateOptionPopPct } from '../lib/chartsAndAnalytics';
 import {
   formatDteBadge,
   formatExpNumeric,
+  formatIntEnUs,
   formatStrikeCompact,
   formatSubCentsPlain,
   generateUuidV4,
@@ -236,9 +237,12 @@ export const QuickTicket = React.memo(
       },
       ref,
     ) => {
+      const serverNowMinuteMs = snapshot?.serverNowMs
+        ? Math.floor(snapshot.serverNowMs / 60_000) * 60_000
+        : 0;
       const todayDate = useMemo(
-        () => getEasternParts(snapshot?.serverNowMs ?? Date.now()).dateStr,
-        [snapshot?.serverNowMs],
+        () => getEasternParts(serverNowMinuteMs || Date.now()).dateStr,
+        [serverNowMinuteMs],
       );
 
       const [priceInputText, setPriceInputText] = useState(() =>
@@ -537,10 +541,10 @@ export const QuickTicket = React.memo(
       const isBuySide = action === 'BTO' || action === 'BTC';
 
       const dte = quote
-        ? computeDte(quote.expirationDate, snapshot?.serverNowMs ?? Date.now())
+        ? computeDte(quote.expirationDate, serverNowMinuteMs || Date.now())
         : 1;
       const is0Dte = dte <= 0;
-      const quoteSessionNowMs = snapshot?.serverNowMs ?? Date.now();
+      const quoteSessionNowMs = serverNowMinuteMs || Date.now();
       const quoteMarketSession = quote
         ? getMarketSessionStatus(
             quoteSessionNowMs,
@@ -2462,7 +2466,7 @@ export const QuickTicket = React.memo(
                                     />
                                   )}
                                   <span className="relative text-[#9AA1AC]">
-                                    {b ? b.quantity.toLocaleString() : '—'}
+                                    {b ? formatIntEnUs(b.quantity) : '—'}
                                   </span>
                                   <span className="relative text-[#33B8AB] font-semibold">
                                     {b ? `$${formatSubCentsPlain(b.priceSubCents)}` : '—'}
@@ -2483,7 +2487,7 @@ export const QuickTicket = React.memo(
                                     {a ? `$${formatSubCentsPlain(a.priceSubCents)}` : '—'}
                                   </span>
                                   <span className="relative text-[#9AA1AC]">
-                                    {a ? a.quantity.toLocaleString() : '—'}
+                                    {a ? formatIntEnUs(a.quantity) : '—'}
                                   </span>
                                 </div>
                               </div>
@@ -2710,5 +2714,34 @@ export const QuickTicket = React.memo(
       );
     },
   ),
+  (prev, next) => {
+    for (const k of Object.keys(prev) as Array<keyof QuickTicketProps>) {
+      if (k === 'snapshot') continue;
+      if (!Object.is(prev[k], next[k])) return false;
+    }
+    for (const k of Object.keys(next) as Array<keyof QuickTicketProps>) {
+      if (k === 'snapshot' || k in prev) continue;
+      if (!Object.is(prev[k], next[k])) return false;
+    }
+    if (prev.snapshot === next.snapshot) return true;
+    if (!prev.snapshot || !next.snapshot) return false;
+    const ps = prev.snapshot;
+    const ns = next.snapshot;
+    return (
+      ps.accounts === ns.accounts &&
+      ps.activeAccountNumber === ns.activeAccountNumber &&
+      ps.dailyOpenNotionalUsedCents === ns.dailyOpenNotionalUsedCents &&
+      ps.effectiveCaps === ns.effectiveCaps &&
+      ps.isSimServer === ns.isSimServer &&
+      ps.localOrders === ns.localOrders &&
+      ps.marketSession === ns.marketSession &&
+      ps.marketSessionLabel === ns.marketSessionLabel &&
+      ps.optionWatchlistIds === ns.optionWatchlistIds &&
+      ps.policy === ns.policy &&
+      ps.portfolio === ns.portfolio &&
+      ps.transportState === ns.transportState &&
+      Math.floor((ps.serverNowMs ?? 0) / 60_000) === Math.floor((ns.serverNowMs ?? 0) / 60_000)
+    );
+  },
 );
 QuickTicket.displayName = 'QuickTicket';

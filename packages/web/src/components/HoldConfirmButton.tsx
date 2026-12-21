@@ -145,7 +145,7 @@ export const HoldConfirmButton: React.FC<HoldConfirmButtonProps> = React.memo(
     disabledTitle,
     requireHoldEvenWhenOneClick = false,
     holdDurationMs: customHoldDurationMs,
-    liveShimmer = false,
+    liveShimmer: _liveShimmer = false,
     isLiveAccent = false,
     onExecute,
     onInteractionActiveChange,
@@ -189,9 +189,6 @@ export const HoldConfirmButton: React.FC<HoldConfirmButtonProps> = React.memo(
             ? `${baseIdle} ${palette.glow}`
             : baseIdle;
 
-    const shimmerClass =
-      liveShimmer && !isEffectivelyDisabled && !isHolding && !isConfirming ? 'cta-live-shimmer' : '';
-
     return (
       <button
         type="button"
@@ -216,7 +213,7 @@ export const HoldConfirmButton: React.FC<HoldConfirmButtonProps> = React.memo(
                     : 'Armed 1-Click — fires immediately'
         }
         data-testid={dataTestId}
-        className={`relative inline-flex items-center justify-center gap-1.5 font-medium border select-none overflow-hidden transition-colors duration-150 shrink-0 ${SIZE_CLASSES[size]} ${stateClass} ${shimmerClass} ${className}`}
+        className={`relative inline-flex items-center justify-center gap-1.5 font-medium border select-none overflow-hidden transition-colors duration-150 shrink-0 ${SIZE_CLASSES[size]} ${stateClass} ${className}`}
         {...handlers}
       >
         {/* Clean flat GPU 220ms Hold Progress Fill Bar */}

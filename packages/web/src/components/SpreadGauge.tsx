@@ -1,6 +1,7 @@
 import React, { useId } from 'react';
 import {
   computeSpreadBps,
+  formatIntegerWithCommas,
   SUBCENTS_PER_DOLLAR,
   type OptionAction,
   type OrderExecutionType,
@@ -426,7 +427,6 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
                 strokeWidth={1.5}
                 strokeDasharray="4 4"
                 strokeLinecap="round"
-                className="svg-chase-flow"
               />
               {chaseStepDots.map((cx, i) => (
                 <circle
@@ -477,7 +477,6 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
               <circle
                 r={5.2}
                 fill={isPaper ? 'rgba(24, 26, 30, 0.10)' : 'rgba(232, 234, 238, 0.11)'}
-                className="animate-pulse"
               />
               <line
                 x1={0}
@@ -514,7 +513,6 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
               <circle
                 r={8}
                 fill={isPaper ? 'rgba(169, 122, 38, 0.20)' : 'rgba(212, 161, 75, 0.22)'}
-                className="animate-radar-ping"
               />
             )}
             <circle r={isMarket ? 7.5 : 6.8} fill={markerHalo} />
@@ -699,7 +697,7 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
               isPaper ? 'text-[#1E8A7E]' : 'text-[#26A69A]/90'
             }`}
           >
-            {bidSize != null ? `${bidSize.toLocaleString('en-US')} bid` : '—'}
+            {bidSize != null ? `${formatIntegerWithCommas(bidSize)} bid` : '—'}
           </span>
 
           {totalSize > 0 ? (
@@ -761,7 +759,7 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
               isPaper ? 'text-[#C44E43]' : 'text-[#DE6E62]/90'
             }`}
           >
-            {askSize != null ? `${askSize.toLocaleString('en-US')} ask` : '—'}
+            {askSize != null ? `${formatIntegerWithCommas(askSize)} ask` : '—'}
           </span>
         </div>
       </div>

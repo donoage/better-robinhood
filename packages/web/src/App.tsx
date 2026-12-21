@@ -1060,7 +1060,7 @@ export const App: React.FC = () => {
   const handleWsAuthLost = useCallback((reason?: string) => {
     chainCacheRef.current.clear();
     setAuthState('unauthorized');
-    setAuthError(reason ?? 'Session expired or invalidated — reopen using launch URL.');
+    setAuthError(reason ?? 'Session expired or invalidated.');
   }, []);
 
   const handleOrderUpdateRefId = useCallback((refId: string) => {
@@ -2824,6 +2824,14 @@ export const App: React.FC = () => {
   /* ==================== Unauthorized Local Bootstrap Gate ==================== */
 
   if (authState === 'unauthorized') {
+    const isLoopbackHost =
+      typeof window === 'undefined' ||
+      window.location.hostname === '127.0.0.1' ||
+      window.location.hostname === 'localhost' ||
+      window.location.hostname === '::1' ||
+      window.location.hostname === '[::1]' ||
+      window.location.hostname.endsWith('.localhost');
+
     return (
       <div className="h-full w-full flex items-center justify-center bg-[#111214] p-6">
         <div className="max-w-md w-full rounded-xl cockpit-elevated border border-white/[0.08] p-6 text-center space-y-4">
@@ -2832,26 +2840,63 @@ export const App: React.FC = () => {
           </div>
           <div>
             <h1 className="font-display font-bold text-lg text-[#F4F5F7]">
-              Local Session Required
+              {isLoopbackHost ? 'Local Session Required' : 'Session Expired'}
             </h1>
-            <p className="text-xs text-[#9BA1AE] mt-1.5 leading-relaxed">
-              For execution security, open Better Robinhood using the one-time launch URL printed by the
-              local CLI (<code className="font-mono-num text-[#26A69A]">#code=...</code>) so an
-              HttpOnly session cookie and CSRF token can be established.
-            </p>
+            {isLoopbackHost ? (
+              <p className="text-xs text-[#9BA1AE] mt-1.5 leading-relaxed">
+                For execution security, open Better Robinhood using the one-time launch URL printed by the
+                local CLI (<code className="font-mono-num text-[#26A69A]">#code=...</code>) so an
+                HttpOnly session cookie and CSRF token can be established.
+              </p>
+            ) : (
+              <p className="text-xs text-[#9BA1AE] mt-1.5 leading-relaxed">
+                Your session expired or requires re-authentication. Reload the page to sign in again,
+                or retry the session check.
+              </p>
+            )}
             {authError && (
               <div className="mt-2.5 text-data font-mono-num text-[#E5C886] bg-[#D4A14B]/10 border border-[#D4A14B]/30 rounded-lg px-2.5 py-1.5">
                 {authError}
               </div>
             )}
           </div>
-          <button
-            type="button"
-            onClick={() => void bootstrapSession()}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#26A69A] text-[#111214] hover:bg-[#33B8AB] text-xs font-display font-bold transition-colors"
-          >
-            <RefreshCw className="w-3.5 h-3.5" /> Retry Session Check
-          </button>
+          <div className="flex items-center justify-center gap-2">
+            {isLoopbackHost ? (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void bootstrapSession()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#26A69A] text-[#111214] hover:bg-[#33B8AB] text-xs font-display font-bold transition-colors"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" /> Retry Session Check
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.location.reload()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-white/[0.12] bg-white/[0.05] text-[#E8EAEE] hover:bg-white/[0.1] text-xs font-display font-medium transition-colors"
+                >
+                  Reload Page
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  onClick={() => window.location.reload()}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#26A69A] text-[#111214] hover:bg-[#33B8AB] text-xs font-display font-bold transition-colors"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" /> Reload Page
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void bootstrapSession()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-white/[0.12] bg-white/[0.05] text-[#E8EAEE] hover:bg-white/[0.1] text-xs font-display font-medium transition-colors"
+                >
+                  Retry Session Check
+                </button>
+              </>
+            )}
+          </div>
         </div>
       </div>
     );

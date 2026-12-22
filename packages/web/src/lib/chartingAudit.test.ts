@@ -5,6 +5,8 @@ import {
   canMutateLiveCandle,
   computeSyncedLogicalRange,
   EXCLUDE_FROM_PRICE_AUTOSCALE,
+  getLiveRolloverBucketSec,
+  isTickInCandleBucket,
   sanitizeTickerSymbol,
 } from './chartUtils';
 
@@ -162,5 +164,54 @@ describe('computeSyncedLogicalRange — timestamp alignment across differing bar
     expect(mapped).not.toBeNull();
     expect(mapped!.from).toBeCloseTo(3, 6);
     expect(mapped!.to).toBeCloseTo(9 + 10, 6);
+  });
+});
+
+describe('isTickInCandleBucket & getLiveRolloverBucketSec — interday UTC-midnight bars & rollovers', () => {
+  // Tue Dec 22, 2026 13:48 EST (during RTH)
+  const tue1348Est = tsMs('2026-12-22T13:48:00-05:00');
+  const monDailyUtcSec = tsSec('2026-12-21T00:00:00Z');
+  const tueDailyUtcSec = tsSec('2026-12-22T00:00:00Z');
+  const tueDailySimSec = tsSec('2026-12-22T13:30:00Z');
+  const prevWeekUtcSec = tsSec('2026-12-14T00:00:00Z');
+  const curWeekUtcSec = tsSec('2026-12-21T00:00:00Z');
+  const prevMonthUtcSec = tsSec('2026-11-01T00:00:00Z');
+  const curMonthUtcSec = tsSec('2026-12-01T00:00:00Z');
+
+  it('matches Robinhood 00:00:00Z daily/weekly/monthly bars to the active ET trading period without shifting back 1 day', () => {
+    expect(isTickInCandleBucket(tueDailyUtcSec, 'day', tue1348Est)).toBe(true);
+    expect(isTickInCandleBucket(tueDailySimSec, 'day', tue1348Est)).toBe(true);
+    expect(isTickInCandleBucket(monDailyUtcSec, 'day', tue1348Est)).toBe(false);
+
+    expect(isTickInCandleBucket(curWeekUtcSec, 'week', tue1348Est)).toBe(true);
+    expect(isTickInCandleBucket(prevWeekUtcSec, 'week', tue1348Est)).toBe(false);
+    // Holiday-shortened week (MLK Mon 2026-01-19 -> bar stamped Tue 2026-01-20T00:00:00Z) matches Thu 2026-01-22
+    expect(
+      isTickInCandleBucket(tsSec('2026-01-20T00:00:00Z'), 'week', tsMs('2026-01-22T11:00:00-05:00')),
+    ).toBe(true);
+
+    expect(isTickInCandleBucket(curMonthUtcSec, 'month', tue1348Est)).toBe(true);
+    expect(isTickInCandleBucket(prevMonthUtcSec, 'month', tue1348Est)).toBe(false);
+  });
+
+  it('computes strictly-ascending rollover buckets for day, week, month, and intraday bars', () => {
+    // Yesterday's daily bar rolls over to today 00:00:00Z; today's daily bar returns null
+    expect(getLiveRolloverBucketSec(monDailyUtcSec, 'day', tue1348Est)).toBe(tueDailyUtcSec);
+    expect(getLiveRolloverBucketSec(tueDailyUtcSec, 'day', tue1348Est)).toBeNull();
+    expect(getLiveRolloverBucketSec(tsSec('2026-12-21T13:30:00Z'), 'day', tue1348Est)).toBe(
+      tueDailyUtcSec,
+    );
+
+    // Prior week / prior month roll over cleanly to current week Monday / 1st of month UTC midnight
+    expect(getLiveRolloverBucketSec(prevWeekUtcSec, 'week', tue1348Est)).toBe(curWeekUtcSec);
+    expect(getLiveRolloverBucketSec(curWeekUtcSec, 'week', tue1348Est)).toBeNull();
+    expect(getLiveRolloverBucketSec(prevMonthUtcSec, 'month', tue1348Est)).toBe(curMonthUtcSec);
+    expect(getLiveRolloverBucketSec(curMonthUtcSec, 'month', tue1348Est)).toBeNull();
+
+    // Intraday 5minute rollover works identically
+    const bar1340 = tsSec('2026-12-22T13:40:00-05:00');
+    expect(getLiveRolloverBucketSec(bar1340, '5minute', tue1348Est)).toBe(
+      tsSec('2026-12-22T13:45:00-05:00'),
+    );
   });
 });

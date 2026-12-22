@@ -37,9 +37,9 @@ import {
 import {
   attachChartWheelInteractions,
   canMutateLiveCandle,
-  CHART_INTERVAL_STEP_SEC,
   computeSessionReferenceOpen,
   EXCLUDE_FROM_PRICE_AUTOSCALE,
+  getLiveRolloverBucketSec,
   getOpenMarketChartPalette,
   isTickInCandleBucket,
   sanitizeTickerSymbol,
@@ -100,20 +100,6 @@ function isHigherTimeframe(timeframeId: TosTimeframeId, interval: ChartInterval)
   }
   const raw = interval as string;
   return raw === 'day' || raw === 'week' || raw === 'month';
-}
-
-function canMutateTosLiveCandle(
-  symbol: string,
-  timeframeId: TosTimeframeId,
-  interval: ChartInterval,
-  bounds: ChartBounds,
-  nowMs: number,
-): boolean {
-  // Never mutate daily / weekly / monthly historical candles from intraday live ticks
-  if (isHigherTimeframe(timeframeId, interval)) {
-    return false;
-  }
-  return canMutateLiveCandle(symbol, interval, bounds, nowMs);
 }
 
 function formatVolCompact(vol: number): string {
@@ -1109,13 +1095,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
     const palette = getOpenMarketChartPalette(isPaperRef.current);
     const renderNowMs = Date.now();
     const stepSecOverride = timeframeId === '12h' ? 12 * 3_600 : undefined;
-    const allowLiveMutation = canMutateTosLiveCandle(
-      symbol,
-      timeframeId,
-      interval,
-      bounds,
-      renderNowMs,
-    );
+    const allowLiveMutation = canMutateLiveCandle(symbol, interval, bounds, renderNowMs);
 
     const candleData: CandlestickData<UTCTimestamp>[] = new Array(sanitizedBars.length);
     const volumeData: HistogramData<UTCTimestamp>[] = new Array(sanitizedBars.length);
@@ -1423,7 +1403,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
     return () => document.removeEventListener('visibilitychange', onVis);
   }, []);
 
-  // Realtime quote ticks: safely update ONLY active intraday bar (never mutate D/Wk/Mo historicals)
+  // Realtime quote ticks: update active intraday or developing RTH D/Wk/Mo bar cleanly without touching closed candles
   useEffect(() => {
     if (!liveSpotSubCents || liveSpotSubCents <= 0) return;
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
@@ -1433,9 +1413,8 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
     missedHiddenTickRef.current = false;
     const nowMs = Date.now();
     if (
-      !canMutateTosLiveCandle(
+      !canMutateLiveCandle(
         symbolRef.current,
-        timeframeIdRef.current,
         intervalRef.current,
         boundsRef.current,
         nowMs,
@@ -1471,15 +1450,13 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
         barsRef.current[barsRef.current.length - 1] = updated;
       }
     } else {
-      if (isHigherTimeframe(curTf, curInterval)) {
-        return;
-      }
-      const stepSec = stepSecOverride ?? CHART_INTERVAL_STEP_SEC[curInterval];
-      if (!stepSec || stepSec <= 0) {
-        return;
-      }
-      const bucketSec = Math.floor(Math.floor(nowMs / 1000) / stepSec) * stepSec;
-      if (bucketSec <= lastBarCur.timeSec) {
+      const bucketSec = getLiveRolloverBucketSec(
+        lastBarCur.timeSec,
+        curInterval,
+        nowMs,
+        stepSecOverride,
+      );
+      if (bucketSec === null) {
         return;
       }
       isRollover = true;
@@ -1499,6 +1476,16 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
 
     const nextUp = updated.close >= updated.open;
     const livePalette = getOpenMarketChartPalette(isPaperRef.current);
+    const rolloverPrevLen = isRollover ? barsRef.current.length - 1 : barsRef.current.length;
+    const rolloverRangeBefore =
+      isRollover && chartRef.current ? chartRef.current.timeScale().getVisibleLogicalRange() : null;
+    const rolloverPinned = Boolean(
+      isRollover &&
+        rolloverRangeBefore &&
+        Number.isFinite(rolloverRangeBefore.to) &&
+        rolloverPrevLen > 0 &&
+        rolloverRangeBefore.to >= rolloverPrevLen - 2,
+    );
 
     suppressRangeInteractionRef.current = true;
     try {
@@ -1509,6 +1496,16 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
         low: updated.low,
         close: updated.close,
       });
+      if (isRollover && rolloverPinned && rolloverRangeBefore && chartRef.current) {
+        try {
+          chartRef.current.timeScale().setVisibleLogicalRange({
+            from: rolloverRangeBefore.from + 1,
+            to: rolloverRangeBefore.to + 1,
+          });
+        } catch {
+          // ignore transient range errors
+        }
+      }
       if (isRollover || prevUp !== nextUp) {
         volumeSeriesRef.current?.update({
           time: updated.timeSec as UTCTimestamp,

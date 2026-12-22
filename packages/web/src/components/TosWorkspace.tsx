@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  getUsEquityRegularSessionWindowMs,
   resolveIndexQuoteSymbol,
   SUBCENTS_PER_DOLLAR,
   type CockpitSnapshot,
@@ -98,12 +99,15 @@ const INTRADAY_SET: ReadonlySet<FetchInterval> = new Set([
   '4hour',
 ]);
 
+const HIGHER_TF_SET: ReadonlySet<FetchInterval> = new Set(['day', 'week', 'month']);
+
 const WAVE_SIZE = 3;
 const SYMBOL_SWITCH_DEBOUNCE_MS = 150;
 const CACHE_MAX_ENTRIES = 48;
 const INTRADAY_CACHE_TTL_MS = 25_000;
-const HIGHER_TF_CACHE_TTL_MS = 120_000;
+const HIGHER_TF_CACHE_TTL_MS = 55_000;
 const INTRADAY_REFRESH_MS = 30_000;
+const HIGHER_TF_REFRESH_MS = 60_000;
 const L2_POLL_MS = 5_000;
 const MAX_TAPE_PRINTS = 40;
 const MAX_TAPE_TRACKED_KEYS = 64;
@@ -679,6 +683,9 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
     const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const rateLimitRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const lastIntradayRefreshMsRef = useRef<number>(0);
+    const lastHigherTfRefreshMsRef = useRef<number>(0);
+    const isSimServerRef = useRef<boolean>(false);
+    isSimServerRef.current = Boolean(snapshot?.isSimServer);
     const fetchSeqRef = useRef<number>(0);
 
     // Equity L2 book state + abort-managed manual refresh nonce
@@ -774,6 +781,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
         const updates: BarsByInterval = {};
         const errorUpdates: ErrorsByInterval = {};
         let refreshedIntraday = false;
+        let refreshedHigherTf = false;
         for (let idx = 0; idx < settled.length; idx++) {
           const item = settled[idx]!;
           const iv = toFetch[idx]!;
@@ -784,6 +792,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
               writeCachedBars(sym, iv, b, item.value.bars);
               updates[iv] = item.value.bars;
               if (INTRADAY_SET.has(iv)) refreshedIntraday = true;
+              if (HIGHER_TF_SET.has(iv)) refreshedHigherTf = true;
             }
           } else {
             const reason = item.reason;
@@ -795,6 +804,9 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
         }
         if (refreshedIntraday) {
           lastIntradayRefreshMsRef.current = Date.now();
+        }
+        if (refreshedHigherTf) {
+          lastHigherTfRefreshMsRef.current = Date.now();
         }
 
         if (Object.keys(updates).length > 0) {
@@ -1007,22 +1019,44 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
       readCachedBars,
     ]);
 
-    // Periodic 30s refresh + visibilitychange catch-up ONLY for visible intraday intervals while mounted & authenticated
+    // Periodic refresh + visibilitychange catch-up for visible intraday (30s) and active-session D/Wk/Mo (60s) pods
     useEffect(() => {
       const intradayTargets = requiredIntervalsRef.current.filter((iv) => INTRADAY_SET.has(iv));
-      if (!isAuthenticated || !linkedSymbol || intradayTargets.length === 0) return;
+      const higherTfTargets = requiredIntervalsRef.current.filter((iv) => HIGHER_TF_SET.has(iv));
+      if (
+        !isAuthenticated ||
+        !linkedSymbol ||
+        (intradayTargets.length === 0 && higherTfTargets.length === 0)
+      ) {
+        return;
+      }
       const targetContextKey = `${linkedSymbol}|${bounds}`;
       let activeAbort: AbortController | null = null;
 
-      const runIntradayRefresh = () => {
+      const shouldRefreshHigherTf = (nowMs: number): boolean => {
+        if (higherTfTargets.length === 0) return false;
+        if (nowMs - lastHigherTfRefreshMsRef.current < HIGHER_TF_REFRESH_MS - 3_000) return false;
+        if (isSimServerRef.current) return true;
+        const rthWin = getUsEquityRegularSessionWindowMs(nowMs);
+        return Boolean(rthWin && nowMs >= rthWin.openMs);
+      };
+
+      const runPeriodicRefresh = () => {
         if (typeof document !== 'undefined' && document.hidden) return;
-        if (rateLimitedUntilRef.current > Date.now()) return;
+        const nowMs = Date.now();
+        if (rateLimitedUntilRef.current > nowMs) return;
+        const includeHigherTf = shouldRefreshHigherTf(nowMs);
+        const batchTargets: FetchInterval[] = includeHigherTf
+          ? [...intradayTargets, ...higherTfTargets]
+          : [...intradayTargets];
+        if (batchTargets.length === 0) return;
+
         activeAbort?.abort();
         const controller = new AbortController();
         activeAbort = controller;
         const seq = fetchSeqRef.current;
         void Promise.allSettled(
-          intradayTargets.map(async (iv) => {
+          batchTargets.map(async (iv) => {
             const res = await cockpitApi.getChartCandles([linkedSymbol], iv, bounds, controller.signal);
             const chartData = res.charts[linkedSymbol] ?? Object.values(res.charts)[0] ?? null;
             return { interval: iv, bars: chartData?.bars ?? [] };
@@ -1033,7 +1067,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
           const errorUpdates: ErrorsByInterval = {};
           for (let idx = 0; idx < settled.length; idx++) {
             const item = settled[idx]!;
-            const iv = intradayTargets[idx]!;
+            const iv = batchTargets[idx]!;
             if (item.status === 'fulfilled') {
               errorUpdates[iv] = null;
               if (item.value.bars.length > 0) {
@@ -1048,7 +1082,13 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
               }
             }
           }
-          lastIntradayRefreshMsRef.current = Date.now();
+          const doneMs = Date.now();
+          if (intradayTargets.length > 0) {
+            lastIntradayRefreshMsRef.current = doneMs;
+          }
+          if (includeHigherTf) {
+            lastHigherTfRefreshMsRef.current = doneMs;
+          }
           if (Object.keys(updates).length > 0) {
             setBarsState((prev) =>
               prev.contextKey === targetContextKey
@@ -1068,14 +1108,16 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
         });
       };
 
-      const timer = setInterval(runIntradayRefresh, INTRADAY_REFRESH_MS);
+      const timer = setInterval(runPeriodicRefresh, INTRADAY_REFRESH_MS);
 
       const handleVisibilityChange = () => {
-        if (
-          document.visibilityState === 'visible' &&
-          Date.now() - lastIntradayRefreshMsRef.current >= Math.max(2_000, INTRADAY_REFRESH_MS - 3_000)
-        ) {
-          runIntradayRefresh();
+        if (document.visibilityState !== 'visible') return;
+        const nowMs = Date.now();
+        const intradayDue =
+          intradayTargets.length > 0 &&
+          nowMs - lastIntradayRefreshMsRef.current >= Math.max(2_000, INTRADAY_REFRESH_MS - 3_000);
+        if (intradayDue || shouldRefreshHigherTf(nowMs)) {
+          runPeriodicRefresh();
         }
       };
       if (typeof document !== 'undefined') {

@@ -5,9 +5,14 @@ import {
   SUBCENTS_PER_DOLLAR,
   getEasternParts,
   getEquityMarketSessionStatus,
+  getInterdayBarDateStr,
+  getInterdayPeriodKey,
+  getInterdayPeriodStartUtcSec,
   getMarketSessionStatus,
+  getUsEquityRegularSessionWindowMs,
   is24HourMarketOpen,
   isGthCurbEligibleSymbol,
+  isUsEquityTradingDay,
   type CandleBar,
   type ChainSnapshot,
   type ChartBounds,
@@ -60,6 +65,68 @@ const CHART_CANDLE_TTL_MS_BY_INTERVAL: Readonly<Record<ChartInterval, number>> =
 };
 
 const MAX_LIVE_EQUITY_QUOTE_STALENESS_MS = 15 * 60_000;
+const TODAY_RTH_SESSION_CACHE_MAX_ENTRIES = 256;
+const TODAY_RTH_INTRADAY_SOURCE_INTERVALS: readonly ChartInterval[] = [
+  '5minute',
+  'minute',
+  '15minute',
+  '10minute',
+  '30minute',
+];
+const TODAY_RTH_INTRADAY_SOURCE_BOUNDS: readonly ChartBounds[] = ['regular', 'extended', '24_5'];
+
+function aggregateRthSessionBar(
+  bars: readonly CandleBar[],
+  openSec: number,
+  closeSec: number,
+): CandleBar | null {
+  let open = 0;
+  let high = 0;
+  let low = Number.POSITIVE_INFINITY;
+  let close = 0;
+  let volume = 0;
+  let count = 0;
+  for (const b of bars) {
+    if (b.timeSec < openSec || b.timeSec >= closeSec) continue;
+    if (b.open <= 0 || b.high <= 0 || b.low <= 0 || b.close <= 0) continue;
+    if (count === 0) {
+      open = b.open;
+    }
+    if (b.high > high) high = b.high;
+    if (b.low < low) low = b.low;
+    close = b.close;
+    if (Number.isFinite(b.volume) && b.volume > 0) volume += b.volume;
+    count += 1;
+  }
+  if (count === 0 || open <= 0 || close <= 0 || !Number.isFinite(low)) {
+    return null;
+  }
+  return {
+    timeSec: openSec,
+    open,
+    high: Math.max(high, open, close),
+    low: Math.min(low, open, close),
+    close,
+    volume,
+  };
+}
+
+function isTodayRthEntryFresh(
+  fetchedAtMs: number,
+  hasBar: boolean,
+  nowMs: number,
+  rthCloseMs: number,
+  rthTtlMs: number,
+): boolean {
+  if (!hasBar) {
+    return nowMs - fetchedAtMs <= 10_000;
+  }
+  const settledAtMs = rthCloseMs + 30_000;
+  if (nowMs < settledAtMs) {
+    return nowMs - fetchedAtMs <= rthTtlMs;
+  }
+  return fetchedAtMs >= settledAtMs && nowMs - fetchedAtMs <= 300_000;
+}
 
 export function isMarketOpenForChartBounds(
   tsMs: number,
@@ -223,6 +290,28 @@ export function registerMarketDataRoutes(
     broadcastQuoteDelta,
     sendDomainError,
   } = deps;
+
+  const todaySessionBarCache = new Map<
+    string,
+    { dateStr: string; bar: CandleBar | null; fetchedAtMs: number; epoch: number }
+  >();
+  const todaySessionBarInFlight = new Map<
+    string,
+    Promise<{ bar: CandleBar | null; fetchedAtMs: number }>
+  >();
+
+  const setTodaySessionBarCacheEntry = (
+    sym: string,
+    entry: { dateStr: string; bar: CandleBar | null; fetchedAtMs: number; epoch: number },
+  ): void => {
+    todaySessionBarCache.delete(sym);
+    todaySessionBarCache.set(sym, entry);
+    while (todaySessionBarCache.size > TODAY_RTH_SESSION_CACHE_MAX_ENTRIES) {
+      const oldest = todaySessionBarCache.keys().next().value;
+      if (oldest === undefined) break;
+      todaySessionBarCache.delete(oldest);
+    }
+  };
 
   app.post('/api/v1/chain/select', async (req, reply) => {
     const reqAbort = new AbortController();
@@ -1043,8 +1132,9 @@ export function registerMarketDataRoutes(
         }
       }
 
-      // Immutably merge any newer live underlying quote into its actual trade-timestamp bar bucket
-      // (never stamp a stale/unchanged quote into a future synthetic candle from poll wall-clock time)
+      // Immutably merge any newer live underlying quote / developing today session bar
+      // (never stamp a stale/unchanged quote into a future synthetic candle from poll wall-clock time,
+      // and never mutate chartCandlesCache or pgCandleCache with synthetic bars).
       const mergeNowMs = clock.now();
       if (interval !== 'day' && interval !== 'week' && interval !== 'month') {
         for (const [sym, series] of Object.entries(charts)) {
@@ -1113,6 +1203,315 @@ export function registerMarketDataRoutes(
                 bars: [...series.bars.slice(0, -1), updatedLast],
                 asOfMs: stitchedAsOfMs,
               };
+            }
+          }
+        }
+      } else {
+        // Interday (`day` / `week` / `month`): Robinhood's historicals endpoint typically omits
+        // today's developing session bar until overnight EOD settlement. Once today's US RTH
+        // session has opened (>= 09:30 ET on a trading day), synthesize today's real RTH OHLCV
+        // from cached/batched 5m intraday bars + live RTH quotes without polluting PG/LRU caches.
+        const rthWindow = getUsEquityRegularSessionWindowMs(mergeNowMs);
+        if (rthWindow && mergeNowMs >= rthWindow.openMs) {
+          const rthOpenSec = Math.floor(rthWindow.openMs / 1000);
+          const rthCloseSec = Math.floor(rthWindow.closeMs / 1000);
+          const todayPeriodKey = getInterdayPeriodKey(rthWindow.dateStr, interval);
+          const todayPeriodStartSec = getInterdayPeriodStartUtcSec(rthWindow.dateStr, interval);
+          const symsNeedingTodayOhlc: string[] = [];
+
+          for (const [sym, series] of Object.entries(charts)) {
+            if (series.bars.length === 0) continue;
+            const lastBar = series.bars[series.bars.length - 1]!;
+            const lastDateStr = getInterdayBarDateStr(lastBar.timeSec);
+            const lastPeriodKey = getInterdayPeriodKey(lastDateStr, interval);
+            if (!lastPeriodKey || !todayPeriodKey) continue;
+            if (interval === 'day') {
+              // Only fetch auxiliary today RTH OHLCV when Robinhood omitted today's daily candle
+              if (lastPeriodKey < todayPeriodKey) {
+                symsNeedingTodayOhlc.push(sym);
+              }
+            } else if (lastPeriodKey <= todayPeriodKey) {
+              // For week/month, update current period or append new period when week/month rolled
+              symsNeedingTodayOhlc.push(sym);
+            }
+          }
+
+          const todayRthBySym = new Map<string, { bar: CandleBar | null; fetchedAtMs: number }>();
+          const inFlightToAwaitToday: Array<{
+            sym: string;
+            promise: Promise<{ bar: CandleBar | null; fetchedAtMs: number }>;
+          }> = [];
+          const symsToFetchToday: string[] = [];
+          const currentEpoch = getChartCacheEpoch();
+
+          for (const sym of symsNeedingTodayOhlc) {
+            // Step 1: 0-MCP-call reuse from already-warm intraday chartCandlesCache (filtered strictly to RTH)
+            let fromCandleCache: { bar: CandleBar; fetchedAtMs: number } | null = null;
+            for (const srcIv of TODAY_RTH_INTRADAY_SOURCE_INTERVALS) {
+              for (const srcBounds of TODAY_RTH_INTRADAY_SOURCE_BOUNDS) {
+                const cachedIntraday = chartCandlesCache.get(`${sym}:${srcIv}:${srcBounds}`);
+                if (!cachedIntraday) continue;
+                if (
+                  !isTodayRthEntryFresh(
+                    cachedIntraday.fetchedAtMs,
+                    true,
+                    mergeNowMs,
+                    rthWindow.closeMs,
+                    60_000,
+                  )
+                ) {
+                  continue;
+                }
+                const agg = aggregateRthSessionBar(cachedIntraday.data.bars, rthOpenSec, rthCloseSec);
+                if (agg) {
+                  fromCandleCache = { bar: agg, fetchedAtMs: cachedIntraday.fetchedAtMs };
+                  break;
+                }
+              }
+              if (fromCandleCache) break;
+            }
+            if (fromCandleCache) {
+              todayRthBySym.set(sym, fromCandleCache);
+              continue;
+            }
+
+            // Step 2: Check dedicated short-TTL todaySessionBarCache
+            const cachedToday = todaySessionBarCache.get(sym);
+            if (
+              cachedToday &&
+              cachedToday.epoch === currentEpoch &&
+              cachedToday.dateStr === rthWindow.dateStr &&
+              isTodayRthEntryFresh(
+                cachedToday.fetchedAtMs,
+                cachedToday.bar !== null,
+                mergeNowMs,
+                rthWindow.closeMs,
+                30_000,
+              )
+            ) {
+              todayRthBySym.set(sym, { bar: cachedToday.bar, fetchedAtMs: cachedToday.fetchedAtMs });
+              continue;
+            }
+
+            // Step 3: Coalesce concurrent requests (scoped by chartCacheEpoch) or queue for single batched 5m fetch
+            const inFlightKey = `${currentEpoch}:${sym}:${rthWindow.dateStr}`;
+            const existingInFlight = todaySessionBarInFlight.get(inFlightKey);
+            if (existingInFlight) {
+              inFlightToAwaitToday.push({ sym, promise: existingInFlight });
+            } else {
+              symsToFetchToday.push(sym);
+            }
+          }
+
+          if (symsToFetchToday.length > 0 && mcpClient.getTransportState() === 'READY') {
+            const batchFetchPromise = (async (): Promise<
+              Map<string, { bar: CandleBar | null; fetchedAtMs: number }>
+            > => {
+              const result = new Map<string, { bar: CandleBar | null; fetchedAtMs: number }>();
+              const startTimeIso = new Date(rthWindow.openMs).toISOString();
+              const endTimeIso =
+                mergeNowMs >= rthWindow.closeMs
+                  ? new Date(rthWindow.closeMs).toISOString()
+                  : undefined;
+              const fetchedAtMs = clock.now();
+              try {
+                for (let offset = 0; offset < symsToFetchToday.length; offset += 20) {
+                  const chunk = symsToFetchToday.slice(offset, offset + 20);
+                  const fetchedMap = await mcpClient.getEquityHistoricals(
+                    {
+                      symbols: chunk,
+                      interval: '5minute',
+                      bounds: 'regular',
+                      startTimeIso,
+                      ...(endTimeIso ? { endTimeIso } : {}),
+                    },
+                    RequestLane.INTERACTIVE,
+                  );
+                  const chunkDoneMs = clock.now();
+                  for (const sym of chunk) {
+                    const entry = fetchedMap.get(sym);
+                    const agg = entry
+                      ? aggregateRthSessionBar(entry.bars, rthOpenSec, rthCloseSec)
+                      : null;
+                    result.set(sym, { bar: agg, fetchedAtMs: entry?.asOfMs ?? chunkDoneMs });
+                  }
+                }
+              } catch (err) {
+                if (err instanceof AuthRequiredError || err instanceof AbortError) {
+                  throw err;
+                }
+                // Non-fatal: degrade gracefully to live quote fallback or base historical bars
+                for (const sym of symsToFetchToday) {
+                  if (!result.has(sym)) {
+                    result.set(sym, { bar: null, fetchedAtMs });
+                  }
+                }
+              }
+              return result;
+            })();
+
+            for (const sym of symsToFetchToday) {
+              const inFlightKey = `${currentEpoch}:${sym}:${rthWindow.dateStr}`;
+              const symPromise = batchFetchPromise
+                .then((fetchedResult) => {
+                  const res = fetchedResult.get(sym) ?? { bar: null, fetchedAtMs: clock.now() };
+                  if (currentEpoch === getChartCacheEpoch()) {
+                    setTodaySessionBarCacheEntry(sym, {
+                      dateStr: rthWindow.dateStr,
+                      bar: res.bar,
+                      fetchedAtMs: res.fetchedAtMs,
+                      epoch: currentEpoch,
+                    });
+                  }
+                  return res;
+                })
+                .finally(() => {
+                  if (todaySessionBarInFlight.get(inFlightKey) === symPromise) {
+                    todaySessionBarInFlight.delete(inFlightKey);
+                  }
+                });
+              todaySessionBarInFlight.set(inFlightKey, symPromise);
+              inFlightToAwaitToday.push({ sym, promise: symPromise });
+            }
+          }
+
+          if (inFlightToAwaitToday.length > 0) {
+            const settledToday = await Promise.allSettled(
+              inFlightToAwaitToday.map(async ({ sym, promise }) => ({ sym, res: await promise })),
+            );
+            for (const item of settledToday) {
+              if (item.status === 'fulfilled') {
+                todayRthBySym.set(item.value.sym, item.value.res);
+              } else if (
+                item.reason instanceof AuthRequiredError ||
+                item.reason instanceof AbortError
+              ) {
+                throw item.reason;
+              }
+            }
+          }
+
+          // Merge today's developing RTH bar and/or live RTH quote immutably into each symbol series
+          const mergePostFetchNowMs = clock.now();
+          for (const [sym, series] of Object.entries(charts)) {
+            if (series.bars.length === 0 || todayPeriodStartSec === null || !todayPeriodKey) continue;
+            const lastBar = series.bars[series.bars.length - 1]!;
+            const lastDateStr = getInterdayBarDateStr(lastBar.timeSec);
+            const lastPeriodKey = getInterdayPeriodKey(lastDateStr, interval);
+            if (!lastPeriodKey) continue;
+
+            const liveSpotSubCents = underlyingQuotesCache.get(sym);
+            const liveAsOfMs = underlyingQuoteAsOfCache.get(sym) ?? 0;
+            const eq = equityQuoteCache.get(sym);
+            const lastTradeAtMs = eq?.lastTradeAtMs ?? 0;
+            const tradeTsMs =
+              lastTradeAtMs > 0 ? lastTradeAtMs : isSimServer && liveAsOfMs > 0 ? liveAsOfMs : 0;
+            const isInRthNow = mergePostFetchNowMs < rthWindow.closeMs;
+            const hasLiveRthQuote =
+              Boolean(liveSpotSubCents && liveSpotSubCents > 0) &&
+              isInRthNow &&
+              tradeTsMs >= rthWindow.openMs &&
+              tradeTsMs < rthWindow.closeMs &&
+              mergePostFetchNowMs - tradeTsMs <= MAX_LIVE_EQUITY_QUOTE_STALENESS_MS &&
+              isMarketOpenForChartBounds(tradeTsMs, 'regular', sym, {
+                isOption: false,
+                isIndex: mcpClient.isKnownIndexSymbol(sym),
+              });
+            const spotDollars = hasLiveRthQuote
+              ? Number((liveSpotSubCents! / SUBCENTS_PER_DOLLAR).toFixed(4))
+              : null;
+
+            const todayRthEntry = todayRthBySym.get(sym);
+            let todayBar: CandleBar | null = todayRthEntry?.bar ? { ...todayRthEntry.bar } : null;
+            let todayAsOfMs = todayRthEntry?.fetchedAtMs ?? 0;
+
+            if (todayBar && spotDollars !== null) {
+              const isFresherQuote =
+                liveAsOfMs > 0 &&
+                (liveAsOfMs >= todayAsOfMs - 15_000 || mergePostFetchNowMs - liveAsOfMs <= 30_000);
+              if (isFresherQuote) {
+                todayBar = {
+                  ...todayBar,
+                  high: Math.max(todayBar.high, spotDollars),
+                  low: Math.min(todayBar.low, spotDollars),
+                  close: spotDollars,
+                };
+                todayAsOfMs = Math.max(todayAsOfMs, liveAsOfMs, tradeTsMs);
+              }
+            } else if (!todayBar && spotDollars !== null) {
+              // Fallback before the first 5m bar arrives right after 09:30 ET open
+              todayBar = {
+                timeSec: todayPeriodStartSec,
+                open: spotDollars,
+                high: spotDollars,
+                low: spotDollars,
+                close: spotDollars,
+                volume: 0,
+              };
+              todayAsOfMs = Math.max(liveAsOfMs, tradeTsMs);
+            }
+
+            if (lastPeriodKey < todayPeriodKey) {
+              if (todayBar && todayPeriodStartSec > lastBar.timeSec) {
+                const appendedBar: CandleBar = {
+                  ...todayBar,
+                  timeSec: todayPeriodStartSec,
+                };
+                charts[sym] = {
+                  ...series,
+                  bars: [...series.bars, appendedBar].slice(-maxBars),
+                  asOfMs: Math.max(series.asOfMs, todayAsOfMs),
+                };
+              }
+            } else if (lastPeriodKey === todayPeriodKey) {
+              if (interval === 'day') {
+                const isRecentlyPolledQuote =
+                  liveAsOfMs > 0 &&
+                  (liveAsOfMs >= series.asOfMs - 15_000 || mergePostFetchNowMs - liveAsOfMs <= 30_000);
+                if (
+                  spotDollars !== null &&
+                  isRecentlyPolledQuote &&
+                  (spotDollars !== lastBar.close ||
+                    spotDollars < lastBar.low ||
+                    spotDollars > lastBar.high)
+                ) {
+                  const updatedLast: CandleBar = {
+                    ...lastBar,
+                    close: spotDollars,
+                    high: Math.max(lastBar.high, spotDollars),
+                    low: Math.min(lastBar.low, spotDollars),
+                  };
+                  charts[sym] = {
+                    ...series,
+                    bars: [...series.bars.slice(0, -1), updatedLast],
+                    asOfMs: Math.max(series.asOfMs, liveAsOfMs, tradeTsMs),
+                  };
+                }
+              } else if (todayBar) {
+                const nextHigh = Math.max(lastBar.high, todayBar.high);
+                const nextLow = Math.min(lastBar.low, todayBar.low);
+                const nextClose = todayBar.close;
+                const nextVol = Math.max(lastBar.volume, todayBar.volume);
+                if (
+                  nextHigh !== lastBar.high ||
+                  nextLow !== lastBar.low ||
+                  nextClose !== lastBar.close ||
+                  nextVol !== lastBar.volume
+                ) {
+                  const updatedLast: CandleBar = {
+                    ...lastBar,
+                    high: nextHigh,
+                    low: nextLow,
+                    close: nextClose,
+                    volume: nextVol,
+                  };
+                  charts[sym] = {
+                    ...series,
+                    bars: [...series.bars.slice(0, -1), updatedLast],
+                    asOfMs: Math.max(series.asOfMs, todayAsOfMs),
+                  };
+                }
+              }
             }
           }
         }
@@ -1219,12 +1618,7 @@ export function registerMarketDataRoutes(
       const cacheKey = `${optionId}:${interval}:${effectiveBounds}`;
       const nowMs = clock.now();
       const stitchLiveOptionMark = (sourceBars: CandleBar[]): CandleBar[] => {
-        if (
-          sourceBars.length === 0 ||
-          interval === 'day' ||
-          interval === 'week' ||
-          interval === 'month'
-        ) {
+        if (sourceBars.length === 0) {
           return sourceBars;
         }
         const liveQuote = quoteCache.get(optionId);
@@ -1249,8 +1643,10 @@ export function registerMarketDataRoutes(
         if (!Number.isFinite(quoteTsMs) || quoteTsMs <= 0) {
           return sourceBars;
         }
-        const stitchBounds =
-          isGthCurbEligibleSymbol(liveQuote.symbol) || liveQuote.overnightMarkOnly
+        const isInterday = interval === 'day' || interval === 'week' || interval === 'month';
+        const stitchBounds = isInterday
+          ? 'regular'
+          : isGthCurbEligibleSymbol(liveQuote.symbol) || liveQuote.overnightMarkOnly
             ? effectiveBounds
             : 'regular';
         const canStitch =
@@ -1259,8 +1655,51 @@ export function registerMarketDataRoutes(
           isMarketOpenForChartBounds(quoteTsMs, stitchBounds, liveQuote.symbol, { isOption: true });
         if (!canStitch) return sourceBars;
 
-        const stepSec = INTERVAL_STEP_SEC[interval] ?? 300;
         const last = sourceBars[sourceBars.length - 1]!;
+        if (isInterday) {
+          if (mergeNowMs - quoteTsMs > MAX_LIVE_EQUITY_QUOTE_STALENESS_MS) {
+            return sourceBars;
+          }
+          const quoteEtDate = getEasternParts(quoteTsMs).dateStr;
+          if (!isSimServer && !ignoreMarketClosed && !isUsEquityTradingDay(quoteEtDate)) {
+            return sourceBars;
+          }
+          const lastKey = getInterdayPeriodKey(getInterdayBarDateStr(last.timeSec), interval);
+          const quoteKey = getInterdayPeriodKey(quoteEtDate, interval);
+          if (!lastKey || !quoteKey || quoteKey < lastKey) {
+            return sourceBars;
+          }
+          if (quoteKey === lastKey) {
+            if (livePrice === last.close && livePrice >= last.low && livePrice <= last.high) {
+              return sourceBars;
+            }
+            const updatedLast: CandleBar = {
+              ...last,
+              high: Math.max(last.high, livePrice),
+              low: Math.min(last.low, livePrice),
+              close: livePrice,
+            };
+            return [...sourceBars.slice(0, -1), updatedLast];
+          }
+          const periodStartSec = getInterdayPeriodStartUtcSec(quoteEtDate, interval);
+          if (periodStartSec === null || periodStartSec <= last.timeSec) {
+            return sourceBars;
+          }
+          if (rawUpdatedAtMs <= 0 && livePrice === last.close) {
+            return sourceBars;
+          }
+          const synthetic: CandleBar = {
+            timeSec: periodStartSec,
+            open: livePrice,
+            high: livePrice,
+            low: livePrice,
+            close: livePrice,
+            volume: 0,
+          };
+          return [...sourceBars, synthetic];
+        }
+
+        const stepSec = INTERVAL_STEP_SEC[interval] ?? 300;
         if (quoteTsMs < last.timeSec * 1000) {
           return sourceBars;
         }

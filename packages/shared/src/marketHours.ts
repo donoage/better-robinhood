@@ -429,6 +429,125 @@ export function computeDte(expirationDate: string, nowMs: number): number {
   return Math.round((eUtc - tUtc) / 86_400_000);
 }
 
+export interface UsEquityRegularSessionWindow {
+  dateStr: string;
+  openMs: number;
+  closeMs: number;
+}
+
+/**
+ * Returns true if `dateStr` (`YYYY-MM-DD`, Eastern Time calendar date) is a US equity trading day
+ * (Mon–Fri, excluding observed NYSE/Nasdaq market holidays).
+ */
+export function isUsEquityTradingDay(dateStr: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+  if (!match) return false;
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const d = Number(match[3]);
+  const dow = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+  if (dow === 0 || dow === 6) return false;
+  return !US_MARKET_HOLIDAYS.has(`${match[1]}-${match[2]}-${match[3]}`);
+}
+
+/**
+ * Returns the UTC epoch ms boundaries `[openMs, closeMs)` of the US equity Regular Trading Hours
+ * session (09:30–16:00 ET, or 09:30–13:00 ET on early-close dates) for the ET calendar date of
+ * `nowMs`, or `null` if that ET date is a weekend or US market holiday.
+ */
+export function getUsEquityRegularSessionWindowMs(
+  nowMs: number,
+): UsEquityRegularSessionWindow | null {
+  if (!Number.isFinite(nowMs)) return null;
+  const et = getEasternParts(nowMs);
+  if (!isUsEquityTradingDay(et.dateStr)) return null;
+  const [y, m, d] = et.dateStr.split('-').map(Number);
+  if (!y || !m || !d) return null;
+
+  const probeNoonUtc = Date.UTC(y, m - 1, d, 17, 0, 0);
+  const noonEt = getEasternParts(probeNoonUtc);
+  const openMin = 9 * 60 + 30;
+  const closeMin = US_EARLY_CLOSE_DATES.has(et.dateStr) ? 13 * 60 : 16 * 60;
+
+  let openMs = probeNoonUtc + (openMin - noonEt.minutesFromMidnight) * 60_000;
+  const verifyOpen = getEasternParts(openMs);
+  if (verifyOpen.dateStr === et.dateStr && verifyOpen.minutesFromMidnight !== openMin) {
+    openMs += (openMin - verifyOpen.minutesFromMidnight) * 60_000;
+  }
+
+  let closeMs = probeNoonUtc + (closeMin - noonEt.minutesFromMidnight) * 60_000;
+  const verifyClose = getEasternParts(closeMs);
+  if (verifyClose.dateStr === et.dateStr && verifyClose.minutesFromMidnight !== closeMin) {
+    closeMs += (closeMin - verifyClose.minutesFromMidnight) * 60_000;
+  }
+
+  return { dateStr: et.dateStr, openMs, closeMs };
+}
+
+/**
+ * Resolves the ET trading calendar date (`YYYY-MM-DD`) of a daily/weekly/monthly bar timestamp.
+ * Robinhood interday bars are stamped at `00:00:00Z` UTC for the trading date — converting UTC
+ * midnight to America/New_York shifts it backwards by 1 day (19:00/20:00 prior evening), so exact
+ * UTC-midnight timestamps use their UTC calendar prefix while non-midnight timestamps use ET.
+ */
+export function getInterdayBarDateStr(timeSec: number): string {
+  if (!Number.isFinite(timeSec) || timeSec <= 0) return '';
+  const floored = Math.floor(timeSec);
+  if (floored % 86_400 === 0) {
+    return new Date(floored * 1000).toISOString().slice(0, 10);
+  }
+  return getEasternParts(floored * 1000).dateStr;
+}
+
+/**
+ * Returns a lexicographically comparable period key for an interday bar calendar date (`YYYY-MM-DD`):
+ * - `day`: `YYYY-MM-DD`
+ * - `week`: Monday `YYYY-MM-DD` of that ISO week (handles Monday market holidays cleanly)
+ * - `month`: `YYYY-MM`
+ */
+export function getInterdayPeriodKey(
+  dateStr: string,
+  interval: 'day' | 'week' | 'month',
+): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+  if (!match) return '';
+  if (interval === 'day') return `${match[1]}-${match[2]}-${match[3]}`;
+  if (interval === 'month') return `${match[1]}-${match[2]}`;
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const d = Number(match[3]);
+  const utcMs = Date.UTC(y, m - 1, d);
+  const dow = new Date(utcMs).getUTCDay();
+  const daysSinceMonday = (dow + 6) % 7;
+  return new Date(utcMs - daysSinceMonday * 86_400_000).toISOString().slice(0, 10);
+}
+
+/**
+ * Returns the canonical UTC-midnight epoch timestamp (seconds) for the interday period containing
+ * `dateStr` (`YYYY-MM-DD`), matching Robinhood's `00:00:00Z` interday bar convention and
+ * lightweight-charts' UTC date display.
+ */
+export function getInterdayPeriodStartUtcSec(
+  dateStr: string,
+  interval: 'day' | 'week' | 'month',
+): number | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+  if (!match) return null;
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const d = Number(match[3]);
+  if (interval === 'day') {
+    return Math.floor(Date.UTC(y, m - 1, d) / 1000);
+  }
+  if (interval === 'month') {
+    return Math.floor(Date.UTC(y, m - 1, 1) / 1000);
+  }
+  const utcMs = Date.UTC(y, m - 1, d);
+  const dow = new Date(utcMs).getUTCDay();
+  const daysSinceMonday = (dow + 6) % 7;
+  return Math.floor((utcMs - daysSinceMonday * 86_400_000) / 1000);
+}
+
 /**
  * Returns the UTC timestamp (ms) of the most recent US regular session close
  * (16:00 ET, or 13:00 ET on early-close dates) at or before `nowMs`.

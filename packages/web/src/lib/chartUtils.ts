@@ -2,6 +2,9 @@ import type { IChartApi, IRange, LogicalRange, Time } from 'lightweight-charts';
 import {
   getEasternParts,
   getEquityMarketSessionStatus,
+  getInterdayBarDateStr,
+  getInterdayPeriodKey,
+  getInterdayPeriodStartUtcSec,
   getMarketSessionStatus,
   is24HourMarketOpen,
   isGthCurbEligibleSymbol,
@@ -173,7 +176,8 @@ export function isUsEquityExtendedSessionOpen(nowMs: number): boolean {
 
 /**
  * Returns true only when `nowMs` falls inside the active candle bucket `[lastBarTimeSec, lastBarTimeSec + stepSec)`
- * (or matches the same ET trading calendar date for `day` candles).
+ * (or matches the same ET trading day / week / month period for interday candles, honoring Robinhood's
+ * `00:00:00Z` UTC-midnight date convention).
  * Prevents stale ticks or delayed bar refreshes from mutating a prior completed candle's wicks/close.
  */
 export function isTickInCandleBucket(
@@ -185,13 +189,48 @@ export function isTickInCandleBucket(
   if (!Number.isFinite(lastBarTimeSec) || lastBarTimeSec <= 0 || !Number.isFinite(nowMs)) {
     return false;
   }
-  if (interval === 'day' && !stepSecOverride) {
-    return getEasternParts(lastBarTimeSec * 1000).dateStr === getEasternParts(nowMs).dateStr;
+  if (!stepSecOverride && (interval === 'day' || interval === 'week' || interval === 'month')) {
+    const barDate = getInterdayBarDateStr(lastBarTimeSec);
+    if (!barDate) return false;
+    return (
+      getInterdayPeriodKey(barDate, interval) ===
+      getInterdayPeriodKey(getEasternParts(nowMs).dateStr, interval)
+    );
   }
   const stepSec = stepSecOverride ?? CHART_INTERVAL_STEP_SEC[interval];
   if (!stepSec || !Number.isFinite(stepSec) || stepSec <= 0) return false;
   const nowSec = Math.floor(nowMs / 1000);
   return nowSec >= lastBarTimeSec && nowSec < lastBarTimeSec + stepSec;
+}
+
+/**
+ * Computes the next strictly-ascending candle timestamp (`timeSec`) when a live tick arrives
+ * after `lastBarTimeSec`'s bucket has completed, or `null` if no valid rollover bucket applies.
+ * Supports both intraday fixed-step intervals and interday (`day`/`week`/`month`) intervals.
+ */
+export function getLiveRolloverBucketSec(
+  lastBarTimeSec: number,
+  interval: ChartInterval,
+  nowMs: number,
+  stepSecOverride?: number,
+): number | null {
+  if (!Number.isFinite(lastBarTimeSec) || lastBarTimeSec <= 0 || !Number.isFinite(nowMs)) {
+    return null;
+  }
+  if (!stepSecOverride && (interval === 'day' || interval === 'week' || interval === 'month')) {
+    const lastBarDate = getInterdayBarDateStr(lastBarTimeSec);
+    const todayEtDate = getEasternParts(nowMs).dateStr;
+    if (!lastBarDate || !todayEtDate) return null;
+    const lastKey = getInterdayPeriodKey(lastBarDate, interval);
+    const todayKey = getInterdayPeriodKey(todayEtDate, interval);
+    if (!lastKey || !todayKey || todayKey <= lastKey) return null;
+    const bucketSec = getInterdayPeriodStartUtcSec(todayEtDate, interval);
+    return bucketSec !== null && bucketSec > lastBarTimeSec ? bucketSec : null;
+  }
+  const stepSec = stepSecOverride ?? CHART_INTERVAL_STEP_SEC[interval];
+  if (!stepSec || !Number.isFinite(stepSec) || stepSec <= 0) return null;
+  const bucketSec = Math.floor(Math.floor(nowMs / 1000) / stepSec) * stepSec;
+  return bucketSec > lastBarTimeSec ? bucketSec : null;
 }
 
 export function isCashIndexSymbol(symbol: string): boolean {

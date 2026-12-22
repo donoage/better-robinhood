@@ -9,6 +9,7 @@ import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import {
   getEasternParts,
   getEquityMarketSessionStatus,
+  getInterdayBarDateStr,
   getMarketSessionStatus,
   getMostRecentRegularSessionCloseMs,
   is24HourMarketOpen,
@@ -3198,12 +3199,7 @@ export class OfficialRobinhoodMcpClient {
           const closeLike = extractMoneyLike(b['close_value'] ?? b['close_price'] ?? b['close'] ?? b['value']);
           const closeSubCents = closeLike !== null ? Math.abs(tryParseDecimalToSubCents(closeLike, 0)) : 0;
           if (tsMs > 0 && closeSubCents > 0) {
-            // Robinhood daily index bars are stamped at 00:00:00Z for the trading calendar date;
-            // use the ISO calendar prefix for midnight-UTC bars so ET conversion doesn't shift dates back 1 day.
-            const barDate =
-              /^\d{4}-\d{2}-\d{2}T00:00:00(?:\.0+)?Z$/i.test(rawBegins)
-                ? rawBegins.slice(0, 10)
-                : getEasternParts(tsMs).dateStr;
+            const barDate = getInterdayBarDateStr(Math.floor(tsMs / 1000));
             parsedBars.push({ tsMs, barDate, closeSubCents });
           }
         }

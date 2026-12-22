@@ -7245,4 +7245,417 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     expect(triggersAfterFull.filter((t) => armedIds.includes(t.id) && t.status === 'ARMED')).toHaveLength(0);
     expect(triggersAfterFull.filter((t) => armedIds.includes(t.id) && t.status === 'CANCELLED_FLAT')).toHaveLength(initQty - 1);
   });
+
+  it('GET /api/v1/charts/candles synthesizes today developing RTH daily/weekly candle when upstream omits today, reuses warm intraday cache, and blocks pre-market/after-hours contamination', async () => {
+    // Tue Dec 22, 2026 13:48 EST (during RTH: 18:48 UTC)
+    const tue1348Est = Date.UTC(2026, 11, 22, 18, 48, 0);
+    const tue0845Est = Date.UTC(2026, 11, 22, 13, 45, 0);
+    const tue1630Est = Date.UTC(2026, 11, 22, 21, 30, 0);
+    const monDailySec = Date.UTC(2026, 11, 21, 0, 0, 0) / 1000;
+    const tueDailySec = Date.UTC(2026, 11, 22, 0, 0, 0) / 1000;
+    const monWeekSec = Date.UTC(2026, 11, 21, 0, 0, 0) / 1000;
+    const tue0925Sec = Date.UTC(2026, 11, 22, 14, 25, 0) / 1000; // Pre-market (must be excluded)
+    const tue0930Sec = Date.UTC(2026, 11, 22, 14, 30, 0) / 1000; // RTH open
+    const tue1345Sec = Date.UTC(2026, 11, 22, 18, 45, 0) / 1000; // RTH mid-day
+    const tue1555Sec = Date.UTC(2026, 11, 22, 20, 55, 0) / 1000; // Final RTH 5m bar
+    const tue1600Sec = Date.UTC(2026, 11, 22, 21, 0, 0) / 1000;  // After-hours (must be excluded)
+
+    let clockNowMs = tue1348Est;
+    const routeClock = { now: () => clockNowMs };
+    const routeApp = Fastify({ logger: false });
+    const chartCandlesCache = new Map<string, { data: { symbol: string; interval: '15second' | '30second' | 'minute' | '5minute' | '10minute' | '15minute' | '30minute' | 'hour' | '4hour' | 'day' | 'week' | 'month'; bounds: 'regular' | 'extended' | '24_5'; bars: Array<{ timeSec: number; open: number; high: number; low: number; close: number; volume: number }>; asOfMs: number }; fetchedAtMs: number }>();
+    const chartCandlesInFlight = new Map<string, Promise<typeof chartCandlesCache extends Map<string, { data: infer T; fetchedAtMs: number }> ? T | null : never>>();
+    const underlyingQuotesCache = new Map<string, number>();
+    const underlyingQuoteAsOfCache = new Map<string, number>();
+    const equityQuoteCache = new Map<string, { symbol: string; lastPriceSubCents: number; bidSubCents: number; askSubCents: number; priorCloseSubCents: number; changePct: number; sparkline: number[]; quoteAsOfMs: number; lastTradeAtMs?: number }>();
+    const optionCandlesCache = new Map<string, { bars: Array<{ timeSec: number; open: number; high: number; low: number; close: number; volume: number }>; fetchedAtMs: number }>();
+    const optionCandlesInFlight = new Map<string, Promise<Array<{ timeSec: number; open: number; high: number; low: number; close: number; volume: number }>>>();
+    const quoteCache = new Map<string, { optionId: string; chainId: string; symbol: string; expirationDate: string; strikeSubCents: number; optionType: 'call' | 'put'; multiplier: number; minTicks: { aboveTick: number; belowTick: number; cutoffPrice: number }; bidSubCents: number; askSubCents: number; markSubCents: number; lastTradeSubCents: number; priorCloseSubCents: number; quoteAsOfMs: number; quoteUpdatedAtMs?: number; delta: number | null; gamma: number | null; theta: number | null; vega: number | null; impliedVolatility: number | null; openInterest: number; volume: number; changePct: number | null; overnightMarkOnly?: boolean; overnightStaleRth?: boolean }>();
+
+    const histCalls: Array<{ symbols: string[]; interval: string; bounds: string; startTimeIso?: string; endTimeIso?: string }> = [];
+    let returnEmpty5m = false;
+    let pending5mDeferred: { resolve: () => void; reject: (err: Error) => void; started: Promise<void> } | null = null;
+    let markPending5mStarted: (() => void) | null = null;
+
+    const mockMcp = {
+      getTransportState: () => 'READY',
+      isKnownIndexSymbol: () => false,
+      getEquityHistoricals: async (params: {
+        symbols: string[];
+        interval: '5minute' | 'day' | 'week' | 'month';
+        bounds?: 'regular' | 'extended' | '24_5';
+        startTimeIso?: string;
+        endTimeIso?: string;
+      }) => {
+        histCalls.push({
+          symbols: [...params.symbols],
+          interval: params.interval,
+          bounds: params.bounds ?? 'regular',
+          startTimeIso: params.startTimeIso,
+          endTimeIso: params.endTimeIso,
+        });
+        const out = new Map();
+        for (const sym of params.symbols) {
+          if (params.interval === 'day') {
+            // Simulates real Robinhood MCP omitting today (Dec 22) during RTH -> ends on yesterday (Dec 21)
+            out.set(sym, {
+              symbol: sym,
+              interval: 'day',
+              bounds: params.bounds ?? 'regular',
+              bars: [
+                { timeSec: monDailySec, open: 585, high: 590, low: 584, close: 589, volume: 42_000_000 },
+              ],
+              asOfMs: routeClock.now(),
+            });
+          } else if (params.interval === 'week') {
+            out.set(sym, {
+              symbol: sym,
+              interval: 'week',
+              bounds: params.bounds ?? 'regular',
+              bars: [
+                { timeSec: monWeekSec, open: 585, high: 590, low: 584, close: 589, volume: 42_000_000 },
+              ],
+              asOfMs: routeClock.now(),
+            });
+          } else if (params.interval === '5minute') {
+            if (pending5mDeferred) {
+              const gate = pending5mDeferred;
+              pending5mDeferred = null;
+              markPending5mStarted?.();
+              await new Promise<void>((res, rej) => {
+                gate.resolve = res;
+                gate.reject = rej;
+              });
+            }
+            const bars = returnEmpty5m
+              ? []
+              : [
+                  // Pre-market bar should be ignored by RTH aggregation
+                  { timeSec: tue0925Sec, open: 580, high: 582, low: 579, close: 581, volume: 100_000 },
+                  // RTH open bar
+                  { timeSec: tue0930Sec, open: 591.2, high: 593.0, low: 589.5, close: 592.4, volume: 2_000_000 },
+                  // RTH mid-day bar
+                  { timeSec: tue1345Sec, open: 592.4, high: 594.8, low: 591.0, close: 593.4, volume: 1_500_000 },
+                  ...(routeClock.now() >= Date.UTC(2026, 11, 22, 21, 0, 0)
+                    ? [
+                        { timeSec: tue1555Sec, open: 593.4, high: 595.2, low: 593.0, close: 594.9, volume: 900_000 },
+                        // After-hours bar should be ignored by RTH aggregation
+                        { timeSec: tue1600Sec, open: 605, high: 612, low: 604, close: 610, volume: 500_000 },
+                      ]
+                    : []),
+                ];
+            out.set(sym, {
+              symbol: sym,
+              interval: '5minute',
+              bounds: params.bounds ?? 'regular',
+              bars,
+              asOfMs: routeClock.now(),
+            });
+          }
+        }
+        return out;
+      },
+      getOptionHistoricals: async () => [
+        { timeSec: monDailySec, open: 3.1, high: 3.4, low: 3.0, close: 3.25, volume: 500 },
+      ],
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    let chartEpoch = 1;
+    registerMarketDataRoutes(routeApp, {
+      mcpClient: mockMcp,
+      clock: routeClock,
+      isSimServer: false,
+      ignoreMarketClosed: false,
+      validSymbolRe: /^[A-Z0-9.\-^]{1,12}$/,
+      safeOptionIdRe: /^[A-Za-z0-9._:-]{1,96}$/,
+      l2BookTtlMs: 5_000,
+      optionCandlesTtlMs: 30_000,
+      maxConcurrentQuoteWarms: 4,
+      chartCandlesCache,
+      chartCandlesInFlight,
+      underlyingQuotesCache,
+      underlyingQuoteAsOfCache,
+      equityQuoteCache,
+      priceBookCache: new Map(),
+      priceBookInFlight: new Map(),
+      optionCandlesCache,
+      optionCandlesInFlight,
+      quoteCache,
+      instrumentCache: new Map(),
+      quoteWarmInFlight: new Map(),
+      getSelectedChainSymbol: () => 'SPY',
+      getSelectedStrikeRadius: () => 20,
+      getChartCacheEpoch: () => chartEpoch,
+      getEnrichmentEpoch: () => 1,
+      getAuthSessionEpoch: () => 1,
+      getIsClosing: () => false,
+      getFocusedOptionId: () => null,
+      setFocusedOptionId: () => undefined,
+      getFocusedOptionIds: () => [],
+      setFocusedOptionIds: () => undefined,
+      getOptionPositions: () => [],
+      setOptionPositions: () => undefined,
+      getActiveChain: () => null,
+      setActiveChain: () => undefined,
+      loadChain: async () => null,
+      setChartCandlesCacheEntry: (k, data, fetchedAtMs) => {
+        chartCandlesCache.set(k, { data, fetchedAtMs });
+      },
+      setPriceBookCacheEntry: () => undefined,
+      setOptionCandlesCacheEntry: (k, bars, fetchedAtMs) => {
+        optionCandlesCache.set(k, { bars, fetchedAtMs });
+      },
+      upsertQuoteRaceSafe: (q) => q,
+      mergeQuotesIntoOptionPositions: (p) => p,
+      broadcastSnapshot: () => undefined,
+      broadcastQuoteDelta: () => undefined,
+      sendDomainError: (reply, err) =>
+        reply.code(502).send({ error: err instanceof Error ? err.message : String(err) }),
+    });
+    await routeApp.ready();
+
+    try {
+      // 1. Live RTH quote at 13:48 EST ($595.50 — sets a new intraday high above 5m bar's $594.80)
+      underlyingQuotesCache.set('SPY', 5_955_000);
+      underlyingQuoteAsOfCache.set('SPY', tue1348Est);
+      equityQuoteCache.set('SPY', {
+        symbol: 'SPY',
+        lastPriceSubCents: 5_955_000,
+        bidSubCents: 5_954_900,
+        askSubCents: 5_955_100,
+        priorCloseSubCents: 5_890_000,
+        changePct: 1.1,
+        sparkline: [],
+        quoteAsOfMs: tue1348Est,
+        lastTradeAtMs: tue1348Est - 1_000,
+      });
+
+      const dayRes = await routeApp.inject({
+        method: 'GET',
+        url: '/api/v1/charts/candles?symbols=SPY&interval=day&bounds=regular',
+      });
+      expect(dayRes.statusCode).toBe(200);
+      const spyDayBars = (
+        dayRes.json() as { charts: { SPY: { bars: Array<{ timeSec: number; open: number; high: number; low: number; close: number; volume: number }> } } }
+      ).charts.SPY.bars;
+      // Yesterday's bar + synthesized today bar with exact RTH open/low/volume + live quote high/close
+      expect(spyDayBars).toHaveLength(2);
+      expect(spyDayBars[0]?.timeSec).toBe(monDailySec);
+      expect(spyDayBars[1]).toEqual({
+        timeSec: tueDailySec,
+        open: 591.2,
+        high: 595.5,
+        low: 589.5,
+        close: 595.5,
+        volume: 3_500_000,
+      });
+      // Underlying chartCandlesCache stays pure (unpolluted by synthetic today bar)
+      expect(chartCandlesCache.get('SPY:day:regular')?.data.bars).toHaveLength(1);
+
+      // 2. Weekly chart reuses todaySessionBarCache (0 extra 5m calls!) and updates week high/close
+      const callsBeforeWeek = histCalls.filter((c) => c.interval === '5minute').length;
+      const weekRes = await routeApp.inject({
+        method: 'GET',
+        url: '/api/v1/charts/candles?symbols=SPY&interval=week&bounds=regular',
+      });
+      expect(weekRes.statusCode).toBe(200);
+      expect(histCalls.filter((c) => c.interval === '5minute').length).toBe(callsBeforeWeek);
+      const spyWeekBars = (
+        weekRes.json() as { charts: { SPY: { bars: Array<{ timeSec: number; open: number; high: number; low: number; close: number }> } } }
+      ).charts.SPY.bars;
+      expect(spyWeekBars).toHaveLength(1);
+      expect(spyWeekBars[0]?.high).toBe(595.5);
+      expect(spyWeekBars[0]?.close).toBe(595.5);
+
+      // 3. 0-MCP-call reuse from warm chartCandlesCache (`5minute:extended`) for a fresh symbol (NVDA)
+      chartCandlesCache.set('NVDA:5minute:extended', {
+        data: {
+          symbol: 'NVDA',
+          interval: '5minute',
+          bounds: 'extended',
+          bars: [
+            { timeSec: tue0925Sec, open: 130, high: 131, low: 129, close: 130.5, volume: 50_000 },
+            { timeSec: tue0930Sec, open: 135, high: 137.5, low: 134.2, close: 136.8, volume: 4_000_000 },
+          ],
+          asOfMs: tue1348Est,
+        },
+        fetchedAtMs: tue1348Est,
+      });
+      const callsBeforeNvda = histCalls.filter((c) => c.interval === '5minute').length;
+      const nvdaDayRes = await routeApp.inject({
+        method: 'GET',
+        url: '/api/v1/charts/candles?symbols=NVDA&interval=day&bounds=regular',
+      });
+      expect(nvdaDayRes.statusCode).toBe(200);
+      expect(histCalls.filter((c) => c.interval === '5minute').length).toBe(callsBeforeNvda);
+      const nvdaBars = (
+        nvdaDayRes.json() as { charts: { NVDA: { bars: Array<{ timeSec: number; open: number; high: number; low: number; close: number; volume: number }> } } }
+      ).charts.NVDA.bars;
+      expect(nvdaBars).toHaveLength(2);
+      expect(nvdaBars[1]).toEqual({
+        timeSec: tueDailySec,
+        open: 135,
+        high: 137.5,
+        low: 134.2,
+        close: 136.8,
+        volume: 4_000_000,
+      });
+
+      // 4. Fallback to live RTH quote when 5m bars are empty (e.g. right after 09:30 open)
+      returnEmpty5m = true;
+      underlyingQuotesCache.set('QQQ', 5_210_000);
+      underlyingQuoteAsOfCache.set('QQQ', tue1348Est);
+      equityQuoteCache.set('QQQ', {
+        symbol: 'QQQ',
+        lastPriceSubCents: 5_210_000,
+        bidSubCents: 5_209_900,
+        askSubCents: 5_210_100,
+        priorCloseSubCents: 5_180_000,
+        changePct: 0.58,
+        sparkline: [],
+        quoteAsOfMs: tue1348Est,
+        lastTradeAtMs: tue1348Est - 1_000,
+      });
+      const qqqDayRes = await routeApp.inject({
+        method: 'GET',
+        url: '/api/v1/charts/candles?symbols=QQQ&interval=day&bounds=regular',
+      });
+      expect(qqqDayRes.statusCode).toBe(200);
+      const qqqBars = (
+        qqqDayRes.json() as { charts: { QQQ: { bars: Array<{ timeSec: number; open: number; high: number; low: number; close: number }> } } }
+      ).charts.QQQ.bars;
+      expect(qqqBars).toHaveLength(2);
+      expect(qqqBars[1]?.timeSec).toBe(tueDailySec);
+      expect(qqqBars[1]?.close).toBe(521);
+      returnEmpty5m = false;
+
+      // 5. Option contract daily chart appends today's live mark bar when upstream ends on yesterday
+      const spyOptId = 'opt-spy-daily-001';
+      quoteCache.set(spyOptId, {
+        optionId: spyOptId,
+        chainId: 'chain-spy',
+        symbol: 'SPY',
+        expirationDate: '2026-12-24',
+        strikeSubCents: 5_950_000,
+        optionType: 'call',
+        multiplier: 100,
+        minTicks: { aboveTick: 0.05, belowTick: 0.01, cutoffPrice: 3 },
+        bidSubCents: 41_000,
+        askSubCents: 43_000,
+        markSubCents: 42_000, // $4.20
+        lastTradeSubCents: 42_000,
+        priorCloseSubCents: 32_500,
+        quoteAsOfMs: tue1348Est,
+        quoteUpdatedAtMs: tue1348Est - 1_000,
+        delta: 0.5,
+        gamma: 0.02,
+        theta: -0.05,
+        vega: 0.1,
+        impliedVolatility: 0.2,
+        openInterest: 1000,
+        volume: 50,
+        changePct: 29.2,
+      });
+      const optDayRes = await routeApp.inject({
+        method: 'GET',
+        url: `/api/v1/charts/option-candles?optionId=${spyOptId}&interval=day&bounds=regular`,
+      });
+      expect(optDayRes.statusCode).toBe(200);
+      const optDayBars = (
+        optDayRes.json() as { bars: Array<{ timeSec: number; close: number }> }
+      ).bars;
+      expect(optDayBars).toHaveLength(2);
+      expect(optDayBars[1]).toMatchObject({ timeSec: tueDailySec, close: 4.2 });
+
+      // 6. Post-close pre-settlement (16:30 EST): uses completed 09:30–16:00 RTH 5m bars ONLY and ignores after-hours quote ($610)
+      chartEpoch += 1;
+      chartCandlesCache.clear();
+      clockNowMs = tue1630Est;
+      underlyingQuotesCache.set('SPY', 6_100_000);
+      underlyingQuoteAsOfCache.set('SPY', tue1630Est);
+      equityQuoteCache.set('SPY', {
+        symbol: 'SPY',
+        lastPriceSubCents: 6_100_000,
+        bidSubCents: 6_099_000,
+        askSubCents: 6_101_000,
+        priorCloseSubCents: 5_890_000,
+        changePct: 3.57,
+        sparkline: [],
+        quoteAsOfMs: tue1630Est,
+        lastTradeAtMs: tue1630Est - 1_000,
+      });
+      const postCloseRes = await routeApp.inject({
+        method: 'GET',
+        url: '/api/v1/charts/candles?symbols=SPY&interval=day&bounds=regular',
+      });
+      expect(postCloseRes.statusCode).toBe(200);
+      const postCloseBars = (
+        postCloseRes.json() as { charts: { SPY: { bars: Array<{ timeSec: number; open: number; high: number; low: number; close: number; volume: number }> } } }
+      ).charts.SPY.bars;
+      expect(postCloseBars).toHaveLength(2);
+      expect(postCloseBars[1]).toEqual({
+        timeSec: tueDailySec,
+        open: 591.2,
+        high: 595.2,
+        low: 589.5,
+        close: 594.9,
+        volume: 4_400_000,
+      });
+
+      // 7. Pre-market (08:45 EST): NEVER fabricates today's daily candle before 09:30 ET RTH open
+      chartEpoch += 1;
+      chartCandlesCache.clear();
+      clockNowMs = tue0845Est;
+      const preMktRes = await routeApp.inject({
+        method: 'GET',
+        url: '/api/v1/charts/candles?symbols=SPY&interval=day&bounds=regular',
+      });
+      expect(preMktRes.statusCode).toBe(200);
+      const preMktBars = (
+        preMktRes.json() as { charts: { SPY: { bars: Array<{ timeSec: number }> } } }
+      ).charts.SPY.bars;
+      expect(preMktBars).toHaveLength(1);
+      expect(preMktBars[0]?.timeSec).toBe(monDailySec);
+
+      // 8. Logout/re-auth epoch isolation: a pending pre-logout 5m fetch rejecting with AuthRequiredError
+      // MUST NOT be inherited by a post-reauth request on the bumped chartCacheEpoch
+      chartEpoch += 1;
+      chartCandlesCache.clear();
+      clockNowMs = tue1348Est;
+      const startedPromise = new Promise<void>((res) => {
+        markPending5mStarted = res;
+      });
+      const gate = {
+        resolve: () => undefined,
+        reject: (_err: Error) => undefined,
+        started: startedPromise,
+      };
+      pending5mDeferred = gate;
+      const session1Req = routeApp.inject({
+        method: 'GET',
+        url: '/api/v1/charts/candles?symbols=AAPL&interval=day&bounds=regular',
+      });
+      await gate.started;
+      // Simulate logout + re-auth: bump chartCacheEpoch and clear top-level caches
+      chartEpoch += 1;
+      chartCandlesCache.clear();
+      chartCandlesInFlight.clear();
+      const session2Res = await routeApp.inject({
+        method: 'GET',
+        url: '/api/v1/charts/candles?symbols=AAPL&interval=day&bounds=regular',
+      });
+      // Reject Session 1's stale pre-logout 5m fetch with AuthRequiredError
+      gate.reject(new AuthRequiredError('session 1 revoked'));
+      const session1Res = await session1Req;
+      expect(session2Res.statusCode).toBe(200);
+      const aaplBars = (
+        session2Res.json() as { charts: { AAPL: { bars: Array<{ timeSec: number }> } } }
+      ).charts.AAPL.bars;
+      expect(aaplBars).toHaveLength(2);
+      expect(aaplBars[1]?.timeSec).toBe(tueDailySec);
+      expect(session1Res.statusCode).toBe(502);
+    } finally {
+      await routeApp.close();
+    }
+  });
 });

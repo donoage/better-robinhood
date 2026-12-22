@@ -21,6 +21,11 @@ import {
   resolveEffectiveRiskCaps,
   DEFAULT_RISK_POLICY,
   getMarketSessionStatus,
+  getUsEquityRegularSessionWindowMs,
+  getInterdayBarDateStr,
+  getInterdayPeriodKey,
+  getInterdayPeriodStartUtcSec,
+  isUsEquityTradingDay,
   GTH_CURB_INDEX_SYMBOLS,
   isGthCurbEligibleSymbol,
   isAllHoursIndexOrderEligible,
@@ -652,5 +657,53 @@ describe('money & 3-field min_ticks math', () => {
     expect(gapRouting.isAllHoursQueued).toBe(true);
     expect(gapRouting.marketHours).toBe('regular_curb_hours');
     expect(gapRouting.marketOrdersBlocked).toBe(true);
+  });
+
+  it('resolves US equity trading days, RTH session windows, and UTC-midnight interday bar dates accurately', () => {
+    expect(isUsEquityTradingDay('2026-12-22')).toBe(true);  // Tue
+    expect(isUsEquityTradingDay('2026-12-25')).toBe(false); // Christmas holiday
+    expect(isUsEquityTradingDay('2026-12-26')).toBe(false); // Saturday
+
+    // EST regular trading day: Tue Dec 22, 2026 (09:30–16:00 EST = 14:30–21:00 UTC)
+    const tueWin = getUsEquityRegularSessionWindowMs(Date.UTC(2026, 11, 22, 18, 48, 0));
+    expect(tueWin).toEqual({
+      dateStr: '2026-12-22',
+      openMs: Date.UTC(2026, 11, 22, 14, 30, 0),
+      closeMs: Date.UTC(2026, 11, 22, 21, 0, 0),
+    });
+
+    // EDT regular trading day: Mon Jun 8, 2026 (09:30–16:00 EDT = 13:30–20:00 UTC)
+    const edtWin = getUsEquityRegularSessionWindowMs(Date.UTC(2026, 5, 8, 16, 0, 0));
+    expect(edtWin).toEqual({
+      dateStr: '2026-06-08',
+      openMs: Date.UTC(2026, 5, 8, 13, 30, 0),
+      closeMs: Date.UTC(2026, 5, 8, 20, 0, 0),
+    });
+
+    // Early close day: Black Friday Nov 27, 2026 (09:30–13:00 EST = 14:30–18:00 UTC)
+    const earlyWin = getUsEquityRegularSessionWindowMs(Date.UTC(2026, 10, 27, 16, 0, 0));
+    expect(earlyWin).toEqual({
+      dateStr: '2026-11-27',
+      openMs: Date.UTC(2026, 10, 27, 14, 30, 0),
+      closeMs: Date.UTC(2026, 10, 27, 18, 0, 0),
+    });
+
+    // Weekend & holiday return null
+    expect(getUsEquityRegularSessionWindowMs(Date.UTC(2026, 11, 25, 16, 0, 0))).toBeNull();
+    expect(getUsEquityRegularSessionWindowMs(Date.UTC(2026, 11, 26, 16, 0, 0))).toBeNull();
+
+    // UTC-midnight Robinhood daily bar must keep its UTC calendar date (NOT shift back 1 day to ET!)
+    expect(getInterdayBarDateStr(Date.UTC(2026, 11, 22, 0, 0, 0) / 1000)).toBe('2026-12-22');
+    // Non-midnight timestamps (sim 13:30Z or EST midnight 05:00Z) resolve in ET
+    expect(getInterdayBarDateStr(Date.UTC(2026, 11, 22, 13, 30, 0) / 1000)).toBe('2026-12-22');
+    expect(getInterdayBarDateStr(Date.UTC(2026, 11, 22, 5, 0, 0) / 1000)).toBe('2026-12-22');
+
+    // Week period key anchors to ISO Monday even on holiday-shortened weeks (MLK Mon 2026-01-19 -> Tue 2026-01-20)
+    expect(getInterdayPeriodKey('2026-01-20', 'week')).toBe('2026-01-19');
+    expect(getInterdayPeriodKey('2026-01-22', 'week')).toBe('2026-01-19');
+    expect(getInterdayPeriodKey('2026-12-22', 'month')).toBe('2026-12');
+    expect(getInterdayPeriodStartUtcSec('2026-12-22', 'day')).toBe(Date.UTC(2026, 11, 22) / 1000);
+    expect(getInterdayPeriodStartUtcSec('2026-12-22', 'week')).toBe(Date.UTC(2026, 11, 21) / 1000);
+    expect(getInterdayPeriodStartUtcSec('2026-12-22', 'month')).toBe(Date.UTC(2026, 11, 1) / 1000);
   });
 });

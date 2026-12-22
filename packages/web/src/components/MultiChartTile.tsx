@@ -36,10 +36,10 @@ import {
 import {
   attachChartWheelInteractions,
   canMutateLiveCandle,
-  CHART_INTERVAL_STEP_SEC,
   computeSessionReferenceOpen,
   computeSyncedLogicalRange,
   EXCLUDE_FROM_PRICE_AUTOSCALE,
+  getLiveRolloverBucketSec,
   getOpenMarketChartPalette,
   isTickInCandleBucket,
   sanitizeTickerSymbol,
@@ -407,8 +407,12 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       },
       timeScale: {
         borderColor: palette.scaleBorder,
-        timeVisible: true,
-        secondsVisible: false,
+        timeVisible:
+          intervalRef.current !== 'day' &&
+          intervalRef.current !== 'week' &&
+          intervalRef.current !== 'month',
+        secondsVisible:
+          intervalRef.current === '15second' || intervalRef.current === '30second',
         rightOffset: RIGHT_OFFSET_BARS,
         fixLeftEdge: false,
         fixRightEdge: false,
@@ -1331,7 +1335,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     }
     chartRef.current?.applyOptions({
       timeScale: {
-        timeVisible: interval !== 'day',
+        timeVisible: interval !== 'day' && interval !== 'week' && interval !== 'month',
         secondsVisible: interval === '15second' || interval === '30second',
       },
     });
@@ -1717,18 +1721,8 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
         barsRef.current[barsRef.current.length - 1] = updated;
       }
     } else {
-      const stepSec = CHART_INTERVAL_STEP_SEC[curInterval];
-      if (
-        curInterval === 'day' ||
-        curInterval === 'week' ||
-        curInterval === 'month' ||
-        !stepSec ||
-        stepSec <= 0
-      ) {
-        return;
-      }
-      const bucketSec = Math.floor(Math.floor(nowMs / 1000) / stepSec) * stepSec;
-      if (bucketSec <= lastBar.timeSec) {
+      const bucketSec = getLiveRolloverBucketSec(lastBar.timeSec, curInterval, nowMs);
+      if (bucketSec === null) {
         return;
       }
       isRollover = true;

@@ -1747,7 +1747,30 @@ test.describe('Better Robinhood E2E Suite', () => {
       const triggerBtn = holdings
         .getByRole('button', { name: /Set underlying price trigger/i })
         .first();
-      await expect(triggerBtn).toBeVisible();
+      if ((await triggerBtn.count()) === 0) {
+        // Prior serial tests (e.g., Test 10 Flatten All) may leave zero open option positions;
+        // open a 1x sim call position so we can arm a real local trigger deterministically.
+        const header = page.locator('header');
+        const enableLiveBtn = header.getByRole('button', { name: /Enable LIVE Order Routing/i });
+        if (await enableLiveBtn.isVisible().catch(() => false)) {
+          await enableLiveBtn.click();
+          await header.getByRole('button', { name: /Confirm LIVE/i }).click();
+        }
+        const chain = page.locator('section[aria-label="Option Chain Ladder"]');
+        const btoAskBtn = chain.locator('button[title="Load BTO (Buy to Open) @ ASK"]').first();
+        await expect(btoAskBtn).toBeVisible();
+        await btoAskBtn.click();
+        const ticket = page.locator('[data-quick-ticket="true"]');
+        await ticket.getByRole('button', { name: '1', exact: true }).click();
+        await ticket.getByRole('button', { name: 'Limit', exact: true }).click();
+        await ticket.getByRole('button', { name: /ASK/i }).first().click();
+        const openRespPromise = page.waitForResponse(
+          (res) => isOrderSubmitUrl(res.url()) && res.request().method() === 'POST',
+        );
+        await confirmSafeTwoStepClick(page.getByTestId('ticket-submit-btn'), /CONFIRM/i);
+        expect([200, 201]).toContain((await openRespPromise).status());
+      }
+      await expect(triggerBtn).toBeVisible({ timeout: 10_000 });
       await triggerBtn.click();
       const triggerDialog = page.getByRole('dialog', { name: /Underlying price triggers/i });
       await expect(triggerDialog).toBeVisible();

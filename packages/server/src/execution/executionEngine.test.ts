@@ -10242,4 +10242,274 @@ describe('ExecutionEngine & SqliteLedger Pass-1 Hardening + Best-Price SMART Cha
     rateGovernor.dispose();
     ledger.close();
   });
+
+  it('Round-3 P1 #1: blocks flattenPosition and walkOrder with 503 STARTUP_RECONCILING before any saga, disarm, or broker cancel', async () => {
+    const clock = new FakeClock(OPEN_MARKET_NOW_MS);
+    const ledger = new SqliteLedger(':memory:');
+    ledger.saveRiskPolicy({ ...DEFAULT_RISK_POLICY, mode: 'LIVE' }, clock.now());
+
+    const quote = makeQuote({
+      optionId: 'opt-r3-startup-gate',
+      bidSubCents: 20_000,
+      askSubCents: 20_200,
+      quoteAsOfMs: clock.now(),
+    });
+    const openOrder: BrokerOrder = {
+      brokerOrderId: 'brk-r3-open-1',
+      refId: '11111111-1111-4111-8111-111111111111',
+      accountNumber: 'ACCT-A',
+      chainSymbol: 'SPY',
+      legs: [{ optionId: quote.optionId, side: 'sell', positionEffect: 'close', ratioQuantity: 1 }],
+      isMultiLeg: false,
+      quantity: 2,
+      processedQuantity: 0,
+      remainingQuantity: 2,
+      limitPriceSubCents: 20_200,
+      orderType: 'limit',
+      timeInForce: 'gfd',
+      state: 'confirmed',
+      isReplaceable: true,
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    };
+    let positions: OptionPosition[] = [
+      makePosition({
+        optionId: quote.optionId,
+        accountNumber: 'ACCT-A',
+        positionType: 'long',
+        quantity: 2,
+        availableQty: 0,
+        workingCloseQty: 2,
+      }),
+    ];
+    let brokerOrders: BrokerOrder[] = [openOrder];
+
+    const cancelSpy = vi.fn(async () => ({ ...openOrder, state: 'cancelled', remainingQuantity: 0 }));
+    const replaceSpy = vi.fn(async () => ({ ...openOrder, limitPriceSubCents: 20_100 }));
+    const placeSpy = vi.fn(async (req: { refId: string; quantity: number }) => ({
+      ...openOrder,
+      brokerOrderId: 'brk-r3-flat-fill',
+      refId: req.refId,
+      quantity: req.quantity,
+      processedQuantity: req.quantity,
+      remainingQuantity: 0,
+      state: 'filled',
+    }));
+
+    const mcpClient = {
+      getTransportState: () => 'READY' as const,
+      getCapabilities: () => ({ hasReplaceOptionOrder: true, hasReviewOptionOrder: false }),
+      getServerClockOffsetMs: () => 0,
+      getOptionQuotes: vi.fn(async () => new Map([[quote.optionId, { ...quote, quoteAsOfMs: clock.now() }]])),
+      getOptionPositions: vi.fn(async () => positions),
+      getOptionOrders: vi.fn(async () => brokerOrders),
+      cancelOptionOrder: cancelSpy,
+      replaceOptionOrder: replaceSpy,
+      placeOptionOrder: placeSpy,
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const stateProvider: BrokerStateProvider = {
+      getAccounts: () => [
+        {
+          accountNumber: 'ACCT-A',
+          type: 'margin',
+          brokerageAccountType: 'individual',
+          agenticAllowed: true,
+          optionLevel: 'level_3',
+          state: 'active',
+        },
+      ],
+      getActiveAccountNumber: () => 'ACCT-A',
+      getPortfolio: () => ({
+        accountNumber: 'ACCT-A',
+        totalValueCents: 5_000_000,
+        equityValueCents: 5_000_000,
+        optionsValueCents: 0,
+        cashCents: 5_000_000,
+        buyingPowerCents: 5_000_000,
+        optionsBuyingPowerCents: 5_000_000,
+        dayPnlCents: 0,
+        dayPnlPct: 0,
+        asOfMs: clock.now(),
+      }),
+      getOptionPositions: () => positions,
+      getBrokerOrders: () => brokerOrders,
+      getQuote: () => ({ ...quote, quoteAsOfMs: clock.now() }),
+      upsertQuote: () => {},
+      updateBrokerOrders: (next) => {
+        brokerOrders = next;
+      },
+      updateOptionPositions: (next) => {
+        positions = next;
+      },
+    };
+
+    const engine = new ExecutionEngine({ ledger, mcpClient, stateProvider, clock });
+    const onBeforeCancelOrders = vi.fn(() => 1);
+
+    engine.beginStartupReconciling();
+
+    await expect(
+      engine.flattenPosition(
+        { accountNumber: 'ACCT-A', optionId: quote.optionId, aggressionTicks: 1 },
+        { onBeforeCancelOrders },
+      ),
+    ).rejects.toMatchObject({ code: 'STARTUP_RECONCILING', statusCode: 503 });
+
+    await expect(
+      engine.walkOrder({
+        brokerOrderId: openOrder.brokerOrderId,
+        newLimitPriceSubCents: 20_100,
+        ackCollarOverride: true,
+      }),
+    ).rejects.toMatchObject({ code: 'STARTUP_RECONCILING', statusCode: 503 });
+
+    // ZERO side effects occurred while startup reconciling was active
+    expect(onBeforeCancelOrders).not.toHaveBeenCalled();
+    expect(cancelSpy).not.toHaveBeenCalled();
+    expect(replaceSpy).not.toHaveBeenCalled();
+    expect(placeSpy).not.toHaveBeenCalled();
+    expect(ledger.listActiveSagasForOption(quote.optionId, 'ACCT-A')).toHaveLength(0);
+
+    // Once startup reconciliation completes, walkOrder succeeds normally
+    engine.endStartupReconciling();
+    const walkRes = await engine.walkOrder({
+      brokerOrderId: openOrder.brokerOrderId,
+      newLimitPriceSubCents: 20_100,
+      ackCollarOverride: true,
+    });
+    expect(walkRes.aborted).toBe(false);
+    expect(replaceSpy).toHaveBeenCalledTimes(1);
+
+    ledger.close();
+  });
+
+  it('Round-3 P1 #2: resolves non-active account portfolio and passes mutated accountNumber to onStateMutated', async () => {
+    const clock = new FakeClock(OPEN_MARKET_NOW_MS);
+    const ledger = new SqliteLedger(':memory:');
+    ledger.saveRiskPolicy({ ...DEFAULT_RISK_POLICY, mode: 'LIVE' }, clock.now());
+
+    const quote = makeQuote({
+      optionId: 'opt-r3-multi-acct',
+      bidSubCents: 10_000,
+      askSubCents: 10_200,
+      quoteAsOfMs: clock.now(),
+    });
+    const portfolios = new Map<string, PortfolioSummary>([
+      [
+        'ACCT-A',
+        {
+          accountNumber: 'ACCT-A',
+          totalValueCents: 8_000_000,
+          equityValueCents: 8_000_000,
+          optionsValueCents: 0,
+          cashCents: 8_000_000,
+          buyingPowerCents: 8_000_000,
+          optionsBuyingPowerCents: 8_000_000,
+          dayPnlCents: 0,
+          dayPnlPct: 0,
+          asOfMs: clock.now(),
+        },
+      ],
+      [
+        'ACCT-B',
+        {
+          accountNumber: 'ACCT-B',
+          totalValueCents: 10_000,
+          equityValueCents: 10_000,
+          optionsValueCents: 0,
+          cashCents: 10_000,
+          buyingPowerCents: 10_000,
+          optionsBuyingPowerCents: 10_000,
+          dayPnlCents: 0,
+          dayPnlPct: 0,
+          asOfMs: clock.now(),
+        },
+      ],
+    ]);
+
+    const getPortfolioSpy = vi.fn((acct?: string) => portfolios.get(acct ?? 'ACCT-B') ?? null);
+    const onStateMutatedSpy = vi.fn();
+
+    const mcpClient = {
+      getTransportState: () => 'READY' as const,
+      getCapabilities: () => ({ hasReplaceOptionOrder: false, hasReviewOptionOrder: false }),
+      getServerClockOffsetMs: () => 0,
+      getOptionQuotes: vi.fn(async () => new Map([[quote.optionId, { ...quote, quoteAsOfMs: clock.now() }]])),
+      placeOptionOrder: vi.fn(async (req: { refId: string; accountNumber: string; quantity: number }) => ({
+        brokerOrderId: 'brk-multi-acct-1',
+        refId: req.refId,
+        accountNumber: req.accountNumber,
+        chainSymbol: 'SPY',
+        legs: [{ optionId: quote.optionId, side: 'buy' as const, positionEffect: 'open' as const, ratioQuantity: 1 }],
+        isMultiLeg: false,
+        quantity: req.quantity,
+        processedQuantity: req.quantity,
+        remainingQuantity: 0,
+        limitPriceSubCents: 10_200,
+        orderType: 'limit',
+        timeInForce: 'gfd',
+        state: 'filled',
+        isReplaceable: false,
+        createdAtMs: clock.now(),
+        updatedAtMs: clock.now(),
+      })),
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const stateProvider: BrokerStateProvider = {
+      getAccounts: () => [
+        {
+          accountNumber: 'ACCT-A',
+          type: 'margin',
+          brokerageAccountType: 'individual',
+          agenticAllowed: true,
+          optionLevel: 'level_3',
+          state: 'active',
+        },
+        {
+          accountNumber: 'ACCT-B',
+          type: 'margin',
+          brokerageAccountType: 'individual',
+          agenticAllowed: true,
+          optionLevel: 'level_3',
+          state: 'active',
+        },
+      ],
+      getActiveAccountNumber: () => 'ACCT-B',
+      getPortfolio: getPortfolioSpy,
+      getOptionPositions: () => [],
+      getBrokerOrders: () => [],
+      getQuote: () => ({ ...quote, quoteAsOfMs: clock.now() }),
+      upsertQuote: () => {},
+      updateBrokerOrders: () => {},
+      updateOptionPositions: () => {},
+    };
+
+    const engine = new ExecutionEngine({
+      ledger,
+      mcpClient,
+      stateProvider,
+      clock,
+      onStateMutated: onStateMutatedSpy,
+    });
+
+    // Active account is ACCT-B (only $100 BP), but submitting BTO on ACCT-A ($80k BP) succeeds!
+    const res = await engine.submitOrder({
+      refId: '22222222-2222-4222-8222-222222222222',
+      intent: makeIntent({
+        accountNumber: 'ACCT-A',
+        optionId: quote.optionId,
+        action: 'BTO',
+        orderType: 'limit',
+        quantity: 1,
+        limitPriceSubCents: 10_200,
+      }),
+    });
+
+    expect(res.order.state).toBe('FILLED');
+    expect(getPortfolioSpy).toHaveBeenCalledWith('ACCT-A');
+    expect(onStateMutatedSpy).toHaveBeenCalledWith('ACCT-A');
+
+    ledger.close();
+  });
 });

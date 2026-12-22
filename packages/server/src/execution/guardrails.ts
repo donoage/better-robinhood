@@ -174,6 +174,44 @@ export function computeAvailableCloseQty(
   return Math.max(0, Math.min(adjustedPosAvailable, computed));
 }
 
+export function reconcileOptionPositionsWorkingClose(
+  positions: OptionPosition[],
+  brokerOrders: BrokerOrder[],
+): OptionPosition[] {
+  if (positions.length === 0) return positions;
+  let anyChanged = false;
+  const next = positions.map((p) => {
+    const closeSide: OptionSide = p.positionType === 'long' ? 'sell' : 'buy';
+    const openWorkingClose = sumOpenWorkingCloseQty(
+      brokerOrders,
+      p.optionId,
+      closeSide,
+      undefined,
+      p.accountNumber,
+    );
+    const workingCloseQty = Math.max(Math.max(0, p.workingCloseQty), openWorkingClose);
+    const unencumberedMax = Math.max(
+      0,
+      p.quantity - p.collateralHeldQty - p.pendingExerciseQty,
+    );
+    const computedAvailable = Math.max(0, unencumberedMax - workingCloseQty);
+    const availableQty = Math.max(
+      0,
+      Math.min(Math.min(unencumberedMax, p.availableQty), computedAvailable),
+    );
+    if (p.workingCloseQty === workingCloseQty && p.availableQty === availableQty) {
+      return p;
+    }
+    anyChanged = true;
+    return {
+      ...p,
+      workingCloseQty,
+      availableQty,
+    };
+  });
+  return anyChanged ? next : positions;
+}
+
 /**
  * Unbypassable server-side pre-trade risk & safety evaluation.
  * Evaluates all checks so both preview and submit receive full diagnostics.

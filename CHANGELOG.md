@@ -2,6 +2,12 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.15] — 2026-12-22
+
+- Gate option and equity flatten/walk actions against in-progress startup reconciliation before disarming triggers or cancelling broker orders, and re-arm equity/entry triggers cleanly on `STARTUP_RECONCILING` instead of failing permanently.
+- Scope equity positions, orders, portfolios, and post-trade refreshes by account number so armed stop-loss and entry triggers execute reliably on non-active accounts without cross-account cache bleed.
+- Reconcile polled option and equity `workingCloseQty`/`availableQty` against live open working orders, refresh option availability after sibling-order fills during cancel/replace walks, and add a one-shot flatten fallback for exit triggers encountering mid-flight working orders.
+
 ## [0.2.14] — 2026-12-22
 
 - Unblock desktop cold starts by signaling server readiness immediately after binding and running broker connection/reconciliation asynchronously with startup order guards and clean shutdown cancellation.

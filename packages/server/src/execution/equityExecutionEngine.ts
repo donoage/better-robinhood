@@ -61,19 +61,19 @@ export interface EquityExecutionEngineOptions {
   reconcilePollDelayMs?: number;
   sagaPollDelayMs?: number;
   getAccount: (accountNumber: string) => Account | null;
-  getPortfolio: () => PortfolioSummary | null;
+  getPortfolio: (accountNumber?: string) => PortfolioSummary | null;
   getEquityQuote: (symbol: string) => EquityQuoteSnapshot | null;
   fetchFreshEquityQuote: (symbol: string) => Promise<EquityQuoteSnapshot | null>;
   refreshEquityPositions?: (accountNumber: string) => Promise<EquityPosition[]>;
-  getEquityPositions: () => EquityPosition[];
-  getEquityOrders: () => EquityBrokerOrder[];
-  setEquityOrders: (orders: EquityBrokerOrder[]) => void;
-  setEquityPositions: (positions: EquityPosition[]) => void;
+  getEquityPositions: (accountNumber?: string) => EquityPosition[];
+  getEquityOrders: (accountNumber?: string) => EquityBrokerOrder[];
+  setEquityOrders: (orders: EquityBrokerOrder[], accountNumber?: string) => void;
+  setEquityPositions: (positions: EquityPosition[], accountNumber?: string) => void;
   onOrderUpdate?: (order: LocalOrderRecord) => void;
   onOptimisticStateChanged?: () => void;
-  onStateMutated?: () => void;
+  onStateMutated?: (accountNumber?: string) => void;
   onToast?: (toast: ToastPayload) => void;
-  onRefreshAfterTrade?: () => Promise<void>;
+  onRefreshAfterTrade?: (accountNumber?: string) => Promise<void>;
 }
 
 function mapBrokerStateToLocal(state: string): OrderState {
@@ -136,19 +136,19 @@ export class EquityExecutionEngine {
   private readonly reconcilePollDelayMs: number;
   private readonly customSagaPollDelayMs: number | undefined;
   private readonly getAccount: (accountNumber: string) => Account | null;
-  private readonly getPortfolio: () => PortfolioSummary | null;
+  private readonly getPortfolio: (accountNumber?: string) => PortfolioSummary | null;
   private readonly getEquityQuote: (symbol: string) => EquityQuoteSnapshot | null;
   private readonly fetchFreshEquityQuote: (symbol: string) => Promise<EquityQuoteSnapshot | null>;
   private readonly refreshEquityPositions: ((accountNumber: string) => Promise<EquityPosition[]>) | undefined;
-  private readonly getEquityPositions: () => EquityPosition[];
-  private readonly getEquityOrders: () => EquityBrokerOrder[];
-  private readonly setEquityOrders: (orders: EquityBrokerOrder[]) => void;
-  private readonly setEquityPositions: (positions: EquityPosition[]) => void;
+  private readonly getEquityPositions: (accountNumber?: string) => EquityPosition[];
+  private readonly getEquityOrders: (accountNumber?: string) => EquityBrokerOrder[];
+  private readonly setEquityOrders: (orders: EquityBrokerOrder[], accountNumber?: string) => void;
+  private readonly setEquityPositions: (positions: EquityPosition[], accountNumber?: string) => void;
   private readonly onOrderUpdate: ((order: LocalOrderRecord) => void) | undefined;
   private readonly onOptimisticStateChanged: (() => void) | undefined;
-  private readonly onStateMutated: (() => void) | undefined;
+  private readonly onStateMutated: ((accountNumber?: string) => void) | undefined;
   private readonly onToast: ((toast: ToastPayload) => void) | undefined;
-  private readonly onRefreshAfterTrade: (() => Promise<void>) | undefined;
+  private readonly onRefreshAfterTrade: ((accountNumber?: string) => Promise<void>) | undefined;
   private readonly cancelEpochBySymbol = new Map<string, number>();
   private readonly orderSubmitCancelEpoch = new Map<string, number>();
   private readonly activeChaseControllers = new Map<string, Set<AbortController>>();
@@ -410,14 +410,14 @@ export class EquityExecutionEngine {
     const key = equityInstrumentKey(sym);
     const policy = this.ledger.getRiskPolicy();
     const account = this.getAccount(intent.accountNumber);
-    const rawPortfolio = this.getPortfolio();
+    const rawPortfolio = this.getPortfolio(intent.accountNumber);
     const portfolio =
       rawPortfolio && rawPortfolio.accountNumber === intent.accountNumber ? rawPortfolio : null;
     const position =
-      this.getEquityPositions().find(
+      this.getEquityPositions(intent.accountNumber).find(
         (p) => p.accountNumber === intent.accountNumber && p.symbol.trim().toUpperCase() === sym,
       ) ?? null;
-    const equityOrders = this.getEquityOrders();
+    const equityOrders = this.getEquityOrders(intent.accountNumber);
     const lockingLocalOrders = this.ledger.findLockingOrdersByOptionId(
       key,
       opts?.excludeOrderIds,
@@ -840,7 +840,7 @@ export class EquityExecutionEngine {
             }
 
             this.clearOrderSubmitEpochIfTerminal(updated);
-            this.onStateMutated?.();
+            this.onStateMutated?.(order.accountNumber);
             return updated;
           }
 
@@ -880,7 +880,7 @@ export class EquityExecutionEngine {
           this.upsertBrokerOrderAndPositionCache(matched, cachePrevFilled);
           if (updated) this.onOrderUpdate?.(updated);
           this.clearOrderSubmitEpochIfTerminal(updated);
-          this.onStateMutated?.();
+          this.onStateMutated?.(order.accountNumber);
           return updated;
         }
 
@@ -910,7 +910,7 @@ export class EquityExecutionEngine {
             `Manual Intervention Needed · ${sym}`,
             `Multiple matching equity orders (${matches.length}) found during reconciliation.`,
           );
-          this.onStateMutated?.();
+          this.onStateMutated?.(order.accountNumber);
           return stuck;
         }
 
@@ -944,7 +944,7 @@ export class EquityExecutionEngine {
         ).order;
         if (expired) this.onOrderUpdate?.(expired);
         this.clearOrderSubmitEpochIfTerminal(expired);
-        this.onStateMutated?.();
+        this.onStateMutated?.(order.accountNumber);
         return expired;
       }
 
@@ -958,12 +958,12 @@ export class EquityExecutionEngine {
     brokerOrder: EquityBrokerOrder,
     previousFilledQty = 0,
   ): void {
-    const existing = this.getEquityOrders();
+    const existing = this.getEquityOrders(brokerOrder.accountNumber);
     const nextOrders = [
       brokerOrder,
       ...existing.filter((o) => o.brokerOrderId !== brokerOrder.brokerOrderId),
     ];
-    this.setEquityOrders(nextOrders);
+    this.setEquityOrders(nextOrders, brokerOrder.accountNumber);
 
     const sym = brokerOrder.symbol.trim().toUpperCase();
     const workingCloseQty = sumOpenWorkingEquitySellQty(
@@ -973,7 +973,7 @@ export class EquityExecutionEngine {
       brokerOrder.accountNumber,
     );
     const deltaFill = Number(Math.max(0, brokerOrder.processedQuantity - previousFilledQty).toFixed(6));
-    const currentPositions = this.getEquityPositions();
+    const currentPositions = this.getEquityPositions(brokerOrder.accountNumber);
     const idx = currentPositions.findIndex(
       (p) => p.accountNumber === brokerOrder.accountNumber && p.symbol.trim().toUpperCase() === sym,
     );
@@ -1054,7 +1054,7 @@ export class EquityExecutionEngine {
           };
         }
       }
-      this.setEquityPositions(positions);
+      this.setEquityPositions(positions, brokerOrder.accountNumber);
     } else if (idx >= 0) {
       const cur = currentPositions[idx]!;
       const nextAvailableQty = Number(
@@ -1067,7 +1067,7 @@ export class EquityExecutionEngine {
           workingCloseQty,
           availableQty: nextAvailableQty,
         };
-        this.setEquityPositions(positions);
+        this.setEquityPositions(positions, brokerOrder.accountNumber);
       }
     }
     this.onOptimisticStateChanged?.();
@@ -1325,7 +1325,7 @@ export class EquityExecutionEngine {
       return {
         order: reservation.order,
         brokerOrder:
-          this.getEquityOrders().find(
+          this.getEquityOrders(intent.accountNumber).find(
             (b) => b.brokerOrderId === reservation.order.brokerOrderId || b.refId === refId,
           ) ?? null,
         evaluation: reservation.evaluation,
@@ -1452,9 +1452,10 @@ export class EquityExecutionEngine {
         const finalLocal = this.ledger.findOrderById(newOrder.id) ?? updated;
         this.clearOrderSubmitEpochIfTerminal(finalLocal);
         const finalBroker =
-          this.getEquityOrders().find((o) => o.brokerOrderId === brokerOrder.brokerOrderId) ??
-          brokerOrder;
-        this.onStateMutated?.();
+          this.getEquityOrders(intent.accountNumber).find(
+            (o) => o.brokerOrderId === brokerOrder.brokerOrderId,
+          ) ?? brokerOrder;
+        this.onStateMutated?.(intent.accountNumber);
         return {
           order: finalLocal,
           brokerOrder: finalBroker,
@@ -1520,7 +1521,7 @@ export class EquityExecutionEngine {
       }
 
       if (!willStartSmartChase) {
-        this.onStateMutated?.();
+        this.onStateMutated?.(intent.accountNumber);
       } else {
         const startEpoch = entryCancelEpoch;
         const initialSpreadTicks =
@@ -1580,7 +1581,7 @@ export class EquityExecutionEngine {
           () => failed,
         );
         if (reconciled?.state === 'REJECTED' || reconciled?.state === 'GUARD_REJECTED') {
-          this.onStateMutated?.();
+          this.onStateMutated?.(intent.accountNumber);
           throw new ExecutionError(reconciled.rejectReason ?? errMsg, 'BROKER_REJECTED', 422);
         }
         if (
@@ -1591,8 +1592,9 @@ export class EquityExecutionEngine {
         ) {
           const latencyMs = Math.max(1, Math.round(performance.now() - submitPerfStartMs));
           const reconciledBrokerOrder = reconciled.brokerOrderId
-            ? (this.getEquityOrders().find((o) => o.brokerOrderId === reconciled.brokerOrderId) ??
-              null)
+            ? (this.getEquityOrders(intent.accountNumber).find(
+                (o) => o.brokerOrderId === reconciled.brokerOrderId,
+              ) ?? null)
             : null;
           return {
             order: reconciled,
@@ -1603,7 +1605,7 @@ export class EquityExecutionEngine {
           };
         }
       }
-      this.onStateMutated?.();
+      this.onStateMutated?.(intent.accountNumber);
       throw new ExecutionError(errMsg, isDet ? 'BROKER_REJECTED' : 'BROKER_RECONCILING', isDet ? 422 : 502);
     }
   }
@@ -2420,7 +2422,7 @@ export class EquityExecutionEngine {
         this.activeChaseControllers.delete(sym);
       }
       if (!this.isClosed) {
-        this.onStateMutated?.();
+        this.onStateMutated?.(intent.accountNumber);
       }
     }
   }
@@ -2615,8 +2617,11 @@ export class EquityExecutionEngine {
     accountNumber?: string,
     enforceAccountMatch = false,
   ): Promise<{ cancelled: boolean; brokerOrderId: string; brokerOrder: EquityBrokerOrder | null }> {
-    const existing = this.getEquityOrders().find((o) => o.brokerOrderId === brokerOrderId);
     const local = this.ledger.findOrderByBrokerOrderId(brokerOrderId);
+    const lookupAccount = accountNumber ?? local?.accountNumber;
+    const existing =
+      this.getEquityOrders(lookupAccount).find((o) => o.brokerOrderId === brokerOrderId) ??
+      (lookupAccount ? this.getEquityOrders().find((o) => o.brokerOrderId === brokerOrderId) : undefined);
     const ownerAccount = existing?.accountNumber ?? local?.accountNumber;
     if (enforceAccountMatch && accountNumber && ownerAccount && ownerAccount !== accountNumber) {
       throw new ExecutionError(
@@ -2724,7 +2729,7 @@ export class EquityExecutionEngine {
         this.clearOrderSubmitEpochIfTerminal(updated);
       }
     }
-    this.onStateMutated?.();
+    this.onStateMutated?.(accountNumber ?? ownerAccount);
     return { cancelled: wasCancelled, brokerOrderId, brokerOrder: resolvedOrder };
   }
 
@@ -2737,7 +2742,7 @@ export class EquityExecutionEngine {
       ctrls.clear();
     }
     const openById = new Map<string, EquityBrokerOrder>();
-    for (const o of this.getEquityOrders()) {
+    for (const o of this.getEquityOrders(accountNumber)) {
       if ((!accountNumber || o.accountNumber === accountNumber) && isEquityBrokerOrderOpen(o)) {
         openById.set(o.brokerOrderId, o);
       }
@@ -2785,10 +2790,24 @@ export class EquityExecutionEngine {
     req: EquityOrderWalkRequest,
     activeAccountNumber?: string,
   ): Promise<{ order: EquityBrokerOrder; aborted: boolean }> {
+    if (this.isStartupReconciling()) {
+      throw new ExecutionError(
+        'Startup reconciliation in progress; trading temporarily locked until complete',
+        'STARTUP_RECONCILING',
+        503,
+      );
+    }
+
     if (this.ledger.getRiskPolicy().mode !== 'LIVE') {
       throw new ExecutionError('Cannot walk equity order in READ_ONLY mode', 'READ_ONLY_MODE', 422);
     }
-    const existing = this.getEquityOrders().find((o) => o.brokerOrderId === req.brokerOrderId);
+    const localForWalk = this.ledger.findOrderByBrokerOrderId(req.brokerOrderId);
+    const lookupAccount = localForWalk?.accountNumber ?? activeAccountNumber;
+    const existing =
+      this.getEquityOrders(lookupAccount).find((o) => o.brokerOrderId === req.brokerOrderId) ??
+      (lookupAccount
+        ? this.getEquityOrders().find((o) => o.brokerOrderId === req.brokerOrderId)
+        : undefined);
     if (!existing) {
       throw new ExecutionError(`Equity order not found: ${req.brokerOrderId}`, 'ORDER_NOT_FOUND', 404);
     }
@@ -2873,7 +2892,7 @@ export class EquityExecutionEngine {
       const preCheckReason = getPreemptionReason();
       if (preCheckReason) {
         sagaFinalState = 'ABORTED';
-        this.onStateMutated?.();
+        this.onStateMutated?.(existing.accountNumber);
         return { order: existing, aborted: true };
       }
 
@@ -2911,7 +2930,7 @@ export class EquityExecutionEngine {
       const beforeBrokerReason = getPreemptionReason();
       if (beforeBrokerReason) {
         sagaFinalState = 'ABORTED';
-        this.onStateMutated?.();
+        this.onStateMutated?.(existing.accountNumber);
         return { order: existing, aborted: true };
       }
 
@@ -2965,15 +2984,16 @@ export class EquityExecutionEngine {
             );
           }
           sagaFinalState = 'ABORTED';
-          this.onStateMutated?.();
+          this.onStateMutated?.(existing.accountNumber);
           const finalBroker =
-            this.getEquityOrders().find((o) => o.brokerOrderId === nextBroker.brokerOrderId) ??
-            nextBroker;
+            this.getEquityOrders(existing.accountNumber).find(
+              (o) => o.brokerOrderId === nextBroker.brokerOrderId,
+            ) ?? nextBroker;
           return { order: finalBroker, aborted: true };
         }
 
         sagaFinalState = 'COMPLETED';
-        this.onStateMutated?.();
+        this.onStateMutated?.(existing.accountNumber);
         return { order: nextBroker, aborted: false };
       }
 
@@ -3028,14 +3048,14 @@ export class EquityExecutionEngine {
           markedReplacing = false;
         }
         sagaFinalState = 'ABORTED';
-        this.onStateMutated?.();
+        this.onStateMutated?.(existing.accountNumber);
         return { order: check.confirmedOrder ?? existing, aborted: true };
       }
 
       // Re-check CancelEpoch, flatten saga, and LIVE mode AFTER cancel confirmation before placing replacement!
       if (getPreemptionReason()) {
         sagaFinalState = 'ABORTED';
-        this.onStateMutated?.();
+        this.onStateMutated?.(existing.accountNumber);
         return { order: check.confirmedOrder ?? existing, aborted: true };
       }
 
@@ -3132,7 +3152,7 @@ export class EquityExecutionEngine {
           }
         }
         sagaFinalState = 'FAILED';
-        this.onStateMutated?.();
+        this.onStateMutated?.(existing.accountNumber);
         throw new ExecutionError(
           errMsg,
           isDet ? 'BROKER_REJECTED' : 'BROKER_RECONCILING',
@@ -3182,15 +3202,16 @@ export class EquityExecutionEngine {
           );
         }
         sagaFinalState = 'ABORTED';
-        this.onStateMutated?.();
+        this.onStateMutated?.(existing.accountNumber);
         const finalBroker =
-          this.getEquityOrders().find((o) => o.brokerOrderId === nextBroker.brokerOrderId) ??
-          nextBroker;
+          this.getEquityOrders(existing.accountNumber).find(
+            (o) => o.brokerOrderId === nextBroker.brokerOrderId,
+          ) ?? nextBroker;
         return { order: finalBroker, aborted: true };
       }
 
       sagaFinalState = 'COMPLETED';
-      this.onStateMutated?.();
+      this.onStateMutated?.(existing.accountNumber);
       return { order: nextBroker, aborted: false };
     } catch (err) {
       if (markedReplacing && existingLocal) {
@@ -3236,6 +3257,14 @@ export class EquityExecutionEngine {
     cancelledWorkingCount: number;
     cancelledTriggersCount?: number;
   }> {
+    if (this.isStartupReconciling()) {
+      throw new ExecutionError(
+        'Startup reconciliation in progress; trading temporarily locked until complete',
+        'STARTUP_RECONCILING',
+        503,
+      );
+    }
+
     const sym = req.symbol.trim().toUpperCase();
     const key = equityInstrumentKey(sym);
     const policy = this.ledger.getRiskPolicy();
@@ -3433,11 +3462,11 @@ export class EquityExecutionEngine {
       return q;
     };
 
-    validatePositionForFlatten(this.getEquityPositions());
+    validatePositionForFlatten(this.getEquityPositions(req.accountNumber));
 
     // Read-only quote pre-validation (ZERO epoch bumps, sagas, or cancellations yet!).
     // When no cached resting orders or preemptable locks exist, refresh positions in parallel (1 RTT fast path).
-    const hasCachedOpenOrders = this.getEquityOrders().some(
+    const hasCachedOpenOrders = this.getEquityOrders(req.accountNumber).some(
       (o) =>
         o.accountNumber === req.accountNumber &&
         o.symbol.trim().toUpperCase() === sym &&
@@ -3589,7 +3618,7 @@ export class EquityExecutionEngine {
       // so no SMART-chase hop or in-flight submit landing during quote pre-validation can escape cancellation!
       const openById = new Map<string, EquityBrokerOrder>();
       const mergeCachedOpenOrders = (): void => {
-        for (const o of this.getEquityOrders()) {
+        for (const o of this.getEquityOrders(req.accountNumber)) {
           if (
             o.accountNumber === req.accountNumber &&
             o.symbol.trim().toUpperCase() === sym &&
@@ -3696,7 +3725,7 @@ export class EquityExecutionEngine {
         sagaFinalState = 'NEEDS_MANUAL_INTERVENTION';
         const reason = `Flatten halted for manual intervention: failed to confirm cancellation of open order(s) [${unconfirmedOrderIds.join(', ')}] on ${sym}.`;
         this.emitToast('error', `Flatten Halted · ${sym}`, reason);
-        this.onStateMutated?.();
+        this.onStateMutated?.(req.accountNumber);
         throw new ExecutionError(reason, 'FLATTEN_CANCEL_UNCONFIRMED', 409);
       }
 
@@ -3711,7 +3740,7 @@ export class EquityExecutionEngine {
             : Promise.resolve(null),
           this.ensureFreshQuote(sym, EquityExecutionEngine.URGENT_QUOTE_MAX_AGE_MS),
         ]);
-        effectivePositions = refreshedPositions ?? this.getEquityPositions();
+        effectivePositions = refreshedPositions ?? this.getEquityPositions(req.accountNumber);
         quote = postCancelQuote ?? preQuote;
       } else {
         effectivePositions = preRefreshedPositions;
@@ -3924,7 +3953,7 @@ export class EquityExecutionEngine {
 
     const totalUnlocked = unlockedOrders.length + abortedSagasCount;
     if (totalUnlocked > 0) {
-      this.onStateMutated?.();
+      this.onStateMutated?.(accountNumber);
     }
     return totalUnlocked;
   }

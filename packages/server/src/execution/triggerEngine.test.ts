@@ -1,7 +1,10 @@
 import { describe, it, expect, vi } from 'vitest';
 import {
   DEFAULT_RISK_POLICY,
+  GUARD_CHECK_CODES,
   PENNY_MIN_TICKS,
+  type BrokerOrder,
+  type EquityBrokerOrder,
   type OptionContractQuote,
   type OptionPosition,
   type RiskPolicy,
@@ -4548,6 +4551,384 @@ describe('TriggerEngine (Underlying Price Exits & OCO Brackets)', () => {
       expect(ledger.findPriceTriggerById(sl2!.id)?.firedRefId ?? null).toBeNull();
       expect(ledger.findPriceTriggerById(tp1!.id)?.status).toBe('ARMED');
       expect(ledger.findPriceTriggerById(tp2!.id)?.status).toBe('ARMED');
+
+      ledger.close();
+    });
+
+    it('Round-3 P1 #1: re-arms equity EXIT trigger and restores OCO sibling on 503 STARTUP_RECONCILING', async () => {
+      const clock = new FakeClock(Date.UTC(2026, 5, 16, 15, 0, 0));
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+
+      const eqPos = {
+        accountNumber: 'RH-AG-4821',
+        symbol: 'AAPL',
+        quantity: 30,
+        availableQty: 30,
+        workingCloseQty: 0,
+        collateralHeldQty: 0,
+        pendingOptionsEventsQty: 0,
+        averageCostSubCents: 2_000_000,
+        lastPriceSubCents: 2_050_000,
+        bidSubCents: 2_049_500,
+        askSubCents: 2_050_500,
+        dayPnlCents: 0,
+        totalPnlCents: 150_000,
+        totalPnlPct: 2.5,
+        marketValueCents: 615_000,
+        tradable: true,
+      };
+
+      const submitEquityOrder = vi.fn(async () => {
+        throw new ExecutionError(
+          'Startup reconciliation in progress; trading temporarily locked until complete',
+          'STARTUP_RECONCILING',
+          503,
+        );
+      });
+
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: makeMockExec().engine,
+        equityExecutionEngine: { submitEquityOrder, flattenEquityPosition: vi.fn() } as never,
+        clock,
+        ignoreMarketClosed: true,
+        getEquityPositions: () => [eqPos],
+      });
+
+      const [tp, sl] = te.createTriggers(
+        {
+          accountNumber: eqPos.accountNumber,
+          assetClass: 'equity',
+          symbol: 'AAPL',
+          exitStyle: 'SMART',
+          quantity: 30,
+          exitPercent: 100,
+          confirmTicks: 1,
+          takeProfitUnderlyingSubCents: 2_200_000,
+          stopLossUnderlyingSubCents: 1_950_000,
+        },
+        [],
+        2_050_000,
+      );
+
+      await te.evaluateTick(new Map([['AAPL', 1_900_000]]), [], livePolicy, eqPos.accountNumber, 'tick-r3-reconcile');
+
+      expect(submitEquityOrder).toHaveBeenCalledTimes(1);
+      expect(ledger.findPriceTriggerById(sl!.id)?.status).toBe('ARMED');
+      expect(ledger.findPriceTriggerById(sl!.id)?.firedRefId ?? null).toBeNull();
+      expect(ledger.findPriceTriggerById(tp!.id)?.status).toBe('ARMED');
+
+      ledger.close();
+    });
+
+    it('Round-3 P1 #3: routes stale polled availableQty with open working sell/close orders directly to flatten for both equity and option EXIT triggers', async () => {
+      const clock = new FakeClock(Date.UTC(2026, 5, 16, 15, 0, 0));
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+
+      // Stale polled equity position reports availableQty=50, workingCloseQty=0 despite an open working sell of 50sh!
+      const staleEqPos = {
+        accountNumber: 'RH-AG-4821',
+        symbol: 'NVDA',
+        quantity: 50,
+        availableQty: 50,
+        workingCloseQty: 0,
+        collateralHeldQty: 0,
+        pendingOptionsEventsQty: 0,
+        averageCostSubCents: 1_200_000,
+        lastPriceSubCents: 1_250_000,
+        bidSubCents: 1_249_500,
+        askSubCents: 1_250_500,
+        dayPnlCents: 0,
+        totalPnlCents: 250_000,
+        totalPnlPct: 4.17,
+        marketValueCents: 625_000,
+        tradable: true,
+      };
+      const openEqSell: EquityBrokerOrder = {
+        brokerOrderId: 'eq-working-sell-50',
+        refId: '44444444-4444-4444-8444-444444444441',
+        accountNumber: staleEqPos.accountNumber,
+        symbol: 'NVDA',
+        side: 'sell',
+        orderType: 'limit',
+        quantity: 50,
+        processedQuantity: 0,
+        remainingQuantity: 50,
+        limitPriceSubCents: 1_400_000,
+        timeInForce: 'gfd',
+        marketHours: 'regular_hours',
+        state: 'confirmed',
+        isReplaceable: true,
+        createdAtMs: clock.now(),
+        updatedAtMs: clock.now(),
+      };
+
+      // Stale polled option position reports availableQty=3, workingCloseQty=0 despite an open working STC of 3x!
+      const staleOptPos = makePosition({
+        optionId: 'opt-r3-stale-avail',
+        symbol: 'SPY',
+        quantity: 3,
+        availableQty: 3,
+        workingCloseQty: 0,
+      });
+      const openOptClose: BrokerOrder = {
+        brokerOrderId: 'opt-working-stc-3',
+        refId: '44444444-4444-4444-8444-444444444442',
+        accountNumber: staleOptPos.accountNumber,
+        chainSymbol: 'SPY',
+        legs: [{ optionId: staleOptPos.optionId, side: 'sell', positionEffect: 'close', ratioQuantity: 1 }],
+        isMultiLeg: false,
+        quantity: 3,
+        processedQuantity: 0,
+        remainingQuantity: 3,
+        limitPriceSubCents: 30_000,
+        orderType: 'limit',
+        timeInForce: 'gfd',
+        state: 'confirmed',
+        isReplaceable: true,
+        createdAtMs: clock.now(),
+        updatedAtMs: clock.now(),
+      };
+
+      const submitEquityOrder = vi.fn();
+      const flattenEquityPosition = vi.fn(async () => ({
+        order: { id: 'eq-flat-ord-1', state: 'FILLED', filledQuantity: 50 },
+        brokerOrder: null,
+        cancelledWorkingCount: 1,
+      }));
+      const mockExec = makeMockExec();
+
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: mockExec.engine,
+        equityExecutionEngine: { submitEquityOrder, flattenEquityPosition } as never,
+        clock,
+        ignoreMarketClosed: true,
+        getPositions: () => [staleOptPos],
+        getEquityPositions: () => [staleEqPos],
+        getEquityOrders: () => [openEqSell],
+        getBrokerOrders: () => [openOptClose],
+      });
+
+      const [eqSl] = te.createTriggers(
+        {
+          accountNumber: staleEqPos.accountNumber,
+          assetClass: 'equity',
+          symbol: 'NVDA',
+          exitStyle: 'SMART',
+          quantity: 50,
+          exitPercent: 100,
+          confirmTicks: 1,
+          stopLossUnderlyingSubCents: 1_200_000,
+        },
+        [],
+        1_250_000,
+      );
+      const [optSl] = te.createTriggers(
+        {
+          accountNumber: staleOptPos.accountNumber,
+          optionId: staleOptPos.optionId,
+          exitStyle: 'SMART',
+          quantity: 3,
+          exitPercent: 100,
+          confirmTicks: 1,
+          stopLossUnderlyingSubCents: 5_900_000,
+        },
+        [staleOptPos],
+        6_000_000,
+      );
+
+      await te.evaluateTick(
+        new Map([
+          ['NVDA', 1_150_000],
+          ['SPY', 5_850_000],
+        ]),
+        [staleOptPos],
+        livePolicy,
+        staleEqPos.accountNumber,
+        'tick-r3-stale-avail',
+      );
+
+      // Both routed directly to flatten (never submitOrder/submitEquityOrder) and succeeded!
+      expect(submitEquityOrder).not.toHaveBeenCalled();
+      expect(flattenEquityPosition).toHaveBeenCalledTimes(1);
+      expect(ledger.findPriceTriggerById(eqSl!.id)?.status).toBe('EXECUTED');
+
+      expect(mockExec.submitOrder).not.toHaveBeenCalled();
+      expect(mockExec.flattenPosition).toHaveBeenCalledTimes(1);
+      expect(ledger.findPriceTriggerById(optSl!.id)?.status).toBe('EXECUTED');
+
+      ledger.close();
+    });
+
+    it('Round-3 P1 #3 defense-in-depth: falls back ONCE to flatten on sole EXCEEDS_AVAILABLE_* GuardRejectedError for EXIT triggers only', async () => {
+      const clock = new FakeClock(Date.UTC(2026, 5, 16, 15, 0, 0));
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+
+      const eqPos = {
+        accountNumber: 'RH-AG-4821',
+        symbol: 'AAPL',
+        quantity: 20,
+        availableQty: 20,
+        workingCloseQty: 0,
+        collateralHeldQty: 0,
+        pendingOptionsEventsQty: 0,
+        averageCostSubCents: 2_000_000,
+        lastPriceSubCents: 2_050_000,
+        bidSubCents: 2_049_500,
+        askSubCents: 2_050_500,
+        dayPnlCents: 0,
+        totalPnlCents: 100_000,
+        totalPnlPct: 2.5,
+        marketValueCents: 410_000,
+        tradable: true,
+      };
+      const optPos = makePosition({
+        optionId: 'opt-r3-fallback',
+        symbol: 'SPY',
+        quantity: 2,
+        availableQty: 2,
+        workingCloseQty: 0,
+      });
+
+      const makeGuardErr = (codes: string[]) =>
+        new GuardRejectedError({
+          allowed: false,
+          checks: codes.map((code) => ({
+            allowed: false,
+            code,
+            severity: 'BLOCK' as const,
+            message: `Blocked by ${code}`,
+          })),
+          estimatedNotionalCents: 0,
+          estimatedCollateralCents: 0,
+          spreadBps: 0,
+          quoteAgeMs: 0,
+          effectiveMaxOrderNotionalCents: 1_000_000,
+        });
+
+      const submitEquityOrder = vi
+        .fn()
+        // 1st call (EXIT trigger): mid-flight working sell appeared -> EXCEEDS_AVAILABLE_SHARES -> falls back to flatten!
+        .mockRejectedValueOnce(makeGuardErr([GUARD_CHECK_CODES.EXCEEDS_AVAILABLE_SHARES]))
+        // 2nd call (ENTRY_SELL trigger): must NEVER fall back to flatten!
+        .mockRejectedValueOnce(makeGuardErr([GUARD_CHECK_CODES.EXCEEDS_AVAILABLE_SHARES]))
+        // 3rd call (EXIT trigger with collateral block): must NEVER fall back to flatten!
+        .mockRejectedValueOnce(makeGuardErr([GUARD_CHECK_CODES.SHARES_LOCKED_FOR_COLLATERAL]));
+
+      const flattenEquityPosition = vi.fn(async () => ({
+        order: { id: 'eq-fallback-flat-1', state: 'FILLED', filledQuantity: 20 },
+        brokerOrder: null,
+        cancelledWorkingCount: 1,
+      }));
+
+      const mockExec = makeMockExec();
+      mockExec.submitOrder.mockRejectedValueOnce(
+        makeGuardErr([GUARD_CHECK_CODES.EXCEEDS_AVAILABLE_LONG_QTY]),
+      );
+
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: mockExec.engine,
+        equityExecutionEngine: { submitEquityOrder, flattenEquityPosition } as never,
+        clock,
+        ignoreMarketClosed: true,
+        getPositions: () => [optPos],
+        getEquityPositions: () => [eqPos],
+      });
+
+      // 1. Equity EXIT + Option EXIT: both reject with EXCEEDS_AVAILABLE_* -> fall back ONCE to flatten -> EXECUTED!
+      const [eqExit] = te.createTriggers(
+        {
+          accountNumber: eqPos.accountNumber,
+          assetClass: 'equity',
+          symbol: 'AAPL',
+          exitStyle: 'SMART',
+          quantity: 20,
+          exitPercent: 100,
+          confirmTicks: 1,
+          stopLossUnderlyingSubCents: 2_000_000,
+        },
+        [],
+        2_050_000,
+      );
+      const [optExit] = te.createTriggers(
+        {
+          accountNumber: optPos.accountNumber,
+          optionId: optPos.optionId,
+          exitStyle: 'SMART',
+          quantity: 2,
+          exitPercent: 100,
+          confirmTicks: 1,
+          stopLossUnderlyingSubCents: 5_900_000,
+        },
+        [optPos],
+        6_000_000,
+      );
+
+      await te.evaluateTick(
+        new Map([
+          ['AAPL', 1_950_000],
+          ['SPY', 5_850_000],
+        ]),
+        [optPos],
+        livePolicy,
+        eqPos.accountNumber,
+        'tick-r3-fallback-1',
+      );
+
+      expect(submitEquityOrder).toHaveBeenCalledTimes(1);
+      expect(flattenEquityPosition).toHaveBeenCalledTimes(1);
+      expect(ledger.findPriceTriggerById(eqExit!.id)?.status).toBe('EXECUTED');
+
+      expect(mockExec.submitOrder).toHaveBeenCalledTimes(1);
+      expect(mockExec.flattenPosition).toHaveBeenCalledTimes(1);
+      expect(ledger.findPriceTriggerById(optExit!.id)?.status).toBe('EXECUTED');
+
+      // 2. Non-EXIT equity trigger (ENTRY_SELL) must NEVER fall back to flattenEquityPosition!
+      const [eqEntrySell] = te.createTriggers(
+        {
+          accountNumber: eqPos.accountNumber,
+          assetClass: 'equity',
+          symbol: 'AAPL',
+          triggerRole: 'ENTRY_SELL',
+          condition: 'LTE',
+          targetUnderlyingSubCents: 1_950_000,
+          exitStyle: 'SMART',
+          quantity: 5,
+          exitPercent: 100,
+          confirmTicks: 1,
+        },
+        [],
+        2_050_000,
+      );
+      await te.evaluateTick(new Map([['AAPL', 1_900_000]]), [], livePolicy, eqPos.accountNumber, 'tick-r3-fallback-2');
+      expect(submitEquityOrder).toHaveBeenCalledTimes(2);
+      expect(flattenEquityPosition).toHaveBeenCalledTimes(1); // unchanged!
+      expect(ledger.findPriceTriggerById(eqEntrySell!.id)?.status).toBe('FAILED');
+
+      // 3. Collateral-locked EXIT trigger must NOT fall back to flattenEquityPosition!
+      const [eqCollateralExit] = te.createTriggers(
+        {
+          accountNumber: eqPos.accountNumber,
+          assetClass: 'equity',
+          symbol: 'AAPL',
+          exitStyle: 'SMART',
+          quantity: 20,
+          exitPercent: 100,
+          confirmTicks: 1,
+          stopLossUnderlyingSubCents: 1_900_000,
+        },
+        [],
+        1_950_000,
+      );
+      await te.evaluateTick(new Map([['AAPL', 1_850_000]]), [], livePolicy, eqPos.accountNumber, 'tick-r3-fallback-3');
+      expect(submitEquityOrder).toHaveBeenCalledTimes(3);
+      expect(flattenEquityPosition).toHaveBeenCalledTimes(1); // unchanged!
+      expect(ledger.findPriceTriggerById(eqCollateralExit!.id)?.status).toBe('FAILED');
 
       ledger.close();
     });

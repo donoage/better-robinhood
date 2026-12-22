@@ -2,13 +2,16 @@ import { randomUUID } from 'node:crypto';
 import {
   CONTRACT_LOCKING_STATES,
   CreatePriceTriggerRequestSchema,
+  GUARD_CHECK_CODES,
   computeDte,
   getEquityMarketSessionStatus,
   getMarketSessionStatus,
   isGthCurbEligibleSymbol,
   resolveIndexQuoteSymbol,
   type Account,
+  type BrokerOrder,
   type CreatePriceTriggerRequest,
+  type EquityBrokerOrder,
   type EquityPosition,
   type LocalOrderRecord,
   type OptionAction,
@@ -24,12 +27,16 @@ import { defaultClock, type Clock } from '../clock.js';
 import type { SqliteLedger } from '../ledger/sqliteLedger.js';
 import type { EquityExecutionEngine } from './equityExecutionEngine.js';
 import {
+  sumOpenWorkingEquitySellQty,
+} from './equityGuardrails.js';
+import {
   deriveDeterministicUuidV4,
   ExecutionError,
   GuardRejectedError,
   type ExecutionEngine,
   type ToastPayload,
 } from './executionEngine.js';
+import { computeAvailableCloseQty } from './guardrails.js';
 
 export type TriggerQuoteInput = number | { priceSubCents: number; asOfMs?: number };
 
@@ -42,11 +49,28 @@ export interface TriggerEngineOptions {
   /** Returns freshly loaded option positions for `accountNumber`, or `null` if not loaded for that account. */
   getPositions?: (accountNumber?: string) => OptionPosition[] | null;
   getEquityPositions?: (accountNumber?: string) => EquityPosition[] | null;
+  getEquityOrders?: (accountNumber?: string) => EquityBrokerOrder[];
+  getBrokerOrders?: (accountNumber?: string) => BrokerOrder[];
   getQuote?: (optionId: string) => OptionContractQuote | null;
   getActiveAccountNumber?: () => string | null;
   getAccount?: (accountNumber: string) => Account | null;
   onToast?: (toast: ToastPayload) => void;
   onTriggersChanged?: () => void;
+}
+
+const EQUITY_EXCEEDS_AVAILABLE_CODES: ReadonlySet<string> = new Set([
+  GUARD_CHECK_CODES.EXCEEDS_AVAILABLE_SHARES,
+]);
+
+const OPTION_EXCEEDS_AVAILABLE_CODES: ReadonlySet<string> = new Set([
+  GUARD_CHECK_CODES.EXCEEDS_AVAILABLE_LONG_QTY,
+  GUARD_CHECK_CODES.EXCEEDS_AVAILABLE_SHORT_QTY,
+]);
+
+function isOnlyGuardBlockCode(err: unknown, allowedCodes: ReadonlySet<string>): boolean {
+  if (!(err instanceof GuardRejectedError)) return false;
+  const blocks = err.evaluation.checks.filter((c) => c.severity === 'BLOCK' || !c.allowed);
+  return blocks.length > 0 && blocks.every((c) => allowedCodes.has(c.code));
 }
 
 function formatTriggerContractLabel(contract: {
@@ -132,6 +156,8 @@ export class TriggerEngine {
   private readonly ignoreMarketClosed: boolean;
   private readonly getPositions: ((accountNumber?: string) => OptionPosition[] | null) | undefined;
   private readonly getEquityPositions: ((accountNumber?: string) => EquityPosition[] | null) | undefined;
+  private readonly getEquityOrders: (accountNumber?: string) => EquityBrokerOrder[];
+  private readonly getBrokerOrders: (accountNumber?: string) => BrokerOrder[];
   private readonly getQuote: ((optionId: string) => OptionContractQuote | null) | undefined;
   private readonly getActiveAccountNumber: (() => string | null) | undefined;
   private readonly getAccount: ((accountNumber: string) => Account | null) | undefined;
@@ -156,6 +182,8 @@ export class TriggerEngine {
     this.ignoreMarketClosed = opts.ignoreMarketClosed ?? false;
     this.getPositions = opts.getPositions;
     this.getEquityPositions = opts.getEquityPositions;
+    this.getEquityOrders = opts.getEquityOrders ?? (() => []);
+    this.getBrokerOrders = opts.getBrokerOrders ?? (() => []);
     this.getQuote = opts.getQuote;
     this.getActiveAccountNumber = opts.getActiveAccountNumber;
     this.getAccount = opts.getAccount;
@@ -2639,19 +2667,29 @@ export class TriggerEngine {
         const wantsFullExit =
           targetQty >= eqPos.quantity - 1e-6 ||
           allClaimed.some((t) => t.exitPercent === 100 && t.quantity == null);
+        const liveEquityOrders = this.getEquityOrders(activeEqTrigger.accountNumber);
+        const openBrokerSells = sumOpenWorkingEquitySellQty(
+          liveEquityOrders,
+          sym,
+          undefined,
+          activeEqTrigger.accountNumber,
+        );
+        const collateralHeld = Math.max(0, eqPos.collateralHeldQty ?? 0);
+        const effectiveWorkingSells = Math.max(
+          Math.max(0, eqPos.workingCloseQty ?? 0),
+          openBrokerSells,
+        );
+        const computedAvailableQty = Number(
+          Math.max(0, eqPos.quantity - collateralHeld - effectiveWorkingSells).toFixed(6),
+        );
         const availableQty =
           eqPos.availableQty !== undefined
-            ? eqPos.availableQty
-            : Number(
-                Math.max(
-                  0,
-                  eqPos.quantity - (eqPos.workingCloseQty ?? 0) - (eqPos.collateralHeldQty ?? 0),
-                ).toFixed(6),
-              );
+            ? Number(Math.max(0, Math.min(eqPos.availableQty, computedAvailableQty)).toFixed(6))
+            : computedAvailableQty;
         const needsFlatten =
           activeEqTrigger.exitStyle === 'FLATTEN' || targetQty > availableQty + 1e-6;
-        if (needsFlatten) {
-          const flatRes = await this.equityExecutionEngine.flattenEquityPosition({
+        const runEquityFlatten = async (): Promise<LocalOrderRecord> => {
+          const flatRes = await this.equityExecutionEngine!.flattenEquityPosition({
             refId,
             accountNumber: activeEqTrigger.accountNumber,
             symbol: sym,
@@ -2659,27 +2697,43 @@ export class TriggerEngine {
             maxQuantity: wantsFullExit && !isOutsideRth ? undefined : targetQty,
             marketHours,
           });
-          submittedOrder = flatRes.order;
+          return flatRes.order;
+        };
+        if (needsFlatten) {
+          submittedOrder = await runEquityFlatten();
         } else {
           const useMarket =
             trigger.exitStyle === 'MKT' && (this.ignoreMarketClosed || eqSession.isRegularHours);
-          const submitRes = await this.equityExecutionEngine.submitEquityOrder({
-            refId,
-            intent: {
-              accountNumber: trigger.accountNumber,
-              symbol: sym,
-              side: 'sell',
-              orderType: useMarket ? 'market' : 'smart_chase',
-              quantity: targetQty,
-              limitPriceSubCents: 0,
-              timeInForce: 'gfd',
-              marketHours,
-              skipBrokerReview: true,
-              ackWideSpread: true,
-              ackCollarOverride: true,
-            },
-          });
-          submittedOrder = submitRes.order;
+          try {
+            const submitRes = await this.equityExecutionEngine.submitEquityOrder({
+              refId,
+              intent: {
+                accountNumber: trigger.accountNumber,
+                symbol: sym,
+                side: 'sell',
+                orderType: useMarket ? 'market' : 'smart_chase',
+                quantity: targetQty,
+                limitPriceSubCents: 0,
+                timeInForce: 'gfd',
+                marketHours,
+                skipBrokerReview: true,
+                ackWideSpread: true,
+                ackCollarOverride: true,
+              },
+            });
+            submittedOrder = submitRes.order;
+          } catch (submitErr) {
+            if (!isOnlyGuardBlockCode(submitErr, EQUITY_EXCEEDS_AVAILABLE_CODES)) {
+              throw submitErr;
+            }
+            const stillTriggeredBeforeFallback = [trigger, ...claimedExtraTriggers].some(
+              (t) => this.ledger.findPriceTriggerById(t.id)?.status === 'TRIGGERED',
+            );
+            if (!stillTriggeredBeforeFallback) {
+              return claimedExtraIdSet;
+            }
+            submittedOrder = await runEquityFlatten();
+          }
         }
       } else {
         const submitRes = await this.equityExecutionEngine.submitEquityOrder({
@@ -2816,6 +2870,7 @@ export class TriggerEngine {
           'QUOTE_FROZEN',
           'TRANSPORT_NOT_READY',
           'RATE_LIMITED',
+          'STARTUP_RECONCILING',
         ]);
         const transientGuardCodes = new Set([
           'CONTRACT_LOCKED',
@@ -3141,12 +3196,18 @@ export class TriggerEngine {
         (pos.positionType === 'long'
           ? (liveOptQuote?.bidSubCents ?? 0) <= 0
           : (liveOptQuote?.askSubCents ?? 0) <= 0);
+      const liveBrokerOrders = this.getBrokerOrders(pos.accountNumber);
+      const effectiveAvailableQty = computeAvailableCloseQty(
+        pos,
+        pos.positionType,
+        liveBrokerOrders,
+      );
       const needsFlatten =
         trigger.exitStyle === 'FLATTEN' ||
-        desiredQty > pos.availableQty ||
+        desiredQty > effectiveAvailableQty ||
         needsOvernightMarkFlatten;
 
-      if (needsFlatten) {
+      const executeOptionFlattenAndFinalize = async (): Promise<ReadonlySet<string>> => {
         const flatRes = await this.executionEngine.flattenPosition({
           accountNumber: pos.accountNumber,
           optionId: pos.optionId,
@@ -3204,9 +3265,13 @@ export class TriggerEngine {
           }
         }
         return claimedExtraIdSet;
+      };
+
+      if (needsFlatten) {
+        return await executeOptionFlattenAndFinalize();
       }
 
-      const qty = Math.min(desiredQty, pos.availableQty);
+      const qty = Math.min(desiredQty, effectiveAvailableQty);
       if (qty <= 0) {
         const failNow = this.clock.now();
         const reason = 'No available contracts to exit (all contracts locked in working orders)';
@@ -3246,33 +3311,47 @@ export class TriggerEngine {
         return claimedExtraIdSet;
       }
 
-      const res = await this.executionEngine.submitOrder({
-        refId,
-        intent: {
-          accountNumber: pos.accountNumber,
-          optionId: pos.optionId,
-          symbol: pos.symbol,
-          strikeSubCents: pos.strikeSubCents,
-          expirationDate: pos.expirationDate,
-          optionType: pos.optionType,
-          action,
-          orderType,
-          quantity: qty,
-          limitPriceSubCents,
-          timeInForce: 'gfd',
-          marketHours: 'regular_hours',
-          skipBrokerReview: true,
-          ack0dte: true,
-          ackWideSpread: action === 'STC' || action === 'BTC',
-          ackCollarOverride: false,
-          smartMaxSteps: isStopLoss ? 2 : 3,
-          smartFallbackToMarket:
-            isStopLoss &&
-            orderType === 'smart_chase' &&
-            Boolean(this.ledger.getRiskPolicy().allowMarketOrders),
-          ...(isStopLoss ? { smartFastPace: true } : {}),
-        },
-      });
+      let res;
+      try {
+        res = await this.executionEngine.submitOrder({
+          refId,
+          intent: {
+            accountNumber: pos.accountNumber,
+            optionId: pos.optionId,
+            symbol: pos.symbol,
+            strikeSubCents: pos.strikeSubCents,
+            expirationDate: pos.expirationDate,
+            optionType: pos.optionType,
+            action,
+            orderType,
+            quantity: qty,
+            limitPriceSubCents,
+            timeInForce: 'gfd',
+            marketHours: 'regular_hours',
+            skipBrokerReview: true,
+            ack0dte: true,
+            ackWideSpread: action === 'STC' || action === 'BTC',
+            ackCollarOverride: false,
+            smartMaxSteps: isStopLoss ? 2 : 3,
+            smartFallbackToMarket:
+              isStopLoss &&
+              orderType === 'smart_chase' &&
+              Boolean(this.ledger.getRiskPolicy().allowMarketOrders),
+            ...(isStopLoss ? { smartFastPace: true } : {}),
+          },
+        });
+      } catch (submitErr) {
+        if (!isOnlyGuardBlockCode(submitErr, OPTION_EXCEEDS_AVAILABLE_CODES)) {
+          throw submitErr;
+        }
+        const stillTriggeredBeforeFallback = [trigger, ...claimedExtraTriggers].some(
+          (t) => this.ledger.findPriceTriggerById(t.id)?.status === 'TRIGGERED',
+        );
+        if (!stillTriggeredBeforeFallback) {
+          return claimedExtraIdSet;
+        }
+        return await executeOptionFlattenAndFinalize();
+      }
 
       const orderPendingResolution =
         res.order.state !== undefined && CONTRACT_LOCKING_STATES.has(res.order.state);
@@ -3695,7 +3774,7 @@ export class TriggerEngine {
 
         // Only re-arm entry triggers for genuinely transient pre-submit conditions
         // (never spin-loop every 750ms on buying-power, risk-cap, collar, or account rejections).
-        const transientExecCodes = new Set(['CONTRACT_LOCKED', 'RATE_LIMITED']);
+        const transientExecCodes = new Set(['CONTRACT_LOCKED', 'RATE_LIMITED', 'STARTUP_RECONCILING']);
         const transientGuardCodes = new Set([
           'CONTRACT_LOCKED',
           'QUOTE_UNAVAILABLE',

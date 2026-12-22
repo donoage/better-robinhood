@@ -84,6 +84,8 @@ import {
   type ToastPayload,
 } from '../execution/executionEngine.js';
 import { EquityExecutionEngine } from '../execution/equityExecutionEngine.js';
+import { reconcileEquityPositionsWorkingClose } from '../execution/equityGuardrails.js';
+import { reconcileOptionPositionsWorkingClose } from '../execution/guardrails.js';
 import { TriggerEngine } from '../execution/triggerEngine.js';
 import { SqliteLedger } from '../ledger/sqliteLedger.js';
 import {
@@ -355,6 +357,16 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       equityPositionsLoaded: boolean;
     }
   >();
+  const createEmptyAccountCacheEntry = () => ({
+    portfolio: null as PortfolioSummary | null,
+    portfolioSparkline: [] as number[],
+    optionPositions: [] as OptionPosition[],
+    equityPositions: [] as EquityPosition[],
+    brokerOrders: [] as BrokerOrder[],
+    equityOrders: [] as EquityBrokerOrder[],
+    optionPositionsLoaded: false,
+    equityPositionsLoaded: false,
+  });
   let accountSwitchSeq = 0;
   let authSessionEpoch = 0;
 
@@ -800,7 +812,12 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
   const stateProvider: BrokerStateProvider = {
     getAccounts: () => accounts,
     getActiveAccountNumber: () => activeAccountNumber,
-    getPortfolio: () => portfolio,
+    getPortfolio: (accountNumber?: string) => {
+      if (accountNumber && accountNumber !== activeAccountNumber) {
+        return accountDataCache.get(accountNumber)?.portfolio ?? null;
+      }
+      return portfolio;
+    },
     getOptionPositions: (accountNumber?: string) => {
       if (accountNumber && accountNumber !== activeAccountNumber) {
         return accountDataCache.get(accountNumber)?.optionPositions ?? [];
@@ -820,37 +837,37 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     },
     updateBrokerOrders: (orders, accountNumber?: string) => {
       if (accountNumber && accountNumber !== activeAccountNumber) {
-        const existing = accountDataCache.get(accountNumber);
-        if (existing) {
-          lruSet(
-            accountDataCache,
-            accountNumber,
-            { ...existing, brokerOrders: [...orders] },
-            MAX_ACCOUNT_DATA_CACHE,
-          );
-        }
+        const existing = accountDataCache.get(accountNumber) ?? createEmptyAccountCacheEntry();
+        lruSet(
+          accountDataCache,
+          accountNumber,
+          { ...existing, brokerOrders: [...orders] },
+          MAX_ACCOUNT_DATA_CACHE,
+        );
         return;
       }
       brokerOrders = orders;
       saveActiveAccountCache();
     },
     updateOptionPositions: (positions, accountNumber?: string) => {
-      const merged = mergeQuotesIntoOptionPositions(positions);
+      const ordersForAcct =
+        accountNumber && accountNumber !== activeAccountNumber
+          ? (accountDataCache.get(accountNumber)?.brokerOrders ?? [])
+          : brokerOrders;
+      const merged = reconcileOptionPositionsWorkingClose(
+        mergeQuotesIntoOptionPositions(positions),
+        ordersForAcct,
+      );
       optionPositionMutationSeq += 1;
       if (accountNumber && accountNumber !== activeAccountNumber) {
-        const existing = accountDataCache.get(accountNumber);
-        const wasLoaded = Boolean(existing?.optionPositionsLoaded);
-        if (existing) {
-          lruSet(
-            accountDataCache,
-            accountNumber,
-            { ...existing, optionPositions: [...merged], optionPositionsLoaded: wasLoaded },
-            MAX_ACCOUNT_DATA_CACHE,
-          );
-        }
-        if (wasLoaded) {
-          triggerEngineRef?.reconcileOptionExitTriggers(accountNumber, merged, { notify: false });
-        }
+        const existing = accountDataCache.get(accountNumber) ?? createEmptyAccountCacheEntry();
+        lruSet(
+          accountDataCache,
+          accountNumber,
+          { ...existing, optionPositions: [...merged], optionPositionsLoaded: true },
+          MAX_ACCOUNT_DATA_CACHE,
+        );
+        triggerEngineRef?.reconcileOptionExitTriggers(accountNumber, merged, { notify: false });
         return;
       }
       const targetAcct = accountNumber ?? activeAccountNumber;
@@ -905,12 +922,12 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     onOptimisticStateChanged: () => {
       broadcastOrderStateDelta();
     },
-    onStateMutated: () => {
+    onStateMutated: (accountNumber?: string) => {
       scorecardVersion += 1;
       optionPositionMutationSeq += 1;
-      const mutatedAcct = activeAccountNumber;
+      const mutatedAcct = accountNumber ?? activeAccountNumber;
       void refreshAfterTrade(mutatedAcct ?? undefined, 'option').catch(() => {
-        broadcastSnapshot();
+        if (!isClosing) broadcastSnapshot();
       });
     },
   });
@@ -923,7 +940,12 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     ignoreMarketClosed: opts.ignoreMarketClosed ?? isSimServer,
     getAccount: (accountNumber: string) =>
       accounts.find((a) => a.accountNumber === accountNumber) ?? null,
-    getPortfolio: () => portfolio,
+    getPortfolio: (accountNumber?: string) => {
+      if (accountNumber && accountNumber !== activeAccountNumber) {
+        return accountDataCache.get(accountNumber)?.portfolio ?? null;
+      }
+      return portfolio;
+    },
     getEquityQuote: (symbol: string) => {
       const sym = symbol.trim().toUpperCase();
       const q = equityQuoteCache.get(sym);
@@ -965,7 +987,14 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     },
     refreshEquityPositions: async (accountNumber: string) => {
       const fetched = await mcpClient.getEquityPositions(accountNumber, RequestLane.URGENT_TRADING);
-      const merged = mergeQuotesIntoEquityPositions(fetched);
+      const ordersForAcct =
+        accountNumber === activeAccountNumber
+          ? equityOrders
+          : (accountDataCache.get(accountNumber)?.equityOrders ?? []);
+      const merged = reconcileEquityPositionsWorkingClose(
+        mergeQuotesIntoEquityPositions(fetched),
+        ordersForAcct,
+      );
       equityPositionMutationSeq += 1;
       if (accountNumber === activeAccountNumber) {
         equityPositions = merged;
@@ -973,22 +1002,40 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         saveActiveAccountCache();
         triggerEngineRef?.reconcileEquityExitTriggers(accountNumber, merged);
       } else {
-        const cached = accountDataCache.get(accountNumber);
-        if (cached) {
-          lruSet(
-            accountDataCache,
-            accountNumber,
-            { ...cached, equityPositions: [...merged], equityPositionsLoaded: true },
-            MAX_ACCOUNT_DATA_CACHE,
-          );
-        }
+        const cached = accountDataCache.get(accountNumber) ?? createEmptyAccountCacheEntry();
+        lruSet(
+          accountDataCache,
+          accountNumber,
+          { ...cached, equityPositions: [...merged], equityPositionsLoaded: true },
+          MAX_ACCOUNT_DATA_CACHE,
+        );
         triggerEngineRef?.reconcileEquityExitTriggers(accountNumber, merged, { notify: false });
       }
       return merged;
     },
-    getEquityPositions: () => equityPositions,
-    getEquityOrders: () => equityOrders,
-    setEquityOrders: (orders) => {
+    getEquityPositions: (accountNumber?: string) => {
+      if (accountNumber && accountNumber !== activeAccountNumber) {
+        return accountDataCache.get(accountNumber)?.equityPositions ?? [];
+      }
+      return equityPositions;
+    },
+    getEquityOrders: (accountNumber?: string) => {
+      if (accountNumber && accountNumber !== activeAccountNumber) {
+        return accountDataCache.get(accountNumber)?.equityOrders ?? [];
+      }
+      return equityOrders;
+    },
+    setEquityOrders: (orders, accountNumber?: string) => {
+      if (accountNumber && accountNumber !== activeAccountNumber) {
+        const existing = accountDataCache.get(accountNumber) ?? createEmptyAccountCacheEntry();
+        lruSet(
+          accountDataCache,
+          accountNumber,
+          { ...existing, equityOrders: [...orders] },
+          MAX_ACCOUNT_DATA_CACHE,
+        );
+        return;
+      }
       if (!activeAccountNumber) {
         equityOrders = orders;
         return;
@@ -1007,8 +1054,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       equityOrders = activeList;
       saveActiveAccountCache();
       for (const [acct, foreignOrders] of foreignByAcct.entries()) {
-        const cached = accountDataCache.get(acct);
-        if (!cached) continue;
+        const cached = accountDataCache.get(acct) ?? createEmptyAccountCacheEntry();
         const merged = [...cached.equityOrders];
         for (const fo of foreignOrders) {
           const idx = merged.findIndex((x) => x.brokerOrderId === fo.brokerOrderId);
@@ -1018,8 +1064,21 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         lruSet(accountDataCache, acct, { ...cached, equityOrders: merged }, MAX_ACCOUNT_DATA_CACHE);
       }
     },
-    setEquityPositions: (positions) => {
+    setEquityPositions: (positions, accountNumber?: string) => {
       equityPositionMutationSeq += 1;
+      if (accountNumber && accountNumber !== activeAccountNumber) {
+        const existing = accountDataCache.get(accountNumber) ?? createEmptyAccountCacheEntry();
+        lruSet(
+          accountDataCache,
+          accountNumber,
+          { ...existing, equityPositions: [...positions] },
+          MAX_ACCOUNT_DATA_CACHE,
+        );
+        if (existing.equityPositionsLoaded) {
+          triggerEngineRef?.reconcileEquityExitTriggers(accountNumber, positions, { notify: false });
+        }
+        return;
+      }
       if (!activeAccountNumber) {
         equityPositions = positions;
         return;
@@ -1042,8 +1101,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         triggerEngineRef?.reconcileEquityExitTriggers(activeAccountNumber, activeList);
       }
       for (const [acct, foreignPositions] of foreignByAcct.entries()) {
-        const cached = accountDataCache.get(acct);
-        if (!cached) continue;
+        const cached = accountDataCache.get(acct) ?? createEmptyAccountCacheEntry();
         const merged = [...cached.equityPositions];
         for (const fp of foreignPositions) {
           const idx = merged.findIndex((x) => x.symbol === fp.symbol);
@@ -1062,21 +1120,21 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     onOptimisticStateChanged: () => {
       broadcastOrderStateDelta();
     },
-    onStateMutated: () => {
+    onStateMutated: (accountNumber?: string) => {
       scorecardVersion += 1;
       equityPositionMutationSeq += 1;
-      const mutatedAcct = activeAccountNumber;
+      const mutatedAcct = accountNumber ?? activeAccountNumber;
       void refreshAfterTrade(mutatedAcct ?? undefined, 'equity').catch(() => {
-        broadcastSnapshot();
+        if (!isClosing) broadcastSnapshot();
       });
     },
     onToast: (toast) => {
       broadcastToast(toast);
     },
-    onRefreshAfterTrade: async () => {
-      const mutatedAcct = activeAccountNumber;
+    onRefreshAfterTrade: async (accountNumber?: string) => {
+      const mutatedAcct = accountNumber ?? activeAccountNumber;
       await refreshAfterTrade(mutatedAcct ?? undefined, 'equity').catch(() => {
-        broadcastSnapshot();
+        if (!isClosing) broadcastSnapshot();
       });
     },
   });
@@ -1105,6 +1163,13 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         ? equityPositions
         : null;
     },
+    getEquityOrders: (accountNumber?: string) => {
+      if (accountNumber && accountNumber !== activeAccountNumber) {
+        return accountDataCache.get(accountNumber)?.equityOrders ?? [];
+      }
+      return equityOrders;
+    },
+    getBrokerOrders: (accountNumber?: string) => stateProvider.getBrokerOrders(accountNumber),
     getQuote: (optionId: string) => stateProvider.getQuote(optionId),
     getAccount: (accountNumber: string) =>
       accounts.find((a) => a.accountNumber === accountNumber) ?? null,
@@ -2519,10 +2584,8 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
    * Single-flight with 1 trailing re-run coalesce if another mutation arrives while in flight.
    */
   type RefreshAfterTradeScope = 'option' | 'equity' | 'both';
-  let refreshAfterTradeInFlight: Promise<CockpitSnapshot> | null = null;
-  let refreshAfterTradeTrailingPending = false;
-  let refreshAfterTradeTrailingAcct: string | undefined;
-  let refreshAfterTradeTrailingScope: RefreshAfterTradeScope | null = null;
+  let refreshAfterTradeInFlight: Promise<CockpitSnapshot | null> | null = null;
+  const refreshAfterTradeTrailingByAcct = new Map<string, RefreshAfterTradeScope>();
 
   function mergeRefreshScopes(
     a: RefreshAfterTradeScope | null,
@@ -2535,10 +2598,13 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
   async function executeRefreshAfterTradeOnce(
     targetAcct?: string,
     scope: RefreshAfterTradeScope = 'both',
-  ): Promise<CockpitSnapshot> {
+  ): Promise<CockpitSnapshot | null> {
+    if (isClosing) {
+      return null;
+    }
     const acct = targetAcct ?? activeAccountNumber;
     if (!acct || mcpClient.getTransportState() !== 'READY') {
-      return buildSnapshot();
+      return isClosing ? null : buildSnapshot();
     }
     const startEpoch = authSessionEpoch;
     const includeOptions = scope === 'option' || scope === 'both';
@@ -2547,21 +2613,38 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       const [portRes, rawOptPos, page1Orders, fetchedEqPos, fetchedEqOrders] = await Promise.all([
         mcpClient.getPortfolioWithSparkline(acct, RequestLane.INTERACTIVE),
         includeOptions
-          ? mcpClient.getOptionPositions(acct, RequestLane.INTERACTIVE, quoteCache)
+          ? mcpClient.getOptionPositions(
+              acct,
+              RequestLane.INTERACTIVE,
+              quoteCache,
+              undefined,
+              shutdownAbortController.signal,
+            )
           : Promise.resolve(null),
         includeOptions
-          ? mcpClient.getOptionOrders(acct, RequestLane.INTERACTIVE, { maxPages: 1 })
-          : Promise.resolve(null),
-        includeEquities
-          ? mcpClient.getEquityPositions(acct, RequestLane.INTERACTIVE).catch(() => null)
+          ? mcpClient.getOptionOrders(acct, RequestLane.INTERACTIVE, {
+              maxPages: 1,
+              signal: shutdownAbortController.signal,
+            })
           : Promise.resolve(null),
         includeEquities
           ? mcpClient
-              .getEquityOrders(acct, RequestLane.INTERACTIVE, { maxPages: 1 })
+              .getEquityPositions(acct, RequestLane.INTERACTIVE, shutdownAbortController.signal)
+              .catch(() => null)
+          : Promise.resolve(null),
+        includeEquities
+          ? mcpClient
+              .getEquityOrders(acct, RequestLane.INTERACTIVE, {
+                maxPages: 1,
+                signal: shutdownAbortController.signal,
+              })
               .catch(() => null)
           : Promise.resolve(null),
       ]);
-      if (startEpoch !== authSessionEpoch || isClosing) {
+      if (isClosing) {
+        return null;
+      }
+      if (startEpoch !== authSessionEpoch) {
         return buildSnapshot();
       }
       if (rawOptPos) {
@@ -2570,7 +2653,10 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         );
         if (uncachedPositions.length > 0) {
           await ensurePositionInstruments(uncachedPositions, RequestLane.INTERACTIVE);
-          if (startEpoch !== authSessionEpoch || isClosing) {
+          if (isClosing) {
+            return null;
+          }
+          if (startEpoch !== authSessionEpoch) {
             return buildSnapshot();
           }
         }
@@ -2608,8 +2694,20 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         orders =
           preservedOpenOrders.length > 0 ? [...page1Orders, ...preservedOpenOrders] : page1Orders;
       }
-      const mergedPositions = rawOptPos ? mergeQuotesIntoOptionPositions(rawOptPos) : null;
-      const mergedEqPositions = fetchedEqPos ? mergeQuotesIntoEquityPositions(fetchedEqPos) : null;
+      const priorEqOrdersForAcct =
+        acct === activeAccountNumber
+          ? equityOrders
+          : (accountDataCache.get(acct)?.equityOrders ?? []);
+      const effectiveEqOrders = fetchedEqOrders ?? priorEqOrdersForAcct;
+      const mergedPositions = rawOptPos
+        ? reconcileOptionPositionsWorkingClose(mergeQuotesIntoOptionPositions(rawOptPos), orders)
+        : null;
+      const mergedEqPositions = fetchedEqPos
+        ? reconcileEquityPositionsWorkingClose(
+            mergeQuotesIntoEquityPositions(fetchedEqPos),
+            effectiveEqOrders,
+          )
+        : null;
       // Guard: if the user switched accounts mid-flight, update ONLY that account's cache
       if (acct !== activeAccountNumber) {
         const existing = accountDataCache.get(acct);
@@ -2639,7 +2737,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         if (mergedEqPositions) {
           triggerEngine.reconcileEquityExitTriggers(acct, mergedEqPositions, { notify: false });
         }
-        return buildSnapshot();
+        return isClosing ? null : buildSnapshot();
       }
       portfolio = portRes.portfolio;
       if (portRes.sparkline.length > 0) {
@@ -2675,6 +2773,9 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     } catch {
       // Keep last known good state
     }
+    if (isClosing) {
+      return null;
+    }
     const snap = buildSnapshot();
     broadcastWs({ type: 'SNAPSHOT', data: snap });
     return snap;
@@ -2683,35 +2784,42 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
   function refreshAfterTrade(
     targetAcct?: string,
     scope: RefreshAfterTradeScope = 'both',
-  ): Promise<CockpitSnapshot> {
+  ): Promise<CockpitSnapshot | null> {
+    if (isClosing) {
+      return Promise.resolve(null);
+    }
     if (refreshAfterTradeInFlight) {
-      refreshAfterTradeTrailingPending = true;
-      refreshAfterTradeTrailingAcct = targetAcct ?? activeAccountNumber ?? undefined;
-      refreshAfterTradeTrailingScope = mergeRefreshScopes(refreshAfterTradeTrailingScope, scope);
+      const queuedAcct = targetAcct ?? activeAccountNumber;
+      if (queuedAcct) {
+        refreshAfterTradeTrailingByAcct.set(
+          queuedAcct,
+          mergeRefreshScopes(refreshAfterTradeTrailingByAcct.get(queuedAcct) ?? null, scope),
+        );
+      }
       return refreshAfterTradeInFlight;
     }
 
-    const runner = (async (): Promise<CockpitSnapshot> => {
+    const runner = (async (): Promise<CockpitSnapshot | null> => {
       let nextAcct = targetAcct;
       let nextScope: RefreshAfterTradeScope = scope;
-      let lastSnap: CockpitSnapshot;
+      let lastSnap: CockpitSnapshot | null;
       try {
         while (true) {
-          refreshAfterTradeTrailingPending = false;
-          refreshAfterTradeTrailingAcct = undefined;
-          refreshAfterTradeTrailingScope = null;
           lastSnap = await executeRefreshAfterTradeOnce(nextAcct, nextScope);
-          if (!refreshAfterTradeTrailingPending || isClosing) {
+          if (refreshAfterTradeTrailingByAcct.size === 0 || isClosing) {
             return lastSnap;
           }
-          nextAcct = refreshAfterTradeTrailingAcct;
-          nextScope = refreshAfterTradeTrailingScope ?? 'both';
+          const nextEntry = refreshAfterTradeTrailingByAcct.entries().next().value;
+          if (!nextEntry) {
+            return lastSnap;
+          }
+          refreshAfterTradeTrailingByAcct.delete(nextEntry[0]);
+          nextAcct = nextEntry[0];
+          nextScope = nextEntry[1];
         }
       } finally {
         refreshAfterTradeInFlight = null;
-        refreshAfterTradeTrailingPending = false;
-        refreshAfterTradeTrailingAcct = undefined;
-        refreshAfterTradeTrailingScope = null;
+        refreshAfterTradeTrailingByAcct.clear();
       }
     })();
 
@@ -3012,7 +3120,10 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
             if (portRes.sparkline.length > 0) portfolioSparkline = portRes.sparkline;
             brokerOrders = orders;
             executionEngine.syncBrokerOrdersToLedger(orders);
-            optionPositions = mergeQuotesIntoOptionPositions(rawOptPos);
+            optionPositions = reconcileOptionPositionsWorkingClose(
+              mergeQuotesIntoOptionPositions(rawOptPos),
+              orders,
+            );
             loadedPositionsAccountNumber = acct;
             syncHeldQtyOntoActiveChain();
             triggerEngine.reconcileOptionExitTriggers(acct, optionPositions, { notify: false });
@@ -3046,13 +3157,17 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         ]);
         if (startEpoch !== authSessionEpoch) return;
         if (acct === activeAccountNumber && startEqMutSeq === equityPositionMutationSeq) {
-          equityPositions = mergeQuotesIntoEquityPositions(fetchedEqPos);
-          loadedEquityPositionsAccountNumber = acct;
-          triggerEngine.reconcileEquityExitTriggers(acct, equityPositions, { notify: false });
+          const nextEqOrders = fetchedEqOrds ?? equityOrders;
           if (fetchedEqOrds) {
             equityOrders = fetchedEqOrds;
             equityExecutionEngine.syncBrokerOrdersToLedger(fetchedEqOrds);
           }
+          equityPositions = reconcileEquityPositionsWorkingClose(
+            mergeQuotesIntoEquityPositions(fetchedEqPos),
+            nextEqOrders,
+          );
+          loadedEquityPositionsAccountNumber = acct;
+          triggerEngine.reconcileEquityExitTriggers(acct, equityPositions, { notify: false });
           saveActiveAccountCache();
           accountStateUpdated = true;
         }
@@ -3412,9 +3527,12 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
           if (portRes.sparkline.length > 0) {
             portfolioSparkline = portRes.sparkline;
           }
-          equityPositions = mergeQuotesIntoEquityPositions(eqPos);
           brokerOrders = orders;
           equityOrders = eqOrders;
+          equityPositions = reconcileEquityPositionsWorkingClose(
+            mergeQuotesIntoEquityPositions(eqPos),
+            eqOrders,
+          );
           executionEngine.syncBrokerOrdersToLedger(orders);
           equityExecutionEngine.syncBrokerOrdersToLedger(eqOrders);
 
@@ -3473,7 +3591,10 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
               lastQuotePollSuccessMs = clock.now();
             }
           }
-          const refreshedPositions = mergeQuotesIntoOptionPositions(rawOptPos);
+          const refreshedPositions = reconcileOptionPositionsWorkingClose(
+            mergeQuotesIntoOptionPositions(rawOptPos),
+            orders,
+          );
           optionPositionMutationSeq += 1;
           equityPositionMutationSeq += 1;
           optionPositions = refreshedPositions;
@@ -3615,14 +3736,20 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     }
     portfolio = portRes.portfolio;
     portfolioSparkline = portRes.sparkline.length > 0 ? portRes.sparkline : [];
-    equityPositions = mergeQuotesIntoEquityPositions(eqPos);
     brokerOrders = orders;
     equityOrders = eqOrders;
+    equityPositions = reconcileEquityPositionsWorkingClose(
+      mergeQuotesIntoEquityPositions(eqPos),
+      eqOrders,
+    );
     executionEngine.syncBrokerOrdersToLedger(orders);
     equityExecutionEngine.syncBrokerOrdersToLedger(eqOrders);
     optionPositionMutationSeq += 1;
     equityPositionMutationSeq += 1;
-    optionPositions = mergeQuotesIntoOptionPositions(rawOptPos);
+    optionPositions = reconcileOptionPositionsWorkingClose(
+      mergeQuotesIntoOptionPositions(rawOptPos),
+      orders,
+    );
     loadedPositionsAccountNumber = targetAcct;
     loadedEquityPositionsAccountNumber = targetAcct;
     syncHeldQtyOntoActiveChain();
@@ -4666,6 +4793,13 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
             await reconnectInFlight;
           } catch {
             // ignore shutdown reconnect errors
+          }
+        }
+        if (refreshAfterTradeInFlight) {
+          try {
+            await refreshAfterTradeInFlight;
+          } catch {
+            // ignore shutdown post-trade refresh errors
           }
         }
         if (persistenceInitPromise) {

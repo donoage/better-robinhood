@@ -82,6 +82,46 @@ export function sumOpenWorkingEquitySellQty(
   return Number(total.toFixed(6));
 }
 
+export function reconcileEquityPositionsWorkingClose(
+  positions: EquityPosition[],
+  equityOrders: EquityBrokerOrder[],
+): EquityPosition[] {
+  if (positions.length === 0) return positions;
+  let anyChanged = false;
+  const next = positions.map((p) => {
+    const openWorkingSells = sumOpenWorkingEquitySellQty(
+      equityOrders,
+      p.symbol,
+      undefined,
+      p.accountNumber,
+    );
+    const workingCloseQty = Number(
+      Math.max(Math.max(0, p.workingCloseQty ?? 0), openWorkingSells).toFixed(6),
+    );
+    const collateralHeld = Math.max(0, p.collateralHeldQty ?? 0);
+    const maxAvailFromOrders = Number(
+      Math.max(0, p.quantity - collateralHeld - workingCloseQty).toFixed(6),
+    );
+    const availableQty =
+      p.availableQty !== undefined
+        ? Number(Math.max(0, Math.min(p.availableQty, maxAvailFromOrders)).toFixed(6))
+        : maxAvailFromOrders;
+    if (
+      Math.abs((p.workingCloseQty ?? 0) - workingCloseQty) <= 1e-6 &&
+      Math.abs((p.availableQty ?? maxAvailFromOrders) - availableQty) <= 1e-6
+    ) {
+      return p;
+    }
+    anyChanged = true;
+    return {
+      ...p,
+      workingCloseQty,
+      availableQty,
+    };
+  });
+  return anyChanged ? next : positions;
+}
+
 export function sumUnmatchedLocalEquitySellQty(
   localOrders: LocalOrderRecord[],
   equityOrders: EquityBrokerOrder[],

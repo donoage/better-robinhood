@@ -301,7 +301,7 @@ function buildContractLabel(intent: SingleLegOrderIntent): string {
 export interface BrokerStateProvider {
   getAccounts(): Account[];
   getActiveAccountNumber(): string | null;
-  getPortfolio(): PortfolioSummary | null;
+  getPortfolio(accountNumber?: string): PortfolioSummary | null;
   getOptionPositions(accountNumber?: string): OptionPosition[];
   getBrokerOrders(accountNumber?: string): BrokerOrder[];
   getQuote(optionId: string): OptionContractQuote | null;
@@ -334,7 +334,7 @@ export interface ExecutionEngineOptions {
   sagaPollDelayMs?: number;
   onOrderUpdate?: (order: LocalOrderRecord) => void;
   onToast?: (toast: ToastPayload) => void;
-  onStateMutated?: () => void;
+  onStateMutated?: (accountNumber?: string) => void;
   onOptimisticStateChanged?: () => void;
 }
 
@@ -416,7 +416,7 @@ export class ExecutionEngine {
   private readonly customSagaPollDelayMs: number | undefined;
   private readonly onOrderUpdate: ((order: LocalOrderRecord) => void) | undefined;
   private readonly onToast: ((toast: ToastPayload) => void) | undefined;
-  private readonly onStateMutated: (() => void) | undefined;
+  private readonly onStateMutated: ((accountNumber?: string) => void) | undefined;
   private readonly onOptimisticStateChanged: (() => void) | undefined;
 
   private readonly cancelEpochs = new Map<string, number>();
@@ -871,7 +871,7 @@ export class ExecutionEngine {
           if (controller.signal.aborted) return;
           if (latest && !isBrokerOrderOpen(latest)) {
             this.notifyOptimisticStateChanged();
-            this.onStateMutated?.();
+            this.onStateMutated?.(accountNumber);
             return;
           }
         }
@@ -937,7 +937,7 @@ export class ExecutionEngine {
         }
         if (!cur || !isBrokerOrderOpen(cur)) {
           this.notifyOptimisticStateChanged();
-          this.onStateMutated?.();
+          this.onStateMutated?.(params.accountNumber);
           return;
         }
         const liveQuote = fetchedQuote ?? this.stateProvider.getQuote(params.optionId);
@@ -1079,7 +1079,7 @@ export class ExecutionEngine {
           if (controller.signal.aborted) return;
           if (latest && !isBrokerOrderOpen(latest)) {
             this.notifyOptimisticStateChanged();
-            this.onStateMutated?.();
+            this.onStateMutated?.(accountNumber);
             return;
           }
           if (!latest) {
@@ -1092,7 +1092,7 @@ export class ExecutionEngine {
               (!localAfter || TERMINAL_ORDER_STATES.has(localAfter.state));
             if (droppedOrTerminal) {
               this.notifyOptimisticStateChanged();
-              this.onStateMutated?.();
+              this.onStateMutated?.(accountNumber);
               return;
             }
           }
@@ -1290,6 +1290,7 @@ export class ExecutionEngine {
             if (recentOrders) {
               this.stateProvider.updateBrokerOrders(recentOrders, params.accountNumber);
               this.syncBrokerOrdersToLedger(recentOrders);
+              this.stateProvider.updateOptionPositions(mergedPositions, params.accountNumber);
             }
           }
         }
@@ -1424,7 +1425,7 @@ export class ExecutionEngine {
     const nowMs = extra?.nowMs ?? this.clock.now();
     const account =
       this.stateProvider.getAccounts().find((a) => a.accountNumber === intent.accountNumber) ?? null;
-    const rawPortfolio = this.stateProvider.getPortfolio();
+    const rawPortfolio = this.stateProvider.getPortfolio(intent.accountNumber);
     const portfolio =
       rawPortfolio && rawPortfolio.accountNumber === intent.accountNumber ? rawPortfolio : null;
     const intentOptLower = intent.optionId.trim().toLowerCase();
@@ -2337,7 +2338,7 @@ export class ExecutionEngine {
         !internalOpts?.suppressStateMutated &&
         (TERMINAL_ORDER_STATES.has(updated.state) || !willStartSmartChase);
       if (shouldFireStateMutated) {
-        this.onStateMutated?.();
+        this.onStateMutated?.(intent.accountNumber);
       }
 
       // Launch abort-safe SMART background auto-walk if still resting with steps/fallback remaining
@@ -2429,7 +2430,7 @@ export class ExecutionEngine {
         this.onOrderUpdate?.(updated);
         this.clearOrderSubmitEpochIfTerminal(updated);
         if (!internalOpts?.suppressStateMutated) {
-          this.onStateMutated?.();
+          this.onStateMutated?.(intent.accountNumber);
         }
         this.emitToast('error', `Order Rejected: ${updated.contractLabel}`, `${err.message} (${latencyMs}ms)`);
         return { order: updated, evaluation: txOutcome.evaluation, idempotentReplay: false, latencyMs };
@@ -2762,7 +2763,7 @@ export class ExecutionEngine {
             }
 
             this.clearOrderSubmitEpochIfTerminal(updated);
-            this.onStateMutated?.();
+            this.onStateMutated?.(order.accountNumber);
             return updated;
           }
 
@@ -2795,7 +2796,7 @@ export class ExecutionEngine {
           ).order!;
           this.onOrderUpdate?.(updated);
           this.clearOrderSubmitEpochIfTerminal(updated);
-          this.onStateMutated?.();
+          this.onStateMutated?.(order.accountNumber);
           return updated;
         }
 
@@ -2826,7 +2827,7 @@ export class ExecutionEngine {
             `Manual Intervention Needed: ${stuck.contractLabel}`,
             `Multiple matching broker orders (${matches.length}) found during reconciliation. Contract locked.`,
           );
-          this.onStateMutated?.();
+          this.onStateMutated?.(order.accountNumber);
           return stuck;
         }
 
@@ -2853,7 +2854,7 @@ export class ExecutionEngine {
           ).order!;
           this.onOrderUpdate?.(expired);
           this.clearOrderSubmitEpochIfTerminal(expired);
-          this.onStateMutated?.();
+          this.onStateMutated?.(order.accountNumber);
           return expired;
         }
       }
@@ -3294,7 +3295,7 @@ export class ExecutionEngine {
               this.notifyOptimisticStateChanged();
             }
             if (!internalOpts?.suppressStateMutated) {
-              this.onStateMutated?.();
+              this.onStateMutated?.(accountNumber);
             }
             return { brokerOrderId, brokerState: alreadyTerminal.state, order: syncedLocal };
           }
@@ -3319,7 +3320,7 @@ export class ExecutionEngine {
             this.notifyOptimisticStateChanged();
           }
           if (!internalOpts?.suppressStateMutated) {
-            this.onStateMutated?.();
+            this.onStateMutated?.(accountNumber);
           }
           return { brokerOrderId, brokerState: recovered.state.toLowerCase(), order: recovered };
         }
@@ -3379,7 +3380,7 @@ export class ExecutionEngine {
       this.notifyOptimisticStateChanged();
     }
     if (!internalOpts?.suppressStateMutated) {
-      this.onStateMutated?.();
+      this.onStateMutated?.(accountNumber);
     }
     return { brokerOrderId, brokerState: resolvedBrokerState, order: updatedLocal };
   }
@@ -3468,7 +3469,7 @@ export class ExecutionEngine {
 
     if (allTargets.length > 0) {
       this.notifyOptimisticStateChanged();
-      this.onStateMutated?.();
+      this.onStateMutated?.(acct);
     }
 
     return { cancelledIds, failedIds };
@@ -3507,6 +3508,14 @@ export class ExecutionEngine {
       panicCeilingSubCents?: number;
     },
   ): Promise<WalkOrderResult> {
+    if (this.isStartupReconciling()) {
+      throw new ExecutionError(
+        'Startup reconciliation in progress; trading temporarily locked until complete',
+        'STARTUP_RECONCILING',
+        503,
+      );
+    }
+
     const req = OrderWalkRequestSchema.parse(rawReq);
     const policy = this.ledger.getRiskPolicy();
     if (policy.mode !== 'LIVE') {
@@ -3733,13 +3742,13 @@ export class ExecutionEngine {
                 updatedAtMs: this.clock.now(),
               });
               if (!internalOpts?.suppressStateMutated) {
-                this.onStateMutated?.();
+                this.onStateMutated?.(brokerOrder.accountNumber);
               }
               return { sagaId, aborted: true, reason: 'Original order already filled completely' };
             }
             if (liveMapped === 'CANCELLED') {
               if (!internalOpts?.suppressStateMutated) {
-                this.onStateMutated?.();
+                this.onStateMutated?.(brokerOrder.accountNumber);
               }
               throw replaceErr;
             }
@@ -3912,7 +3921,7 @@ export class ExecutionEngine {
               });
             });
             this.notifyOptimisticStateChanged();
-            this.onStateMutated?.();
+            this.onStateMutated?.(brokerOrder.accountNumber);
             return { sagaId, aborted: true, reason };
           }
 
@@ -3986,7 +3995,7 @@ export class ExecutionEngine {
           this.clearOrderSubmitEpochIfTerminal(updatedLocal);
           this.notifyOptimisticStateChanged();
           if (!internalOpts?.suppressStateMutated) {
-            this.onStateMutated?.();
+            this.onStateMutated?.(brokerOrder.accountNumber);
           }
           return { sagaId, aborted: false, order: updatedLocal ?? undefined };
         }
@@ -4084,7 +4093,7 @@ export class ExecutionEngine {
         this.notifyOptimisticStateChanged();
         if (!internalOpts?.suppressStateMutated) {
           this.emitToast('info', 'Walk Skipped', 'Original order filled completely during cancel.');
-          this.onStateMutated?.();
+          this.onStateMutated?.(brokerOrder.accountNumber);
         }
         return { sagaId, aborted: true, reason: 'Original order already filled completely' };
       }
@@ -4099,7 +4108,7 @@ export class ExecutionEngine {
           updatedAtMs: this.clock.now(),
         });
         if (!internalOpts?.suppressStateMutated) {
-          this.onStateMutated?.();
+          this.onStateMutated?.(brokerOrder.accountNumber);
         }
         return { sagaId, aborted: true, reason: `Original order already ${terminalOld.state}` };
       }
@@ -4374,6 +4383,14 @@ export class ExecutionEngine {
     rawReq: OrderFlattenRequest & { refId?: string },
     internalOpts?: { refId?: string; onBeforeCancelOrders?: () => number | undefined },
   ): Promise<FlattenResult> {
+    if (this.isStartupReconciling()) {
+      throw new ExecutionError(
+        'Startup reconciliation in progress; trading temporarily locked until complete',
+        'STARTUP_RECONCILING',
+        503,
+      );
+    }
+
     const req = OrderFlattenRequestSchema.parse(rawReq);
     const explicitRefId = internalOpts?.refId ?? rawReq.refId;
     const policy = this.ledger.getRiskPolicy();
@@ -5053,7 +5070,7 @@ export class ExecutionEngine {
             });
           });
           this.emitToast('error', `Flatten Halted: ${prePos.symbol}`, reason);
-          this.onStateMutated?.();
+          this.onStateMutated?.(req.accountNumber);
           return {
             sagaId,
             alreadyFlat: false,
@@ -5248,7 +5265,7 @@ export class ExecutionEngine {
             payload: { sagaId, optionId: req.optionId, preQty, expectedQty, latestQty, buyFilledDelta, sellFilledDelta },
           });
           this.emitToast('error', `Flatten Halted: ${prePos.symbol}`, reason);
-          this.onStateMutated?.();
+          this.onStateMutated?.(req.accountNumber);
           return {
             sagaId,
             alreadyFlat: false,
@@ -5293,7 +5310,7 @@ export class ExecutionEngine {
             updatedAtMs: this.clock.now(),
           });
           this.emitToast('error', 'Flatten Blocked · Contracts Encumbered', reason);
-          this.onStateMutated?.();
+          this.onStateMutated?.(req.accountNumber);
           return {
             sagaId,
             alreadyFlat: false,
@@ -5316,7 +5333,7 @@ export class ExecutionEngine {
           updatedAtMs: this.clock.now(),
         });
         this.emitToast('info', 'Already Flat', `${prePos.symbol} closed during open-order cancellation.`);
-        this.onStateMutated?.();
+        this.onStateMutated?.(req.accountNumber);
         return {
           sagaId,
           alreadyFlat: true,
@@ -5601,7 +5618,7 @@ export class ExecutionEngine {
         'Contract Unlocked',
         `Unlocked ${unlocked.length} order(s)${stuckSagas.length > 0 ? ` and ${stuckSagas.length} saga(s)` : ''} on ${optionId}: ${cleanReason}`,
       );
-      this.onStateMutated?.();
+      this.onStateMutated?.(accountNumber ?? unlocked[0]?.accountNumber ?? stuckSagas[0]?.accountNumber);
     }
 
     return unlocked;
@@ -5683,7 +5700,7 @@ export class ExecutionEngine {
       const fireTerminalStateMutatedOnce = (): void => {
         if (!terminalMutatedFired) {
           terminalMutatedFired = true;
-          this.onStateMutated?.();
+          this.onStateMutated?.(params.accountNumber);
         }
       };
 
@@ -6796,7 +6813,7 @@ export class ExecutionEngine {
   ): GuardEvaluation {
     const nowMs = nowMsOverride ?? this.clock.now();
     const policy = this.ledger.getRiskPolicy();
-    const rawPortfolio = this.stateProvider.getPortfolio();
+    const rawPortfolio = this.stateProvider.getPortfolio(intent.accountNumber);
     const portfolio =
       rawPortfolio && rawPortfolio.accountNumber === intent.accountNumber ? rawPortfolio : null;
     const effectiveCaps = resolveEffectiveRiskCaps(policy, portfolio);
@@ -7647,7 +7664,7 @@ export class ExecutionEngine {
           ? `${intent.quantity}× ${strikesSummary} @ $${limitPriceDecimal} ${intent.direction} · Preempted by Cancel`
           : `${intent.quantity}× ${strikesSummary} @ $${limitPriceDecimal} ${intent.direction}`,
       );
-      this.onStateMutated?.();
+      this.onStateMutated?.(intent.accountNumber);
 
       return {
         order: updated,
@@ -7686,7 +7703,7 @@ export class ExecutionEngine {
           };
         this.onOrderUpdate?.(failedOrder);
         this.clearOrderSubmitEpochIfTerminal(failedOrder);
-        this.onStateMutated?.();
+        this.onStateMutated?.(intent.accountNumber);
         throw err;
       }
 

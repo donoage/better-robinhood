@@ -2138,4 +2138,246 @@ describe('EquityExecutionEngine Round-2 P1 fixes', () => {
     engine.close();
     ledger.close();
   });
+
+  it('Round-3 P1 #1: blocks flattenEquityPosition and walkEquityOrder with 503 STARTUP_RECONCILING before any saga, disarm, or broker cancel', async () => {
+    const clock = new FakeClock(1_700_000_000_000);
+    const ledger = createLiveLedger(clock.now());
+    const openSell = makeBrokerOrder({
+      brokerOrderId: 'eq-r3-open-sell',
+      side: 'sell',
+      quantity: 10,
+      remainingQuantity: 10,
+      limitPriceSubCents: 2_050_000,
+      state: 'confirmed',
+      isReplaceable: true,
+    });
+    const eqPos = makeEquityPos({
+      quantity: 10,
+      availableQty: 0,
+      workingCloseQty: 10,
+    });
+
+    const cancelSpy = vi.fn(async () => ({ ...openSell, state: 'cancelled', remainingQuantity: 0 }));
+    const replaceSpy = vi.fn(async () => ({ ...openSell, limitPriceSubCents: 2_040_000 }));
+    const placeSpy = vi.fn(async () => ({
+      ...openSell,
+      brokerOrderId: 'eq-r3-flat-fill',
+      state: 'filled',
+      processedQuantity: 10,
+      remainingQuantity: 0,
+    }));
+
+    const mcpClient = {
+      getTransportState: () => 'READY' as const,
+      getCapabilities: () => ({
+        hasPlaceEquityOrder: true,
+        hasCancelEquityOrder: true,
+        hasReplaceEquityOrder: true,
+        hasGetEquityOrders: true,
+      }),
+      cancelEquityOrder: cancelSpy,
+      replaceEquityOrder: replaceSpy,
+      placeEquityOrder: placeSpy,
+      getEquityOrders: vi.fn(async () => [openSell]),
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const quote: EquityQuoteSnapshot = {
+      symbol: 'AAPL',
+      lastPriceSubCents: 2_000_000,
+      bidSubCents: 1_999_500,
+      askSubCents: 2_000_500,
+      quoteAsOfMs: clock.now(),
+    };
+
+    const engine = new EquityExecutionEngine({
+      mcpClient,
+      ledger,
+      clock,
+      ignoreMarketClosed: true,
+      getAccount: () => TEST_ACCOUNT,
+      getPortfolio: () => TEST_PORTFOLIO,
+      getEquityQuote: () => quote,
+      fetchFreshEquityQuote: async () => quote,
+      getEquityPositions: () => [eqPos],
+      getEquityOrders: () => [openSell],
+      setEquityOrders: () => {},
+      setEquityPositions: () => {},
+    });
+
+    const onBeforeCancelOrders = vi.fn(() => 1);
+    engine.beginStartupReconciling();
+
+    await expect(
+      engine.flattenEquityPosition(
+        {
+          accountNumber: TEST_ACCOUNT.accountNumber,
+          symbol: 'AAPL',
+          aggressionTicks: 1,
+        },
+        { onBeforeCancelOrders },
+      ),
+    ).rejects.toMatchObject({ code: 'STARTUP_RECONCILING', statusCode: 503 });
+
+    await expect(
+      engine.walkEquityOrder({
+        brokerOrderId: openSell.brokerOrderId,
+        newLimitPriceSubCents: 2_040_000,
+        ackCollarOverride: true,
+      }),
+    ).rejects.toMatchObject({ code: 'STARTUP_RECONCILING', statusCode: 503 });
+
+    expect(onBeforeCancelOrders).not.toHaveBeenCalled();
+    expect(cancelSpy).not.toHaveBeenCalled();
+    expect(replaceSpy).not.toHaveBeenCalled();
+    expect(placeSpy).not.toHaveBeenCalled();
+    expect(ledger.listActiveSagasForOption('eq:AAPL', TEST_ACCOUNT.accountNumber)).toHaveLength(0);
+
+    engine.endStartupReconciling();
+    const walkRes = await engine.walkEquityOrder({
+      brokerOrderId: openSell.brokerOrderId,
+      newLimitPriceSubCents: 2_040_000,
+      ackCollarOverride: true,
+    });
+    expect(walkRes.aborted).toBe(false);
+    expect(replaceSpy).toHaveBeenCalledTimes(1);
+
+    engine.close();
+    ledger.close();
+  });
+
+  it('Round-3 P1 #2: executes non-active account equity buy/sell/flatten using account-scoped getters/setters and onStateMutated(accountNumber)', async () => {
+    const clock = new FakeClock(1_700_000_000_000);
+    const ledger = createLiveLedger(clock.now());
+
+    const acctA: Account = { ...TEST_ACCOUNT, accountNumber: 'ACCT-A' };
+    const acctB: Account = { ...TEST_ACCOUNT, accountNumber: 'ACCT-B' };
+    const portfolios = new Map<string, PortfolioSummary>([
+      ['ACCT-A', { ...TEST_PORTFOLIO, accountNumber: 'ACCT-A', buyingPowerCents: 10_000_000 }],
+      ['ACCT-B', { ...TEST_PORTFOLIO, accountNumber: 'ACCT-B', buyingPowerCents: 1_000 }],
+    ]);
+    const positionsByAcct = new Map<string, EquityPosition[]>([
+      ['ACCT-A', [makeEquityPos({ accountNumber: 'ACCT-A', symbol: 'NVDA', quantity: 25, availableQty: 25 })]],
+      ['ACCT-B', [makeEquityPos({ accountNumber: 'ACCT-B', symbol: 'TSLA', quantity: 5, availableQty: 5 })]],
+    ]);
+    const ordersByAcct = new Map<string, EquityBrokerOrder[]>([
+      ['ACCT-A', []],
+      ['ACCT-B', [makeBrokerOrder({ accountNumber: 'ACCT-B', brokerOrderId: 'brk-b-keep', symbol: 'TSLA' })]],
+    ]);
+
+    const onStateMutatedSpy = vi.fn();
+    let orderSeq = 0;
+    const mcpClient = {
+      getTransportState: () => 'READY' as const,
+      getCapabilities: () => ({
+        hasPlaceEquityOrder: true,
+        hasCancelEquityOrder: true,
+        hasReplaceEquityOrder: false,
+        hasGetEquityOrders: true,
+      }),
+      getEquityOrders: vi.fn(async (acct: string) => ordersByAcct.get(acct) ?? []),
+      placeEquityOrder: vi.fn(
+        async (req: { accountNumber: string; refId: string; symbol: string; side: 'buy' | 'sell'; quantity?: number }) => {
+          orderSeq += 1;
+          const qty = req.quantity ?? 1;
+          return makeBrokerOrder({
+            brokerOrderId: `brk-multi-${orderSeq}`,
+            refId: req.refId,
+            accountNumber: req.accountNumber,
+            symbol: req.symbol,
+            side: req.side,
+            quantity: qty,
+            processedQuantity: qty,
+            remainingQuantity: 0,
+            state: 'filled',
+          });
+        },
+      ),
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const quoteMap: Record<string, EquityQuoteSnapshot> = {
+      NVDA: {
+        symbol: 'NVDA',
+        lastPriceSubCents: 1_200_000,
+        bidSubCents: 1_199_500,
+        askSubCents: 1_200_500,
+        quoteAsOfMs: clock.now(),
+      },
+      MSFT: {
+        symbol: 'MSFT',
+        lastPriceSubCents: 4_000_000,
+        bidSubCents: 3_999_500,
+        askSubCents: 4_000_500,
+        quoteAsOfMs: clock.now(),
+      },
+    };
+
+    const engine = new EquityExecutionEngine({
+      mcpClient,
+      ledger,
+      clock,
+      ignoreMarketClosed: true,
+      getAccount: (num) => (num === 'ACCT-A' ? acctA : num === 'ACCT-B' ? acctB : null),
+      getPortfolio: (acct) => portfolios.get(acct ?? 'ACCT-B') ?? null,
+      getEquityQuote: (sym) => quoteMap[sym] ?? null,
+      fetchFreshEquityQuote: async (sym) => quoteMap[sym] ?? null,
+      getEquityPositions: (acct) => positionsByAcct.get(acct ?? 'ACCT-B') ?? [],
+      getEquityOrders: (acct) => ordersByAcct.get(acct ?? 'ACCT-B') ?? [],
+      setEquityOrders: (next, acct) => {
+        ordersByAcct.set(acct ?? 'ACCT-B', next);
+      },
+      setEquityPositions: (next, acct) => {
+        positionsByAcct.set(acct ?? 'ACCT-B', next);
+      },
+      onStateMutated: onStateMutatedSpy,
+    });
+
+    // 1. Non-active ACCT-A buy entry succeeds using ACCT-A's $100k BP (not ACCT-B's $10 BP)
+    const buyRes = await engine.submitEquityOrder({
+      refId: '33333333-3333-4333-8333-333333333331',
+      intent: {
+        accountNumber: 'ACCT-A',
+        symbol: 'MSFT',
+        side: 'buy',
+        orderType: 'limit',
+        quantity: 2,
+        limitPriceSubCents: 4_000_500,
+        timeInForce: 'gfd',
+        marketHours: 'regular_hours',
+        skipBrokerReview: true,
+        ackWideSpread: true,
+        ackCollarOverride: true,
+      },
+    });
+    expect(buyRes.order.state).toBe('FILLED');
+    expect(onStateMutatedSpy).toHaveBeenLastCalledWith('ACCT-A');
+
+    // 2. Non-active ACCT-A sell exit succeeds using ACCT-A's NVDA position without touching ACCT-B's TSLA!
+    const sellRes = await engine.submitEquityOrder({
+      refId: '33333333-3333-4333-8333-333333333332',
+      intent: {
+        accountNumber: 'ACCT-A',
+        symbol: 'NVDA',
+        side: 'sell',
+        orderType: 'limit',
+        quantity: 10,
+        limitPriceSubCents: 1_199_500,
+        timeInForce: 'gfd',
+        marketHours: 'regular_hours',
+        skipBrokerReview: true,
+        ackWideSpread: true,
+        ackCollarOverride: true,
+      },
+    });
+    expect(sellRes.order.state).toBe('FILLED');
+    expect(onStateMutatedSpy).toHaveBeenLastCalledWith('ACCT-A');
+    expect(positionsByAcct.get('ACCT-A')?.find((p) => p.symbol === 'NVDA')?.quantity).toBe(15);
+    // Active ACCT-B state was NEVER touched or wiped!
+    expect(positionsByAcct.get('ACCT-B')).toHaveLength(1);
+    expect(positionsByAcct.get('ACCT-B')?.[0]?.symbol).toBe('TSLA');
+    expect(ordersByAcct.get('ACCT-B')).toHaveLength(1);
+    expect(ordersByAcct.get('ACCT-B')?.[0]?.brokerOrderId).toBe('brk-b-keep');
+
+    engine.close();
+    ledger.close();
+  });
 });

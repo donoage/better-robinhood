@@ -5477,7 +5477,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       await new Promise<void>((r) => setImmediate(r));
       await appClock.advance(50);
     }
-    expect(observedGetOrdersOpts[0]).toEqual({ maxPages: 1 });
+    expect(observedGetOrdersOpts[0]).toMatchObject({ maxPages: 1 });
     const mergedOrderIds = ctx.buildSnapshot().brokerOrders.map((o) => o.brokerOrderId);
     expect(mergedOrderIds).toContain('brk-fresh-page1');
     expect(mergedOrderIds).toContain('brk-older-gtc-page2');
@@ -8203,5 +8203,459 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     expect(readyIdx).toBeGreaterThan(initPersistIdx);
     expect(initConnIdx).toBeGreaterThan(readyIdx);
     expect(indexSrc).not.toContain('await ctx.initializeConnection()');
+  });
+
+  it('Round-3 P1 #2 & #3 end-to-end in createApp: reconciles polled stale availableQty and executes non-active equity triggers without clobbering active account UI', async () => {
+    const mcp = new FakeRobinhoodMcpServer({ port: 0, devBypassToken: 'tok-r3-e2e' });
+    const addr = await mcp.start();
+    const clock = new FakeClock(Date.UTC(2026, 5, 16, 15, 0, 0));
+    const ctx = createApp({
+      mcpUrl: addr.mcpUrl,
+      dbPath: ':memory:',
+      clock,
+      tokenStore: new InMemoryTokenStore({
+        accessToken: 'tok-r3-e2e',
+        refreshToken: null,
+        expiresAtMs: clock.now() + 3_600_000,
+        clientId: 'test-client',
+        redirectUri: 'http://127.0.0.1:41973/oauth/callback',
+        issuer: addr.baseUrl,
+        scope: 'trading',
+        tokenType: 'Bearer',
+      }),
+      disableBackgroundPolling: true,
+      ignoreMarketClosed: true,
+    });
+
+    const settleClock = async <T>(promise: Promise<T>): Promise<T> => {
+      let done = false;
+      let val!: T;
+      let err: unknown;
+      let failed = false;
+      promise.then(
+        (v) => {
+          val = v;
+          done = true;
+        },
+        (e) => {
+          err = e;
+          failed = true;
+          done = true;
+        },
+      );
+      while (!done) {
+        await new Promise<void>((r) => setImmediate(r));
+        if (!done && clock.pendingCount() > 0) {
+          await clock.advance(50);
+        }
+      }
+      if (failed) throw err;
+      return val;
+    };
+
+    try {
+      await settleClock(ctx.initializeConnection());
+      const bootRes = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/bootstrap',
+        headers: { host: '127.0.0.1:41973' },
+        payload: { code: ctx.getInitialBootCode() },
+      });
+      const bootJson = bootRes.json() as { csrfToken: string };
+      const setCookie = bootRes.headers['set-cookie'];
+      const sessionCookie = (Array.isArray(setCookie) ? setCookie[0]! : String(setCookie)).split(';')[0]!;
+      const authHeaders = {
+        host: '127.0.0.1:41973',
+        cookie: sessionCookie,
+        'x-csrf-token': bootJson.csrfToken,
+      };
+      const liveRes = await settleClock(
+        ctx.app.inject({
+          method: 'POST',
+          url: '/api/v1/policy',
+          headers: authHeaders,
+          payload: { mode: 'LIVE' },
+        }),
+      );
+      expect(liveRes.statusCode).toBe(200);
+
+      const initialSnap = ctx.buildSnapshot();
+      const acctA = initialSnap.accounts.find((a) => a.agenticAllowed)!.accountNumber;
+      const acctB = initialSnap.accounts.find((a) => a.accountNumber !== acctA)!.accountNumber;
+
+      // Stub mcpClient.getEquityPositions and getEquityOrders to simulate Robinhood omitting shares_held_for_sells
+      // while an open working sell order of 10 shares exists on acctA!
+      const rawStaleEqPos = {
+        accountNumber: acctA,
+        symbol: 'AAPL',
+        quantity: 10,
+        availableQty: 10,
+        workingCloseQty: 0,
+        collateralHeldQty: 0,
+        pendingOptionsEventsQty: 0,
+        averageCostSubCents: 2_000_000,
+        lastPriceSubCents: 2_100_000,
+        bidSubCents: 2_099_500,
+        askSubCents: 2_100_500,
+        dayPnlCents: 0,
+        totalPnlCents: 100_000,
+        totalPnlPct: 5,
+        marketValueCents: 210_000,
+        tradable: true,
+      };
+      const openSellOrder = {
+        brokerOrderId: 'eq-stale-open-sell-1',
+        refId: '55555555-5555-4555-8555-555555555551',
+        accountNumber: acctA,
+        symbol: 'AAPL',
+        side: 'sell' as const,
+        orderType: 'limit' as const,
+        quantity: 10,
+        processedQuantity: 0,
+        remainingQuantity: 10,
+        limitPriceSubCents: 2_250_000,
+        timeInForce: 'gfd' as const,
+        marketHours: 'regular_hours' as const,
+        state: 'confirmed',
+        isReplaceable: true,
+        createdAtMs: clock.now(),
+        updatedAtMs: clock.now(),
+      };
+
+      const origGetEqPos = ctx.mcpClient.getEquityPositions.bind(ctx.mcpClient);
+      const origGetEqOrders = ctx.mcpClient.getEquityOrders.bind(ctx.mcpClient);
+      const origGetEqQuotes = ctx.mcpClient.getEquityQuotes.bind(ctx.mcpClient);
+      let openSellCancelled = false;
+      let positionSold = false;
+      vi.spyOn(ctx.mcpClient, 'getEquityPositions').mockImplementation(async (acct, lane, signal) => {
+        if (acct === acctA) {
+          return positionSold ? [] : [{ ...rawStaleEqPos }];
+        }
+        return origGetEqPos(acct, lane, signal);
+      });
+      vi.spyOn(ctx.mcpClient, 'getEquityOrders').mockImplementation(async (acct, lane, opts) => {
+        if (acct === acctA) {
+          return [
+            openSellCancelled
+              ? { ...openSellOrder, state: 'cancelled', remainingQuantity: 0 }
+              : { ...openSellOrder },
+          ];
+        }
+        return origGetEqOrders(acct, lane, opts);
+      });
+      vi.spyOn(ctx.mcpClient, 'getEquityQuotes').mockImplementation(async (syms, lane, signal) => {
+        const res = await origGetEqQuotes(syms, lane, signal);
+        res.set('AAPL', {
+          symbol: 'AAPL',
+          lastPriceSubCents: 1_950_000,
+          bidSubCents: 1_949_500,
+          askSubCents: 1_950_500,
+          priorCloseSubCents: 2_000_000,
+          quoteAsOfMs: clock.now(),
+        });
+        return res;
+      });
+      const cancelEqSpy = vi.spyOn(ctx.mcpClient, 'cancelEquityOrder').mockImplementation(async () => {
+        openSellCancelled = true;
+        return { ...openSellOrder, state: 'cancelled', remainingQuantity: 0 };
+      });
+      const placeEqSpy = vi
+        .spyOn(ctx.mcpClient, 'placeEquityOrder')
+        .mockImplementation(async (req) => {
+          positionSold = true;
+          return {
+            ...openSellOrder,
+            brokerOrderId: 'eq-r3-flat-executed-1',
+            refId: req.refId,
+            accountNumber: req.accountNumber,
+            symbol: req.symbol,
+            side: req.side,
+            quantity: req.quantity ?? 10,
+            processedQuantity: req.quantity ?? 10,
+            remainingQuantity: 0,
+            state: 'filled',
+          };
+        });
+
+      // 1. Poll acctA: reconcileEquityPositionsWorkingClose MUST deduct the open 10sh working sell!
+      await settleClock(ctx.refreshAll(RequestLane.INTERACTIVE));
+      const polledSnapA = ctx.buildSnapshot();
+      const reconciledAapl = polledSnapA.equityPositions.find((p) => p.symbol === 'AAPL');
+      expect(reconciledAapl?.workingCloseQty).toBe(10);
+      expect(reconciledAapl?.availableQty).toBe(0);
+
+      // 2. Arm an equity stop-loss trigger on acctA, then switch the active UI to acctB!
+      const [slTrigger] = ctx.triggerEngine.createTriggers(
+        {
+          accountNumber: acctA,
+          assetClass: 'equity',
+          symbol: 'AAPL',
+          exitStyle: 'SMART',
+          quantity: 10,
+          exitPercent: 100,
+          confirmTicks: 1,
+          stopLossUnderlyingSubCents: 2_000_000,
+        },
+        [],
+        2_100_000,
+      );
+      expect(slTrigger?.status).toBe('ARMED');
+
+      const switchRes = await settleClock(
+        ctx.app.inject({
+          method: 'POST',
+          url: '/api/v1/account/select',
+          headers: authHeaders,
+          payload: { accountNumber: acctB },
+        }),
+      );
+      expect(switchRes.statusCode).toBe(200);
+      const snapB = ctx.buildSnapshot();
+      expect(snapB.activeAccountNumber).toBe(acctB);
+      const acctBPortfolioBefore = snapB.portfolio?.accountNumber;
+
+      // 3. Evaluate tick targeting non-active acctA while user is viewing acctB:
+      //    Must use acctA's cached position/orders/portfolio, route to flatten (cancelling open sell),
+      //    execute cleanly, and NOT clobber active acctB UI snapshot!
+      await settleClock(
+        ctx.triggerEngine.evaluateTick(
+          new Map([['AAPL', 1_950_000]]),
+          null,
+          ctx.ledger.getRiskPolicy(),
+          acctA,
+          'tick-r3-multi-acct-e2e',
+        ),
+      );
+
+      expect(cancelEqSpy).toHaveBeenCalledTimes(1);
+      expect(placeEqSpy).toHaveBeenCalledTimes(1);
+      expect(placeEqSpy.mock.calls[0]?.[0]?.accountNumber).toBe(acctA);
+      expect(ctx.ledger.findPriceTriggerById(slTrigger!.id)?.status).toBe('EXECUTED');
+
+      // 4. Also fire a non-active equity ENTRY_BUY trigger on acctA while still viewing acctB:
+      //    Must resolve acctA's portfolio buyingPower from accountDataCache without clobbering acctB!
+      const [entryTrigger] = ctx.triggerEngine.createTriggers(
+        {
+          accountNumber: acctA,
+          assetClass: 'equity',
+          symbol: 'AAPL',
+          triggerRole: 'ENTRY_BUY',
+          condition: 'GTE',
+          targetUnderlyingSubCents: 1_940_000,
+          exitStyle: 'SMART',
+          quantity: 1,
+          exitPercent: 100,
+          confirmTicks: 1,
+          allowImmediateTrigger: true,
+        },
+        [],
+        1_930_000,
+      );
+      await settleClock(
+        ctx.triggerEngine.evaluateTick(
+          new Map([['AAPL', 1_950_000]]),
+          null,
+          ctx.ledger.getRiskPolicy(),
+          acctA,
+          'tick-r3-multi-acct-entry-e2e',
+        ),
+      );
+      expect(placeEqSpy).toHaveBeenCalledTimes(2);
+      expect(placeEqSpy.mock.calls[1]?.[0]?.accountNumber).toBe(acctA);
+      expect(placeEqSpy.mock.calls[1]?.[0]?.side).toBe('buy');
+      expect(ctx.ledger.findPriceTriggerById(entryTrigger!.id)?.status).toBe('EXECUTED');
+
+      const snapBAfter = ctx.buildSnapshot();
+      expect(snapBAfter.activeAccountNumber).toBe(acctB);
+      expect(snapBAfter.portfolio?.accountNumber).toBe(acctBPortfolioBefore);
+      expect(snapBAfter.equityPositions.every((p) => p.accountNumber === acctB)).toBe(true);
+    } finally {
+      await ctx.close();
+      await mcp.stop();
+    }
+  });
+
+  it('Round-3 review P1 regression: Path-B walkOrder after sibling STC fill refreshes reconciled optionPositions before replacement submit (zero EXCEEDS_AVAILABLE_LONG_QTY)', async () => {
+    const mcp = new FakeRobinhoodMcpServer({ port: 0, devBypassToken: 'tok-r3-sibling-walk' });
+    const addr = await mcp.start();
+    const clock = new FakeClock(Date.UTC(2026, 5, 16, 15, 0, 0));
+    const ctx = createApp({
+      mcpUrl: addr.mcpUrl,
+      dbPath: ':memory:',
+      clock,
+      tokenStore: new InMemoryTokenStore({
+        accessToken: 'tok-r3-sibling-walk',
+        refreshToken: null,
+        expiresAtMs: clock.now() + 3_600_000,
+        clientId: 'test-client',
+        redirectUri: 'http://127.0.0.1:41973/oauth/callback',
+        issuer: addr.baseUrl,
+        scope: 'trading',
+        tokenType: 'Bearer',
+      }),
+      disableBackgroundPolling: true,
+      ignoreMarketClosed: true,
+    });
+
+    const settleClock = async <T>(promise: Promise<T>): Promise<T> => {
+      let done = false;
+      let val!: T;
+      let err: unknown;
+      let failed = false;
+      promise.then(
+        (v) => {
+          val = v;
+          done = true;
+        },
+        (e) => {
+          err = e;
+          failed = true;
+          done = true;
+        },
+      );
+      while (!done) {
+        await new Promise<void>((r) => setImmediate(r));
+        if (!done && clock.pendingCount() > 0) {
+          await clock.advance(50);
+        }
+      }
+      if (failed) throw err;
+      return val;
+    };
+
+    try {
+      await settleClock(ctx.initializeConnection());
+      const bootRes = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/bootstrap',
+        headers: { host: '127.0.0.1:41973' },
+        payload: { code: ctx.getInitialBootCode() },
+      });
+      const bootJson = bootRes.json() as { csrfToken: string };
+      const setCookie = bootRes.headers['set-cookie'];
+      const sessionCookie = (Array.isArray(setCookie) ? setCookie[0]! : String(setCookie)).split(';')[0]!;
+      const authHeaders = {
+        host: '127.0.0.1:41973',
+        cookie: sessionCookie,
+        'x-csrf-token': bootJson.csrfToken,
+      };
+      const liveRes = await settleClock(
+        ctx.app.inject({
+          method: 'POST',
+          url: '/api/v1/policy',
+          headers: authHeaders,
+          payload: { mode: 'LIVE' },
+        }),
+      );
+      expect(liveRes.statusCode).toBe(200);
+
+      const snap = ctx.buildSnapshot();
+      const acct = snap.activeAccountNumber!;
+      const basePos = snap.optionPositions.find((p) => p.positionType === 'long')!;
+      expect(basePos).toBeDefined();
+
+      const targetPos = {
+        ...basePos,
+        accountNumber: acct,
+        quantity: 2,
+        availableQty: 0,
+        workingCloseQty: 2,
+      };
+      const orderA = {
+        brokerOrderId: 'brk-r3-sib-a',
+        refId: '88888888-8888-4888-8888-888888888881',
+        accountNumber: acct,
+        chainSymbol: targetPos.symbol,
+        legs: [{ optionId: targetPos.optionId, side: 'sell' as const, positionEffect: 'close' as const, ratioQuantity: 1 }],
+        isMultiLeg: false,
+        quantity: 1,
+        processedQuantity: 0,
+        remainingQuantity: 1,
+        limitPriceSubCents: targetPos.askSubCents > 0 ? targetPos.askSubCents : 20_000,
+        orderType: 'limit' as const,
+        timeInForce: 'gfd' as const,
+        state: 'confirmed',
+        isReplaceable: false,
+        createdAtMs: clock.now(),
+        updatedAtMs: clock.now(),
+      };
+      const orderB = {
+        ...orderA,
+        brokerOrderId: 'brk-r3-sib-b',
+        refId: '88888888-8888-4888-8888-888888888882',
+        isReplaceable: false,
+      };
+
+      // Seed active cache with 2x long and BOTH 1x STC orders (A & B) working
+      let siblingAFilledAtBroker = false;
+      let orderBCancelledAtBroker = false;
+      vi.spyOn(ctx.mcpClient, 'getOptionPositions').mockImplementation(async () => [
+        siblingAFilledAtBroker
+          ? {
+              ...targetPos,
+              quantity: 1,
+              availableQty: orderBCancelledAtBroker ? 1 : 0,
+              workingCloseQty: orderBCancelledAtBroker ? 0 : 1,
+            }
+          : { ...targetPos },
+      ]);
+      vi.spyOn(ctx.mcpClient, 'getOptionOrders').mockImplementation(async () => [
+        siblingAFilledAtBroker
+          ? { ...orderA, state: 'filled', processedQuantity: 1, remainingQuantity: 0 }
+          : { ...orderA },
+        orderBCancelledAtBroker
+          ? { ...orderB, state: 'cancelled', remainingQuantity: 0 }
+          : { ...orderB },
+      ]);
+
+      await settleClock(ctx.refreshAll(RequestLane.INTERACTIVE));
+      const seededPos = ctx
+        .buildSnapshot()
+        .optionPositions.find((p) => p.optionId === targetPos.optionId)!;
+      expect(seededPos.quantity).toBe(2);
+      expect(seededPos.workingCloseQty).toBe(2);
+      expect(seededPos.availableQty).toBe(0);
+
+      // Now Order A fills at broker, while local brokerOrders cache STILL lists Order A as confirmed!
+      siblingAFilledAtBroker = true;
+      vi.spyOn(ctx.mcpClient, 'cancelOptionOrder').mockImplementation(async (brokerOrderId) => {
+        if (brokerOrderId === orderB.brokerOrderId) {
+          orderBCancelledAtBroker = true;
+          return { ...orderB, state: 'cancelled', remainingQuantity: 0 };
+        }
+        return { cancelled: true as const, brokerOrderId };
+      });
+      const walkPriceSubCents =
+        targetPos.bidSubCents > 0
+          ? targetPos.bidSubCents
+          : stepPriceByTicks(orderB.limitPriceSubCents, -1, targetPos.minTicks);
+      const placeOptSpy = vi
+        .spyOn(ctx.mcpClient, 'placeOptionOrder')
+        .mockImplementation(async (req) => ({
+          ...orderB,
+          brokerOrderId: 'brk-r3-sib-b-replaced',
+          refId: req.refId,
+          limitPriceSubCents: walkPriceSubCents,
+          state: 'confirmed',
+        }));
+
+      // Path-B walkOrder cancels Order B, calls refreshPositionsAfterCancel, reconciles Order A's fill,
+      // re-reconciles cached optionPositions so availableQty=1 (NOT poisoned 0!), and submits replacement 1x STC!
+      const walkRes = await settleClock(
+        ctx.executionEngine.walkOrder({
+          brokerOrderId: orderB.brokerOrderId,
+          newLimitPriceSubCents: walkPriceSubCents,
+          ackCollarOverride: true,
+        }),
+      );
+
+      expect(walkRes.aborted).toBe(false);
+      expect(walkRes.order?.brokerOrderId).toBe('brk-r3-sib-b-replaced');
+      expect(placeOptSpy).toHaveBeenCalledTimes(1);
+      expect(placeOptSpy.mock.calls[0]?.[0]?.quantity).toBe(1);
+    } finally {
+      await ctx.close();
+      await mcp.stop();
+    }
   });
 });

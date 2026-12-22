@@ -776,23 +776,13 @@ export function evaluateOrderGuards(input: GuardrailInput): GuardEvaluation {
       severity: 'BLOCK',
       message: `Contract expiration ${intent.expirationDate} is in the past (DTE=${dte}).`,
     });
-  } else if (dte === 0 && policy.require0dteAck) {
-    if (!intent.ack0dte) {
-      checks.push({
-        allowed: false,
-        code: GUARD_CHECK_CODES.ZERO_DTE_ACK_REQUIRED,
-        severity: 'BLOCK',
-        message: '0DTE contract expires today. Explicit 0DTE risk acknowledgement is required.',
-        requiresAck: '0DTE',
-      });
-    } else {
-      checks.push({
-        allowed: true,
-        code: GUARD_CHECK_CODES.ZERO_DTE_ACKNOWLEDGED,
-        severity: 'WARN',
-        message: '0DTE contract risk acknowledged by trader.',
-      });
-    }
+  } else if (dte === 0) {
+    checks.push({
+      allowed: true,
+      code: GUARD_CHECK_CODES.ZERO_DTE_ACKNOWLEDGED,
+      severity: 'WARN',
+      message: '0DTE contract expires today.',
+    });
   }
 
   const allowed = !checks.some((c) => c.severity === 'BLOCK' || !c.allowed);

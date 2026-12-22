@@ -119,7 +119,7 @@ describe('POST /api/orders/multi-leg', () => {
     expect(res.statusCode).toBe(400);
   });
 
-  it('blocks multi-leg submission in READ_ONLY mode and enforces 0DTE ack + contract caps in LIVE mode', async () => {
+  it('blocks multi-leg submission in READ_ONLY mode, warns non-blockingly on 0DTE, and enforces contract caps in LIVE mode', async () => {
     const { ctx, authHeaders } = await setupConnectedApp(fixedNow);
     const [exp0, exp1] = buildExpirations(fixedNow);
     const long0dte = buildOptionId('SPY', exp0, 598, 'call');
@@ -171,7 +171,7 @@ describe('POST /api/orders/multi-leg', () => {
       Date.now(),
     );
 
-    // 0DTE without ack0dte -> blocked
+    // 0DTE without ack0dte -> allowed with non-blocking WARN (no checkbox gate)
     const ackRes = await ctx.app.inject({
       method: 'POST',
       url: '/api/orders/multi-leg',
@@ -207,8 +207,8 @@ describe('POST /api/orders/multi-leg', () => {
         },
       },
     });
-    expect(ackRes.statusCode).toBe(422);
-    expect(JSON.stringify(ackRes.json())).toContain('ZERO_DTE_ACK_REQUIRED');
+    expect(ackRes.statusCode).toBe(201);
+    expect(JSON.stringify(ackRes.json())).not.toContain('ZERO_DTE_ACK_REQUIRED');
 
     // Exceeds maxContractsPerOrder -> blocked
     const long1 = buildOptionId('SPY', exp1, 598, 'call');

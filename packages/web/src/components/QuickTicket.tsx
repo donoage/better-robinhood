@@ -9,7 +9,6 @@ import {
   computeSpreadBps,
   CONTRACT_LOCKING_STATES,
   formatCentsDisplay,
-  getEasternParts,
   getTickForPrice,
   isTightOneTickSpread,
   parseDecimalToSubCents,
@@ -107,7 +106,6 @@ const DETERMINISTIC_PREVIEW_BLOCK_CODES: ReadonlySet<string> = new Set([
   'PRE_MARKET_MARKET_ORDER_BLOCKED',
   'EXTENDED_HOURS_MARKET_ORDER_BLOCKED',
   'CONTRACT_EXPIRED',
-  'ZERO_DTE_ACK_REQUIRED',
   'SHORT_OPTIONS_DISABLED',
   'NO_LONG_POSITION_TO_CLOSE',
   'EXCEEDS_AVAILABLE_LONG_QTY',
@@ -173,22 +171,6 @@ const ACTION_TONES: Record<OptionAction, HoldButtonTone> = {
   BTC: 'emerald',
 };
 
-function readSession0DteAck(todayDate: string): boolean {
-  try {
-    return window.sessionStorage.getItem(`rh_cockpit_0dte_ack_${todayDate}`) === 'true';
-  } catch {
-    return false;
-  }
-}
-
-function writeSession0DteAck(todayDate: string, value: boolean): void {
-  try {
-    window.sessionStorage.setItem(`rh_cockpit_0dte_ack_${todayDate}`, value ? 'true' : 'false');
-  } catch {
-    // ignore storage errors
-  }
-}
-
 function formatIvPercent(iv: number | null | undefined): string {
   if (iv == null || !Number.isFinite(iv) || iv <= 0) return '—';
   // Broker/MCP impliedVolatility is always a decimal fraction (e.g. 0.35 = 35%, 3.5 = 350%)
@@ -238,10 +220,6 @@ export const QuickTicket = React.memo(
       const serverNowMinuteMs = snapshot?.serverNowMs
         ? Math.floor(snapshot.serverNowMs / 60_000) * 60_000
         : 0;
-      const todayDate = useMemo(
-        () => getEasternParts(serverNowMinuteMs || Date.now()).dateStr,
-        [serverNowMinuteMs],
-      );
 
       const [priceInputText, setPriceInputText] = useState(() =>
         formatSubCentsPlain(limitPriceSubCents),
@@ -249,8 +227,6 @@ export const QuickTicket = React.memo(
       const [isEditingPrice, setIsEditingPrice] = useState(false);
       const [qtyInputText, setQtyInputText] = useState(() => String(quantity));
       const [isEditingQty, setIsEditingQty] = useState(false);
-      // Session-scoped 0DTE ack (persisted per Eastern trading date, NEVER reset on strike switch!)
-      const [ack0dte, setAck0dte] = useState<boolean>(() => readSession0DteAck(todayDate));
       const [timeInForce, setTimeInForce] = useState<'gfd' | 'gtc'>('gfd');
       const [localSmartFastPace, setLocalSmartFastPace] = useState<boolean>(() =>
         readBoolStorage(SMART_FAST_PACE_STORAGE_KEY),
@@ -324,11 +300,6 @@ export const QuickTicket = React.memo(
       }, [clearKbdConfirm]);
 
       useEffect(() => () => clearKbdConfirm(), [clearKbdConfirm]);
-
-      // Re-sync 0DTE session ack if calendar day rolls over
-      useEffect(() => {
-        setAck0dte(readSession0DteAck(todayDate));
-      }, [todayDate]);
 
       useEffect(() => {
         if (isLiveMode) setConfirmEnableLive(false);
@@ -561,8 +532,6 @@ export const QuickTicket = React.memo(
         effectiveSmartFallbackToMarket,
         clearKbdConfirm,
       ]);
-      // NEVER block closing actions (STC/BTC) on 0DTE or wide spread!
-      const requires0DteAck = !isCloseAction && is0Dte && (policy?.require0dteAck ?? true);
 
       const sideFavorableMidSubCents = quote
         ? computeSideFavorableMidSubCents(
@@ -797,7 +766,6 @@ export const QuickTicket = React.memo(
       const qStrikeSubCents = quote?.strikeSubCents ?? 0;
       const qExpirationDate = quote?.expirationDate ?? '';
       const qOptionType = quote?.optionType ?? 'call';
-      const effectiveAck0dte = isCloseAction ? true : ack0dte;
 
       const currentIntent: SingleLegOrderIntent | null = useMemo(() => {
         if (!qOptionId || !activeAccountNumber || quantity <= 0 || qStrikeSubCents <= 0) {
@@ -818,7 +786,7 @@ export const QuickTicket = React.memo(
           timeInForce: effectiveTimeInForce,
           marketHours: effectiveMarketHours,
           skipBrokerReview: true,
-          ack0dte: effectiveAck0dte,
+          ack0dte: true,
           ackWideSpread: true,
           ackCollarOverride: false,
           smartMaxSteps,
@@ -838,7 +806,6 @@ export const QuickTicket = React.memo(
         effectiveMarketHours,
         quantity,
         action,
-        effectiveAck0dte,
         smartMaxSteps,
         smartFastPace,
         effectiveSmartFallbackToMarket,
@@ -851,6 +818,16 @@ export const QuickTicket = React.memo(
             o.optionId === qOptionId &&
             (!activeAccountNumber || o.accountNumber === activeAccountNumber) &&
             CONTRACT_LOCKING_STATES.has(o.state),
+        );
+      }, [qOptionId, snapshot?.localOrders, activeAccountNumber]);
+
+      const hasManualInterventionLock = useMemo(() => {
+        if (!qOptionId || !snapshot?.localOrders) return false;
+        return snapshot.localOrders.some(
+          (o) =>
+            o.optionId === qOptionId &&
+            (!activeAccountNumber || o.accountNumber === activeAccountNumber) &&
+            o.state === 'NEEDS_MANUAL_INTERVENTION',
         );
       }, [qOptionId, snapshot?.localOrders, activeAccountNumber]);
 
@@ -874,7 +851,6 @@ export const QuickTicket = React.memo(
         policy?.mode ?? 'NONE',
         policy?.allowShortOptions ?? true,
         policy?.allowMarketOrders ?? true,
-        policy?.require0dteAck ?? true,
         policy?.spreadWarningBps ?? 500,
         effectiveCaps?.maxOrderNotionalCents ?? 0,
         effectiveCaps?.maxContractsPerOrder ?? -1,
@@ -942,6 +918,8 @@ export const QuickTicket = React.memo(
         };
       }, [currentIntent, previewEnvKey, blockedRetryNonce, submitting, hasContractLock]);
 
+      const TRANSIENT_CONTRACT_LOCK_REASON = 'Order in flight — waiting for broker sync';
+
       // Local fast guard reasons
       const blockReason = useMemo(() => {
         if (!quote) return 'Select an option contract from the ladder';
@@ -956,7 +934,10 @@ export const QuickTicket = React.memo(
         if (isCrossedQuote) {
           return 'Crossed quote detected (bid exceeds ask) — wait for NBBO to normalize';
         }
-        if (hasContractLock) return 'Contract has an in-flight order or active saga — wait for broker sync';
+        if (hasManualInterventionLock) {
+          return 'Order needs manual sync — press R or check Working/Activity';
+        }
+        if (hasContractLock) return TRANSIENT_CONTRACT_LOCK_REASON;
         if (action === 'STC' && !canStc) return 'No available LONG contracts to sell';
         if (action === 'BTC' && !canBtc) return 'No available SHORT contracts to cover';
         if (action === 'STO' && !canSto) return 'Short Options (STO) disabled in Risk Settings';
@@ -987,9 +968,6 @@ export const QuickTicket = React.memo(
           if (!isBuySide && quote.bidSubCents <= 0) {
             return 'No live bid quote for SMART sell — use LIMIT';
           }
-        }
-        if (requires0DteAck && !ack0dte) {
-          return 'Acknowledge 0DTE expiration risk once for this session';
         }
         if (
           (action === 'BTO' || action === 'STO') &&
@@ -1026,6 +1004,7 @@ export const QuickTicket = React.memo(
         isLiveMode,
         isFrozenQuotes,
         isCrossedQuote,
+        hasManualInterventionLock,
         hasContractLock,
         action,
         orderType,
@@ -1037,8 +1016,6 @@ export const QuickTicket = React.memo(
         canStc,
         canBtc,
         canSto,
-        requires0DteAck,
-        ack0dte,
         effectiveCaps,
         snapshot?.portfolio,
         optBpCents,
@@ -1063,7 +1040,8 @@ export const QuickTicket = React.memo(
         if (isCrossedQuote) {
           return 'Crossed quote detected (bid exceeds ask)';
         }
-        if (hasContractLock) return 'Contract has an in-flight order or active saga';
+        if (hasManualInterventionLock) return 'Order needs manual sync';
+        if (hasContractLock) return 'Order in flight';
         if (action === 'STC' && !canStc) return 'No available LONG contracts';
         if (action === 'BTC' && !canBtc) return 'No available SHORT contracts';
         if (action === 'STO' && !canSto) return 'Short Options disabled';
@@ -1082,7 +1060,6 @@ export const QuickTicket = React.memo(
           if (isBuySide && quote.askSubCents <= 0) return 'No live ask quote for SMART buy';
           if (!isBuySide && quote.bidSubCents <= 0) return 'No live bid quote for SMART sell';
         }
-        if (requires0DteAck && !ack0dte) return 'Acknowledge 0DTE risk first';
         if (
           (action === 'BTO' || action === 'STO') &&
           effectiveCaps?.maxContractsPerOrder != null &&
@@ -1128,6 +1105,7 @@ export const QuickTicket = React.memo(
         isLiveMode,
         isFrozenQuotes,
         isCrossedQuote,
+        hasManualInterventionLock,
         hasContractLock,
         action,
         quantity,
@@ -1137,8 +1115,6 @@ export const QuickTicket = React.memo(
         canStc,
         canBtc,
         canSto,
-        requires0DteAck,
-        ack0dte,
         effectiveCaps,
         snapshot?.portfolio,
         optBpCents,
@@ -1499,11 +1475,6 @@ export const QuickTicket = React.memo(
         [isBuySide, isCloseAction, canBtc, canStc, canSto, selectActionWithClamp],
       );
 
-      const handleToggle0DteAck = (checked: boolean) => {
-        setAck0dte(checked);
-        writeSession0DteAck(todayDate, checked);
-      };
-
       const handleInlineEnableLive = () => {
         if (isSim || confirmEnableLive) {
           setConfirmEnableLive(false);
@@ -1569,27 +1540,23 @@ export const QuickTicket = React.memo(
       const callPrice = quote.optionType === 'call' ? liveMarkSubCents : siblingPrice;
       const putPrice = quote.optionType === 'put' ? liveMarkSubCents : siblingPrice;
 
-      const show0DteCheckbox = requires0DteAck && !ack0dte;
-      const show0DteAckPill = requires0DteAck && ack0dte;
       const primaryDisabled = Boolean(blockReason) || submitting;
       const secondaryDisabled = Boolean(secondaryBlockReason) || submitting;
       const sellDisabled = !canStc && !canSto;
+      const isTransientContractLockBlock = blockReason === TRANSIENT_CONTRACT_LOCK_REASON;
 
       // Single prioritized inline gate row in the pinned bottom footer (never 3 stacked cards!)
       const activeFooterGate:
         | 'readonly'
-        | 'ack0dte'
         | 'block'
         | 'wideSpreadWarn'
         | null = !isLiveMode
         ? 'readonly'
-        : show0DteCheckbox
-          ? 'ack0dte'
-          : blockReason
-            ? 'block'
-            : showWideSpreadWarning
-              ? 'wideSpreadWarn'
-              : null;
+        : blockReason && !isTransientContractLockBlock
+          ? 'block'
+          : showWideSpreadWarning
+            ? 'wideSpreadWarn'
+            : null;
 
       return (
         <section
@@ -1609,15 +1576,11 @@ export const QuickTicket = React.memo(
                 <span className="font-mono-num text-data text-[#858C98] font-medium shrink-0">
                   {expNumeric}
                 </span>
-                {show0DteAckPill ? (
+                {is0Dte ? (
                   <span
-                    title="0DTE same-day expiration risk acknowledged for today's session"
-                    className="px-1.5 py-px rounded-[4px] font-mono-num text-compact font-semibold bg-[#26A69A]/15 text-[#64CFC4] border border-[#26A69A]/30 shrink-0"
+                    title="0DTE contract expires today"
+                    className="px-1.5 py-px rounded-[4px] font-mono-num text-compact font-semibold bg-[#D4A14B]/15 text-[#E6C27D] border border-[#D4A14B]/30 shrink-0"
                   >
-                    0DTE ✓
-                  </span>
-                ) : is0Dte ? (
-                  <span className="px-1.5 py-px rounded-[4px] font-mono-num text-compact font-semibold bg-[#D4A14B]/15 text-[#E6C27D] border border-[#D4A14B]/30 shrink-0">
                     {formatDteBadge(dte)}
                   </span>
                 ) : (
@@ -2616,21 +2579,6 @@ export const QuickTicket = React.memo(
               </div>
             )}
 
-            {activeFooterGate === 'ack0dte' && (
-              <label className="flex items-center gap-2 px-2.5 py-1.5 rounded-[4px] bg-[#D4A14B]/10 border border-[#D4A14B]/35 text-data text-[#E6C27D] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={ack0dte}
-                  onChange={(e) => handleToggle0DteAck(e.target.checked)}
-                  className="checked:bg-[#D4A14B] checked:border-[#D4A14B] w-3.5 h-3.5 shrink-0"
-                />
-                <span className="leading-snug">
-                  <strong className="text-[#E6C27D]">0DTE Contract:</strong> Acknowledge same-day
-                  expiration risk once for today.
-                </span>
-              </label>
-            )}
-
             {activeFooterGate === 'wideSpreadWarn' && (
               <div
                 role="status"
@@ -2699,6 +2647,8 @@ export const QuickTicket = React.memo(
                 label={
                   submitting ? (
                     <span className="truncate">Routing…</span>
+                  ) : isTransientContractLockBlock ? (
+                    <span className="truncate">Working…</span>
                   ) : kbdConfirmWaiting ? (
                     <span className="inline-flex items-center gap-1 min-w-0 max-w-full">
                       <CheckCircle2 className="w-3 h-3 shrink-0" />

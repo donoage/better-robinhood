@@ -238,6 +238,15 @@ Get-FileHash .\Better-Robinhood-Windows.exe -Algorithm SHA256
 
 </details>
 
+### How Automatic Updates Work
+
+Better Robinhood has **no cloud backend** serving the UI or trading engine — both run 100% locally on your computer, so updates are delivered through versioned **GitHub Releases** rather than pushed from a remote server.
+
+- **Automatic background download:** Whenever you open the desktop app (and roughly every hour while it stays open), it checks GitHub Releases for a newer version and downloads it silently in the background. You can also click **Check for Updates…** anytime from the system tray menu.
+- **One-click restart when ready:** Once downloaded, an in-app **Update ready — Restart & Update** banner appears at the top of the window (and a **Restart to Install Update** item appears in the system tray menu). Clicking it cleanly stops the local engine, applies the update, and relaunches the app.
+- **Or install on next quit:** If you dismiss the banner (for example while armed local price triggers are active), the update installs automatically the next time you **fully quit** the app (**`Cmd+Q`** on macOS or **Quit Better Robinhood** in the tray menu — closing the window only minimizes it to the tray so local triggers stay running).
+- **Supported auto-update installers:** macOS (`.dmg`, Apple signed & notarized), Windows (`.exe` NSIS), and Linux (`.AppImage` and `.deb`; `.deb` updates prompt for system credentials via `pkexec`/`sudo` when applying, or you can upgrade manually with `sudo apt install`).
+
 ---
 
 ### Step 3 — Connect Robinhood & Start Trading (2 Minutes)

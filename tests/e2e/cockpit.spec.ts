@@ -323,12 +323,8 @@ test.describe('Better Robinhood E2E Suite', () => {
     await expect(btoAskBtn).toBeVisible();
     await btoAskBtn.click();
 
-    // Acknowledge 0DTE once for today's session (checkbox collapses immediately into `0DTE ✓` header pill!)
-    const ack0dteCheckbox = blade.getByLabel(/0DTE Contract/i);
-    if (await ack0dteCheckbox.isVisible()) {
-      await ack0dteCheckbox.click();
-      await expect(blade.getByText('0DTE ✓')).toBeVisible();
-    }
+    // 0DTE orders do NOT require a blocking acknowledgment checkbox
+    await expect(blade.getByLabel(/0DTE Contract/i)).toHaveCount(0);
 
     // Execute SAFE 2-step BTO submit (supports SMART default or LIMIT mode)
     const submitBtn = page.getByTestId('ticket-submit-btn');
@@ -406,11 +402,8 @@ test.describe('Better Robinhood E2E Suite', () => {
     expect(updatedAria).not.toBe(initialAria);
     expect(updatedPathD).not.toBe(initialPathD);
 
-    // Acknowledge 0DTE (if not already persisted in session)
-    const ack0dteCheckbox = blade.getByLabel(/0DTE Contract/i);
-    if (await ack0dteCheckbox.isVisible()) {
-      await ack0dteCheckbox.click();
-    }
+    // 0DTE STO does NOT require a blocking acknowledgment checkbox
+    await expect(blade.getByLabel(/0DTE Contract/i)).toHaveCount(0);
 
     // Submit STO order in SAFE 2-step mode
     const submitBtn = page.getByTestId('ticket-submit-btn');
@@ -1315,10 +1308,7 @@ test.describe('Better Robinhood E2E Suite', () => {
     // 2. Open a 1x LONG position via QuickTicket (ASK limit so it fills immediately in sim), then scale in with Holdings Buy 1
     await ticket.getByRole('button', { name: '1', exact: true }).click();
     await ticket.getByRole('button', { name: 'Limit', exact: true }).click();
-    const zeroDteCheckbox = ticket.getByRole('checkbox');
-    if ((await zeroDteCheckbox.count()) > 0 && (await zeroDteCheckbox.first().isVisible())) {
-      await zeroDteCheckbox.first().click();
-    }
+    await expect(ticket.getByLabel(/0DTE Contract/i)).toHaveCount(0);
     await ticket.getByRole('button', { name: /ASK/i }).first().click();
 
     const openRespPromise = page.waitForResponse(
@@ -1606,6 +1596,214 @@ test.describe('Better Robinhood E2E Suite', () => {
     const holdings = page.locator('section[aria-label="Live Holdings and Instant Exit Ladder"]');
     await holdings.getByRole('tab', { name: /Equities/i }).click();
     await expect(holdings.getByRole('button', { name: 'Trade Shares' }).first()).toBeVisible();
+
+    clean.assertClean();
+  });
+
+  test('16. Desktop Auto-Update Banner surfaces updates, supports Dark/Paper themes, dismiss/re-surface, armed-trigger notice, and restart error/success', async ({
+    page,
+  }) => {
+    const clean = attachCleanlinessListeners(page);
+
+    await page.addInitScript(() => {
+      type UpdateState =
+        | { status: 'idle' }
+        | {
+            status: 'downloaded';
+            version: string;
+            releaseName: string | null;
+            releaseDate: string | null;
+            installing: boolean;
+            error: string | null;
+          };
+      type RestartResult = { ok: true } | { ok: false; error: string };
+
+      let currentState: UpdateState = { status: 'idle' };
+      let nextRestartResult: RestartResult = { ok: true };
+      let restartCalls = 0;
+      const listeners = new Set<(state: UpdateState) => void>();
+
+      const bridge = {
+        isDesktop: true,
+        platform: 'darwin',
+        arch: 'arm64',
+        getUpdateState: async () => currentState,
+        onUpdateState: (listener: (state: UpdateState) => void) => {
+          listeners.add(listener);
+          return () => {
+            listeners.delete(listener);
+          };
+        },
+        restartToUpdate: async () => {
+          restartCalls += 1;
+          return nextRestartResult;
+        },
+      };
+
+      const helper = {
+        emitState: (state: UpdateState) => {
+          currentState = state;
+          for (const listener of listeners) {
+            listener(state);
+          }
+        },
+        setNextRestartResult: (res: RestartResult) => {
+          nextRestartResult = res;
+        },
+        getRestartCalls: () => restartCalls,
+      };
+
+      (window as unknown as Record<string, unknown>)['betterRobinhoodDesktop'] = bridge;
+      (window as unknown as Record<string, unknown>)['__brhTestUpdate'] = helper;
+    });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(baseUrl);
+    await expect(page.locator('header').getByText('MCP LIVE')).toBeVisible();
+
+    const banner = page.getByTestId('desktop-update-banner');
+    const restartBtn = page.getByTestId('desktop-update-restart-btn');
+    const dismissBtn = page.getByTestId('desktop-update-dismiss-btn');
+
+    // Idle state renders nothing
+    await expect(banner).toHaveCount(0);
+
+    // Push downloaded update v0.2.9
+    await page.evaluate(() => {
+      const h = (window as unknown as Record<string, { emitState: (s: unknown) => void }>)[
+        '__brhTestUpdate'
+      ];
+      h?.emitState({
+        status: 'downloaded',
+        version: '0.2.9',
+        releaseName: 'v0.2.9',
+        releaseDate: '2026-12-22T15:00:00Z',
+        installing: false,
+        error: null,
+      });
+    });
+
+    await expect(banner).toBeVisible();
+    await expect(banner).toHaveAttribute('role', 'status');
+    await expect(banner).toHaveAttribute('aria-live', 'polite');
+    await expect(banner).toContainText('Update v0.2.9 is ready to install.');
+    await expect(restartBtn).toBeEnabled();
+    await expect(restartBtn).toContainText('Restart & Update');
+    await assertZeroTopBarOverlap(page, '1440px with desktop update banner');
+
+    // Warm Paper theme parity check, then restore dark theme
+    const themeBtn = page.getByTestId('theme-toggle-btn');
+    await themeBtn.click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'paper');
+    const paperBg = await banner.evaluate((el) => window.getComputedStyle(el).backgroundColor);
+    expect(paperBg).toBe('rgb(220, 239, 235)');
+    await themeBtn.click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+
+    // Dismiss hides v0.2.9; re-emitting same version stays hidden; newer version re-surfaces
+    await dismissBtn.click();
+    await expect(banner).toHaveCount(0);
+
+    await page.evaluate(() => {
+      const h = (window as unknown as Record<string, { emitState: (s: unknown) => void }>)[
+        '__brhTestUpdate'
+      ];
+      h?.emitState({
+        status: 'downloaded',
+        version: '0.2.9',
+        releaseName: 'v0.2.9',
+        releaseDate: null,
+        installing: false,
+        error: null,
+      });
+    });
+    await expect(banner).toHaveCount(0);
+
+    await page.evaluate(() => {
+      const h = (window as unknown as Record<string, { emitState: (s: unknown) => void }>)[
+        '__brhTestUpdate'
+      ];
+      h?.emitState({
+        status: 'downloaded',
+        version: '0.2.10',
+        releaseName: 'v0.2.10',
+        releaseDate: null,
+        installing: false,
+        error: null,
+      });
+    });
+    await expect(banner).toBeVisible();
+    await expect(banner).toContainText('Update v0.2.10 is ready to install.');
+
+    // Verify armed local trigger pause notice (arm 1 trigger if none currently armed)
+    const holdings = page.locator('section[aria-label="Live Holdings and Instant Exit Ladder"]');
+    let armedLocally = false;
+    const hasArmedAlready = await banner
+      .getByText(/Restart briefly pauses \d+ armed local trigger/i)
+      .isVisible()
+      .catch(() => false);
+    if (!hasArmedAlready) {
+      await holdings.getByRole('tab', { name: /Options/i }).click();
+      const triggerBtn = holdings
+        .getByRole('button', { name: /Set underlying price trigger/i })
+        .first();
+      await expect(triggerBtn).toBeVisible();
+      await triggerBtn.click();
+      const triggerDialog = page.getByRole('dialog', { name: /Underlying price triggers/i });
+      await expect(triggerDialog).toBeVisible();
+      await triggerDialog.getByRole('button', { name: '+1%' }).first().click();
+      const createResp = page.waitForResponse(
+        (res) => res.url().includes('/api/v1/triggers') && res.request().method() === 'POST',
+      );
+      await triggerDialog.getByTestId('arm-trigger-btn').click();
+      expect((await createResp).status()).toBe(201);
+      armedLocally = true;
+    }
+
+    await expect(banner).toContainText(/Restart briefly pauses \d+ armed local trigger/i);
+
+    if (armedLocally) {
+      const cancelResp = page.waitForResponse(
+        (res) => res.url().includes('/api/v1/triggers/') && res.request().method() === 'DELETE',
+      );
+      await holdings.locator('button[title*="Cancel trigger"]').first().click();
+      expect((await cancelResp).status()).toBe(200);
+    }
+
+    // Restart error switches banner to alert/assertive and keeps retry button enabled
+    await page.evaluate(() => {
+      const h = (
+        window as unknown as Record<string, { setNextRestartResult: (r: unknown) => void }>
+      )['__brhTestUpdate'];
+      h?.setNextRestartResult({ ok: false, error: 'Installer verification failed' });
+    });
+    await restartBtn.click();
+    await expect(banner).toHaveAttribute('role', 'alert');
+    await expect(banner).toHaveAttribute('aria-live', 'assertive');
+    await expect(banner).toContainText(
+      'Update v0.2.10 could not start: Installer verification failed',
+    );
+    await expect(restartBtn).toBeEnabled();
+
+    // Successful restart locks button into Restarting… state and hides dismiss button
+    await page.evaluate(() => {
+      const h = (
+        window as unknown as Record<string, { setNextRestartResult: (r: unknown) => void }>
+      )['__brhTestUpdate'];
+      h?.setNextRestartResult({ ok: true });
+    });
+    await restartBtn.click();
+    await expect(restartBtn).toBeDisabled();
+    await expect(restartBtn).toContainText('Restarting…');
+    await expect(dismissBtn).toHaveCount(0);
+
+    const restartCalls = await page.evaluate(() => {
+      const h = (window as unknown as Record<string, { getRestartCalls: () => number }>)[
+        '__brhTestUpdate'
+      ];
+      return h?.getRestartCalls() ?? 0;
+    });
+    expect(restartCalls).toBe(2);
 
     clean.assertClean();
   });

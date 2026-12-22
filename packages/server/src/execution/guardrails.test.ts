@@ -611,7 +611,7 @@ describe('evaluateOrderGuards', () => {
       );
     });
 
-    it('blocks when market is closed (weekend or holiday) and enforces 0DTE ack gate', () => {
+    it('blocks when market is closed (weekend or holiday) and warns non-blockingly on 0DTE', () => {
       const weekend = evaluateOrderGuards(
         makeBaseInput({
           nowMs: WEEKEND_NOW_MS,
@@ -630,17 +630,21 @@ describe('evaluateOrderGuards', () => {
       expect(holiday.allowed).toBe(false);
       expect(holiday.checks.some((c) => c.code === 'MARKET_CLOSED')).toBe(true);
 
-      // 0DTE contract on 2026-06-16 requires explicit ack0dte
-      const zeroDteBlocked = evaluateOrderGuards(
+      // 0DTE contract on 2026-06-16 emits a non-blocking warning even without ack0dte and with persisted require0dteAck=true
+      const zeroDteWarnOnly = evaluateOrderGuards(
         makeBaseInput({
+          policy: makeLivePolicy({ require0dteAck: true }),
           quote: makeQuote({ expirationDate: '2026-06-16' }),
           intent: makeIntent({ expirationDate: '2026-06-16', ack0dte: false }),
         }),
       );
-      expect(zeroDteBlocked.allowed).toBe(false);
-      expect(zeroDteBlocked.checks.some((c) => c.code === 'ZERO_DTE_ACK_REQUIRED' && c.requiresAck === '0DTE')).toBe(
-        true,
-      );
+      expect(zeroDteWarnOnly.allowed).toBe(true);
+      expect(
+        zeroDteWarnOnly.checks.some(
+          (c) => c.code === 'ZERO_DTE_ACKNOWLEDGED' && c.severity === 'WARN' && c.allowed,
+        ),
+      ).toBe(true);
+      expect(zeroDteWarnOnly.checks.some((c) => c.code === 'ZERO_DTE_ACK_REQUIRED')).toBe(false);
 
       const zeroDteAllowed = evaluateOrderGuards(
         makeBaseInput({

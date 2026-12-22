@@ -6968,13 +6968,12 @@ export class ExecutionEngine {
     }
 
     const has0dteLeg = intent.legs.some((l) => computeDte(l.expirationDate, nowMs) === 0);
-    if (has0dteLeg && policy.require0dteAck && !intent.ack0dte) {
+    if (has0dteLeg) {
       checks.push({
-        allowed: false,
-        code: GUARD_CHECK_CODES.ZERO_DTE_ACK_REQUIRED,
-        severity: 'BLOCK',
-        message: 'Spread contains a 0DTE leg — acknowledge 0DTE risk before submitting.',
-        requiresAck: '0DTE',
+        allowed: true,
+        code: GUARD_CHECK_CODES.ZERO_DTE_ACKNOWLEDGED,
+        severity: 'WARN',
+        message: 'Spread contains a 0DTE leg expiring today.',
       });
     }
 

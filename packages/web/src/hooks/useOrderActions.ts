@@ -1,7 +1,6 @@
 import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
 import {
   computeSideFavorableMidSubCents,
-  getEasternParts,
   resolveOptionSessionRouting,
   roundToTick,
   TERMINAL_ORDER_STATES,
@@ -108,7 +107,6 @@ export interface UseOrderActionsOptions {
   setFlatteningOptionIds: Dispatch<SetStateAction<ReadonlySet<string>>>;
   setPendingCancels: Dispatch<SetStateAction<Set<string>>>;
   setPendingWalks: Dispatch<SetStateAction<Map<string, number>>>;
-  handleAddToPosition: (pos: OptionPosition) => void;
   triggerRowFlash: (optionId: string, kind: RowFlashKind) => void;
   pushToast: (level: ToastItem['level'], title: string, detail?: string) => void;
 }
@@ -139,7 +137,6 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
     setFlatteningOptionIds,
     setPendingCancels,
     setPendingWalks,
-    handleAddToPosition,
     triggerRowFlash,
     pushToast,
   } = opts;
@@ -366,16 +363,6 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         'nearest',
       );
 
-      let ack0dte = isClose;
-      if (!ack0dte) {
-        try {
-          const today = getEasternParts(nowMs).dateStr;
-          ack0dte = window.sessionStorage.getItem(`rh_cockpit_0dte_ack_${today}`) === 'true';
-        } catch {
-          ack0dte = false;
-        }
-      }
-
       const allowMktFallback =
         !routing.marketOrdersBlocked &&
         smartFallbackToMarketRef.current &&
@@ -395,7 +382,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         timeInForce: 'gfd',
         marketHours: routing.marketHours,
         skipBrokerReview: true,
-        ack0dte,
+        ack0dte: true,
         ackWideSpread: true,
         ackCollarOverride: false,
         smartMaxSteps: smartFastPaceRef.current ? 2 : 3,
@@ -465,24 +452,6 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         );
         return;
       }
-      let ack0dte = pos.dte > 0 || !snap.policy.require0dteAck;
-      if (!ack0dte) {
-        try {
-          const today = getEasternParts(nowMs).dateStr;
-          ack0dte = window.sessionStorage.getItem(`rh_cockpit_0dte_ack_${today}`) === 'true';
-        } catch {
-          ack0dte = false;
-        }
-      }
-      if (!ack0dte) {
-        handleAddToPosition(pos);
-        pushToast(
-          'warning',
-          'Acknowledge 0DTE Risk First',
-          'Check the 0DTE risk confirmation once for today in the Order Blade before buying.',
-        );
-        return;
-      }
       const buyOrderType: OrderExecutionType =
         peg === 'MKT' ? 'market' : peg === 'SMART' ? 'smart_chase' : 'limit';
       const rawPx =
@@ -516,7 +485,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         timeInForce: 'gfd',
         marketHours: routing.marketHours,
         skipBrokerReview: true,
-        ack0dte,
+        ack0dte: true,
         ackWideSpread: true,
         ackCollarOverride: false,
         smartMaxSteps: smartFastPaceRef.current ? 2 : 3,
@@ -528,7 +497,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
       };
       await handleSubmitOrder(generateUuidV4(), intent);
     },
-    [handleAddToPosition, handleSubmitOrder, isFrozenQuotes, pushToast],
+    [handleSubmitOrder, isFrozenQuotes, pushToast],
   );
 
   const handleQuickExit = useCallback(

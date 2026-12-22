@@ -31,6 +31,8 @@ import {
   type RowFlashKind,
 } from './components/HoldingsPanel';
 import { ToastStack, type ToastItem } from './components/ToastStack';
+import { DesktopUpdateBanner } from './components/DesktopUpdateBanner';
+import { useDesktopUpdate } from './hooks/useDesktopUpdate';
 import {
   QuickTicket,
   SMART_FALLBACK_MKT_STORAGE_KEY,
@@ -449,6 +451,7 @@ export const App: React.FC = () => {
   const [activePresetId, setActivePresetId] = useState<string | null>(null);
   const [workspacePresetNonce, setWorkspacePresetNonce] = useState<number>(0);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const desktopUpdate = useDesktopUpdate();
 
   // Refs for hot React.memo callbacks, SWR chain cache, and race guards
   const ticketRef = useRef<QuickTicketHandle | null>(null);
@@ -2356,7 +2359,6 @@ export const App: React.FC = () => {
     setFlatteningOptionIds,
     setPendingCancels,
     setPendingWalks,
-    handleAddToPosition,
     triggerRowFlash,
     pushToast,
   });
@@ -3028,6 +3030,17 @@ export const App: React.FC = () => {
           </button>
         </div>
       ) : null}
+
+      {/* Desktop Auto-Update Ready Banner (Electron packaged builds only) */}
+      <DesktopUpdateBanner
+        state={desktopUpdate.state}
+        visible={desktopUpdate.visible}
+        armedTriggerCount={armedTriggerCount}
+        onRestartToUpdate={() => {
+          void desktopUpdate.restartToUpdate();
+        }}
+        onDismiss={desktopUpdate.dismiss}
+      />
 
       {/* Compact <1100px 3-Tab Switcher (Desk only — sits above workspace & toast stack) */}
       {workspaceView === 'desk' && (

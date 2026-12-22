@@ -11,7 +11,6 @@ import {
   computeSideFavorableMidSubCents,
   computeSpreadBps,
   EQUITY_MIN_TICKS,
-  getEasternParts,
   getEquityMarketSessionStatus,
   getTickForPrice,
   PENNY_MIN_TICKS,
@@ -152,7 +151,6 @@ type PendingConfirm =
 interface StatusPill {
   tone: 'warn' | 'error' | 'info' | 'ok';
   text: string;
-  offer0dteAck?: boolean;
 }
 
 interface EquityLadderRow {
@@ -177,22 +175,6 @@ const MIN_DOM_SPLIT_PCT = 35;
 const MAX_DOM_SPLIT_PCT = 80;
 const CONFIRM_TIMEOUT_MS = 10_000;
 const CONFIRM_ANTIBOUNCE_MS = 180;
-
-function readSession0DteAck(todayDate: string): boolean {
-  try {
-    return window.sessionStorage.getItem(`rh_cockpit_0dte_ack_${todayDate}`) === 'true';
-  } catch {
-    return false;
-  }
-}
-
-function writeSession0DteAck(todayDate: string, value: boolean): void {
-  try {
-    window.sessionStorage.setItem(`rh_cockpit_0dte_ack_${todayDate}`, value ? 'true' : 'false');
-  } catch {
-    // ignore storage errors
-  }
-}
 
 function formatEquityQty(qty: number): string {
   if (!Number.isFinite(qty)) return '0';
@@ -257,13 +239,10 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
 
     const rawNowMs = snapshot?.serverNowMs ?? Date.now();
     const nowMs = Math.floor(rawNowMs / 60_000) * 60_000;
-    const todayDate = useMemo(() => getEasternParts(nowMs).dateStr, [nowMs]);
-
     const [qty, setQty] = useState<number>(() => (mode === 'equity' ? 100 : 1));
     const [qtyDraft, setQtyDraft] = useState<string>(() => (mode === 'equity' ? '100' : '1'));
     const [template, setTemplate] = useState<OrderTemplate>('Single');
     const [autoSend, setAutoSend] = useState<boolean>(false);
-    const [ack0dte, setAck0dte] = useState<boolean>(() => readSession0DteAck(todayDate));
     const [mainView, setMainView] = useState<RightPanelView>('AT');
     const [showAt, setShowAt] = useState<boolean>(true);
     const [showTs, setShowTs] = useState<boolean>(false);
@@ -307,7 +286,6 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       (
         tone: StatusPill['tone'],
         text: string,
-        opts?: { offer0dteAck?: boolean },
       ) => {
         if (statusTimerRef.current !== null) {
           clearTimeout(statusTimerRef.current);
@@ -315,7 +293,6 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         setStatusPill({
           tone,
           text,
-          offer0dteAck: opts?.offer0dteAck,
         });
         statusTimerRef.current = setTimeout(() => {
           statusTimerRef.current = null;
@@ -337,10 +314,6 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         dragCleanupRef.current?.();
       };
     }, []);
-
-    useEffect(() => {
-      setAck0dte(readSession0DteAck(todayDate));
-    }, [todayDate]);
 
     useEffect(() => {
       setSymbolDraft(equitySymbol);
@@ -383,7 +356,6 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       isLiveMode,
       isFrozenQuotes,
       activeAccountNumber,
-      ack0dte,
       position?.optionId,
       position?.positionType,
       position?.quantity,
@@ -504,7 +476,6 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
 
     const dte = quote ? computeDte(quote.expirationDate, nowMs) : 1;
     const is0Dte = mode === 'option' && Boolean(quote) && dte <= 0;
-    const requires0DteAckForOpen = is0Dte && (policy?.require0dteAck ?? true);
     const spreadBps = quote ? computeSpreadBps(quote.bidSubCents, quote.askSubCents) : 0;
     const isWideSpread =
       mode === 'option' &&
@@ -1225,11 +1196,6 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           return;
         }
 
-        const isClose = action === 'STC' || action === 'BTC';
-        if (!isClose && requires0DteAckForOpen && !ack0dte) {
-          flashStatus('warn', '0DTE open requires 0DTE Ack', { offer0dteAck: true });
-          return;
-        }
         if (quote.overnightStaleRth) {
           flashStatus('warn', 'Stale RTH quote — execution blocked awaiting 24/5 mark');
           return;
@@ -1285,7 +1251,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           timeInForce: 'gfd',
           marketHours: isExtendedCurb ? 'regular_curb_hours' : 'regular_hours',
           skipBrokerReview: true,
-          ack0dte: isClose ? true : ack0dte,
+          ack0dte: true,
           ackWideSpread: true,
           ackCollarOverride: params.ackCollarOverride ?? false,
           smartMaxSteps: smartFastPace ? 2 : 3,
@@ -1304,6 +1270,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         const label = `${action} ${intent.quantity}× ${typeTag}`;
 
         // Always keep 2-step inline confirmation for STO and opening MKT orders even when autoSend is checked
+        const isClose = action === 'STC' || action === 'BTC';
         const mustConfirm = action === 'STO' || (!isClose && params.orderType === 'market');
 
         if (canDirectFire && !mustConfirm) {
@@ -1324,8 +1291,6 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         quote,
         activeAccountNumber,
         resolveOptionAction,
-        requires0DteAckForOpen,
-        ack0dte,
         allowMarketOrders,
         isExtendedCurb,
         isMarketDisabledOutsideRth,
@@ -2229,20 +2194,14 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                 triggerClassName="font-medium"
               />
 
-              {mode === 'option' && is0Dte && requires0DteAckForOpen && (
-                <label className="inline-flex items-center gap-1 cursor-pointer text-2xs font-medium text-[#E6C27D] shrink-0 whitespace-nowrap">
-                  <input
-                    type="checkbox"
-                    checked={ack0dte}
-                    onChange={(e) => {
-                      const next = e.target.checked;
-                      setAck0dte(next);
-                      writeSession0DteAck(todayDate, next);
-                    }}
-                    className="w-3 h-3 shrink-0"
-                  />
-                  <span>0DTE</span>
-                </label>
+              {mode === 'option' && is0Dte && (
+                <span
+                  role="status"
+                  title="0DTE contract expires today"
+                  className="inline-flex items-center px-1.5 py-px rounded-[4px] bg-[#D4A14B]/12 border border-[#D4A14B]/35 text-2xs font-medium text-[#E6C27D] shrink-0 whitespace-nowrap"
+                >
+                  0DTE
+                </span>
               )}
 
               {mode === 'option' && isWideSpread && (
@@ -2364,19 +2323,6 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                 {privacyMode ? redactSensitiveMessage(statusPill.text) : statusPill.text}
               </span>
               <div className="flex items-center gap-1 shrink-0">
-                {statusPill.offer0dteAck && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAck0dte(true);
-                      writeSession0DteAck(todayDate, true);
-                      setStatusPill(null);
-                    }}
-                    className="px-1.5 py-px rounded-[4px] bg-[#332714] border border-[#D4A14B]/45 text-[#E6C27D] font-semibold text-2xs"
-                  >
-                    Allow 0DTE
-                  </button>
-                )}
                 <button
                   type="button"
                   onClick={() => setStatusPill(null)}

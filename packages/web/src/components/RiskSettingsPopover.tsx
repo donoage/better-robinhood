@@ -174,7 +174,7 @@ export const RiskSettingsPopover: React.FC<RiskSettingsPopoverProps> = ({
         maxContractsPerOrder: p.maxContractsPerOrder,
         allowShortOptions: p.allowShortOptions,
         allowMarketOrders: p.allowMarketOrders,
-        require0dteAck: p.require0dteAck,
+        require0dteAck: false,
         spreadWarningBps: p.spreadWarningBps,
         armedDefaultTrigger: p.armedDefaultTrigger,
         armedAutoDisarmSec: p.armedAutoDisarmSec,
@@ -455,15 +455,6 @@ export const RiskSettingsPopover: React.FC<RiskSettingsPopoverProps> = ({
             checked={draft.allowMarketOrders}
             onChange={(e) => setDraft((d) => ({ ...d, allowMarketOrders: e.target.checked }))}
             className="checked:bg-[#D4A14B] checked:border-[#D4A14B] w-4 h-4"
-          />
-        </label>
-        <label className="flex items-center justify-between gap-2 cursor-pointer">
-          <span className="text-[#8F95A0]">Require 0DTE acknowledgment checkbox</span>
-          <input
-            type="checkbox"
-            checked={draft.require0dteAck}
-            onChange={(e) => setDraft((d) => ({ ...d, require0dteAck: e.target.checked }))}
-            className="w-4 h-4"
           />
         </label>
       </div>

@@ -5,7 +5,6 @@ import {
   computeSideFavorableMidSubCents,
   computeSpreadBps,
   formatCentsDisplay,
-  getEasternParts,
   getTickForPrice,
   resolveOptionSessionRouting,
   roundToTick,
@@ -104,22 +103,6 @@ export interface TradeLadderProps {
   onCloseBlade?: () => void;
 }
 
-function readSession0DteAck(todayDate: string): boolean {
-  try {
-    return window.sessionStorage.getItem(`rh_cockpit_0dte_ack_${todayDate}`) === 'true';
-  } catch {
-    return false;
-  }
-}
-
-function writeSession0DteAck(todayDate: string, value: boolean): void {
-  try {
-    window.sessionStorage.setItem(`rh_cockpit_0dte_ack_${todayDate}`, value ? 'true' : 'false');
-  } catch {
-    // ignore storage errors
-  }
-}
-
 const LADDER_CONFIRM_TIMEOUT_MS = 10_000;
 const LADDER_CONFIRM_ANTIBOUNCE_MS = 180;
 
@@ -175,10 +158,6 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     const serverNowMinuteMs = snapshot?.serverNowMs
       ? Math.floor(snapshot.serverNowMs / 60_000) * 60_000
       : 0;
-    const todayDate = useMemo(
-      () => getEasternParts(serverNowMinuteMs || Date.now()).dateStr,
-      [serverNowMinuteMs],
-    );
 
     const [clickMode, setClickMode] = useState<LadderClickMode>('AUTO');
     const [ocoTpOffsetSubCents, setOcoTpOffsetSubCents] = useState<number>(2000); // +$0.20
@@ -188,7 +167,6 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     const [trailPercentBps, setTrailPercentBps] = useState<number>(1000); // 10%
     const [qtyInputText, setQtyInputText] = useState<string>(() => String(quantity));
     const [isEditingQty, setIsEditingQty] = useState<boolean>(false);
-    const [ack0dte, setAck0dte] = useState<boolean>(() => readSession0DteAck(todayDate));
     const [confirmEnableLive, setConfirmEnableLive] = useState<boolean>(false);
 
     // Anchor price & dynamic top/bottom expansion for the vertical ladder; kept stable while hovering
@@ -377,11 +355,6 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       }
     }, [quantity, isEditingQty]);
 
-    // Refresh session 0DTE ack if trading date rolls over
-    useEffect(() => {
-      setAck0dte(readSession0DteAck(todayDate));
-    }, [todayDate]);
-
     const minTicks = quote?.minTicks ?? {
       belowTickSubCents: 100,
       aboveTickSubCents: 100,
@@ -427,7 +400,6 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
 
     const dte = quote ? computeDte(quote.expirationDate, serverNowMinuteMs || Date.now()) : 1;
     const is0Dte = dte <= 0;
-    const requires0DteAckForOpen = is0Dte && (policy?.require0dteAck ?? true);
 
     const spreadBps = quote ? computeSpreadBps(quote.bidSubCents, quote.askSubCents) : 0;
     const isOvernightStaleRth = Boolean(quote?.overnightStaleRth);
@@ -883,7 +855,6 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       }): SingleLegOrderIntent | null => {
         const acct = params.accountNumber ?? activeAccountNumber;
         if (!quote || !acct) return null;
-        const isClose = params.action === 'STC' || params.action === 'BTC';
         const effectiveQty = Math.max(1, Math.trunc(params.qty ?? quantity));
         return {
           accountNumber: acct,
@@ -899,7 +870,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
           timeInForce: 'gfd',
           marketHours: isExtendedCurb ? 'regular_curb_hours' : 'regular_hours',
           skipBrokerReview: true,
-          ack0dte: isClose ? true : ack0dte,
+          ack0dte: true,
           ackWideSpread: true,
           ackCollarOverride: params.ackCollarOverride ?? false,
           smartMaxSteps: smartFastPace ? 2 : 3,
@@ -916,7 +887,6 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         minTickFloor,
         isExtendedCurb,
         isMarketDisabledOutsideRth,
-        ack0dte,
         smartFastPace,
         smartFallbackToMarket,
         allowMarketOrders,
@@ -1385,14 +1355,6 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
           return 'Stale RTH quote — execution blocked awaiting live 24/5 mark';
         }
         if (resolved.blockedReason) return resolved.blockedReason;
-        const isOpeningOrder =
-          resolved.action === 'BTO' ||
-          resolved.action === 'STO' ||
-          resolved.triggerRole === 'ENTRY_BUY' ||
-          resolved.triggerRole === 'ENTRY_SELL';
-        if (isOpeningOrder && requires0DteAckForOpen && !ack0dte) {
-          return 'Acknowledge 0DTE risk first';
-        }
         if (resolved.kind === 'MARKET') {
           if (!allowMarketOrders) return 'Market orders disabled in Risk Settings';
           if (isMarketDisabledOutsideRth) {
@@ -1413,8 +1375,6 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         isLiveMode,
         isFrozenQuotes,
         isOvernightStaleRth,
-        requires0DteAckForOpen,
-        ack0dte,
         allowMarketOrders,
         isMarketDisabledOutsideRth,
       ],
@@ -1801,11 +1761,6 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
           showNotice('warn', blockedReason);
           return;
         }
-        const isOpeningOrder = action === 'BTO' || action === 'STO';
-        if (isOpeningOrder && requires0DteAckForOpen && !ack0dte) {
-          showNotice('warn', 'Acknowledge 0DTE risk first');
-          return;
-        }
         const hasGthLiveMark = isOvernightMarkOnly && quote.markSubCents > 0;
         const hasSideNbbo = side === 'buy' ? safeAskSubCents > 0 : safeBidSubCents > 0;
         if (!hasGthLiveMark && !hasSideNbbo) {
@@ -1860,8 +1815,6 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         isOvernightStaleRth,
         isOvernightMarkOnly,
         resolveLimitAction,
-        requires0DteAckForOpen,
-        ack0dte,
         safeAskSubCents,
         safeBidSubCents,
         buildOrderIntent,
@@ -2058,14 +2011,6 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         setQtyInputText(String(quantity));
       }
     }, [qtyInputText, quantity, onChangeQuantity]);
-
-    const handleToggle0DteAck = useCallback(
-      (checked: boolean) => {
-        setAck0dte(checked);
-        writeSession0DteAck(todayDate, checked);
-      },
-      [todayDate],
-    );
 
     const handleInlineEnableLive = useCallback(() => {
       if (isSim || confirmEnableLive) {
@@ -2504,8 +2449,6 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     const maxBookSize = Math.max(1, quote.bidSize ?? 0, quote.askSize ?? 0);
     const hasPosition = Boolean(position && position.quantity > 0);
     const isLongPos = position?.positionType === 'long';
-    const show0DteAckPill = requires0DteAckForOpen && ack0dte;
-    const show0DteAckGate = requires0DteAckForOpen && !ack0dte;
 
     const marketButtonsDisabled =
       busy ||
@@ -2553,7 +2496,6 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                 className: 'text-[#33B8AB]',
                 title: 'ARMED 1-Click Direct (STO, opening MKT, and Flatten still require 220ms hold)',
               };
-    const showTopFloatingGates = !isLadderLockedRo && show0DteAckGate;
 
     return (
       <section
@@ -2606,15 +2548,11 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
               <span className="font-mono-num text-data text-[#858C98] font-medium shrink-0">
                 {expNumeric}
               </span>
-              {show0DteAckPill ? (
+              {is0Dte ? (
                 <span
-                  title="0DTE same-day expiration risk acknowledged for today's session"
-                  className="px-1.5 py-px rounded-[4px] font-mono-num text-2xs font-bold bg-[#26A69A]/14 text-[#A7E6DF] border border-[#26A69A]/35 shrink-0"
+                  title="0DTE contract expires today"
+                  className="px-1.5 py-px rounded-[4px] font-mono-num text-2xs font-bold bg-[#D4A14B]/14 text-[#E8C684] border border-[#D4A14B]/35 shrink-0"
                 >
-                  0DTE ✓
-                </span>
-              ) : is0Dte ? (
-                <span className="px-1.5 py-px rounded-[4px] font-mono-num text-2xs font-bold bg-[#D4A14B]/14 text-[#E8C684] border border-[#D4A14B]/35 shrink-0">
                   {formatDteBadge(dte)}
                 </span>
               ) : (
@@ -3415,22 +3353,8 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
 
         {/* ZERO-SHIFT LADDER STAGE: transient banners/gates/offscreen indicators float as absolute overlays so price rows NEVER shift under a stationary cursor */}
         <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
-          {(showTopFloatingGates || pendingConfirm || movingItem || notice || offscreenAboveCount > 0) && (
+          {(pendingConfirm || movingItem || notice || offscreenAboveCount > 0) && (
             <div className="pointer-events-none absolute top-0 inset-x-0 z-20 flex flex-col">
-              {showTopFloatingGates && show0DteAckGate && (
-                <div className="pointer-events-auto px-2.5 py-1.5 border-b border-[#D4A14B]/35 bg-[#241E14] flex items-center justify-between gap-2">
-                  <label className="inline-flex items-center gap-1.5 text-data text-[#E8C684] cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={ack0dte}
-                      onChange={(e) => handleToggle0DteAck(e.target.checked)}
-                      className="shrink-0"
-                    />
-                    <span>Acknowledge 0DTE expiration risk to open</span>
-                  </label>
-                </div>
-              )}
-
               {pendingConfirm ? (
                 <div
                   role="status"

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   isAllowedExternalUrl,
+  isAuthorizedDesktopIpcSender,
   isLocalAppUrl,
   loadDesktopBuildConfig,
   parseGitHubRepoSlug,
@@ -34,6 +35,49 @@ describe('Desktop shell security guards', () => {
     expect(isLocalAppUrl('http://127.0.0.1:41974/', 41973)).toBe(false);
     expect(isLocalAppUrl('http://localhost:41973/', 41973)).toBe(false);
     expect(isLocalAppUrl('https://127.0.0.1:41973/', 41973)).toBe(false);
+  });
+
+  it('authorizes desktop IPC strictly for the main window top frame on the bound loopback port', () => {
+    expect(
+      isAuthorizedDesktopIpcSender({
+        isMainWindowSender: true,
+        isMainFrame: true,
+        senderFrameUrl: 'http://127.0.0.1:41973/',
+        boundPort: 41973,
+      }),
+    ).toBe(true);
+    expect(
+      isAuthorizedDesktopIpcSender({
+        isMainWindowSender: false,
+        isMainFrame: true,
+        senderFrameUrl: 'http://127.0.0.1:41973/',
+        boundPort: 41973,
+      }),
+    ).toBe(false);
+    expect(
+      isAuthorizedDesktopIpcSender({
+        isMainWindowSender: true,
+        isMainFrame: false,
+        senderFrameUrl: 'http://127.0.0.1:41973/',
+        boundPort: 41973,
+      }),
+    ).toBe(false);
+    expect(
+      isAuthorizedDesktopIpcSender({
+        isMainWindowSender: true,
+        isMainFrame: true,
+        senderFrameUrl: 'data:text/html,splash',
+        boundPort: 41973,
+      }),
+    ).toBe(false);
+    expect(
+      isAuthorizedDesktopIpcSender({
+        isMainWindowSender: true,
+        isMainFrame: true,
+        senderFrameUrl: 'http://127.0.0.1:41973/',
+        boundPort: null,
+      }),
+    ).toBe(false);
   });
 
   it('parses structured READY IPC lines and ignores regular stdout logs', () => {

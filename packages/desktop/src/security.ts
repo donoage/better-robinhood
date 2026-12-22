@@ -137,6 +137,23 @@ export function isLocalAppUrl(rawUrl: string, boundPort: number): boolean {
   }
 }
 
+export interface IpcSenderCheckInput {
+  isMainWindowSender: boolean;
+  isMainFrame: boolean;
+  senderFrameUrl: string | null | undefined;
+  boundPort: number | null;
+}
+
+/**
+ * Validates that an Electron IPC request originates strictly from the primary
+ * BrowserWindow's top-level frame served from our bound loopback BFF origin.
+ */
+export function isAuthorizedDesktopIpcSender(input: IpcSenderCheckInput): boolean {
+  if (!input.isMainWindowSender || !input.isMainFrame) return false;
+  if (input.boundPort === null || !input.senderFrameUrl) return false;
+  return isLocalAppUrl(input.senderFrameUrl, input.boundPort);
+}
+
 export function resolvePlatformUpdateSlug(
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,

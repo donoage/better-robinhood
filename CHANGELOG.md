@@ -2,6 +2,17 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.9] — 2026-12-22
+
+### Desktop Auto-Updates & UX
+- **In-App "Update Ready — Restart & Update" Banner:** Wired `electron-updater` downloaded-update events over a main-frame loopback-validated IPC bridge (`desktop:update:*`) to a dismissible top banner (`DesktopUpdateBanner`) with Dark & Warm Paper theme parity, armed local trigger pause notice, retryable error state, and safe single-flight restart.
+- **System Tray Update Controls & Safe Teardown:** Added **Check for Updates…** and **Restart to Install Update (vX.Y.Z)** actions to the Electron tray menu, gated macOS update readiness on native Squirrel.Mac signature verification with an upper-bound watchdog, and sequenced clean local BFF shutdown + single-instance lock release before `quitAndInstall` (with `autoInstallOnAppQuit` safety teardown on install errors).
+- **Documentation:** Documented local-first GitHub Releases auto-update behavior, in-app/tray restart flow, and installer coverage across `README.md` and `docs/architecture.md`.
+
+### Execution & Order UX
+- **Non-Blocking 0DTE Risk Warnings:** Removed the blocking 0DTE acknowledgment checkbox requirement across `QuickTicket`, `TradeLadder`, `TosActiveTraderCell`, `SpreadBuilderModal`, Holdings quick-buy/direct-ladder actions, `RiskSettingsPopover`, and server guardrails (`guardrails.ts`, `executionEngine.ts`). 0DTE contracts and spreads continue to display non-blocking `0DTE` badges/warnings while all other safety gates (expired contracts, short-option policy, opening market/STO holds, crossed quotes, stale overnight RTH quotes, and contract caps) remain enforced.
+- **Quieter In-Flight Contract Lock (`QuickTicket`):** Replaced the transient red `Contract has an in-flight order or active saga` footer error flash during normal order submits and SMART Chase walks with a disabled `Working…` button state, while keeping duplicate-order locking and surfacing explicit red alerts only when an order requires manual intervention (`NEEDS_MANUAL_INTERVENTION`).
+
 ## [0.2.8] — 2026-12-21
 
 ### UI & Editorial Controls

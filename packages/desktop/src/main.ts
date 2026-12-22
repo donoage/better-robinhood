@@ -11,9 +11,22 @@ import {
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, dialog, Menu, nativeImage, safeStorage, session, shell, Tray } from 'electron';
 import {
-  computeJitteredDelayMs,
+  app,
+  autoUpdater as nativeElectronAutoUpdater,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeImage,
+  safeStorage,
+  session,
+  shell,
+  Tray,
+  type IpcMainInvokeEvent,
+  type MenuItemConstructorOptions,
+} from 'electron';
+import {
   createBeforeQuitHandler,
   createBffStopController,
   focusWindowIfAlive,
@@ -21,23 +34,32 @@ import {
 } from './lifecycle.js';
 import {
   isAllowedExternalUrl,
+  isAuthorizedDesktopIpcSender,
   isLocalAppUrl,
   loadDesktopBuildConfig,
   parseReadyIpcLine,
   resolvePlatformUpdateSlug,
   sanitizeChildEnv,
-  type DesktopBuildConfig,
   type ReadyIpcMessage,
 } from './security.js';
 import { buildDesktopSplashDataUrl } from './splashHtml.js';
 import { TRAY_ICON_1X_PNG_B64, TRAY_ICON_2X_PNG_B64 } from './trayIcon.js';
+import {
+  createDesktopUpdateController,
+  DESKTOP_UPDATE_CHANNELS,
+  type DesktopUpdateController,
+  type DesktopUpdateState,
+  type RestartToUpdateResult,
+} from './updater.js';
 
 const currentDir = dirname(fileURLToPath(import.meta.url));
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let bffChild: ChildProcess | null = null;
 let bffReady: ReadyIpcMessage | null = null;
-let updateRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let updateController: DesktopUpdateController | null = null;
+let autoUpdateConfigured = false;
+let manualCheckInFlight = false;
 let isQuitting = false;
 
 function resolveServerEntryPath(): string {
@@ -223,53 +245,53 @@ const stopLocalBff = createBffStopController({
     }
   },
   clearUpdateTimer: () => {
-    if (updateRetryTimer) {
-      clearTimeout(updateRetryTimer);
-      updateRetryTimer = null;
-    }
+    updateController?.stop();
   },
 });
 
-async function tryCheckForUpdates(config: DesktopBuildConfig): Promise<boolean> {
-  if (!app.isPackaged || !config.githubUpdateRepo) return true;
-  const slug = resolvePlatformUpdateSlug();
-  if (!slug) return true;
-  try {
-    const { autoUpdater } = await import('electron-updater');
-    autoUpdater.autoDownload = true;
-    autoUpdater.autoInstallOnAppQuit = true;
-    autoUpdater.requestHeaders = null;
-    autoUpdater.setFeedURL({
-      provider: 'github',
-      owner: config.githubUpdateRepo.owner,
-      repo: config.githubUpdateRepo.repo,
-    });
-    const result = await autoUpdater.checkForUpdates();
-    if (result?.downloadPromise) {
-      await result.downloadPromise;
-    }
-    return true;
-  } catch {
-    return false;
-  }
+function formatUpdateVersionTag(version: string): string {
+  return version.startsWith('v') || version.startsWith('V') ? version : `v${version}`;
 }
 
-const UPDATE_RETRY_DELAY_MS = 5 * 60_000;
-const UPDATE_POLL_INTERVAL_MS = 60 * 60_000;
+function isAuthorizedIpcEvent(event: IpcMainInvokeEvent): boolean {
+  const mainContents = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null;
+  const senderFrame = event.senderFrame;
+  return isAuthorizedDesktopIpcSender({
+    isMainWindowSender: Boolean(mainContents && event.sender === mainContents),
+    isMainFrame: Boolean(mainContents && senderFrame && senderFrame === mainContents.mainFrame),
+    senderFrameUrl: senderFrame?.url ?? null,
+    boundPort: bffReady?.port ?? null,
+  });
+}
 
-function scheduleAutoUpdater(config: DesktopBuildConfig): void {
-  if (!app.isPackaged || !config.githubUpdateRepo) return;
-  const runCheck = () => {
-    if (isQuitting) return;
-    void tryCheckForUpdates(config).then((checked) => {
-      if (isQuitting) return;
-      const baseDelayMs = checked ? UPDATE_POLL_INTERVAL_MS : UPDATE_RETRY_DELAY_MS;
-      const nextDelayMs = computeJitteredDelayMs(baseDelayMs, 0.2);
-      updateRetryTimer = setTimeout(runCheck, nextDelayMs);
-      updateRetryTimer.unref();
-    });
-  };
-  runCheck();
+function broadcastUpdateState(state: DesktopUpdateState): void {
+  refreshTrayMenu(state);
+  if (!mainWindow || mainWindow.isDestroyed() || !bffReady) return;
+  const currentUrl = mainWindow.webContents.getURL();
+  if (!isLocalAppUrl(currentUrl, bffReady.port)) return;
+  mainWindow.webContents.send(DESKTOP_UPDATE_CHANNELS.stateChanged, state);
+}
+
+function registerDesktopUpdateIpc(): void {
+  ipcMain.handle(DESKTOP_UPDATE_CHANNELS.getState, (event): DesktopUpdateState => {
+    if (!isAuthorizedIpcEvent(event)) {
+      return { status: 'idle' };
+    }
+    return updateController?.getState() ?? { status: 'idle' };
+  });
+
+  ipcMain.handle(
+    DESKTOP_UPDATE_CHANNELS.restartToInstall,
+    async (event): Promise<RestartToUpdateResult> => {
+      if (!isAuthorizedIpcEvent(event)) {
+        return { ok: false, error: 'Unauthorized IPC sender.' };
+      }
+      if (!updateController) {
+        return { ok: false, error: 'Auto-updater is not initialized.' };
+      }
+      return updateController.restartToInstall();
+    },
+  );
 }
 
 function createMainWindow(): BrowserWindow {
@@ -327,17 +349,87 @@ function createMainWindow(): BrowserWindow {
   return win;
 }
 
-function setupTray(): void {
-  if (tray) return;
-  tray = new Tray(buildTrayIcon());
-  tray.setToolTip('Better Robinhood (Local Engine Active)');
-  const menu = Menu.buildFromTemplate([
+async function handleManualCheckForUpdates(): Promise<void> {
+  if (!updateController || manualCheckInFlight || isQuitting) return;
+  manualCheckInFlight = true;
+  try {
+    const result = await updateController.checkNow();
+    if (isQuitting) return;
+    if (result.status === 'downloaded' || result.status === 'verifying') {
+      focusWindowIfAlive(mainWindow);
+      return;
+    }
+    if (result.status === 'up-to-date') {
+      await dialog.showMessageBox({
+        type: 'info',
+        title: 'Better Robinhood',
+        message: 'You are up to date.',
+        detail: `Better Robinhood v${app.getVersion()} is the latest version.`,
+      });
+      return;
+    }
+    if (result.status === 'error') {
+      await dialog.showMessageBox({
+        type: 'warning',
+        title: 'Update check failed',
+        message: 'Could not check for updates.',
+        detail: result.error,
+      });
+    }
+  } finally {
+    manualCheckInFlight = false;
+  }
+}
+
+function refreshTrayMenu(updateState: DesktopUpdateState = { status: 'idle' }): void {
+  if (!tray) return;
+  const versionLabel =
+    updateState.status === 'downloaded' ? formatUpdateVersionTag(updateState.version) : null;
+  tray.setToolTip(
+    updateState.status === 'downloaded' && versionLabel
+      ? updateState.installing
+        ? `Better Robinhood (Restarting to Install ${versionLabel}…)`
+        : `Better Robinhood (Update ${versionLabel} Ready)`
+      : 'Better Robinhood (Local Engine Active)',
+  );
+
+  const template: MenuItemConstructorOptions[] = [
     {
       label: 'Open Better Robinhood',
       click: () => {
         focusWindowIfAlive(mainWindow);
       },
     },
+  ];
+
+  if (updateState.status === 'downloaded' && versionLabel) {
+    template.push(
+      { type: 'separator' },
+      {
+        label: updateState.installing
+          ? `Restarting to Install ${versionLabel}…`
+          : `Restart to Install Update (${versionLabel})`,
+        enabled: !updateState.installing,
+        click: () => {
+          void updateController?.restartToInstall();
+        },
+      },
+    );
+  } else if (autoUpdateConfigured) {
+    const isChecking = updateController?.isChecking() === true;
+    template.push(
+      { type: 'separator' },
+      {
+        label: isChecking ? 'Checking for Updates…' : 'Check for Updates…',
+        enabled: !isChecking,
+        click: () => {
+          void handleManualCheckForUpdates();
+        },
+      },
+    );
+  }
+
+  template.push(
     { type: 'separator' },
     {
       label: 'Quit Better Robinhood',
@@ -346,8 +438,15 @@ function setupTray(): void {
         app.quit();
       },
     },
-  ]);
-  tray.setContextMenu(menu);
+  );
+
+  tray.setContextMenu(Menu.buildFromTemplate(template));
+}
+
+function setupTray(): void {
+  if (tray) return;
+  tray = new Tray(buildTrayIcon());
+  refreshTrayMenu(updateController?.getState());
   tray.on('double-click', () => {
     focusWindowIfAlive(mainWindow);
   });
@@ -391,6 +490,40 @@ if (!gotSingleInstanceLock) {
       );
 
       const config = loadDesktopBuildConfig();
+      const platformSlug = resolvePlatformUpdateSlug();
+      autoUpdateConfigured =
+        app.isPackaged && config.githubUpdateRepo !== null && platformSlug !== null;
+      updateController = createDesktopUpdateController({
+        config,
+        isPackaged: app.isPackaged,
+        platformSlug,
+        isQuitting: () => isQuitting,
+        setQuitting: () => {
+          isQuitting = true;
+        },
+        stopLocalBff,
+        loadAutoUpdater: async () => (await import('electron-updater')).autoUpdater,
+        nativeMacUpdater: process.platform === 'darwin' ? nativeElectronAutoUpdater : null,
+        beforeQuitAndInstall: () => {
+          app.releaseSingleInstanceLock();
+        },
+        onStateChange: broadcastUpdateState,
+        onCheckingChange: () => {
+          refreshTrayMenu(updateController?.getState());
+        },
+        onInstallFailure: (err) => {
+          const msg =
+            err instanceof Error && err.message.trim()
+              ? err.message.trim()
+              : String(err ?? 'Unknown error');
+          dialog.showErrorBox(
+            'Better Robinhood update failed',
+            `Could not finish installing the update automatically (${msg}). Relaunch Better Robinhood or download the latest installer from GitHub Releases.`,
+          );
+          app.quit();
+        },
+      });
+      registerDesktopUpdateIpc();
       setupTray();
       // Open animated splash window immediately while local BFF boots in parallel
       mainWindow = createMainWindow();
@@ -399,7 +532,7 @@ if (!gotSingleInstanceLock) {
       if (mainWindow && !mainWindow.isDestroyed()) {
         void mainWindow.loadURL(bffReady.bootstrapUrl);
       }
-      scheduleAutoUpdater(config);
+      updateController.start();
     })
     .catch((err: unknown) => {
       void handleStartupFailure({

@@ -151,7 +151,6 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
   const [priceInput, setPriceInput] = useState<string>(() =>
     formatSubCentsPlain(limitPriceSubCents),
   );
-  const [ack0dte, setAck0dte] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const submittingRef = useRef<boolean>(false);
   const refIdRef = useRef<{ key: string; refId: string } | null>(null);
@@ -439,8 +438,7 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
     liveLegs.length <= 4 &&
     !hasDuplicateContracts &&
     quantity >= 1 &&
-    limitPriceSubCents > 0 &&
-    (!has0dteLeg || ack0dte);
+    limitPriceSubCents > 0;
 
   const handleSubmit = async () => {
     if (!canSubmit || submittingRef.current) return;
@@ -466,7 +464,7 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
           limitPriceSubCents,
           timeInForce,
           marketHours: effectiveMarketHours,
-          ack0dte,
+          ack0dte: true,
           ackWideSpread: false,
           legs: liveLegs.map((l) => ({
             optionId: l.optionId,
@@ -992,15 +990,13 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
             </div>
 
             {has0dteLeg && (
-              <label className="flex items-center gap-2 rounded-[4px] border border-[#E6C27D]/35 bg-[#2C2416]/70 px-2.5 py-1.5 text-2xs text-[#F3D89E] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={ack0dte}
-                  onChange={(e) => setAck0dte(e.target.checked)}
-                  className="accent-[#E6C27D]"
-                />
-                <span>Acknowledge 0DTE expiration risk for same-day leg(s) in this spread.</span>
-              </label>
+              <div
+                role="status"
+                className="flex items-center gap-2 rounded-[4px] border border-[#E6C27D]/35 bg-[#2C2416]/70 px-2.5 py-1.5 text-2xs text-[#F3D89E]"
+              >
+                <AlertTriangle className="w-3.5 h-3.5 text-[#E6C27D] shrink-0" />
+                <span>0DTE Spread: Contains same-day expiration leg(s).</span>
+              </div>
             )}
           </div>
 

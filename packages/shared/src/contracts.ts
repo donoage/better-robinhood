@@ -736,7 +736,7 @@ export const RiskPolicySchema = z.object({
   frozenQuoteBlockMs: z.number().int().min(5_000).max(120_000).default(15_000),
   spreadWarningBps: z.number().int().min(50).max(5_000).default(500),
   equitySpreadWarningBps: z.number().int().min(5).max(1_000).default(75),
-  require0dteAck: z.boolean().default(true),
+  require0dteAck: z.boolean().default(false),
   armedDefaultTrigger: z.enum(['HOLD_300MS', 'ONE_CLICK']).default('HOLD_300MS'),
   armedAutoDisarmSec: z.number().int().min(60).max(3_600).default(600),
 });

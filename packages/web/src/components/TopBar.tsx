@@ -379,7 +379,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
       const onDocClick = (e: MouseEvent) => {
         const targetEl =
           e.target instanceof Element ? e.target : (e.target as Node | null)?.parentElement ?? null;
-        if (targetEl?.closest('[data-toast-stack]')) {
+        if (targetEl?.closest('[data-toast-stack], [data-cockpit-select-menu]')) {
           return;
         }
         if (menuContainerRef.current && !menuContainerRef.current.contains(e.target as Node)) {
@@ -1675,7 +1675,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               >
                 <span className="hidden lg:inline opacity-85">Mode</span>
                 <ChevronDown
-                  className={`w-3 h-3 opacity-80 transition-transform duration-150 ${
+                  className={`w-3 h-3 shrink-0 opacity-80 transition-transform duration-150 ${
                     openMenu === 'armed' ? 'rotate-180' : ''
                   }`}
                   aria-hidden="true"

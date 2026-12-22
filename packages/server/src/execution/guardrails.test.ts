@@ -1362,8 +1362,9 @@ describe('evaluateOrderGuards', () => {
         ).toBe(true);
       }
 
-      // 3. Enriched overnightMarkOnly quote (bid=0, ask=0, mark>0, overnightStaleRth undefined) blocks SMART & MKT,
-      //    while allowing LIMIT close (STC) and LIMIT open (BTO) with a non-blocking WARN (no ack checkbox required)
+      // 3. Enriched overnightMarkOnly quote (bid=0, ask=0, mark>0, overnightStaleRth undefined) allows SMART & LIMIT
+      //    (both BTO and STC) with a non-blocking WARN, while still blocking MKT, stale RTH SMART, mark=0 SMART,
+      //    and regular RTH $0.00-touch SMART
       const enrichedGthQuote = makeQuote({
         symbol: 'SPX',
         expirationDate: '2026-12-18',
@@ -1373,7 +1374,7 @@ describe('evaluateOrderGuards', () => {
         overnightMarkOnly: true,
         quoteAsOfMs: thuGthMs - 500,
       });
-      const smartOvernight = evaluateOrderGuards(
+      const smartOvernightOpen = evaluateOrderGuards(
         makeBaseInput({
           nowMs: thuGthMs,
           quote: enrichedGthQuote,
@@ -1388,9 +1389,129 @@ describe('evaluateOrderGuards', () => {
           }),
         }),
       );
-      expect(smartOvernight.allowed).toBe(false);
+      expect(smartOvernightOpen.allowed).toBe(true);
+      expect(smartOvernightOpen.estimatedNotionalCents).toBe(30_000);
       expect(
-        smartOvernight.checks.some(
+        smartOvernightOpen.checks.some(
+          (c) => c.code === GUARD_CHECK_CODES.SMART_CHASE_NO_VALID_QUOTE,
+        ),
+      ).toBe(false);
+
+      const smartOvernightClose = evaluateOrderGuards(
+        makeBaseInput({
+          nowMs: thuGthMs,
+          position: makePosition({
+            symbol: 'SPX',
+            expirationDate: '2026-12-18',
+            positionType: 'long',
+            quantity: 1,
+            availableQty: 1,
+          }),
+          quote: enrichedGthQuote,
+          intent: makeIntent({
+            symbol: 'SPX',
+            expirationDate: '2026-12-18',
+            action: 'STC',
+            orderType: 'smart_chase',
+            quantity: 1,
+            ackWideSpread: false,
+            ack0dte: true,
+          }),
+        }),
+      );
+      expect(smartOvernightClose.allowed).toBe(true);
+
+      const smartOvernightStaleRth = evaluateOrderGuards(
+        makeBaseInput({
+          nowMs: thuGthMs,
+          quote: makeQuote({
+            symbol: 'SPX',
+            expirationDate: '2026-12-18',
+            bidSubCents: 0,
+            askSubCents: 0,
+            markSubCents: 30_000,
+            overnightMarkOnly: true,
+            overnightStaleRth: true,
+            quoteAsOfMs: thuGthMs - 500,
+          }),
+          intent: makeIntent({
+            symbol: 'SPX',
+            expirationDate: '2026-12-18',
+            action: 'BTO',
+            orderType: 'smart_chase',
+            quantity: 1,
+            ackWideSpread: true,
+            ack0dte: true,
+          }),
+        }),
+      );
+      expect(smartOvernightStaleRth.allowed).toBe(false);
+      expect(
+        smartOvernightStaleRth.checks.some(
+          (c) => c.code === GUARD_CHECK_CODES.STALE_OVERNIGHT_RTH_QUOTE && !c.allowed,
+        ),
+      ).toBe(true);
+      expect(
+        smartOvernightStaleRth.checks.some(
+          (c) => c.code === GUARD_CHECK_CODES.SMART_CHASE_NO_VALID_QUOTE && !c.allowed,
+        ),
+      ).toBe(true);
+
+      const smartOvernightZeroMark = evaluateOrderGuards(
+        makeBaseInput({
+          nowMs: thuGthMs,
+          quote: makeQuote({
+            symbol: 'SPX',
+            expirationDate: '2026-12-18',
+            bidSubCents: 0,
+            askSubCents: 0,
+            markSubCents: 0,
+            overnightMarkOnly: true,
+            quoteAsOfMs: thuGthMs - 500,
+          }),
+          intent: makeIntent({
+            symbol: 'SPX',
+            expirationDate: '2026-12-18',
+            action: 'BTO',
+            orderType: 'smart_chase',
+            quantity: 1,
+            ackWideSpread: true,
+            ack0dte: true,
+          }),
+        }),
+      );
+      expect(smartOvernightZeroMark.allowed).toBe(false);
+      expect(
+        smartOvernightZeroMark.checks.some(
+          (c) => c.code === GUARD_CHECK_CODES.SMART_CHASE_NO_VALID_QUOTE && !c.allowed,
+        ),
+      ).toBe(true);
+
+      // Regular non-overnightMarkOnly quote with $0.00 crossing touch MUST still block smart_chase
+      const smartRegularZeroBid = evaluateOrderGuards(
+        makeBaseInput({
+          position: makePosition({
+            positionType: 'long',
+            quantity: 1,
+            availableQty: 1,
+          }),
+          quote: makeQuote({
+            bidSubCents: 0,
+            askSubCents: 10_000,
+            markSubCents: 5_000,
+          }),
+          intent: makeIntent({
+            action: 'STC',
+            orderType: 'smart_chase',
+            quantity: 1,
+            ackWideSpread: true,
+            ack0dte: true,
+          }),
+        }),
+      );
+      expect(smartRegularZeroBid.allowed).toBe(false);
+      expect(
+        smartRegularZeroBid.checks.some(
           (c) => c.code === GUARD_CHECK_CODES.SMART_CHASE_NO_VALID_QUOTE && !c.allowed,
         ),
       ).toBe(true);

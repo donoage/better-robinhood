@@ -11,6 +11,7 @@
 }
 
 :root {
+  color-scheme: dark;
   /* Canonical OpenMarket.xyz Semantic Tokens (Dark Matte Charcoal) */
   --om-bg: #111214;
   --om-surface: #141517;
@@ -101,6 +102,50 @@ html[data-theme="paper"] {
 
 * {
   box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  background-color: rgba(255, 255, 255, 0.13);
+  border: 1px solid transparent;
+  background-clip: padding-box;
+  border-radius: 999px;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(255, 255, 255, 0.28);
+}
+
+::selection {
+  background-color: rgba(38, 166, 154, 0.32);
+  color: var(--text-primary);
+}
+
+html[data-theme="paper"] * {
+  scrollbar-color: rgba(24, 26, 30, 0.15) transparent;
+}
+
+html[data-theme="paper"] *::-webkit-scrollbar-thumb {
+  background-color: rgba(24, 26, 30, 0.15);
+}
+
+html[data-theme="paper"] *::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(24, 26, 30, 0.32);
+}
+
+html[data-theme="paper"] ::selection {
+  background-color: rgba(30, 138, 126, 0.22);
+  color: #1b1d22;
 }
 
 html,
@@ -126,14 +171,13 @@ main,
 @layer base {
   button:not(:disabled),
   [role="button"]:not([aria-disabled="true"]),
-  select:not(:disabled),
+  [role="combobox"]:not(:disabled),
   input[type="checkbox"]:not(:disabled),
   label:has(input[type="checkbox"]:not(:disabled)) {
     cursor: pointer;
   }
 
   button:disabled,
-  select:disabled,
   input:disabled {
     cursor: not-allowed;
   }
@@ -164,22 +208,6 @@ main,
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.5 6.2L5 8.7L9.5 3.5' stroke='%23ffffff' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
   }
 
-  select {
-    -webkit-appearance: none;
-    appearance: none;
-    background-color: #1a1c20;
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%238F95A0' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
-    background-repeat: no-repeat;
-    background-position: right 5px center;
-    background-size: 10px 10px;
-    padding-right: 18px;
-  }
-
-  select option {
-    background-color: #181a1e;
-    color: #e8eaee;
-  }
-
   input[type="number"] {
     -moz-appearance: textfield;
     appearance: textfield;
@@ -190,6 +218,236 @@ main,
     -webkit-appearance: none;
     margin: 0;
   }
+
+  input[type="search"],
+  input[type="text"],
+  textarea {
+    -webkit-appearance: none;
+    appearance: none;
+  }
+
+  input[type="search"]::-webkit-search-decoration,
+  input[type="search"]::-webkit-search-cancel-button,
+  input[type="search"]::-webkit-search-results-button,
+  input[type="search"]::-webkit-search-results-decoration {
+    -webkit-appearance: none;
+    appearance: none;
+  }
+
+  summary::-webkit-details-marker {
+    display: none;
+  }
+}
+
+/* Custom Editorial Dropdown (CockpitSelect) — replaces all native browser <select> popups */
+.cockpit-select-trigger {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-elevated);
+  color: var(--text-primary);
+}
+
+.cockpit-select-trigger:hover:not(:disabled) {
+  background-color: var(--bg-hover);
+  border-color: var(--border-specular);
+}
+
+.cockpit-select-trigger[data-open="true"] {
+  background-color: var(--bg-hover);
+  border-color: rgba(38, 166, 154, 0.6);
+}
+
+.cockpit-select-chevron {
+  color: var(--text-secondary);
+}
+
+.cockpit-select-trigger:hover:not(:disabled) .cockpit-select-chevron,
+.cockpit-select-trigger[data-open="true"] .cockpit-select-chevron {
+  color: var(--text-primary);
+}
+
+.cockpit-select-trigger-bull {
+  background-color: #163834;
+  border-color: rgba(38, 166, 154, 0.45);
+  color: #a7e6df;
+}
+
+.cockpit-select-trigger-bull:hover:not(:disabled),
+.cockpit-select-trigger-bull[data-open="true"] {
+  background-color: #1c4641;
+  border-color: rgba(38, 166, 154, 0.72);
+  color: #c5f2ed;
+}
+
+.cockpit-select-trigger-bull .cockpit-select-chevron,
+.cockpit-select-trigger-bull:hover:not(:disabled) .cockpit-select-chevron,
+.cockpit-select-trigger-bull[data-open="true"] .cockpit-select-chevron {
+  color: #7cd8ce;
+}
+
+.cockpit-select-trigger-bear {
+  background-color: #3b1e1c;
+  border-color: rgba(209, 89, 77, 0.45);
+  color: #f2bcb6;
+}
+
+.cockpit-select-trigger-bear:hover:not(:disabled),
+.cockpit-select-trigger-bear[data-open="true"] {
+  background-color: #4a2522;
+  border-color: rgba(209, 89, 77, 0.72);
+  color: #f8d2ce;
+}
+
+.cockpit-select-trigger-bear .cockpit-select-chevron,
+.cockpit-select-trigger-bear:hover:not(:disabled) .cockpit-select-chevron,
+.cockpit-select-trigger-bear[data-open="true"] .cockpit-select-chevron {
+  color: #e69d95;
+}
+
+@keyframes cockpit-select-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes cockpit-select-in-top {
+  from {
+    opacity: 0;
+    transform: translateY(3px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.cockpit-select-menu {
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-elevated);
+  color: var(--text-primary);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
+    0 14px 32px -10px rgba(0, 0, 0, 0.65),
+    0 0 0 1px rgba(0, 0, 0, 0.25);
+  animation: cockpit-select-in 120ms var(--ease-snappy);
+}
+
+.cockpit-select-menu[data-placement="top"] {
+  animation: cockpit-select-in-top 120ms var(--ease-snappy);
+}
+
+.cockpit-select-option {
+  color: var(--text-secondary);
+}
+
+.cockpit-select-option[data-highlighted="true"] {
+  background-color: rgba(255, 255, 255, 0.075);
+  color: var(--text-primary);
+}
+
+.cockpit-select-option[data-selected="true"] {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.cockpit-select-option[data-selected="true"]:not([data-highlighted="true"]) {
+  background-color: rgba(38, 166, 154, 0.11);
+}
+
+.cockpit-select-check {
+  color: var(--om-bull-bright);
+}
+
+.cockpit-select-hint {
+  color: var(--text-muted);
+}
+
+.cockpit-select-tone-bull .cockpit-select-tone-dot {
+  background-color: var(--om-bull);
+}
+
+.cockpit-select-tone-bear .cockpit-select-tone-dot {
+  background-color: var(--om-bear);
+}
+
+.cockpit-select-tone-warn .cockpit-select-tone-dot {
+  background-color: var(--om-warn);
+}
+
+html[data-theme="paper"] .cockpit-select-trigger {
+  background-color: #faf8f2;
+  border-color: var(--border-elevated);
+  color: var(--text-primary);
+}
+
+html[data-theme="paper"] .cockpit-select-trigger:hover:not(:disabled) {
+  background-color: var(--bg-hover);
+  border-color: var(--border-specular);
+}
+
+html[data-theme="paper"] .cockpit-select-trigger[data-open="true"] {
+  background-color: #ffffff;
+  border-color: rgba(30, 138, 126, 0.68);
+}
+
+html[data-theme="paper"] .cockpit-select-trigger-bull {
+  background-color: rgba(30, 138, 126, 0.12);
+  border-color: rgba(30, 138, 126, 0.36);
+  color: #13685e;
+}
+
+html[data-theme="paper"] .cockpit-select-trigger-bull:hover:not(:disabled),
+html[data-theme="paper"] .cockpit-select-trigger-bull[data-open="true"] {
+  background-color: rgba(30, 138, 126, 0.19);
+  border-color: rgba(30, 138, 126, 0.56);
+  color: #0e534b;
+}
+
+html[data-theme="paper"] .cockpit-select-trigger-bull .cockpit-select-chevron {
+  color: #1e8a7e;
+}
+
+html[data-theme="paper"] .cockpit-select-trigger-bear {
+  background-color: rgba(196, 78, 67, 0.12);
+  border-color: rgba(196, 78, 67, 0.36);
+  color: #96342b;
+}
+
+html[data-theme="paper"] .cockpit-select-trigger-bear:hover:not(:disabled),
+html[data-theme="paper"] .cockpit-select-trigger-bear[data-open="true"] {
+  background-color: rgba(196, 78, 67, 0.19);
+  border-color: rgba(196, 78, 67, 0.56);
+  color: #7d2820;
+}
+
+html[data-theme="paper"] .cockpit-select-trigger-bear .cockpit-select-chevron {
+  color: #c44e43;
+}
+
+html[data-theme="paper"] .cockpit-select-menu {
+  background-color: #fbf9f3;
+  border-color: var(--border-elevated);
+  color: var(--text-primary);
+  box-shadow:
+    0 12px 28px -10px rgba(24, 26, 30, 0.2),
+    0 0 0 1px rgba(24, 26, 30, 0.06);
+}
+
+html[data-theme="paper"] .cockpit-select-option[data-highlighted="true"] {
+  background-color: rgba(24, 26, 30, 0.065);
+  color: var(--text-primary);
+}
+
+html[data-theme="paper"] .cockpit-select-option[data-selected="true"]:not([data-highlighted="true"]) {
+  background-color: rgba(30, 138, 126, 0.1);
+}
+
+html[data-theme="paper"] .cockpit-select-check {
+  color: var(--om-bull);
 }
 
 .font-display {
@@ -888,6 +1146,7 @@ input:focus-visible,
 textarea:focus-visible,
 select:focus-visible,
 [role="button"]:focus-visible,
+[role="combobox"]:focus-visible,
 [tabindex]:focus-visible {
   outline: 1.5px solid rgba(38, 166, 154, 0.8);
   outline-offset: 1px;
@@ -1013,6 +1272,7 @@ html[data-theme="paper"] input:focus-visible,
 html[data-theme="paper"] textarea:focus-visible,
 html[data-theme="paper"] select:focus-visible,
 html[data-theme="paper"] [role="button"]:focus-visible,
+html[data-theme="paper"] [role="combobox"]:focus-visible,
 html[data-theme="paper"] [tabindex]:focus-visible {
   outline-color: rgba(30, 138, 126, 0.85);
 }
@@ -1099,13 +1359,6 @@ html[data-theme="paper"] input[type="checkbox"]:checked {
   background-color: #1e8a7e;
   border-color: #1e8a7e;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.5 6.2L5 8.7L9.5 3.5' stroke='%23ffffff' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
-}
-
-html[data-theme="paper"] select {
-  background-color: #faf8f2;
-  border-color: var(--border-elevated);
-  color: var(--text-primary);
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%235C626E' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
 }
 
 html[data-theme="paper"] .animate-toast-in {
@@ -1435,12 +1688,6 @@ html[data-theme="paper"] :is(
   color: #9e7223;
 }
 
-html[data-theme="paper"] select option,
-html[data-theme="paper"] option {
-  background-color: #f6f3eb;
-  color: #1b1d22;
-}
-
 /* ============================================================================
    Emerald Ignition — Startup Boot Splash Animations
    ============================================================================ */
@@ -1613,6 +1860,7 @@ html[data-theme="paper"] option {
   .animate-toast-in,
   .toast-drain-bar,
   .animate-mode-pop,
+  .cockpit-select-menu,
   .palette-enter,
   .om-fade-slide-up {
     animation: none !important;

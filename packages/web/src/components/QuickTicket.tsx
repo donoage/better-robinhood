@@ -10,11 +10,10 @@ import {
   CONTRACT_LOCKING_STATES,
   formatCentsDisplay,
   getEasternParts,
-  getMarketSessionStatus,
   getTickForPrice,
-  isAllHoursIndexOrderEligible,
   isTightOneTickSpread,
   parseDecimalToSubCents,
+  resolveOptionSessionRouting,
   roundToTick,
   stepPriceByTicks,
   SUBCENTS_PER_DOLLAR,
@@ -252,6 +251,7 @@ export const QuickTicket = React.memo(
       const [isEditingQty, setIsEditingQty] = useState(false);
       // Session-scoped 0DTE ack (persisted per Eastern trading date, NEVER reset on strike switch!)
       const [ack0dte, setAck0dte] = useState<boolean>(() => readSession0DteAck(todayDate));
+      const [timeInForce, setTimeInForce] = useState<'gfd' | 'gtc'>('gfd');
       const [localSmartFastPace, setLocalSmartFastPace] = useState<boolean>(() =>
         readBoolStorage(SMART_FAST_PACE_STORAGE_KEY),
       );
@@ -491,7 +491,6 @@ export const QuickTicket = React.memo(
       const policy = snapshot?.policy;
       const effectiveCaps = snapshot?.effectiveCaps;
       const allowMarketOrders = policy?.allowMarketOrders ?? true;
-      const effectiveSmartFallbackToMarket = smartFallbackToMarket && allowMarketOrders;
       const activeAccountNumber = snapshot?.activeAccountNumber ?? '';
       const activeAccount = activeAccountNumber
         ? (snapshot?.accounts.find((a) => a.accountNumber === activeAccountNumber) ?? null)
@@ -499,6 +498,44 @@ export const QuickTicket = React.memo(
       const isAccountTradable = Boolean(activeAccount?.agenticAllowed);
       const optBpCents = snapshot?.portfolio?.optionsBuyingPowerCents ?? 0;
       const isSim = snapshot?.isSimServer ?? false;
+
+      const heldLongQty = position && position.positionType === 'long' ? position.availableQty : 0;
+      const heldShortQty = position && position.positionType === 'short' ? position.availableQty : 0;
+
+      const canStc = heldLongQty > 0;
+      const canBtc = heldShortQty > 0;
+      const canSto = policy?.allowShortOptions ?? true;
+
+      const isCloseAction = action === 'STC' || action === 'BTC';
+      const isBuySide = action === 'BTO' || action === 'BTC';
+
+      const dte = quote
+        ? computeDte(quote.expirationDate, serverNowMinuteMs || Date.now())
+        : 1;
+      const is0Dte = dte <= 0;
+      const quoteSessionNowMs = serverNowMinuteMs || Date.now();
+      const quoteRouting = quote
+        ? resolveOptionSessionRouting({
+            nowMs: quoteSessionNowMs,
+            symbol: quote.symbol,
+            expirationDate: quote.expirationDate,
+            settleOnOpen: quote.settleOnOpen ?? position?.settleOnOpen,
+            overnightMarkOnly: quote.overnightMarkOnly,
+            overnightStaleRth: quote.overnightStaleRth,
+            markSubCents: quote.markSubCents,
+          })
+        : null;
+      const quoteMarketSession = quoteRouting?.session ?? null;
+      const isQuoteAllHoursQueued = Boolean(quoteRouting?.isAllHoursQueued);
+      const hasGthLiveMark = Boolean(quoteRouting?.hasGthLiveMark);
+      const isLiveGthSession = Boolean(quoteRouting?.isLiveGth);
+      const isQuoteExtendedOrAllHours = Boolean(quoteRouting?.isExtendedOrAllHours);
+      const effectiveTimeInForce: 'gfd' | 'gtc' = orderType === 'market' ? 'gfd' : timeInForce;
+      const effectiveMarketHours: 'regular_hours' | 'regular_curb_hours' =
+        quoteRouting?.marketHours ?? 'regular_hours';
+      const isMktFallbackDisabledOutsideRth = Boolean(quoteRouting?.marketOrdersBlocked);
+      const effectiveSmartFallbackToMarket =
+        smartFallbackToMarket && allowMarketOrders && !isMktFallbackDisabledOutsideRth;
 
       // Clear any armed keyboard confirm if safety mode or LIVE routing shifts
       useEffect(() => {
@@ -517,47 +554,13 @@ export const QuickTicket = React.memo(
         orderType,
         quantity,
         pinnedLimitForKey,
+        effectiveTimeInForce,
+        effectiveMarketHours,
         smartMaxSteps,
         smartFastPace,
         effectiveSmartFallbackToMarket,
         clearKbdConfirm,
       ]);
-
-      const heldLongQty = position && position.positionType === 'long' ? position.availableQty : 0;
-      const heldShortQty = position && position.positionType === 'short' ? position.availableQty : 0;
-
-      const canStc = heldLongQty > 0;
-      const canBtc = heldShortQty > 0;
-      const canSto = policy?.allowShortOptions ?? true;
-
-      const isCloseAction = action === 'STC' || action === 'BTC';
-      const isBuySide = action === 'BTO' || action === 'BTC';
-
-      const dte = quote
-        ? computeDte(quote.expirationDate, serverNowMinuteMs || Date.now())
-        : 1;
-      const is0Dte = dte <= 0;
-      const quoteSessionNowMs = serverNowMinuteMs || Date.now();
-      const quoteMarketSession = quote
-        ? getMarketSessionStatus(
-            quoteSessionNowMs,
-            quote.symbol,
-            quote.expirationDate,
-            quote.settleOnOpen ?? position?.settleOnOpen,
-          )
-        : null;
-      const isQuoteAllHoursQueued = Boolean(
-        quote &&
-          quoteMarketSession?.state === 'CLOSED' &&
-          isAllHoursIndexOrderEligible(
-            quoteSessionNowMs,
-            quote.symbol,
-            quote.expirationDate,
-            quote.settleOnOpen ?? position?.settleOnOpen,
-          ),
-      );
-      const isQuoteExtendedOrAllHours =
-        quoteMarketSession?.state === 'EXTENDED_CURB' || isQuoteAllHoursQueued;
       // NEVER block closing actions (STC/BTC) on 0DTE or wide spread!
       const requires0DteAck = !isCloseAction && is0Dte && (policy?.require0dteAck ?? true);
 
@@ -584,14 +587,18 @@ export const QuickTicket = React.memo(
         quote && quote.askSubCents > 0
           ? roundToTick(quote.askSubCents, quote.minTicks, 'up')
           : 0;
+      const safeMarkSubCents =
+        quote && quote.markSubCents > 0
+          ? roundToTick(quote.markSubCents, quote.minTicks, 'nearest')
+          : 0;
       const liveTouchSubCents = quote
         ? isBuySide
           ? safeAskSubCents > 0
             ? safeAskSubCents
-            : quote.markSubCents
+            : safeMarkSubCents
           : safeBidSubCents > 0
             ? safeBidSubCents
-            : quote.markSubCents
+            : safeMarkSubCents
         : 0;
       const hasBothSidesNbbo = Boolean(safeBidSubCents > 0 && safeAskSubCents > 0);
       const limitTickSubCents = quote
@@ -603,9 +610,11 @@ export const QuickTicket = React.memo(
             safeAskSubCents <= 0 ||
             isTightOneTickSpread(quote.bidSubCents, quote.askSubCents, quote.minTicks)),
       );
-      const smartStartSubCents = isTightSpread
-        ? liveTouchSubCents
-        : sideFavorableMidSubCents;
+      const smartStartSubCents = hasGthLiveMark
+        ? safeMarkSubCents
+        : isTightSpread
+          ? liveTouchSubCents
+          : sideFavorableMidSubCents;
       const smartImprovementSubCents =
         !isTightSpread && quote && hasBothSidesNbbo
           ? isBuySide
@@ -806,8 +815,8 @@ export const QuickTicket = React.memo(
           orderType,
           quantity,
           limitPriceSubCents: pinnedLimitForKey,
-          timeInForce: 'gfd',
-          marketHours: 'regular_hours',
+          timeInForce: effectiveTimeInForce,
+          marketHours: effectiveMarketHours,
           skipBrokerReview: true,
           ack0dte: effectiveAck0dte,
           ackWideSpread: true,
@@ -825,6 +834,8 @@ export const QuickTicket = React.memo(
         activeAccountNumber,
         orderType,
         pinnedLimitForKey,
+        effectiveTimeInForce,
+        effectiveMarketHours,
         quantity,
         action,
         effectiveAck0dte,
@@ -858,6 +869,8 @@ export const QuickTicket = React.memo(
         snapshot?.marketSessionLabel ?? '',
         quoteMarketSession?.state ?? 'NONE',
         isQuoteAllHoursQueued ? 'ALLHRS' : 'STD',
+        effectiveTimeInForce,
+        effectiveMarketHours,
         policy?.mode ?? 'NONE',
         policy?.allowShortOptions ?? true,
         policy?.allowMarketOrders ?? true,
@@ -951,6 +964,12 @@ export const QuickTicket = React.memo(
           if (policy && !policy.allowMarketOrders) {
             return 'Market orders disabled in Risk Settings';
           }
+          if (
+            isMktFallbackDisabledOutsideRth ||
+            preview?.checks.some((c) => c.code === 'PRE_MARKET_QUEUED')
+          ) {
+            return 'GTH / All-Hours: Market orders disabled outside 9:30–16:15 ET — use SMART or LMT';
+          }
           if (isBuySide && quote.askSubCents <= 0) {
             return 'Cannot market buy with $0.00 ask — use LIMIT';
           }
@@ -958,7 +977,7 @@ export const QuickTicket = React.memo(
             return 'Cannot market sell with $0.00 bid — use LIMIT';
           }
         }
-        if (orderType === 'smart_chase') {
+        if (orderType === 'smart_chase' && !hasGthLiveMark) {
           if (quote.bidSubCents <= 0 && quote.askSubCents <= 0) {
             return 'No live NBBO quote — use LIMIT';
           }
@@ -1013,6 +1032,8 @@ export const QuickTicket = React.memo(
         quantity,
         policy,
         isBuySide,
+        isMktFallbackDisabledOutsideRth,
+        hasGthLiveMark,
         canStc,
         canBtc,
         canSto,
@@ -1049,14 +1070,14 @@ export const QuickTicket = React.memo(
         if (secondaryOrderType === 'market') {
           if (policy && !policy.allowMarketOrders) return 'Market orders disabled in Risk Settings';
           if (
-            isQuoteExtendedOrAllHours ||
+            isMktFallbackDisabledOutsideRth ||
             preview?.checks.some((c) => c.code === 'PRE_MARKET_QUEUED')
           ) {
             return 'GTH / All-Hours: Market orders disabled outside 9:30–16:15 ET — use SMART or LMT';
           }
           if (isBuySide && quote.askSubCents <= 0) return 'Cannot market buy with $0.00 ask';
           if (!isBuySide && quote.bidSubCents <= 0) return 'Cannot market sell with $0.00 bid';
-        } else {
+        } else if (!hasGthLiveMark) {
           if (quote.bidSubCents <= 0 && quote.askSubCents <= 0) return 'No live NBBO quote';
           if (isBuySide && quote.askSubCents <= 0) return 'No live ask quote for SMART buy';
           if (!isBuySide && quote.bidSubCents <= 0) return 'No live bid quote for SMART sell';
@@ -1122,7 +1143,8 @@ export const QuickTicket = React.memo(
         snapshot?.portfolio,
         optBpCents,
         secondaryBpImpactCents,
-        isQuoteExtendedOrAllHours,
+        isMktFallbackDisabledOutsideRth,
+        hasGthLiveMark,
         preview,
         privacyMode,
       ]);
@@ -1235,6 +1257,7 @@ export const QuickTicket = React.memo(
           const overrideIntent: SingleLegOrderIntent = {
             ...currentIntent,
             orderType: secondaryOrderType,
+            timeInForce: secondaryOrderType === 'market' ? 'gfd' : effectiveTimeInForce,
             limitPriceSubCents: Math.max(0, overridePrice),
           };
           const ok = await onSubmitOrder(secondaryRefIdRef.current, overrideIntent);
@@ -1255,6 +1278,7 @@ export const QuickTicket = React.memo(
         quantity,
         flushManualQty,
         secondaryOrderType,
+        effectiveTimeInForce,
         liveTouchSubCents,
         smartStartSubCents,
         onSubmitOrder,
@@ -1850,8 +1874,8 @@ export const QuickTicket = React.memo(
             </div>
           </div>
 
-          {/* 3. Execution Mode Strip (SMART ⚡ | LMT | MKT) */}
-          <div className="shrink-0 px-3.5 pt-2.5 pb-2 border-b border-white/[0.075]">
+          {/* 3. Execution Mode Strip (SMART ⚡ | LMT | MKT) + Compact TIF & Session Pill */}
+          <div className="shrink-0 px-3.5 pt-2.5 pb-2 border-b border-white/[0.075] space-y-1.5">
             <div
               role="group"
               aria-label="Order execution mode"
@@ -1862,13 +1886,17 @@ export const QuickTicket = React.memo(
                   {
                     id: 'smart_chase',
                     label: 'SMART ⚡',
-                    tip: 'Best-Price Auto-Walk: starts at MID and walks smoothly to touch (Hotkey: S)',
+                    tip: hasGthLiveMark
+                      ? 'GTH SMART Auto-Walk: anchored on live 15s GTH mark (collar-bounded) · Hotkey: S'
+                      : 'Best-Price Auto-Walk: starts at MID and walks smoothly to touch (Hotkey: S)',
                   },
                   { id: 'limit', label: 'Limit', tip: 'Exact pinned limit price (Hotkey: L)' },
                   {
                     id: 'market',
                     label: 'Market',
-                    tip: 'Instant market order at NBBO (Hotkey: K)',
+                    tip: isQuoteExtendedOrAllHours
+                      ? 'Market orders disabled outside RTH (9:30–16:15 ET) — use SMART or Limit'
+                      : 'Instant market order at NBBO (Hotkey: K)',
                   },
                 ] as const
               ).map((m) => {
@@ -1892,6 +1920,78 @@ export const QuickTicket = React.memo(
                   </button>
                 );
               })}
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <span className="font-mono-num text-2xs uppercase tracking-wider font-semibold text-[#858C98]">
+                  TIF
+                </span>
+                <div
+                  role="group"
+                  aria-label="Time in force"
+                  className="inline-flex items-center gap-0.5 bg-[#181A1E] p-0.5 rounded-[4px] border border-white/[0.075]"
+                >
+                  {(
+                    [
+                      { id: 'gfd', label: 'Day', tip: 'Good for Day / current session (GFD)' },
+                      {
+                        id: 'gtc',
+                        label: 'GTC',
+                        tip:
+                          orderType === 'market'
+                            ? 'GTC unavailable for Market orders (Day only)'
+                            : 'Good til Canceled (GTC)',
+                      },
+                    ] as const
+                  ).map((opt) => {
+                    const active = effectiveTimeInForce === opt.id;
+                    const disabled = orderType === 'market' && opt.id === 'gtc';
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        data-testid={`tif-${opt.id}`}
+                        aria-pressed={active}
+                        disabled={disabled}
+                        title={opt.tip}
+                        onClick={() => setTimeInForce(opt.id)}
+                        className={`h-5 px-2 rounded-[3px] font-mono-num text-2xs font-bold whitespace-nowrap transition-colors disabled:opacity-35 disabled:cursor-not-allowed ${
+                          active
+                            ? 'bg-[#E8EAEE] text-[#141517]'
+                            : 'bg-transparent text-[#858C98] hover:text-[#E8EAEE] hover:bg-white/[0.05]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <span
+                data-testid="ticket-session-pill"
+                title={
+                  isLiveGthSession
+                    ? 'Routing via Cboe GTH / Curb extended session (regular_curb_hours)'
+                    : isQuoteAllHoursQueued
+                      ? 'Routing via All-Hours index session (queued for next GTH / RTH open)'
+                      : 'Routing via Regular Trading Hours (regular_hours)'
+                }
+                className={`h-5 px-1.5 rounded-[4px] border font-mono-num text-2xs font-bold inline-flex items-center whitespace-nowrap shrink-0 ${
+                  isLiveGthSession
+                    ? 'bg-[#26A69A]/14 border-[#26A69A]/35 text-[#64CFC4]'
+                    : isQuoteAllHoursQueued
+                      ? 'bg-[#D4A14B]/14 border-[#D4A14B]/35 text-[#E6C27D]'
+                      : 'bg-white/[0.04] border-white/[0.08] text-[#858C98]'
+                }`}
+              >
+                {isLiveGthSession
+                  ? 'GTH EXT'
+                  : isQuoteAllHoursQueued
+                    ? 'ALL-HRS'
+                    : 'RTH'}
+              </span>
             </div>
           </div>
 
@@ -1957,7 +2057,7 @@ export const QuickTicket = React.memo(
                       </span>
                     ) : quote.overnightMarkOnly ? (
                       <span className="text-[#C6CCD5]">
-                        GTH 15s Mark · Limit{' '}
+                        GTH 15s Mark · Start{' '}
                         <strong className="text-[#E8EAEE]">
                           ${formatSubCentsPlain(effectiveDisplayPriceSubCents)}
                         </strong>
@@ -1991,11 +2091,13 @@ export const QuickTicket = React.memo(
                 <div className="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1 text-compact text-[#858C98]">
                   <div className="flex items-center gap-1 min-w-0">
                     <span className="truncate">
-                      {quote.overnightMarkOnly
-                        ? 'NBBO paused · No spread walk'
-                        : isTightSpread
-                          ? 'Instant Touch · Collar'
-                          : 'Live NBBO Chase'}
+                      {quote.overnightStaleRth
+                        ? 'Stale RTH · Execution paused'
+                        : quote.overnightMarkOnly
+                          ? 'GTH Auto-Walk · Collar-bounded'
+                          : isTightSpread
+                            ? 'Instant Touch · Collar'
+                            : 'Live NBBO Chase'}
                     </span>
                     {!isTightSpread && !quote.overnightMarkOnly && (
                       <span className="shrink-0">
@@ -2022,13 +2124,15 @@ export const QuickTicket = React.memo(
                     </button>
                     <button
                       type="button"
-                      disabled={!allowMarketOrders}
+                      disabled={!allowMarketOrders || isMktFallbackDisabledOutsideRth}
                       aria-pressed={effectiveSmartFallbackToMarket}
                       onClick={handleToggleSmartFallbackToMarket}
                       title={
                         !allowMarketOrders
                           ? 'Market orders are disabled in Risk Settings'
-                          : 'If final SMART limit step does not fill, automatically fall back to a Market order'
+                          : isMktFallbackDisabledOutsideRth
+                            ? 'Market fallback is disabled outside RTH (GTH / All-Hours)'
+                            : 'If final SMART limit step does not fill, automatically fall back to a Market order'
                       }
                       className={`h-5 px-1.5 rounded-[4px] text-compact font-semibold whitespace-nowrap transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
                         effectiveSmartFallbackToMarket
@@ -2559,7 +2663,7 @@ export const QuickTicket = React.memo(
                 <div className="px-2.5 py-1.5 rounded-[4px] bg-[#D4A14B]/10 border border-[#D4A14B]/35 text-data text-[#E6C27D] flex items-start gap-1.5">
                   <Clock className="w-3.5 h-3.5 text-[#D4A14B] shrink-0 mt-0.5" />
                   <span className="leading-snug">
-                    {quoteMarketSession?.state === 'EXTENDED_CURB'
+                    {isLiveGthSession
                       ? 'Cboe GTH/Curb Live · Limit & SMART active (Market orders off)'
                       : 'All-Hours Index Routing · Limit & SMART queued for GTH/RTH (Market off)'}
                   </span>
@@ -2569,7 +2673,7 @@ export const QuickTicket = React.memo(
             {/* Hero Full-Width Execution Bar: Primary CTA + Compact ⚡ MKT Override */}
             <div className="h-10 flex items-center gap-1.5" onMouseEnter={handleHoverWarmQuote}>
               <HoldConfirmButton
-                key={`primary:${activeAccountNumber}:${qOptionId}:${action}:${orderType}:${quantity}:${pinnedLimitForKey}`}
+                key={`primary:${activeAccountNumber}:${qOptionId}:${action}:${orderType}:${quantity}:${pinnedLimitForKey}:${effectiveTimeInForce}:${effectiveMarketHours}`}
                 mode={safetyMode}
                 tone={ACTION_TONES[action]}
                 size="lg"
@@ -2631,7 +2735,7 @@ export const QuickTicket = React.memo(
               {/* Compact Secondary Override Capsule (⚡ MKT or ⚡ SMART) — fixed width prevents horizontal layout shift on SAFE confirm */}
               {orderType !== 'market' ? (
                 <HoldConfirmButton
-                  key={`secondary-mkt:${activeAccountNumber}:${qOptionId}:${action}:${orderType}:${quantity}`}
+                  key={`secondary-mkt:${activeAccountNumber}:${qOptionId}:${action}:${orderType}:${quantity}:${effectiveTimeInForce}:${effectiveMarketHours}`}
                   mode={safetyMode}
                   tone="slate"
                   size="lg"
@@ -2659,7 +2763,7 @@ export const QuickTicket = React.memo(
                 />
               ) : (
                 <HoldConfirmButton
-                  key={`secondary-smart:${activeAccountNumber}:${qOptionId}:${action}:${orderType}:${quantity}`}
+                  key={`secondary-smart:${activeAccountNumber}:${qOptionId}:${action}:${orderType}:${quantity}:${effectiveTimeInForce}:${effectiveMarketHours}`}
                   mode={safetyMode}
                   tone="slate"
                   size="lg"

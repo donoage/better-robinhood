@@ -11,6 +11,7 @@ import { formatActionableError } from '../utils/errorCopy';
 import { formatClockTime, formatPct, formatSubCentsPlain } from '../utils/format';
 import { formatCompactSize } from './tradeLadderLogic';
 import { TickerLogo } from './TickerLogo';
+import { CockpitSelect } from './CockpitSelect';
 import { type TosTapePrint } from './TosActiveTraderCell';
 import { resolveUnderlyingSpotSubCents } from './WatchlistPane';
 
@@ -258,19 +259,21 @@ const MiniTapeMonitor: React.FC<MiniTapeMonitorProps> = React.memo(
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
-            <select
+            <CockpitSelect
               aria-label={`Minimum print size for ${symbol}`}
               title={`Filter ${symbol} tape by minimum share size`}
-              value={minSize}
-              onChange={(e) => onChangeMinSize(symbol, Number(e.target.value))}
-              className="h-[18px] pl-1 pr-5 rounded-[4px] bg-[#141517] border border-white/[0.09] font-mono-num text-2xs font-medium text-[#CFD4DC] focus:outline-none focus:border-[#26A69A]/50"
-            >
-              {TAPE_THRESHOLD_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
+              value={String(minSize)}
+              options={TAPE_THRESHOLD_OPTIONS.map((opt) => ({
+                value: String(opt.value),
+                label: opt.label,
+              }))}
+              onChange={(next) => onChangeMinSize(symbol, Number(next))}
+              size="2xs"
+              mono
+              align="right"
+              minMenuWidth={84}
+              triggerClassName="font-medium"
+            />
             <button
               type="button"
               aria-expanded={!collapsed}

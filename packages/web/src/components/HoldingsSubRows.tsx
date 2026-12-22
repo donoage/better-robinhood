@@ -2,9 +2,8 @@ import React, { useCallback, useMemo, useRef, useState } from 'react';
 import {
   computeMidSubCents,
   computeSideFavorableMidSubCents,
-  getMarketSessionStatus,
-  isAllHoursIndexOrderEligible,
   PENNY_MIN_TICKS,
+  resolveOptionSessionRouting,
   roundToTick,
   stepPriceByTicks,
   SUBCENTS_PER_DOLLAR,
@@ -734,12 +733,12 @@ export const WorkingOrderSubRow = React.memo<WorkingSubRowProps>(
       if (order.state.toLowerCase() !== 'queued') return false;
       const sym = primaryLeg?.symbol ?? order.chainSymbol;
       const exp = primaryLeg?.expirationDate;
-      const settleOnOpen = parentPos?.settleOnOpen;
-      const now = Date.now();
-      return (
-        getMarketSessionStatus(now, sym, exp, settleOnOpen).state === 'CLOSED' &&
-        isAllHoursIndexOrderEligible(now, sym, exp, settleOnOpen)
-      );
+      return resolveOptionSessionRouting({
+        nowMs: Date.now(),
+        symbol: sym,
+        expirationDate: exp,
+        settleOnOpen: parentPos?.settleOnOpen,
+      }).isAllHoursQueued;
     }, [order.state, order.chainSymbol, primaryLeg?.symbol, primaryLeg?.expirationDate, parentPos?.settleOnOpen]);
 
     const nbboChip = useMemo(() => {

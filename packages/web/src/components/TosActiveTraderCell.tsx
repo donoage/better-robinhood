@@ -8,14 +8,14 @@ import React, {
 import {
   computeDte,
   computeMidSubCents,
+  computeSideFavorableMidSubCents,
   computeSpreadBps,
   EQUITY_MIN_TICKS,
   getEasternParts,
   getEquityMarketSessionStatus,
-  getMarketSessionStatus,
   getTickForPrice,
-  isAllHoursIndexOrderEligible,
   PENNY_MIN_TICKS,
+  resolveOptionSessionRouting,
   roundToTick,
   WORKING_ORDER_STATE_SET,
   type BrokerOrder,
@@ -48,6 +48,12 @@ import {
 import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
 import { TickerLogo } from './TickerLogo';
 import { buildLadderPriceRows } from './tradeLadderLogic';
+import { CockpitSelect, type CockpitSelectOption } from './CockpitSelect';
+
+const ORDER_TEMPLATE_OPTIONS: readonly CockpitSelectOption<OrderTemplate>[] = [
+  { value: 'Single', label: 'Standard', hint: 'Exact' },
+  { value: 'SMART', label: 'SMART', hint: 'Mid→Touch' },
+];
 import {
   formatClockTime,
   formatCompactDollars,
@@ -508,26 +514,20 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
     const allowShortOptions = policy?.allowShortOptions ?? true;
     const allowMarketOrders = policy?.allowMarketOrders ?? true;
 
-    const quoteSession = quote
-      ? getMarketSessionStatus(
+    const quoteRouting = quote
+      ? resolveOptionSessionRouting({
           nowMs,
-          quote.symbol,
-          quote.expirationDate,
-          quote.settleOnOpen ?? position?.settleOnOpen,
-        )
+          symbol: quote.symbol,
+          expirationDate: quote.expirationDate,
+          settleOnOpen: quote.settleOnOpen ?? position?.settleOnOpen,
+          overnightMarkOnly: quote.overnightMarkOnly,
+          overnightStaleRth: quote.overnightStaleRth,
+          markSubCents: quote.markSubCents,
+        })
       : null;
-    const isExtendedCurb =
-      quoteSession?.state === 'EXTENDED_CURB' ||
-      Boolean(
-        quote &&
-          quoteSession?.state === 'CLOSED' &&
-          isAllHoursIndexOrderEligible(
-            nowMs,
-            quote.symbol,
-            quote.expirationDate,
-            quote.settleOnOpen ?? position?.settleOnOpen,
-          ),
-      );
+    const isOvernightLiveMark = Boolean(quoteRouting?.hasGthLiveMark);
+    const isExtendedCurb = Boolean(quoteRouting?.isExtendedOrAllHours);
+    const isMarketDisabledOutsideRth = Boolean(quoteRouting?.marketOrdersBlocked);
 
     const heldLongQty = position && position.positionType === 'long' ? position.availableQty : 0;
     const heldShortQty = position && position.positionType === 'short' ? position.availableQty : 0;
@@ -1240,8 +1240,8 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
             flashStatus('warn', 'Market orders disabled in Risk Policy');
             return;
           }
-          if (isExtendedCurb) {
-            flashStatus('warn', 'Use Limit during Curb/All-Hrs');
+          if (isMarketDisabledOutsideRth) {
+            flashStatus('warn', 'Market orders disabled outside RTH — use SMART or Limit');
             return;
           }
           if (params.side === 'buy' && safeAskSubCents <= 0) {
@@ -1254,14 +1254,21 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           }
         }
 
-        if (params.limitPriceSubCents <= 0) {
+        const resolvedPriceSubCents =
+          params.limitPriceSubCents > 0
+            ? params.limitPriceSubCents
+            : roundedMarkSubCents > 0
+              ? roundedMarkSubCents
+              : quote.markSubCents;
+
+        if (resolvedPriceSubCents <= 0) {
           flashStatus('warn', 'No valid quote price');
           return;
         }
 
         const safeLimitPrice = Math.max(
           minTickFloor,
-          roundToTick(params.limitPriceSubCents, minTicks, 'nearest'),
+          roundToTick(resolvedPriceSubCents, minTicks, 'nearest'),
         );
 
         const intent: SingleLegOrderIntent = {
@@ -1281,8 +1288,11 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           ack0dte: isClose ? true : ack0dte,
           ackWideSpread: true,
           ackCollarOverride: params.ackCollarOverride ?? false,
+          smartMaxSteps: smartFastPace ? 2 : 3,
           smartFastPace,
-          smartFallbackToMarket,
+          smartFallbackToMarket: isMarketDisabledOutsideRth
+            ? false
+            : smartFallbackToMarket && allowMarketOrders,
         };
 
         const typeTag =
@@ -1318,8 +1328,10 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         ack0dte,
         allowMarketOrders,
         isExtendedCurb,
+        isMarketDisabledOutsideRth,
         safeAskSubCents,
         safeBidSubCents,
+        roundedMarkSubCents,
         minTickFloor,
         minTicks,
         qty,
@@ -1347,13 +1359,41 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           return;
         }
 
+        if (!quote) {
+          flashStatus('warn', 'Select an option contract');
+          return;
+        }
+        if (quote.overnightStaleRth) {
+          flashStatus('warn', 'Stale RTH quote — execution blocked awaiting 24/5 mark');
+          return;
+        }
+
+        const markAnchorSubCents =
+          roundedMarkSubCents > 0
+            ? roundedMarkSubCents
+            : quote.markSubCents > 0
+              ? roundToTick(quote.markSubCents, minTicks, 'nearest')
+              : 0;
+
         if (template === 'Single') {
-          if (!allowMarketOrders) {
-            flashStatus('warn', 'Market orders disabled in Risk Policy');
+          if (isMarketDisabledOutsideRth) {
+            const extLimitPrice =
+              side === 'buy'
+                ? safeAskSubCents || markAnchorSubCents
+                : safeBidSubCents || markAnchorSubCents;
+            if (extLimitPrice <= 0) {
+              flashStatus('warn', 'No valid quote or GTH mark price');
+              return;
+            }
+            stageOrSendOptionOrder({
+              side,
+              orderType: 'limit',
+              limitPriceSubCents: extLimitPrice,
+            });
             return;
           }
-          if (isExtendedCurb) {
-            flashStatus('warn', 'Use Limit during Curb/All-Hrs');
+          if (!allowMarketOrders) {
+            flashStatus('warn', 'Market orders disabled in Risk Policy');
             return;
           }
           if (side === 'buy' && safeAskSubCents <= 0) {
@@ -1372,22 +1412,35 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           return;
         }
 
-        const smartRefPrice =
-          side === 'buy'
-            ? safeAskSubCents || roundedMarkSubCents
-            : safeBidSubCents || roundedMarkSubCents;
-        if (smartRefPrice <= 0) {
-          flashStatus('warn', side === 'buy' ? 'No live ask quote' : 'Zero bid — cannot SMART sell');
+        const hasSmartAnchor =
+          isOvernightLiveMark || (side === 'buy' ? safeAskSubCents > 0 : safeBidSubCents > 0);
+        if (!hasSmartAnchor) {
+          flashStatus(
+            'warn',
+            side === 'buy'
+              ? 'No live ask quote for SMART buy — use LIMIT'
+              : 'No live bid quote for SMART sell — use LIMIT',
+          );
           return;
         }
+        const smartRefPrice = isOvernightLiveMark
+          ? markAnchorSubCents
+          : computeSideFavorableMidSubCents(
+              side,
+              quote.bidSubCents,
+              quote.askSubCents,
+              minTicks,
+              quote.markSubCents,
+            );
         stageOrSendOptionOrder({
           side,
           orderType: 'smart_chase',
-          limitPriceSubCents: smartRefPrice,
+          limitPriceSubCents: smartRefPrice > 0 ? smartRefPrice : markAnchorSubCents,
         });
       },
       [
         mode,
+        quote,
         flashStatus,
         checkLiveOrderGates,
         equityPriceSubCents,
@@ -1396,9 +1449,12 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         template,
         allowMarketOrders,
         isExtendedCurb,
+        isMarketDisabledOutsideRth,
+        isOvernightLiveMark,
         safeAskSubCents,
         safeBidSubCents,
         roundedMarkSubCents,
+        minTicks,
         stageOrSendOptionOrder,
       ],
     );
@@ -1524,6 +1580,10 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         flashStatus('info', 'No open position');
         return;
       }
+      if (position.overnightStaleRth || quote?.overnightStaleRth) {
+        flashStatus('warn', 'Stale RTH quote — execution blocked awaiting 24/5 mark');
+        return;
+      }
       if (!position.tradable) {
         flashStatus('warn', 'Position is not tradable');
         return;
@@ -1540,6 +1600,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       equityPosition,
       onFlattenEquityPosition,
       position,
+      quote?.overnightStaleRth,
       privacyMode,
     ]);
 
@@ -1581,6 +1642,8 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           });
           return;
         }
+        const refBid = safeBidSubCents > 0 ? safeBidSubCents : roundedMarkSubCents;
+        const refAsk = safeAskSubCents > 0 ? safeAskSubCents : roundedMarkSubCents;
         stageOrSendOptionOrder({
           side,
           orderType: 'limit',
@@ -1588,8 +1651,8 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           ackCollarOverride: isPassiveLadderPrice(
             side,
             rowPriceSubCents,
-            safeBidSubCents,
-            safeAskSubCents,
+            refBid,
+            refAsk,
           ),
         });
       },
@@ -1606,6 +1669,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         stageOrSendOptionOrder,
         safeBidSubCents,
         safeAskSubCents,
+        roundedMarkSubCents,
       ],
     );
 
@@ -1834,24 +1898,27 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
             {mode === 'option' ? (
               <div className="flex items-center gap-1 flex-1 min-w-0 overflow-hidden">
                 <TickerLogo symbol={quote?.symbol ?? equitySymbol} size={13} />
-                <select
+                <CockpitSelect
                   aria-label={`Select option contract for ${slotId}`}
                   value={quote?.optionId ?? ''}
-                  onChange={(e) => {
-                    if (e.target.value) onSelectOptionId?.(e.target.value);
+                  options={
+                    selectorOptions.length === 0
+                      ? [{ value: '', label: 'No contract', disabled: true }]
+                      : selectorOptions.map((opt) => ({
+                          value: opt.optionId,
+                          label: formatContractLabel(opt),
+                        }))
+                  }
+                  onChange={(next) => {
+                    if (next) onSelectOptionId?.(next);
                   }}
-                  className="flex-1 min-w-[104px] h-[20px] pl-1.5 pr-4 rounded-[4px] bg-[#1E2025] border border-white/[0.09] font-mono-num text-compact font-semibold text-[#E8EAEE] focus:outline-none focus:border-[#26A69A]/55"
-                >
-                  {selectorOptions.length === 0 ? (
-                    <option value="">No contract</option>
-                  ) : (
-                    selectorOptions.map((opt) => (
-                      <option key={opt.optionId} value={opt.optionId}>
-                        {formatContractLabel(opt)}
-                      </option>
-                    ))
-                  )}
-                </select>
+                  placeholder="No contract"
+                  disabled={selectorOptions.length === 0}
+                  size="xs"
+                  mono
+                  minMenuWidth={184}
+                  triggerClassName="flex-1 min-w-[104px] font-semibold"
+                />
                 {is0Dte && (
                   <span className="hidden @[440px]:inline-flex shrink-0 px-1 py-px rounded-[4px] bg-[#D4A14B]/14 border border-[#D4A14B]/35 font-mono-num text-2xs font-semibold text-[#E6C27D] whitespace-nowrap">
                     {formatDteBadge(dte)}
@@ -1985,31 +2052,51 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           <div className="grid grid-cols-4 gap-1">
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || (mode === 'option' && Boolean(quote?.overnightStaleRth))}
               onPointerDown={handleIntentWarmQuote}
               onClick={() => handleMarketButtonClick('buy')}
               title={
-                template === 'SMART' && mode === 'option'
-                  ? 'Buy via SMART Auto-Walk (starts at MID and walks to Ask)'
-                  : 'Buy at Market price'
+                mode === 'option' && quote?.overnightStaleRth
+                  ? 'Stale frozen RTH quote — waiting for live 24/5 GTH mark'
+                  : template === 'SMART'
+                    ? isOvernightLiveMark && mode === 'option'
+                      ? 'Buy via GTH SMART Auto-Walk anchored on live 15s Mark'
+                      : 'Buy via SMART Auto-Walk (starts at MID and walks to Ask)'
+                    : mode === 'option' && isMarketDisabledOutsideRth
+                      ? 'GTH / Curb Limit Buy at Ask/Mark (Market orders disabled outside RTH)'
+                      : 'Buy at Market price'
               }
               className="h-[22px] min-w-0 px-1 rounded-[4px] bg-[#163834] hover:bg-[#1D4943] active:bg-[#122D2A] border border-[#26A69A]/45 text-[#A7E6DF] font-display text-compact font-semibold tracking-tight whitespace-nowrap overflow-hidden truncate disabled:opacity-45 transition-colors"
             >
-              {template === 'SMART' ? 'Buy SMART' : 'Buy MKT'}
+              {template === 'SMART'
+                ? 'Buy SMART'
+                : mode === 'option' && isMarketDisabledOutsideRth
+                  ? 'Buy LMT'
+                  : 'Buy MKT'}
             </button>
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || (mode === 'option' && Boolean(quote?.overnightStaleRth))}
               onPointerDown={handleIntentWarmQuote}
               onClick={() => handleMarketButtonClick('sell')}
               title={
-                template === 'SMART'
-                  ? 'Sell via SMART Auto-Walk (starts at MID and walks to Bid)'
-                  : 'Sell at Market price'
+                mode === 'option' && quote?.overnightStaleRth
+                  ? 'Stale frozen RTH quote — waiting for live 24/5 GTH mark'
+                  : template === 'SMART'
+                    ? isOvernightLiveMark && mode === 'option'
+                      ? 'Sell via GTH SMART Auto-Walk anchored on live 15s Mark'
+                      : 'Sell via SMART Auto-Walk (starts at MID and walks to Bid)'
+                    : mode === 'option' && isMarketDisabledOutsideRth
+                      ? 'GTH / Curb Limit Sell at Bid/Mark (Market orders disabled outside RTH)'
+                      : 'Sell at Market price'
               }
               className="h-[22px] min-w-0 px-1 rounded-[4px] bg-[#3B1E1C] hover:bg-[#4C2623] active:bg-[#2F1715] border border-[#D1594D]/45 text-[#F2BCB6] font-display text-compact font-semibold tracking-tight whitespace-nowrap overflow-hidden truncate disabled:opacity-45 transition-colors"
             >
-              {template === 'SMART' ? 'Sell SMART' : 'Sell MKT'}
+              {template === 'SMART'
+                ? 'Sell SMART'
+                : mode === 'option' && isMarketDisabledOutsideRth
+                  ? 'Sell LMT'
+                  : 'Sell MKT'}
             </button>
             <button
               type="button"
@@ -2130,16 +2217,17 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                   </button>
                 </div>
               )}
-              <select
+              <CockpitSelect
                 aria-label="Order template"
                 title="Order style: Standard (Market / exact Limit) or SMART (auto-walk Mid to Touch)"
                 value={template}
-                onChange={(e) => setTemplate(e.target.value as OrderTemplate)}
-                className="h-[20px] pl-1.5 pr-5 rounded-[4px] bg-[#141517] border border-white/[0.09] font-mono-num text-compact font-medium text-[#D8DDE6] focus:outline-none focus:border-[#26A69A]/50"
-              >
-                <option value="Single">Standard</option>
-                <option value="SMART">SMART</option>
-              </select>
+                options={ORDER_TEMPLATE_OPTIONS}
+                onChange={setTemplate}
+                size="xs"
+                mono
+                minMenuWidth={140}
+                triggerClassName="font-medium"
+              />
 
               {mode === 'option' && is0Dte && requires0DteAckForOpen && (
                 <label className="inline-flex items-center gap-1 cursor-pointer text-2xs font-medium text-[#E6C27D] shrink-0 whitespace-nowrap">

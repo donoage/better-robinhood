@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   computeDte,
   PENNY_MIN_TICKS,
+  resolveOptionSessionRouting,
   roundToTick,
   SPREAD_STRATEGY_TEMPLATES,
   stepPriceByTicks,
@@ -25,6 +26,7 @@ import {
   type SpreadLegInput,
 } from '../lib/spreadAnalytics';
 import { useIsPaperTheme } from '../hooks/useIsPaperTheme';
+import { CockpitSelect, type CockpitSelectOption } from './CockpitSelect';
 import {
   PRIVACY_MASK_ACCOUNT,
   PRIVACY_MASK_AMOUNT,
@@ -43,6 +45,13 @@ import {
 import { ComboPayoffChart } from './ComboPayoffChart';
 import { HoldConfirmButton } from './HoldConfirmButton';
 import { TickerLogo } from './TickerLogo';
+
+const SPREAD_ACTION_SELECT_OPTIONS: readonly CockpitSelectOption<OptionAction>[] = [
+  { value: 'BTO', label: 'BTO', hint: 'Buy Open', tone: 'bull' },
+  { value: 'BTC', label: 'BTC', hint: 'Buy Close', tone: 'bull' },
+  { value: 'STO', label: 'STO', hint: 'Sell Open', tone: 'bear' },
+  { value: 'STC', label: 'STC', hint: 'Sell Close', tone: 'bear' },
+];
 
 export interface MultiLegOrderSubmittedPayload {
   order: LocalOrderRecord;
@@ -69,6 +78,8 @@ export interface SpreadBuilderModalProps {
   isLiveMode: boolean;
   /** Whether the selected account is agentic-tradable */
   isAccountTradable: boolean;
+  /** Optional authoritative server epoch ms (minute-bucketed) for session & DTE calculations */
+  serverNowMs?: number;
   /** Optional initial strategy template to load on open */
   initialStrategy?: SpreadStrategyTemplateId;
   /** Callback fired after a multi-leg spread order is accepted by the server */
@@ -77,7 +88,6 @@ export interface SpreadBuilderModalProps {
   onClose: () => void;
 }
 
-const ACTION_OPTIONS: OptionAction[] = ['BTO', 'STO', 'BTC', 'STC'];
 const QUICK_QTY_PRESETS = [1, 2, 5, 10];
 
 export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
@@ -90,6 +100,7 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
   isFrozenQuotes,
   isLiveMode,
   isAccountTradable,
+  serverNowMs,
   initialStrategy = 'bull_call_spread',
   onOrderSubmitted,
   onClose,
@@ -97,6 +108,30 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
   const isPaper = useIsPaperTheme();
   const privacyMode = usePrivacyMode();
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const [localMinuteMs, setLocalMinuteMs] = useState<number>(
+    () => Math.floor(Date.now() / 60_000) * 60_000,
+  );
+  const effectiveNowMinuteMs =
+    serverNowMs && serverNowMs > 0
+      ? Math.floor(serverNowMs / 60_000) * 60_000
+      : localMinuteMs;
+
+  useEffect(() => {
+    if (serverNowMs && serverNowMs > 0) return;
+    let intervalId: ReturnType<typeof setInterval> | null = null;
+    const msIntoMinute = Date.now() % 60_000;
+    const delayToNextMinute = Math.max(250, 60_000 - msIntoMinute + 50);
+    const timeoutId = setTimeout(() => {
+      setLocalMinuteMs(Math.floor(Date.now() / 60_000) * 60_000);
+      intervalId = setInterval(() => {
+        setLocalMinuteMs(Math.floor(Date.now() / 60_000) * 60_000);
+      }, 60_000);
+    }, delayToNextMinute);
+    return () => {
+      clearTimeout(timeoutId);
+      if (intervalId !== null) clearInterval(intervalId);
+    };
+  }, [serverNowMs]);
 
   const underlyingDollars =
     Number.isFinite(underlyingPriceSubCents) && underlyingPriceSubCents > 0
@@ -151,24 +186,22 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
   }, [quotes]);
 
   const availableExpirations = useMemo(() => {
-    const nowMs = Date.now();
     return Array.from(new Set(quotes.map((q) => q.expirationDate)))
       .sort()
       .map((exp) => ({
         exp,
-        label: `${formatExpNumeric(exp)} (${formatDteBadge(computeDte(exp, nowMs))})`,
+        label: `${formatExpNumeric(exp)} (${formatDteBadge(computeDte(exp, effectiveNowMinuteMs))})`,
       }));
-  }, [quotes]);
+  }, [quotes, effectiveNowMinuteMs]);
 
   // Refresh leg prices/Greeks live when quotes stream updates
   const liveLegs = useMemo<SpreadLegInput[]>(() => {
-    const nowMs = Date.now();
     return legs.map((leg) => {
       const fresh = quoteById.get(leg.optionId);
       if (!fresh) return leg;
-      return quoteToSpreadLeg(fresh, leg.action, leg.ratio, leg.id, nowMs);
+      return quoteToSpreadLeg(fresh, leg.action, leg.ratio, leg.id, effectiveNowMinuteMs);
     });
-  }, [legs, quoteById]);
+  }, [legs, quoteById, effectiveNowMinuteMs]);
 
   const comboQuotes = useMemo(() => computeComboQuotes(liveLegs), [liveLegs]);
   const effectiveDirection: 'debit' | 'credit' = directionOverride ?? comboQuotes.direction;
@@ -185,10 +218,72 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
     [liveLegs, limitPriceSubCents, effectiveDirection, underlyingDollars, quantity],
   );
 
-  const has0dteLeg = useMemo(() => {
-    const nowMs = Date.now();
-    return liveLegs.some((l) => computeDte(l.expirationDate, nowMs) === 0);
-  }, [liveLegs]);
+  const has0dteLeg = useMemo(
+    () => liveLegs.some((l) => computeDte(l.expirationDate, effectiveNowMinuteMs) === 0),
+    [liveLegs, effectiveNowMinuteMs],
+  );
+
+  const { isExtendedOrAllHours, isLiveGth } = useMemo(() => {
+    const nowMs = effectiveNowMinuteMs;
+    const upperSym = symbol.trim().toUpperCase();
+    if (liveLegs.length === 0) {
+      const hasLiveOvernightMark = quotes.some(
+        (q) => q.overnightMarkOnly && !q.overnightStaleRth && q.markSubCents > 0,
+      );
+      const routing = resolveOptionSessionRouting({
+        nowMs,
+        symbol: upperSym,
+        expirationDate: selectedExpiration,
+        overnightMarkOnly: hasLiveOvernightMark,
+        markSubCents: hasLiveOvernightMark ? 1 : 0,
+      });
+      return {
+        isExtendedOrAllHours: routing.isExtendedOrAllHours,
+        isLiveGth: routing.isLiveGth,
+      };
+    }
+    let anyExtendedCurb = false;
+    let anyClosed = false;
+    let anyRth = false;
+    let anyLiveOvernightMark = false;
+    let allLegsAllHoursEligible = true;
+    for (const leg of liveLegs) {
+      const legQuote = quoteById.get(leg.optionId);
+      const legSym = (leg.symbol || upperSym).trim().toUpperCase();
+      const routing = resolveOptionSessionRouting({
+        nowMs,
+        symbol: legSym,
+        expirationDate: leg.expirationDate,
+        settleOnOpen: legQuote?.settleOnOpen,
+        overnightMarkOnly: legQuote?.overnightMarkOnly,
+        overnightStaleRth: legQuote?.overnightStaleRth,
+        markSubCents: legQuote?.markSubCents,
+      });
+      if (routing.session.state === 'EXTENDED_CURB') {
+        anyExtendedCurb = true;
+      } else if (routing.session.state === 'CLOSED') {
+        anyClosed = true;
+      } else if (routing.isRthSession) {
+        anyRth = true;
+      }
+      if (routing.hasGthLiveMark) {
+        anyLiveOvernightMark = true;
+      }
+      if (!routing.allHoursEligible) {
+        allLegsAllHoursEligible = false;
+      }
+    }
+    const liveGth =
+      (anyExtendedCurb || (!anyRth && anyLiveOvernightMark)) && allLegsAllHoursEligible;
+    const allHoursQueued = !liveGth && anyClosed && allLegsAllHoursEligible;
+    return {
+      isExtendedOrAllHours: liveGth || allHoursQueued,
+      isLiveGth: liveGth,
+    };
+  }, [symbol, selectedExpiration, liveLegs, quoteById, quotes, effectiveNowMinuteMs]);
+  const effectiveMarketHours: 'regular_hours' | 'regular_curb_hours' = isExtendedOrAllHours
+    ? 'regular_curb_hours'
+    : 'regular_hours';
 
   const hasDuplicateContracts = useMemo(() => {
     const seen = new Set<string>();
@@ -323,15 +418,20 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
     () => liveLegs.map((l) => `${l.optionId}:${l.action}:${l.ratio}`).join('|'),
     [liveLegs],
   );
-  const spreadPayloadKey = `${accountNumber}:${symbol.trim().toUpperCase()}:${strategy}:${effectiveDirection}:${quantity}:${limitPriceSubCents}:${timeInForce}:${legsKey}`;
+  const spreadPayloadKey = `${accountNumber}:${symbol.trim().toUpperCase()}:${strategy}:${effectiveDirection}:${quantity}:${limitPriceSubCents}:${timeInForce}:${effectiveMarketHours}:${legsKey}`;
   const hasShortOpenLeg = useMemo(
     () => liveLegs.some((l) => l.action === 'STO'),
     [liveLegs],
+  );
+  const hasStaleOvernightRthLeg = useMemo(
+    () => liveLegs.some((l) => Boolean(quoteById.get(l.optionId)?.overnightStaleRth)),
+    [liveLegs, quoteById],
   );
 
   const canSubmit =
     !submitting &&
     !isFrozenQuotes &&
+    !hasStaleOvernightRthLeg &&
     isLiveMode &&
     isAccountTradable &&
     Boolean(accountNumber) &&
@@ -365,7 +465,7 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
           quantity,
           limitPriceSubCents,
           timeInForce,
-          marketHours: 'regular_hours',
+          marketHours: effectiveMarketHours,
           ack0dte,
           ackWideSpread: false,
           legs: liveLegs.map((l) => ({
@@ -463,6 +563,23 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
             >
               Net {effectiveDirection}
             </span>
+            {isExtendedOrAllHours && (
+              <span
+                data-testid="spread-gth-badge"
+                title={
+                  isLiveGth
+                    ? 'Routing via Cboe GTH / Curb extended session (regular_curb_hours)'
+                    : 'Routing via All-Hours Cboe index session (regular_curb_hours)'
+                }
+                className={`px-1.5 py-0.5 rounded-[4px] border font-mono-num text-2xs font-bold uppercase shrink-0 ${
+                  isPaper
+                    ? 'bg-[#26A69A]/15 border-[#1E7E74]/40 text-[#135952]'
+                    : 'bg-[#26A69A]/14 border-[#26A69A]/35 text-[#64CFC4]'
+                }`}
+              >
+                GTH EXT
+              </span>
+            )}
           </div>
           <button
             type="button"
@@ -543,6 +660,10 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
               <div className="rounded-[6px] border border-white/[0.08] divide-y divide-white/[0.05] bg-[#181A1E]/70 overflow-hidden">
                 {liveLegs.map((leg, idx) => {
                   const strikeOptions = getQuotesForExpAndSide(leg.expirationDate, leg.optionType);
+                  const legQuote = quoteById.get(leg.optionId);
+                  const isLegGthMarkOnly = Boolean(
+                    legQuote?.overnightMarkOnly && !legQuote.overnightStaleRth,
+                  );
                   const isBuy = leg.action === 'BTO' || leg.action === 'BTC';
                   return (
                     <div
@@ -552,24 +673,20 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
                       <span className="w-4 text-2xs text-[#646A75] font-semibold">#{idx + 1}</span>
 
                       {/* Action */}
-                      <select
+                      <CockpitSelect
                         aria-label={`Leg ${idx + 1} action`}
                         value={leg.action}
-                        onChange={(e) =>
-                          handleUpdateLeg(leg.id, { action: e.target.value as OptionAction })
-                        }
-                        className={`h-7 px-1.5 rounded-[4px] border font-bold focus:outline-none ${
+                        options={SPREAD_ACTION_SELECT_OPTIONS}
+                        onChange={(next) => handleUpdateLeg(leg.id, { action: next })}
+                        size="sm"
+                        mono
+                        minMenuWidth={132}
+                        triggerClassName={`font-bold ${
                           isBuy
-                            ? 'bg-[#163834] border-[#26A69A]/40 text-[#A7E6DF]'
-                            : 'bg-[#3B1E1C] border-[#D1594D]/40 text-[#F2BCB6]'
+                            ? 'cockpit-select-trigger-bull'
+                            : 'cockpit-select-trigger-bear'
                         }`}
-                      >
-                        {ACTION_OPTIONS.map((act) => (
-                          <option key={act} value={act} className="bg-[#181A1E] text-[#E8EAEE]">
-                            {act}
-                          </option>
-                        ))}
-                      </select>
+                      />
 
                       {/* Call / Put */}
                       <div className="inline-flex rounded-[4px] border border-white/[0.10] overflow-hidden">
@@ -590,35 +707,33 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
                       </div>
 
                       {/* Expiration */}
-                      <select
+                      <CockpitSelect
                         aria-label={`Leg ${idx + 1} expiration`}
                         value={leg.expirationDate}
-                        onChange={(e) =>
-                          handleUpdateLeg(leg.id, { expirationDate: e.target.value })
-                        }
-                        className="h-7 px-2 rounded-[4px] border border-white/[0.10] bg-[#141517] text-[#E8EAEE] focus:outline-none"
-                      >
-                        {availableExpirations.map(({ exp, label }) => (
-                          <option key={exp} value={exp}>
-                            {label}
-                          </option>
-                        ))}
-                      </select>
+                        options={availableExpirations.map(({ exp, label }) => ({
+                          value: exp,
+                          label,
+                        }))}
+                        onChange={(next) => handleUpdateLeg(leg.id, { expirationDate: next })}
+                        size="sm"
+                        mono
+                        minMenuWidth={128}
+                      />
 
                       {/* Strike */}
-                      <select
+                      <CockpitSelect
                         aria-label={`Leg ${idx + 1} strike`}
                         value={leg.optionId}
-                        onChange={(e) => handleUpdateLeg(leg.id, { optionId: e.target.value })}
-                        className="h-7 px-2 rounded-[4px] border border-white/[0.10] bg-[#141517] text-[#E8EAEE] font-semibold focus:outline-none min-w-[92px]"
-                      >
-                        {strikeOptions.map((q) => (
-                          <option key={q.optionId} value={q.optionId}>
-                            ${formatStrikeCompact(q.strikeSubCents)}
-                            {q.optionType === 'call' ? 'C' : 'P'}
-                          </option>
-                        ))}
-                      </select>
+                        options={strikeOptions.map((q) => ({
+                          value: q.optionId,
+                          label: `$${formatStrikeCompact(q.strikeSubCents)}${q.optionType === 'call' ? 'C' : 'P'}`,
+                        }))}
+                        onChange={(next) => handleUpdateLeg(leg.id, { optionId: next })}
+                        size="sm"
+                        mono
+                        minMenuWidth={108}
+                        triggerClassName="font-semibold min-w-[92px]"
+                      />
 
                       {/* Ratio */}
                       <label className="inline-flex items-center gap-1 text-2xs text-[#858C98]">
@@ -640,9 +755,20 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
 
                       {/* Live Quote & Delta */}
                       <div className="ml-auto flex items-center gap-2 tabular-nums text-2xs">
-                        <span className="text-[#33B8AB]">${leg.bid.toFixed(2)}</span>
-                        <span className="text-[#5E6472]">/</span>
-                        <span className="text-[#DE6E62]">${leg.ask.toFixed(2)}</span>
+                        {isLegGthMarkOnly ? (
+                          <span
+                            title="GTH 15s overnight mark (NBBO bid/ask paused outside RTH)"
+                            className="text-[#64CFC4]"
+                          >
+                            Mark ${leg.mark.toFixed(2)}
+                          </span>
+                        ) : (
+                          <>
+                            <span className="text-[#33B8AB]">${leg.bid.toFixed(2)}</span>
+                            <span className="text-[#5E6472]">/</span>
+                            <span className="text-[#DE6E62]">${leg.ask.toFixed(2)}</span>
+                          </>
+                        )}
                         {leg.delta != null && Number.isFinite(leg.delta) && (
                           <span className="text-[#7A8190] min-w-[42px] text-right">
                             Δ {leg.delta.toFixed(2)}
@@ -879,6 +1005,19 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
           </div>
 
           {/* Feedback Banners */}
+          {hasStaleOvernightRthLeg && (
+            <div
+              role="alert"
+              className="rounded-[6px] bg-[#3B1E1C] border border-[#D1594D]/45 px-3 py-2 text-data text-[#F2BCB6] flex items-center gap-2"
+            >
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>
+                One or more legs have a stale frozen RTH quote — wait for live 24/5 GTH marks before
+                submitting.
+              </span>
+            </div>
+          )}
+
           {isFrozenQuotes && (
             <div
               role="alert"
@@ -939,7 +1078,7 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
                 ? 'Arm LIVE mode to submit multi-leg orders'
                 : isFrozenQuotes
                   ? 'Quotes FROZEN — refresh telemetry to submit'
-                  : `${privacyMode ? PRIVACY_MASK_ACCOUNT : maskAccountNumber(accountNumber)} · ${liveLegs.length} legs · ${timeInForce.toUpperCase()}`}
+                  : `${privacyMode ? PRIVACY_MASK_ACCOUNT : maskAccountNumber(accountNumber)} · ${liveLegs.length} legs · ${timeInForce.toUpperCase()}${isExtendedOrAllHours ? ' · GTH EXT' : ''}`}
           </span>
           <div className="flex items-center gap-2">
             <button
@@ -960,11 +1099,13 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
               disabledTitle={
                 isFrozenQuotes
                   ? 'Quotes are frozen — refresh telemetry first'
-                  : !isAccountTradable
-                    ? 'Switch to an Agentic account to submit'
-                    : !isLiveMode
-                      ? 'Enable LIVE mode to submit'
-                      : undefined
+                  : hasStaleOvernightRthLeg
+                    ? 'Stale frozen RTH leg quote — wait for live 24/5 GTH mark'
+                    : !isAccountTradable
+                      ? 'Switch to an Agentic account to submit'
+                      : !isLiveMode
+                        ? 'Enable LIVE mode to submit'
+                        : undefined
               }
               label={`Submit ${privacyMode ? PRIVACY_MASK_QTY : quantity}× ${effectiveDirection === 'credit' ? 'Credit' : 'Debit'} @ $${formatSubCentsPlain(limitPriceSubCents)}`}
               confirmLabel={`Confirm ${privacyMode ? PRIVACY_MASK_QTY : quantity}× ${effectiveDirection === 'credit' ? 'Credit' : 'Debit'}`}

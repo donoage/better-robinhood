@@ -6,9 +6,12 @@ import {
   EQUITY_MIN_TICKS,
   PENNY_MIN_TICKS,
   type Account,
+  type BrokerOrder,
   type EquityBrokerOrder,
   type EquityPosition,
   type MinTicks,
+  type OptionContractQuote,
+  type OptionPosition,
   type PortfolioSummary,
 } from '@better-robinhood/shared';
 import { FakeClock } from '../clock.js';
@@ -17,6 +20,7 @@ import type { OfficialRobinhoodMcpClient } from '../mcp/officialMcpClient.js';
 import { RateGovernor } from '../mcp/rateGovernor.js';
 import { EquityExecutionEngine } from './equityExecutionEngine.js';
 import type { EquityQuoteSnapshot } from './equityGuardrails.js';
+import { ExecutionEngine, type BrokerStateProvider } from './executionEngine.js';
 import {
   buildSmartChaseLadder,
   computeAdaptiveSmartDwellMs,
@@ -936,6 +940,887 @@ describe('Round 2: Equity SMART Chase & Lane 0 execution speed parity', () => {
     expect(multiFilled?.payload['slippageVsMidSubCents']).toBe(120);
 
     engineMulti.close();
+    rateGovernor.dispose();
+    ledger.close();
+  });
+});
+
+describe('GTH overnightMarkOnly SMART Auto-Walk pricing & adaptive dwell', () => {
+  it('buildSmartChaseLadder builds strictly monotonic, tick-valid, collar-bounded ladders for XSP BTO and SPX STC on 0x0 overnightMarkOnly quotes', () => {
+    // 1. XSP BTO open: mark=$1.50 (15_000), penny ticks (100), collar = max(2*100, round(15000*0.03)=450) = 450 -> collarCap $1.54
+    const xspBto = buildSmartChaseLadder('buy', 0, 0, PENNY_MIN_TICKS, 3, {
+      positionEffect: 'open',
+      overnightMarkOnly: true,
+      markSubCents: 15_000,
+    });
+    expect(xspBto).toEqual([15_000, 15_100, 15_400]);
+
+    // 2. XSP BTO open with small mark=$0.40 -> collar = 2 ticks ($0.42), step3 clamped to collar
+    const xspSmallBto = buildSmartChaseLadder('buy', 0, 0, PENNY_MIN_TICKS, 3, {
+      positionEffect: 'open',
+      overnightMarkOnly: true,
+      markSubCents: 4_000,
+    });
+    expect(xspSmallBto).toEqual([4_000, 4_100, 4_200]);
+
+    // 3. SPX STC close: mark=$12.00 (120_000), nickel/dime ticks (aboveTick=1000 >= $3.00)
+    //    anchorMark >= 10*tick -> step2 advances 2 ticks ($11.80), step3 advances 6 ticks ($11.40, within 15% collar $10.20)
+    const spxStc = buildSmartChaseLadder('sell', 0, 0, NICKEL_MIN_TICKS, 3, {
+      positionEffect: 'close',
+      overnightMarkOnly: true,
+      markSubCents: 120_000,
+    });
+    expect(spxStc).toEqual([120_000, 118_000, 114_000]);
+
+    // 4. Cheap SPX STC close: mark=$0.20 (2_000), nickel ticks (500) -> stub floor protects >= $0.10 (2*tick & 50% of $0.20)
+    const spxCheapStc = buildSmartChaseLadder('sell', 0, 0, NICKEL_MIN_TICKS, 3, {
+      positionEffect: 'close',
+      overnightMarkOnly: true,
+      markSubCents: 2_000,
+    });
+    expect(spxCheapStc).toEqual([2_000, 1_500, 1_000]);
+
+    // 5. Non-overnightMarkOnly 0x0 or mark<=0 returns []
+    expect(
+      buildSmartChaseLadder('buy', 0, 0, PENNY_MIN_TICKS, 3, {
+        positionEffect: 'open',
+        overnightMarkOnly: false,
+        markSubCents: 15_000,
+      }),
+    ).toEqual([]);
+    expect(
+      buildSmartChaseLadder('buy', 0, 0, PENNY_MIN_TICKS, 3, {
+        positionEffect: 'open',
+        overnightMarkOnly: true,
+        markSubCents: 0,
+      }),
+    ).toEqual([]);
+  });
+
+  it('computeLiveSmartChaseTarget walks progressively on 0x0 liveOvernightMarkOnly quotes, respects collar/stub floor, and never walks backwards', () => {
+    // 1. XSP BTO open: initial=$1.50, resting=$1.50, collarCap=$1.54
+    const step1 = computeLiveSmartChaseTarget({
+      side: 'buy',
+      positionEffect: 'open',
+      liveBidSubCents: 0,
+      liveAskSubCents: 0,
+      minTicks: PENNY_MIN_TICKS,
+      initialTouchSubCents: 15_000,
+      stepIndex: 0,
+      totalSteps: 2,
+      currentRestingPriceSubCents: 15_000,
+      liveOvernightMarkOnly: true,
+      liveMarkSubCents: 15_000,
+    });
+    expect(step1).toBe(15_200);
+
+    const step2 = computeLiveSmartChaseTarget({
+      side: 'buy',
+      positionEffect: 'open',
+      liveBidSubCents: 0,
+      liveAskSubCents: 0,
+      minTicks: PENNY_MIN_TICKS,
+      initialTouchSubCents: 15_000,
+      stepIndex: 1,
+      totalSteps: 2,
+      currentRestingPriceSubCents: 15_200,
+      liveOvernightMarkOnly: true,
+      liveMarkSubCents: 15_000,
+    });
+    expect(step2).toBe(15_400);
+
+    // 2. Runaway mark spike above collarCap ($1.90) is clamped at collarCap ($1.54)
+    const clampedBuy = computeLiveSmartChaseTarget({
+      side: 'buy',
+      positionEffect: 'open',
+      liveBidSubCents: 0,
+      liveAskSubCents: 0,
+      minTicks: PENNY_MIN_TICKS,
+      initialTouchSubCents: 15_000,
+      stepIndex: 0,
+      totalSteps: 2,
+      currentRestingPriceSubCents: 15_000,
+      liveOvernightMarkOnly: true,
+      liveMarkSubCents: 19_000,
+    });
+    expect(clampedBuy).toBe(15_400);
+
+    // 3. Favorable mark drop below resting ($1.40 < $1.52) never moves backwards below resting
+    const noBackwardsBuy = computeLiveSmartChaseTarget({
+      side: 'buy',
+      positionEffect: 'open',
+      liveBidSubCents: 0,
+      liveAskSubCents: 0,
+      minTicks: PENNY_MIN_TICKS,
+      initialTouchSubCents: 15_000,
+      stepIndex: 0,
+      totalSteps: 2,
+      currentRestingPriceSubCents: 15_200,
+      liveOvernightMarkOnly: true,
+      liveMarkSubCents: 14_000,
+    });
+    expect(noBackwardsBuy).toBeGreaterThan(15_200);
+    expect(noBackwardsBuy).toBeLessThanOrEqual(15_400);
+
+    // 4. SPX STC close: initial=$10.00 (100_000), collarFloor=$8.50 (85_000)
+    const sellStep1 = computeLiveSmartChaseTarget({
+      side: 'sell',
+      positionEffect: 'close',
+      liveBidSubCents: 0,
+      liveAskSubCents: 0,
+      minTicks: NICKEL_MIN_TICKS,
+      initialTouchSubCents: 100_000,
+      stepIndex: 0,
+      totalSteps: 2,
+      currentRestingPriceSubCents: 100_000,
+      liveOvernightMarkOnly: true,
+      liveMarkSubCents: 100_000,
+    });
+    expect(sellStep1).toBe(93_000);
+
+    // 5. Cheap SPX STC close stub-floor protection ($0.20 anchor -> floor $0.10 even if mark crashes to $0.05)
+    const stubProtectedSell = computeLiveSmartChaseTarget({
+      side: 'sell',
+      positionEffect: 'close',
+      liveBidSubCents: 0,
+      liveAskSubCents: 0,
+      minTicks: NICKEL_MIN_TICKS,
+      initialTouchSubCents: 2_000,
+      stepIndex: 1,
+      totalSteps: 2,
+      currentRestingPriceSubCents: 1_500,
+      liveOvernightMarkOnly: true,
+      liveMarkSubCents: 500,
+    });
+    expect(stubProtectedSell).toBe(1_000);
+
+    // 6. Regular 0x0 without liveOvernightMarkOnly still returns null
+    expect(
+      computeLiveSmartChaseTarget({
+        side: 'buy',
+        positionEffect: 'open',
+        liveBidSubCents: 0,
+        liveAskSubCents: 0,
+        minTicks: PENNY_MIN_TICKS,
+        initialTouchSubCents: 15_000,
+        stepIndex: 0,
+        totalSteps: 2,
+        currentRestingPriceSubCents: 15_000,
+      }),
+    ).toBeNull();
+  });
+
+  it('computeAdaptiveSmartDwellMs uses GTH-appropriate dwells for isOvernightMarkOnly with wire-flight credit', () => {
+    expect(
+      computeAdaptiveSmartDwellMs({
+        positionEffect: 'open',
+        spreadTicks: 2,
+        stepIndex: 0,
+        isOvernightMarkOnly: true,
+      }),
+    ).toBe(1_500);
+
+    expect(
+      computeAdaptiveSmartDwellMs({
+        positionEffect: 'open',
+        spreadTicks: 2,
+        stepIndex: 1,
+        isOvernightMarkOnly: true,
+      }),
+    ).toBe(1_200);
+
+    // Wire-flight credit subtracts 0.45 * RTT and respects 600ms open floor
+    expect(
+      computeAdaptiveSmartDwellMs({
+        positionEffect: 'open',
+        spreadTicks: 2,
+        stepIndex: 0,
+        brokerRttEwmaMs: 400,
+        isOvernightMarkOnly: true,
+      }),
+    ).toBe(1_320);
+
+    expect(
+      computeAdaptiveSmartDwellMs({
+        positionEffect: 'open',
+        spreadTicks: 2,
+        stepIndex: 1,
+        brokerRttEwmaMs: 2_000,
+        isOvernightMarkOnly: true,
+      }),
+    ).toBe(600);
+
+    // Close / smartFastPace: 900ms base, 500ms floor
+    expect(
+      computeAdaptiveSmartDwellMs({
+        positionEffect: 'close',
+        spreadTicks: 2,
+        stepIndex: 0,
+        isOvernightMarkOnly: true,
+      }),
+    ).toBe(900);
+
+    expect(
+      computeAdaptiveSmartDwellMs({
+        positionEffect: 'open',
+        spreadTicks: 2,
+        stepIndex: 0,
+        smartFastPace: true,
+        brokerRttEwmaMs: 1_500,
+        isOvernightMarkOnly: true,
+      }),
+    ).toBe(500);
+
+    // Explicit caller override still takes precedence
+    expect(
+      computeAdaptiveSmartDwellMs({
+        explicitIntervalMs: 350,
+        positionEffect: 'open',
+        spreadTicks: 2,
+        stepIndex: 0,
+        isOvernightMarkOnly: true,
+      }),
+    ).toBe(350);
+  });
+});
+
+describe('Fill Speed & Smart Protective Flatten optimizations', () => {
+  it('computeAdaptiveSmartDwellMs adds Path-B midpoint-capture dwell ONLY on patient opening Step 1 (2–5 ticks)', () => {
+    // 2-tick opening Step 1 without native replace gets +140ms (320 -> 460ms) to avoid 1.5s cancel-replace gap
+    expect(
+      computeAdaptiveSmartDwellMs({
+        positionEffect: 'open',
+        spreadTicks: 2,
+        stepIndex: 0,
+        hasNativeReplace: false,
+      }),
+    ).toBe(460);
+
+    // With live 386ms RTT EWMA, stays ~286ms local dwell instead of prematurely cancelling at 146ms
+    expect(
+      computeAdaptiveSmartDwellMs({
+        positionEffect: 'open',
+        spreadTicks: 2,
+        stepIndex: 0,
+        brokerRttEwmaMs: 386,
+        hasNativeReplace: false,
+      }),
+    ).toBe(286);
+
+    // Closing exits and smartFastPace remain blazing fast even without native replace
+    expect(
+      computeAdaptiveSmartDwellMs({
+        positionEffect: 'close',
+        spreadTicks: 2,
+        stepIndex: 0,
+        hasNativeReplace: false,
+      }),
+    ).toBe(250);
+    expect(
+      computeAdaptiveSmartDwellMs({
+        positionEffect: 'open',
+        spreadTicks: 2,
+        stepIndex: 0,
+        smartFastPace: true,
+        hasNativeReplace: false,
+      }),
+    ).toBe(Math.round(320 * 0.72));
+  });
+
+  it('smartProtective flatten submits Step 1 at live Touch (zero worse-than-touch charity) and escalates 1 tick through touch after 180ms if still resting', async () => {
+    const clock = new FakeClock(Date.UTC(2026, 11, 21, 16, 0, 0));
+    const ledger = createTestLedger();
+    const rateGovernor = new RateGovernor({ clock, totalRatePerSec: 100, totalBurst: 100 });
+
+    const wideQuote: OptionContractQuote = {
+      optionId: 'OPT-NVDA-141C',
+      symbol: 'NVDA',
+      strikeSubCents: 1_410_000,
+      expirationDate: '2026-12-24',
+      optionType: 'call',
+      bidSubCents: 55_000, // $5.50
+      askSubCents: 60_000, // $6.00 (10-tick spread)
+      markSubCents: 57_500,
+      lastTradeSubCents: 57_500,
+      volume: 100,
+      openInterest: 500,
+      delta: 0.5,
+      gamma: 0.04,
+      theta: -0.1,
+      vega: 0.1,
+      impliedVolatility: 0.4,
+      minTicks: NICKEL_MIN_TICKS,
+      multiplier: 100,
+      quoteAsOfMs: clock.now(),
+    };
+    const pos: OptionPosition = {
+      accountNumber: TEST_ACCOUNT.accountNumber,
+      optionId: wideQuote.optionId,
+      symbol: 'NVDA',
+      strikeSubCents: wideQuote.strikeSubCents,
+      expirationDate: wideQuote.expirationDate,
+      optionType: 'call',
+      positionType: 'long',
+      quantity: 2,
+      availableQty: 2,
+      workingCloseQty: 0,
+      collateralHeldQty: 0,
+      pendingExerciseQty: 0,
+      averageCostPerShareSubCents: 50_000,
+      markSubCents: 57_500,
+      bidSubCents: 55_000,
+      askSubCents: 60_000,
+      unrealizedPnlCents: 15_000,
+      unrealizedPnlPct: 15,
+      marketValueCents: 115_000,
+      multiplier: 100,
+      minTicks: NICKEL_MIN_TICKS,
+      dte: 3,
+      delta: 0.5,
+      gamma: 0.04,
+      theta: -0.1,
+      vega: 0.1,
+      tradable: true,
+    };
+
+    const placedPrices: string[] = [];
+    let brokerOrders: BrokerOrder[] = [];
+    let positions: OptionPosition[] = [pos];
+
+    const stateProvider: BrokerStateProvider = {
+      getAccounts: () => [TEST_ACCOUNT],
+      getActiveAccountNumber: () => TEST_ACCOUNT.accountNumber,
+      getPortfolio: () => TEST_PORTFOLIO,
+      getOptionPositions: () => positions,
+      getBrokerOrders: () => brokerOrders,
+      getQuote: () => ({ ...wideQuote, quoteAsOfMs: clock.now() }),
+      upsertQuote: () => {},
+      updateBrokerOrders: (orders) => {
+        brokerOrders = orders;
+      },
+      updateOptionPositions: (next) => {
+        positions = next;
+      },
+    };
+
+    let orderSeq = 0;
+    const mcpClient = {
+      getTransportState: () => 'READY',
+      getCapabilities: () => ({ hasReplaceOptionOrder: true, hasMarketOptionOrders: true }),
+      getOptionPositions: vi.fn(async () => positions),
+      getOptionOrders: vi.fn(async () => brokerOrders),
+      getOptionQuotes: vi.fn(async () => new Map([[wideQuote.optionId, { ...wideQuote, quoteAsOfMs: clock.now() }]])),
+      placeOptionOrder: vi.fn(async (p: { limitPriceDecimal?: string; refId: string; quantity: number }) => {
+        orderSeq += 1;
+        placedPrices.push(p.limitPriceDecimal ?? '');
+        const bo: BrokerOrder = {
+          brokerOrderId: `FLAT-ORD-${orderSeq}`,
+          refId: p.refId,
+          accountNumber: TEST_ACCOUNT.accountNumber,
+          symbol: 'NVDA',
+          quantity: p.quantity,
+          processedQuantity: 0,
+          remainingQuantity: p.quantity,
+          limitPriceSubCents: Math.round(Number(p.limitPriceDecimal) * 10_000),
+          orderType: 'limit',
+          timeInForce: 'gfd',
+          state: 'confirmed',
+          isReplaceable: true,
+          legs: [
+            {
+              optionId: wideQuote.optionId,
+              side: 'sell',
+              positionEffect: 'close',
+              ratioQuantity: 1,
+            },
+          ],
+          createdAtMs: clock.now(),
+          updatedAtMs: clock.now(),
+        };
+        brokerOrders = [bo];
+        return bo;
+      }),
+      getOptionOrderById: vi.fn(async () => brokerOrders[0] ?? null),
+      replaceOptionOrder: vi.fn(async (p: { brokerOrderId: string; limitPriceDecimal: string }) => {
+        placedPrices.push(p.limitPriceDecimal);
+        const filled: BrokerOrder = {
+          ...brokerOrders[0]!,
+          limitPriceSubCents: Math.round(Number(p.limitPriceDecimal) * 10_000),
+          averageFillPriceSubCents: Math.round(Number(p.limitPriceDecimal) * 10_000),
+          processedQuantity: 2,
+          remainingQuantity: 0,
+          state: 'filled',
+          isReplaceable: false,
+          updatedAtMs: clock.now(),
+        };
+        brokerOrders = [filled];
+        return filled;
+      }),
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const engine = new ExecutionEngine({
+      ledger,
+      mcpClient,
+      stateProvider,
+      rateGovernor,
+      clock,
+      ignoreMarketClosed: true,
+    });
+
+    const flatRes = await engine.flattenPosition({
+      accountNumber: TEST_ACCOUNT.accountNumber,
+      optionId: wideQuote.optionId,
+      aggressionTicks: 1,
+      smartProtective: true,
+    });
+    expect(flatRes.haltedForManual).toBe(false);
+    // Step 1 submits right at live Touch ($5.50), NOT $5.40 below bid!
+    expect(placedPrices).toEqual(['5.50']);
+
+    // Still unfilled after 180ms -> protective escalation walks 1 tick through live bid ($5.40 for >=$3 nickel/dime ticks)
+    await clock.advance(200);
+    expect(placedPrices).toEqual(['5.50', '5.40']);
+
+    engine.abortAllActiveChases();
+    rateGovernor.dispose();
+    ledger.close();
+  });
+
+  it('watchFastFillSettlement confirms unconfirmed marketable orders in 1 single-order RTT when enableFastFillWatch is true', async () => {
+    const clock = new FakeClock(Date.UTC(2026, 11, 21, 16, 0, 0));
+    const ledger = createTestLedger();
+    const rateGovernor = new RateGovernor({ clock, totalRatePerSec: 100, totalBurst: 100 });
+
+    const quote: OptionContractQuote = {
+      optionId: 'OPT-SPY-730C',
+      symbol: 'SPY',
+      strikeSubCents: 7_300_000,
+      expirationDate: '2026-12-24',
+      optionType: 'call',
+      bidSubCents: 10_000,
+      askSubCents: 10_100,
+      markSubCents: 10_050,
+      lastTradeSubCents: 10_050,
+      volume: 1000,
+      openInterest: 5000,
+      delta: 0.5,
+      gamma: 0.05,
+      theta: -0.05,
+      vega: 0.05,
+      impliedVolatility: 0.2,
+      minTicks: PENNY_MIN_TICKS,
+      multiplier: 100,
+      quoteAsOfMs: clock.now(),
+    };
+    let brokerOrders: BrokerOrder[] = [];
+    const stateProvider: BrokerStateProvider = {
+      getAccounts: () => [TEST_ACCOUNT],
+      getActiveAccountNumber: () => TEST_ACCOUNT.accountNumber,
+      getPortfolio: () => TEST_PORTFOLIO,
+      getOptionPositions: () => [],
+      getBrokerOrders: () => brokerOrders,
+      getQuote: () => ({ ...quote, quoteAsOfMs: clock.now() }),
+      upsertQuote: () => {},
+      updateBrokerOrders: (orders) => {
+        brokerOrders = orders;
+      },
+      updateOptionPositions: () => {},
+    };
+
+    const getByIdSpy = vi.fn(async (): Promise<BrokerOrder> => ({
+      brokerOrderId: 'FAST-FILL-1',
+      refId: '00000000-0000-4000-8000-000000000901',
+      accountNumber: TEST_ACCOUNT.accountNumber,
+      symbol: 'SPY',
+      quantity: 1,
+      processedQuantity: 1,
+      remainingQuantity: 0,
+      limitPriceSubCents: 10_100,
+      averageFillPriceSubCents: 10_000,
+      orderType: 'limit',
+      timeInForce: 'gfd',
+      state: 'filled',
+      isReplaceable: false,
+      legs: [{ optionId: quote.optionId, side: 'buy', positionEffect: 'open', ratioQuantity: 1 }],
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    }));
+    const mcpClient = {
+      getTransportState: () => 'READY',
+      getCapabilities: () => ({ hasReplaceOptionOrder: false, hasMarketOptionOrders: true }),
+      placeOptionOrder: vi.fn(async (p: { refId: string }): Promise<BrokerOrder> => ({
+        brokerOrderId: 'FAST-FILL-1',
+        refId: p.refId,
+        accountNumber: TEST_ACCOUNT.accountNumber,
+        symbol: 'SPY',
+        quantity: 1,
+        processedQuantity: 0,
+        remainingQuantity: 1,
+        limitPriceSubCents: 10_100,
+        orderType: 'limit',
+        timeInForce: 'gfd',
+        state: 'unconfirmed',
+        isReplaceable: false,
+        legs: [{ optionId: quote.optionId, side: 'buy', positionEffect: 'open', ratioQuantity: 1 }],
+        createdAtMs: clock.now(),
+        updatedAtMs: clock.now(),
+      })),
+      getOptionOrderById: getByIdSpy,
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const engine = new ExecutionEngine({
+      ledger,
+      mcpClient,
+      stateProvider,
+      rateGovernor,
+      clock,
+      ignoreMarketClosed: true,
+      enableFastFillWatch: true,
+    });
+
+    const submitRes = await engine.submitOrder({
+      refId: '00000000-0000-4000-8000-000000000901',
+      intent: {
+        accountNumber: TEST_ACCOUNT.accountNumber,
+        optionId: quote.optionId,
+        symbol: 'SPY',
+        strikeSubCents: quote.strikeSubCents,
+        expirationDate: quote.expirationDate,
+        optionType: 'call',
+        action: 'BTO',
+        orderType: 'limit',
+        quantity: 1,
+        limitPriceSubCents: 10_100,
+        timeInForce: 'gfd',
+        marketHours: 'regular_hours',
+        skipBrokerReview: true,
+        ack0dte: true,
+        ackWideSpread: true,
+        ackCollarOverride: false,
+      },
+    });
+    expect(submitRes.order.state).toBe('ACCEPTED_WORKING');
+
+    await clock.advance(350);
+    expect(getByIdSpy).toHaveBeenCalledTimes(1);
+    expect(ledger.findOrderById(submitRes.order.id)?.state).toBe('FILLED');
+
+    engine.abortAllActiveChases();
+    rateGovernor.dispose();
+    ledger.close();
+  });
+
+  it('watchProtectiveFlattenEscalation caps unfloored buy-side ask spikes and skips escalation when live quote is stale', async () => {
+    const clock = new FakeClock(Date.UTC(2026, 11, 21, 16, 0, 0));
+    const ledger = createTestLedger();
+    const rateGovernor = new RateGovernor({ clock, totalRatePerSec: 100, totalBurst: 100 });
+
+    let quote: OptionContractQuote = {
+      optionId: 'OPT-SHORT-SPIKE',
+      symbol: 'SPY',
+      strikeSubCents: 7_300_000,
+      expirationDate: '2026-12-24',
+      optionType: 'call',
+      bidSubCents: 9_800,
+      askSubCents: 10_000,
+      markSubCents: 9_900,
+      lastTradeSubCents: 9_900,
+      volume: 500,
+      openInterest: 2000,
+      delta: 0.5,
+      gamma: 0.05,
+      theta: -0.05,
+      vega: 0.05,
+      impliedVolatility: 0.2,
+      minTicks: PENNY_MIN_TICKS,
+      multiplier: 100,
+      quoteAsOfMs: clock.now(),
+    };
+    const shortPos: OptionPosition = {
+      optionId: quote.optionId,
+      accountNumber: TEST_ACCOUNT.accountNumber,
+      symbol: 'SPY',
+      strikeSubCents: quote.strikeSubCents,
+      expirationDate: quote.expirationDate,
+      optionType: 'call',
+      positionType: 'short',
+      quantity: 2,
+      availableQty: 2,
+      workingCloseQty: 0,
+      collateralHeldQty: 0,
+      pendingExerciseQty: 0,
+      averageCostPerShareSubCents: 10_000,
+      markSubCents: 9_900,
+      bidSubCents: 9_800,
+      askSubCents: 10_000,
+      unrealizedPnlCents: 200,
+      unrealizedPnlPct: 1,
+      marketValueCents: -19_800,
+      minTicks: PENNY_MIN_TICKS,
+      multiplier: 100,
+      dte: 3,
+      delta: -0.5,
+      gamma: -0.05,
+      theta: 0.05,
+      vega: -0.05,
+      tradable: true,
+    };
+
+    let brokerOrders: BrokerOrder[] = [];
+    const placedPrices: string[] = [];
+    const stateProvider: BrokerStateProvider = {
+      getAccounts: () => [TEST_ACCOUNT],
+      getActiveAccountNumber: () => TEST_ACCOUNT.accountNumber,
+      getPortfolio: () => TEST_PORTFOLIO,
+      getOptionPositions: () => [shortPos],
+      getBrokerOrders: () => brokerOrders,
+      getQuote: () => quote,
+      upsertQuote: (q) => {
+        quote = q;
+      },
+      updateBrokerOrders: (orders) => {
+        brokerOrders = orders;
+      },
+      updateOptionPositions: () => {},
+    };
+
+    let simulateStaleQuote = false;
+    const mcpClient = {
+      getTransportState: () => 'READY',
+      getCapabilities: () => ({ hasReplaceOptionOrder: true, hasMarketOptionOrders: true }),
+      getOptionPositions: vi.fn(async () => [shortPos]),
+      getOptionOrders: vi.fn(async () => brokerOrders),
+      getOptionQuotes: vi.fn(async () => {
+        if (simulateStaleQuote) {
+          return new Map();
+        }
+        return new Map([[quote.optionId, { ...quote, quoteAsOfMs: clock.now() }]]);
+      }),
+      placeOptionOrder: vi.fn(async (p: { refId: string; quantity: number; limitPriceDecimal?: string }) => {
+        placedPrices.push(p.limitPriceDecimal ?? '');
+        const bo: BrokerOrder = {
+          brokerOrderId: `FLAT-SHORT-${placedPrices.length}`,
+          refId: p.refId,
+          accountNumber: TEST_ACCOUNT.accountNumber,
+          symbol: 'SPY',
+          quantity: p.quantity,
+          processedQuantity: 0,
+          remainingQuantity: p.quantity,
+          limitPriceSubCents: Math.round(Number(p.limitPriceDecimal) * 10_000),
+          orderType: 'limit',
+          timeInForce: 'gfd',
+          state: 'confirmed',
+          isReplaceable: true,
+          legs: [{ optionId: quote.optionId, side: 'buy', positionEffect: 'close', ratioQuantity: 1 }],
+          createdAtMs: clock.now(),
+          updatedAtMs: clock.now(),
+        };
+        brokerOrders = [bo];
+        return bo;
+      }),
+      getOptionOrderById: vi.fn(async () => brokerOrders[0] ?? null),
+      replaceOptionOrder: vi.fn(async (p: { limitPriceDecimal: string }) => {
+        placedPrices.push(p.limitPriceDecimal);
+        const filled: BrokerOrder = {
+          ...brokerOrders[0]!,
+          limitPriceSubCents: Math.round(Number(p.limitPriceDecimal) * 10_000),
+          averageFillPriceSubCents: Math.round(Number(p.limitPriceDecimal) * 10_000),
+          processedQuantity: 2,
+          remainingQuantity: 0,
+          state: 'filled',
+          isReplaceable: false,
+          updatedAtMs: clock.now(),
+        };
+        brokerOrders = [filled];
+        return filled;
+      }),
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const engine = new ExecutionEngine({
+      ledger,
+      mcpClient,
+      stateProvider,
+      rateGovernor,
+      clock,
+      ignoreMarketClosed: true,
+    });
+
+    await engine.flattenPosition({
+      accountNumber: TEST_ACCOUNT.accountNumber,
+      optionId: quote.optionId,
+      aggressionTicks: 1,
+      smartProtective: true,
+    });
+    expect(placedPrices).toEqual(['1.00']);
+
+    // During 180ms dwell, live ask spikes to $3.00 -> unfloored buy-side flash-ask ceiling clamps at $1.00 + 15% = $1.15
+    quote = { ...quote, askSubCents: 30_000, markSubCents: 20_000, quoteAsOfMs: clock.now() };
+    await clock.advance(200);
+    expect(placedPrices).toEqual(['1.00', '1.15']);
+
+    // Case 2: if escalation quote refresh returns nothing and cached quote is stale, skip escalation cleanly
+    placedPrices.length = 0;
+    brokerOrders = [];
+    quote = { ...quote, askSubCents: 10_000, markSubCents: 9_900, quoteAsOfMs: clock.now() };
+    await engine.flattenPosition({
+      accountNumber: TEST_ACCOUNT.accountNumber,
+      optionId: quote.optionId,
+      aggressionTicks: 1,
+      smartProtective: true,
+    });
+    expect(placedPrices).toEqual(['1.00']);
+    simulateStaleQuote = true;
+    quote = { ...quote, quoteAsOfMs: clock.now() - 30_000 };
+    await clock.advance(200);
+    expect(placedPrices).toEqual(['1.00']);
+
+    engine.abortAllActiveChases();
+    rateGovernor.dispose();
+    ledger.close();
+  });
+
+  it('watchProtectiveFlattenEscalation threads panicFloorSubCents through walkOrder so Step 2 passes collar guards', async () => {
+    const clock = new FakeClock(Date.UTC(2026, 11, 21, 16, 0, 0));
+    const ledger = createTestLedger();
+    const rateGovernor = new RateGovernor({ clock, totalRatePerSec: 100, totalBurst: 100 });
+
+    // Wide spread where bid ($5.00) is far below midpoint ($6.50 -> 23% collar breach without panicFloorSubCents)
+    const wideSellQuote: OptionContractQuote = {
+      optionId: 'OPT-FLOOR-1',
+      symbol: 'NVDA',
+      strikeSubCents: 1_400_000,
+      expirationDate: '2026-12-24',
+      optionType: 'call',
+      bidSubCents: 50_000,
+      askSubCents: 80_000,
+      markSubCents: 65_000,
+      lastTradeSubCents: 65_000,
+      volume: 100,
+      openInterest: 500,
+      delta: 0.5,
+      gamma: 0.04,
+      theta: -0.1,
+      vega: 0.1,
+      impliedVolatility: 0.4,
+      minTicks: NICKEL_MIN_TICKS,
+      multiplier: 100,
+      quoteAsOfMs: clock.now(),
+    };
+    const longPos: OptionPosition = {
+      optionId: wideSellQuote.optionId,
+      accountNumber: TEST_ACCOUNT.accountNumber,
+      symbol: 'NVDA',
+      strikeSubCents: wideSellQuote.strikeSubCents,
+      expirationDate: wideSellQuote.expirationDate,
+      optionType: 'call',
+      positionType: 'long',
+      quantity: 1,
+      availableQty: 1,
+      workingCloseQty: 0,
+      collateralHeldQty: 0,
+      pendingExerciseQty: 0,
+      averageCostPerShareSubCents: 60_000,
+      markSubCents: 65_000,
+      bidSubCents: 50_000,
+      askSubCents: 80_000,
+      unrealizedPnlCents: 5_000,
+      unrealizedPnlPct: 8,
+      marketValueCents: 65_000,
+      multiplier: 100,
+      minTicks: NICKEL_MIN_TICKS,
+      dte: 3,
+      delta: 0.5,
+      gamma: 0.04,
+      theta: -0.1,
+      vega: 0.1,
+      tradable: true,
+    };
+
+    let brokerOrders: BrokerOrder[] = [];
+    const placedPrices: string[] = [];
+    const stateProvider: BrokerStateProvider = {
+      getAccounts: () => [TEST_ACCOUNT],
+      getActiveAccountNumber: () => TEST_ACCOUNT.accountNumber,
+      getPortfolio: () => TEST_PORTFOLIO,
+      getOptionPositions: () => [longPos],
+      getBrokerOrders: () => brokerOrders,
+      getQuote: () => ({ ...wideSellQuote, quoteAsOfMs: clock.now() }),
+      upsertQuote: () => {},
+      updateBrokerOrders: (orders) => {
+        brokerOrders = orders;
+      },
+      updateOptionPositions: () => {},
+    };
+
+    const mcpClient = {
+      getTransportState: () => 'READY',
+      getCapabilities: () => ({ hasReplaceOptionOrder: true, hasMarketOptionOrders: true }),
+      getOptionPositions: vi.fn(async () => [longPos]),
+      getOptionOrders: vi.fn(async () => brokerOrders),
+      getOptionQuotes: vi.fn(async () => new Map([[wideSellQuote.optionId, { ...wideSellQuote, quoteAsOfMs: clock.now() }]])),
+      placeOptionOrder: vi.fn(async (p: { refId: string; quantity: number; limitPriceDecimal?: string }) => {
+        placedPrices.push(p.limitPriceDecimal ?? '');
+        const bo: BrokerOrder = {
+          brokerOrderId: 'FLAT-FLOOR-1',
+          refId: p.refId,
+          accountNumber: TEST_ACCOUNT.accountNumber,
+          symbol: 'NVDA',
+          quantity: p.quantity,
+          processedQuantity: 0,
+          remainingQuantity: p.quantity,
+          limitPriceSubCents: Math.round(Number(p.limitPriceDecimal) * 10_000),
+          orderType: 'limit',
+          timeInForce: 'gfd',
+          state: 'confirmed',
+          isReplaceable: true,
+          legs: [{ optionId: wideSellQuote.optionId, side: 'sell', positionEffect: 'close', ratioQuantity: 1 }],
+          createdAtMs: clock.now(),
+          updatedAtMs: clock.now(),
+        };
+        brokerOrders = [bo];
+        return bo;
+      }),
+      getOptionOrderById: vi.fn(async () => brokerOrders[0] ?? null),
+      replaceOptionOrder: vi.fn(async (p: { limitPriceDecimal: string }) => {
+        placedPrices.push(p.limitPriceDecimal);
+        const filled: BrokerOrder = {
+          ...brokerOrders[0]!,
+          limitPriceSubCents: Math.round(Number(p.limitPriceDecimal) * 10_000),
+          averageFillPriceSubCents: Math.round(Number(p.limitPriceDecimal) * 10_000),
+          processedQuantity: 1,
+          remainingQuantity: 0,
+          state: 'filled',
+          isReplaceable: false,
+          updatedAtMs: clock.now(),
+        };
+        brokerOrders = [filled];
+        return filled;
+      }),
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const engine = new ExecutionEngine({
+      ledger,
+      mcpClient,
+      stateProvider,
+      rateGovernor,
+      clock,
+      ignoreMarketClosed: true,
+    });
+
+    await engine.flattenPosition({
+      accountNumber: TEST_ACCOUNT.accountNumber,
+      optionId: wideSellQuote.optionId,
+      aggressionTicks: 1,
+      smartProtective: true,
+      panicFloorSubCents: 48_000, // $4.80 floor covers both $5.00 touch and $4.90 Step-2 escalation
+    });
+    expect(placedPrices).toEqual(['5.00']);
+
+    await clock.advance(200);
+    // Step 2 must walk cleanly to $4.90 (>= $4.80 floor) without being rejected by COLLAR_BREACH!
+    expect(placedPrices).toEqual(['5.00', '4.90']);
+
+    engine.abortAllActiveChases();
     rateGovernor.dispose();
     ledger.close();
   });

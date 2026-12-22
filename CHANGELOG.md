@@ -2,6 +2,21 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.8] — 2026-12-21
+
+### UI & Editorial Controls
+- **Custom Dropdowns & Default-Styling Removal (`CockpitSelect`):** Replaced all 11 native browser `<select>` elements across `HoldingsPanel`, `RiskSettingsPopover`, `EquityTicket`, `SpreadBuilderModal`, `TosLeftRail`, `TosActiveTraderCell`, and `TosChartTile` with a portal-rendered editorial dropdown (`CockpitSelect`) featuring viewport-aware auto-flip, per-size chevrons, Dark & Warm Paper theme parity, and full WAI-ARIA keyboard navigation.
+- **Dropdown Arrow & Styling Polish:** Suppressed global cockpit hotkeys (`ArrowUp`/`ArrowDown`, `Cmd/Ctrl+K`) while dropdowns are focused or open, exempted dropdown portals from closing parent popovers, replaced native `<details>/<summary>` triangles with rotating Lucide chevrons, and added `color-scheme: dark`, custom thin scrollbars, `::selection`, and input appearance resets.
+
+### Outside-RTH Index Options & Live GTH SMART Fills
+- **Cboe GTH / Curb & All-Hours Coverage (`SPX`, `SPXW`, `XSP`, `VIX`, `VIXW`, `RUT`, `RUTW`):** Enabled buying, selling, multi-leg spreads, `Day (GFD)` / `GTC` selection (`QuickTicket` toggle + `GTH EXT` / `ALL-HRS` session badge), and live mark-anchored `SMART` Auto-Walk orders outside RTH with collar bounds, sell stub-floor protection, and adaptive GTH dwells — while continuing to block stale frozen RTH quotes (including multi-leg legs) and outside-RTH market orders.
+- **Unified Session Routing & Broker Schema Support:** Centralized option session routing and 09:30 ET RTH-boundary gating in `@better-robinhood/shared` (`resolveOptionSessionRouting`), preserved `regular_curb_hours` when walking GTC extended orders during RTH, resolved nested `anyOf`/`oneOf` MCP `market_hours` schemas across single-leg and multi-leg tools, and expanded 24/5 overnight mark enrichment to 25 contracts / 30m with allowlisted extended-session interpolated fallback.
+
+### Execution Fill Quality & Speed
+- **Smart Protective Flatten (`smartProtective`):** Flattens now submit Step 1 right at live Touch to avoid immediate worse-than-touch slippage, escalating 1 tick through live touch after `180ms` RTH / `900ms` GTH only if unfilled — guarded by quote freshness, market-open checks, active-saga locks, `panicFloorSubCents`/`panicCeilingSubCents` pass-through, sell stub-floors, and a symmetric buy-side flash-ask cap.
+- **Zero-RTT Post-Cancel Favorable NBBO Clamp:** Path-B cancel-then-replace hops for both options and equities clamp against fresh post-cancel NBBO so sells never undercut a rising bid and buys never overpay above a falling ask.
+- **Faster Fill Settlement & MCP Token Efficiency:** Scoped `refreshAfterTrade` by asset class (`option` / `equity` / `both`, cutting post-trade calls by 40% with separate `optionPositionsLoaded` / `equityPositionsLoaded` trigger safety), wired `RateGovernor` into `EquityExecutionEngine`, added 1-token `watchFastFillSettlement` (`320ms`/`700ms`) for unconfirmed marketable orders and final SMART hops, calibrated Path-B Step-1 midpoint dwell (`+140ms` on 2–5 tick patient opens without native replace), tightened flatten cancel/convergence backoff (`80ms` start), accelerated working equity polling (`5s`), and logged HFR/book-size microstructure fields in order audit snapshots.
+
 ## [0.2.7] — 2026-12-21
 
 ### Execution & Order UX

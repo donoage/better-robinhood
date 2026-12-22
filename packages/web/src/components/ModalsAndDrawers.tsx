@@ -8,6 +8,7 @@ import {
 } from '@better-robinhood/shared';
 import {
   CheckCircle2,
+  ChevronRight,
   Download,
   ExternalLink,
   Keyboard,
@@ -306,9 +307,14 @@ export const OAuthModal: React.FC<OAuthModalProps> = ({
           </div>
 
           {/* Collapsible Day-1 Troubleshooting */}
-          <details className="rounded-[6px] bg-[#181A1E]/70 border border-white/[0.075] px-3.5 py-2.5 text-data text-[#9BA1AE]">
-            <summary className="cursor-pointer font-display font-semibold text-[#C4C9D4] hover:text-[#E8EAEE] select-none">
-              Troubleshooting common setup issues
+          <details className="group rounded-[6px] bg-[#181A1E]/70 border border-white/[0.075] px-3.5 py-2.5 text-data text-[#9BA1AE]">
+            <summary className="cursor-pointer list-none [&::-webkit-details-marker]:hidden flex items-center gap-1.5 font-display font-semibold text-[#C4C9D4] hover:text-[#E8EAEE] select-none">
+              <ChevronRight
+                className="w-3.5 h-3.5 text-[#8F95A0] shrink-0 transition-transform duration-150 group-open:rotate-90"
+                strokeWidth={2}
+                aria-hidden="true"
+              />
+              <span>Troubleshooting common setup issues</span>
             </summary>
             <ul className="mt-2 space-y-1.5 list-disc pl-4">
               <li>

@@ -4733,10 +4733,16 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     expect(freshSpx.bidSize).toBe(32);
     expect(freshSpx.overnightMarkOnly).toBeUndefined();
 
-    // 5. Broker-reordered >10-ID response still prioritizes caller's front-of-batch IDs under the 10-ID cap
+    // 5. Broker-reordered >25-ID response still prioritizes caller's front-of-batch IDs under the 25-ID cap
+    //    and uses a 30-minute lookback window + interpolated fallback when zero non-interpolated bars exist.
     await clock.advance(6_000);
     quoteUpdatedAtIso = '2026-12-17T21:14:59.903Z';
-    const fillerIds = Array.from({ length: 12 }, (_, idx) => `opt-spx-filler-${idx}`);
+    const quietOtmId = 'opt-spx-quiet-otm';
+    const fillerIds = Array.from({ length: 27 }, (_, idx) => `opt-spx-filler-${idx}`);
+    hints.set(quietOtmId, {
+      ...hints.get(spxOptId)!,
+      optionId: quietOtmId,
+    });
     for (const fid of fillerIds) {
       hints.set(fid, {
         ...hints.get(spxOptId)!,
@@ -4764,20 +4770,92 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
           },
         };
       }
+      if (toolName === 'get_option_historicals') {
+        calls.push({ toolName, args });
+        return {
+          data: {
+            results: [
+              {
+                instrument_id: spxOptId,
+                symbol: 'SPXW',
+                interval: '15second',
+                bounds: '24_5',
+                bars: [
+                  {
+                    begins_at: '2026-12-18T04:33:15Z',
+                    close_price: liveOvernightClose,
+                    session: 'overnight',
+                  },
+                  {
+                    begins_at: '2026-12-18T04:33:30Z',
+                    close_price: '9.990000',
+                    interpolated: true,
+                    session: 'overnight',
+                  },
+                ],
+              },
+              {
+                instrument_id: quietOtmId,
+                symbol: 'SPXW',
+                interval: '15second',
+                bounds: '24_5',
+                bars: [
+                  // Regular-session interpolated bar even if newer than quoteUpdatedAtMs must be ignored
+                  {
+                    begins_at: '2026-12-18T04:20:00Z',
+                    close_price: '4.900000',
+                    interpolated: true,
+                    session: 'regular',
+                  },
+                  // Missing/empty session interpolated bar must also be ignored
+                  {
+                    begins_at: '2026-12-18T04:25:00Z',
+                    close_price: '4.950000',
+                    interpolated: true,
+                  },
+                  // Overnight interpolated bar older than 30m window (> 30m before 04:34Z) must be ignored
+                  {
+                    begins_at: '2026-12-18T03:50:00Z',
+                    close_price: '4.800000',
+                    interpolated: true,
+                    session: 'overnight',
+                  },
+                  // Only interpolated overnight bars strictly newer than RTH close and within 30m -> fallback allowed!
+                  {
+                    begins_at: '2026-12-18T04:15:00Z',
+                    close_price: '1.450000',
+                    interpolated: true,
+                    session: 'overnight',
+                  },
+                ],
+              },
+            ],
+          },
+        };
+      }
       return prevImpl(toolName, args, opts);
     };
-    const prioritizedBatch = [spxOptId, ...fillerIds];
+    const prioritizedBatch = [spxOptId, spxOptId, quietOtmId, ...fillerIds];
     const reorderedRes = await client.getOptionQuotes(prioritizedBatch, RequestLane.BACKGROUND, hints);
     const lastHistCall = calls.filter((c) => c.toolName === 'get_option_historicals').at(-1)!;
     const requestedHistIds = lastHistCall.args.instrument_ids as string[];
-    expect(requestedHistIds).toHaveLength(10);
+    expect(requestedHistIds).toHaveLength(25);
+    expect(new Set(requestedHistIds).size).toBe(25);
     expect(requestedHistIds[0]).toBe(spxOptId);
+    expect(requestedHistIds[1]).toBe(quietOtmId);
+    expect(Date.parse(String(lastHistCall.args.start_time))).toBe(clock.now() - 30 * 60_000);
     expect(reorderedRes.get(spxOptId)?.overnightMarkOnly).toBe(true);
     expect(reorderedRes.get(spxOptId)?.overnightStaleRth).toBeUndefined();
     expect(reorderedRes.get(spxOptId)?.markSubCents).toBe(31_000);
     expect(reorderedRes.get(spxOptId)?.bidSubCents).toBe(0);
     expect(reorderedRes.get(spxOptId)?.askSubCents).toBe(0);
-    // Overflow contracts past the 10-ID cap are STILL marked overnightMarkOnly + overnightStaleRth with cleared NBBO
+    // Quiet OTM contract with only interpolated bars newer than RTH close enriches cleanly
+    const quietQuote = reorderedRes.get(quietOtmId)!;
+    expect(quietQuote.overnightMarkOnly).toBe(true);
+    expect(quietQuote.overnightStaleRth).toBeUndefined();
+    expect(quietQuote.markSubCents).toBe(14_500);
+    expect(quietQuote.quoteUpdatedAtMs).toBe(Date.parse('2026-12-18T04:15:00Z'));
+    // Overflow contracts past the 25-ID cap are STILL marked overnightMarkOnly + overnightStaleRth with cleared NBBO
     const overflowQuote = reorderedRes.get(fillerIds[fillerIds.length - 1]!)!;
     expect(overflowQuote.overnightMarkOnly).toBe(true);
     expect(overflowQuote.overnightStaleRth).toBe(true);
@@ -6790,5 +6868,176 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       url: `/api/v1/charts/option-candles?optionId=${spyOptId}&interval=15second&bounds=24_5`,
     });
     expect(optHistCalls).toHaveLength(2);
+  });
+
+  it('OfficialRobinhoodMcpClient resolves regular_curb_hours -> regular_curb_overnight_hours across enum, anyOf, and oneOf schemas for both single-leg and multi-leg orders', async () => {
+    const clock = new FakeClock(Date.UTC(2026, 11, 18, 4, 30, 0));
+    const tokenStore = new InMemoryTokenStore();
+    const oauthManager = new OAuthManager({
+      mcpUrl: 'https://agent.robinhood.com/mcp/trading',
+      redirectUri: 'http://127.0.0.1:41973/oauth/callback',
+      tokenStore,
+      clock,
+    });
+    const rateGovernor = new RateGovernor({ clock, totalRatePerSec: 100, totalBurst: 100 });
+    stopCallbacks.push(async () => rateGovernor.dispose());
+
+    const client = new OfficialRobinhoodMcpClient({
+      mcpUrl: 'https://agent.robinhood.com/mcp/trading',
+      oauthManager,
+      rateGovernor,
+      clock,
+    });
+
+    const internal = client as unknown as {
+      availableToolNames: Set<string>;
+      toolSchemasByName: Map<string, Record<string, unknown>>;
+      capabilities: Record<string, unknown>;
+      client: object;
+      callToolRaw: (toolName: string, args: Record<string, unknown>, opts: unknown) => Promise<unknown>;
+    };
+    internal.client = {};
+    internal.capabilities = {
+      hasPlaceMultiLegOptionOrder: true,
+      hasReviewOptionOrder: true,
+      hasMarketOptionOrders: true,
+    };
+    internal.availableToolNames.add('place_option_order');
+    internal.availableToolNames.add('place_multi_leg_option_order');
+
+    const sentCalls: Array<{ toolName: string; args: Record<string, unknown> }> = [];
+    internal.callToolRaw = async (toolName, args) => {
+      sentCalls.push({ toolName, args });
+      return {
+        data: {
+          order: {
+            id: `brk-${sentCalls.length}`,
+            ref_id: args['ref_id'],
+            state: 'confirmed',
+            direction: 'debit',
+            quantity: '1',
+            processed_quantity: '0',
+            price: '2.00',
+            legs: [],
+          },
+        },
+      };
+    };
+
+    // 1. Nested anyOf schema advertising regular_curb_overnight_hours resolves regular_curb_hours -> regular_curb_overnight_hours on BOTH tools
+    const anyOfSchema = {
+      account_number: { type: 'string' },
+      ref_id: { type: 'string' },
+      direction: { type: 'string' },
+      price: { type: 'string' },
+      quantity: { type: 'number' },
+      order_type: { type: 'string' },
+      time_in_force: { type: 'string' },
+      market_hours: {
+        anyOf: [
+          { type: 'string', enum: ['regular_hours', 'regular_curb_overnight_hours'] },
+          { type: 'null' },
+        ],
+      },
+      legs: { type: 'array' },
+    };
+    internal.toolSchemasByName.set('place_option_order', anyOfSchema);
+    internal.toolSchemasByName.set('place_multi_leg_option_order', anyOfSchema);
+
+    await client.placeOptionOrder({
+      accountNumber: 'ACCT-1',
+      refId: '88888888-8888-4888-8888-888888888881',
+      optionId: 'opt-spx-1',
+      symbol: 'SPX',
+      side: 'buy',
+      positionEffect: 'open',
+      orderType: 'limit',
+      quantity: 1,
+      limitPriceDecimal: '2.00',
+      direction: 'debit',
+      timeInForce: 'gfd',
+      marketHours: 'regular_curb_hours',
+    });
+    await client.placeMultiLegOptionOrder({
+      accountNumber: 'ACCT-1',
+      refId: '88888888-8888-4888-8888-888888888882',
+      symbol: 'SPX',
+      direction: 'debit',
+      quantity: 1,
+      limitPriceDecimal: '2.00',
+      timeInForce: 'gfd',
+      marketHours: 'regular_curb_hours',
+      legs: [
+        { optionId: 'opt-spx-1', side: 'buy', positionEffect: 'open', ratioQuantity: 1 },
+        { optionId: 'opt-spx-2', side: 'sell', positionEffect: 'open', ratioQuantity: 1 },
+      ],
+    });
+    expect(sentCalls[0]?.args['market_hours']).toBe('regular_curb_overnight_hours');
+    expect(sentCalls[1]?.args['market_hours']).toBe('regular_curb_overnight_hours');
+
+    // 2. Nested oneOf schema explicitly enumerating ONLY regular_curb_hours preserves regular_curb_hours
+    const oneOfCurbOnlySchema = {
+      ...anyOfSchema,
+      market_hours: {
+        oneOf: [
+          { type: 'string', enum: ['regular_hours', 'regular_curb_hours'] },
+          { type: 'null' },
+        ],
+      },
+    };
+    internal.toolSchemasByName.set('place_multi_leg_option_order', oneOfCurbOnlySchema);
+    await client.placeMultiLegOptionOrder({
+      accountNumber: 'ACCT-1',
+      refId: '88888888-8888-4888-8888-888888888883',
+      symbol: 'SPX',
+      direction: 'debit',
+      quantity: 1,
+      limitPriceDecimal: '2.00',
+      timeInForce: 'gfd',
+      marketHours: 'regular_curb_hours',
+      legs: [
+        { optionId: 'opt-spx-1', side: 'buy', positionEffect: 'open', ratioQuantity: 1 },
+        { optionId: 'opt-spx-2', side: 'sell', positionEffect: 'open', ratioQuantity: 1 },
+      ],
+    });
+    expect(sentCalls[2]?.args['market_hours']).toBe('regular_curb_hours');
+
+    // 3. Market orders always resolve to regular_hours
+    await client.placeOptionOrder({
+      accountNumber: 'ACCT-1',
+      refId: '88888888-8888-4888-8888-888888888884',
+      optionId: 'opt-spx-1',
+      symbol: 'SPX',
+      side: 'buy',
+      positionEffect: 'open',
+      orderType: 'market',
+      quantity: 1,
+      direction: 'debit',
+      timeInForce: 'gfd',
+      marketHours: 'regular_curb_hours',
+    });
+    expect(sentCalls[3]?.args['market_hours']).toBe('regular_hours');
+
+    // 4. Schema explicitly disallowing both extended/overnight market_hours fails deterministically
+    internal.toolSchemasByName.set('place_option_order', {
+      ...anyOfSchema,
+      market_hours: { type: 'string', enum: ['regular_hours'] },
+    });
+    await expect(
+      client.placeOptionOrder({
+        accountNumber: 'ACCT-1',
+        refId: '88888888-8888-4888-8888-888888888885',
+        optionId: 'opt-spx-1',
+        symbol: 'SPX',
+        side: 'buy',
+        positionEffect: 'open',
+        orderType: 'limit',
+        quantity: 1,
+        limitPriceDecimal: '2.00',
+        direction: 'debit',
+        timeInForce: 'gfd',
+        marketHours: 'regular_curb_hours',
+      }),
+    ).rejects.toThrow(/does not allow extended\/overnight option market_hours/i);
   });
 });

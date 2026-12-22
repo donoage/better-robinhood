@@ -10,11 +10,10 @@ import {
   computeSpreadBps,
   formatCentsDisplay,
   formatSubCentsDisplay,
-  getMarketSessionStatus,
   getTickForPrice,
-  isAllHoursIndexOrderEligible,
   isValidTickPrice,
   resolveEffectiveRiskCaps,
+  resolveOptionSessionRouting,
   roundToTick,
   type Account,
   type BrokerOrder,
@@ -421,11 +420,27 @@ export function evaluateOrderGuards(input: GuardrailInput): GuardEvaluation {
       }
     }
 
-    // SMART Auto-Walk requires a valid live NBBO quote so sizing/risk caps never evaluate against $0.00
+    // SMART Auto-Walk requires a valid live NBBO quote OR an enriched GTH overnightMarkOnly mark
+    // outside RTH so sizing/risk caps never evaluate against $0.00 (stale RTH overnight quotes
+    // and stale overnightMarkOnly flags lingering into RTH remain blocked).
+    const smartSessionRouting = resolveOptionSessionRouting({
+      nowMs,
+      symbol: intent.symbol,
+      expirationDate: intent.expirationDate,
+      settleOnOpen: quote.settleOnOpen ?? position?.settleOnOpen,
+      overnightMarkOnly: quote.overnightMarkOnly,
+      overnightStaleRth: quote.overnightStaleRth,
+      markSubCents: quote.markSubCents,
+      ignoreMarketClosed,
+    });
+    const hasEnrichedOvernightMark =
+      smartSessionRouting.hasGthLiveMark &&
+      (ignoreMarketClosed || !smartSessionRouting.isRthSession);
     if (
       orderType === 'smart_chase' &&
       (effectivePriceForSizing <= 0 ||
-        (side === 'buy' ? quote.askSubCents <= 0 : quote.bidSubCents <= 0))
+        (!hasEnrichedOvernightMark &&
+          (side === 'buy' ? quote.askSubCents <= 0 : quote.bidSubCents <= 0)))
     ) {
       checks.push({
         allowed: false,
@@ -706,19 +721,25 @@ export function evaluateOrderGuards(input: GuardrailInput): GuardEvaluation {
   }
 
   // 8. Market hours / holiday / extended-hours (GTH/Curb) / all-hours index / 0DTE ack gate
-  const settleOnOpen = quote?.settleOnOpen ?? position?.settleOnOpen;
-  const market = getMarketSessionStatus(nowMs, intent.symbol, intent.expirationDate, settleOnOpen);
-  const allHoursIndexEligible =
-    market.state === 'CLOSED' &&
-    isAllHoursIndexOrderEligible(nowMs, intent.symbol, intent.expirationDate, settleOnOpen);
-  if (!ignoreMarketClosed && market.state === 'CLOSED' && !allHoursIndexEligible) {
+  const sessionRouting = resolveOptionSessionRouting({
+    nowMs,
+    symbol: intent.symbol,
+    expirationDate: intent.expirationDate,
+    settleOnOpen: quote?.settleOnOpen ?? position?.settleOnOpen,
+    overnightMarkOnly: quote?.overnightMarkOnly,
+    overnightStaleRth: quote?.overnightStaleRth,
+    markSubCents: quote?.markSubCents,
+    ignoreMarketClosed,
+  });
+  const market = sessionRouting.session;
+  if (!ignoreMarketClosed && market.state === 'CLOSED' && !sessionRouting.allHoursEligible) {
     checks.push({
       allowed: false,
       code: GUARD_CHECK_CODES.MARKET_CLOSED,
       severity: 'BLOCK',
       message: `US options market is closed (${market.label}).`,
     });
-  } else if (!ignoreMarketClosed && (market.state === 'EXTENDED_CURB' || allHoursIndexEligible)) {
+  } else if (!ignoreMarketClosed && (market.state === 'EXTENDED_CURB' || sessionRouting.isAllHoursQueued)) {
     if (orderType === 'market') {
       checks.push({
         allowed: false,

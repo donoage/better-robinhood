@@ -2089,8 +2089,10 @@ export class OfficialRobinhoodMcpClient {
    * 16:15 ET RTH close (`updated_at`) during Cboe GTH overnight (`EXTENDED_CURB`) for index options
    * like SPX / SPXW, whereas `get_option_historicals(bounds='24_5', interval='15second')` streams
    * live 15-second overnight marks. When an index quote is genuinely stale during `EXTENDED_CURB`,
-   * enrich up to 10 prioritized contracts (held/focused/armed sit at the front of the batch) with
-   * their latest non-interpolated 24/5 overnight mark and clear stale RTH NBBO / high-fill anchors.
+   * enrich up to 25 prioritized contracts (held/focused/armed sit at the front of the batch) with
+   * their latest 24/5 overnight mark (preferring non-interpolated bars over a 30-minute window,
+   * falling back to interpolated bars strictly newer than the frozen RTH close when quiet OTM
+   * strikes have no non-interpolated prints) and clear stale RTH NBBO / high-fill anchors.
    */
   private async enrichStaleOvernightIndexQuotes(
     quotes: Map<string, OptionContractQuote>,
@@ -2140,10 +2142,19 @@ export class OfficialRobinhoodMcpClient {
       quotes.set(quote.optionId, enriched);
     };
 
-    const orderedIds = [...prioritizedIds];
-    const seenOrdered = new Set(orderedIds);
+    const orderedIds: string[] = [];
+    const seenOrdered = new Set<string>();
+    for (const oid of prioritizedIds) {
+      if (!seenOrdered.has(oid)) {
+        seenOrdered.add(oid);
+        orderedIds.push(oid);
+      }
+    }
     for (const oid of quotes.keys()) {
-      if (!seenOrdered.has(oid)) orderedIds.push(oid);
+      if (!seenOrdered.has(oid)) {
+        seenOrdered.add(oid);
+        orderedIds.push(oid);
+      }
     }
 
     const canFetchHistoricals = this.toolSchemasByName.has('get_option_historicals');
@@ -2164,7 +2175,7 @@ export class OfficialRobinhoodMcpClient {
       if (session.state !== 'EXTENDED_CURB') continue;
 
       // Unconditionally clear stale RTH NBBO and mark as unenriched overnight stale RTH FIRST
-      // so contracts past the 10-ID cap or failed historical fetches never leak stale RTH quotes.
+      // so contracts past the 25-ID cap or failed historical fetches never leak stale RTH quotes.
       const markedStale = markUnenrichedStaleRth(quote);
       quotes.set(quote.optionId, markedStale);
       staleCandidates.push(markedStale);
@@ -2172,7 +2183,7 @@ export class OfficialRobinhoodMcpClient {
       const cached = this.overnightOptionMarkCache.get(quote.optionId);
       if (cached && nowMs - cached.fetchedAtMs < OfficialRobinhoodMcpClient.OVERNIGHT_MARK_TTL_MS) {
         applyOvernightMark(markedStale, cached.markSubCents, cached.barTsMs);
-      } else if (canFetchHistoricals && toFetchIds.length < 10) {
+      } else if (canFetchHistoricals && toFetchIds.length < 25) {
         toFetchIds.push(quote.optionId);
       }
     }
@@ -2180,7 +2191,7 @@ export class OfficialRobinhoodMcpClient {
     if (staleCandidates.length === 0 || toFetchIds.length === 0 || !canFetchHistoricals) return;
 
     try {
-      const startTimeIso = new Date(nowMs - 10 * 60_000).toISOString();
+      const startTimeIso = new Date(nowMs - 30 * 60_000).toISOString();
       const sortedKey = [...toFetchIds].sort().join(',');
       const raw = await this.callToolRaw(
         'get_option_historicals',
@@ -2212,12 +2223,14 @@ export class OfficialRobinhoodMcpClient {
           : Array.isArray(rec['data_points'])
             ? rec['data_points']
             : [];
+        const origQuoteUpdatedAtMs = quotes.get(oid)?.quoteUpdatedAtMs ?? 0;
         let bestTsMs = 0;
         let bestCloseSubCents = 0;
+        let fallbackTsMs = 0;
+        let fallbackCloseSubCents = 0;
         for (const rawBar of bars) {
           if (!rawBar || typeof rawBar !== 'object') continue;
           const b = rawBar as Record<string, unknown>;
-          if (b['interpolated'] === true) continue;
           const tsMs = toTimestampMs(b['begins_at'] ?? b['timestamp'], 0);
           const closeSubCents = Math.abs(
             tryParseDecimalToSubCents(
@@ -2225,13 +2238,32 @@ export class OfficialRobinhoodMcpClient {
               0,
             ),
           );
-          if (tsMs > 0 && closeSubCents > 0 && tsMs >= bestTsMs) {
+          if (tsMs <= 0 || closeSubCents <= 0 || tsMs <= origQuoteUpdatedAtMs) continue;
+          if (b['interpolated'] === true) {
+            const barSession = String(b['session'] ?? '').trim().toLowerCase();
+            const isExtendedSession =
+              barSession === 'overnight' ||
+              barSession === 'extended' ||
+              barSession === 'curb' ||
+              barSession === 'extended_hours' ||
+              barSession === 'after_hours' ||
+              barSession === 'pre_market';
+            const isWithinWindow = nowMs - tsMs <= 30 * 60_000 && tsMs <= nowMs + 60_000;
+            if (isExtendedSession && isWithinWindow && tsMs >= fallbackTsMs) {
+              fallbackTsMs = tsMs;
+              fallbackCloseSubCents = closeSubCents;
+            }
+            continue;
+          }
+          if (tsMs >= bestTsMs) {
             bestTsMs = tsMs;
             bestCloseSubCents = closeSubCents;
           }
         }
-        if (bestCloseSubCents > 0 && bestTsMs > 0) {
-          liveById.set(oid, { markSubCents: bestCloseSubCents, barTsMs: bestTsMs });
+        const chosenCloseSubCents = bestCloseSubCents > 0 ? bestCloseSubCents : fallbackCloseSubCents;
+        const chosenTsMs = bestCloseSubCents > 0 ? bestTsMs : fallbackTsMs;
+        if (chosenCloseSubCents > 0 && chosenTsMs > 0) {
+          liveById.set(oid, { markSubCents: chosenCloseSubCents, barTsMs: chosenTsMs });
         }
       }
 
@@ -3991,6 +4023,56 @@ export class OfficialRobinhoodMcpClient {
   // Typed Robinhood MCP Trading Mutation Methods (Lane 0 ONLY)
   // -------------------------------------------------------------------------
 
+  private resolveOptionMarketHours(
+    toolName: 'review_option_order' | 'place_option_order' | 'place_multi_leg_option_order',
+    requestedMarketHours: 'regular_hours' | 'regular_curb_hours' | undefined,
+    orderType: 'limit' | 'market' = 'limit',
+  ): string {
+    const effectiveRequested =
+      orderType === 'market' ? 'regular_hours' : (requestedMarketHours ?? 'regular_hours');
+    if (effectiveRequested !== 'regular_curb_hours') {
+      return effectiveRequested;
+    }
+    const schemaProps = this.toolSchemasByName.get(toolName);
+    const mhSchema = schemaProps?.['market_hours'] as
+      | {
+          enum?: unknown;
+          anyOf?: Array<{ enum?: unknown }>;
+          oneOf?: Array<{ enum?: unknown }>;
+        }
+      | undefined;
+    const enumValues: string[] = [];
+    if (Array.isArray(mhSchema?.enum)) {
+      for (const v of mhSchema.enum) {
+        enumValues.push(String(v));
+      }
+    }
+    for (const branchList of [mhSchema?.anyOf, mhSchema?.oneOf]) {
+      if (!Array.isArray(branchList)) continue;
+      for (const branch of branchList) {
+        if (branch && typeof branch === 'object' && Array.isArray(branch.enum)) {
+          for (const v of branch.enum) {
+            enumValues.push(String(v));
+          }
+        }
+      }
+    }
+    if (enumValues.length > 0) {
+      if (enumValues.includes('regular_curb_overnight_hours')) {
+        return 'regular_curb_overnight_hours';
+      }
+      if (enumValues.includes('regular_curb_hours')) {
+        return 'regular_curb_hours';
+      }
+      throw new McpToolError(
+        toolName,
+        `Broker schema for ${toolName} does not allow extended/overnight option market_hours (supported: ${enumValues.join(', ')})`,
+        { isDeterministicReject: true },
+      );
+    }
+    return 'regular_curb_overnight_hours';
+  }
+
   private buildOrderToolArgs(
     toolName: 'review_option_order' | 'place_option_order',
     params: PlaceOptionOrderParams,
@@ -4029,15 +4111,11 @@ export class OfficialRobinhoodMcpClient {
             : 'option_id';
     const orderType = params.orderType ?? 'limit';
     const pricePart = orderType === 'limit' && params.limitPriceDecimal ? { [priceKey]: params.limitPriceDecimal } : {};
-    const mhSchema = schemaProps?.['market_hours'] as { enum?: unknown } | undefined;
-    const mhEnum = Array.isArray(mhSchema?.enum) ? mhSchema.enum.map(String) : null;
-    const requestedMarketHours = orderType === 'market' ? 'regular_hours' : (params.marketHours ?? 'regular_hours');
-    const resolvedMarketHours =
-      requestedMarketHours === 'regular_curb_hours'
-        ? mhEnum && mhEnum.includes('regular_curb_hours') && !mhEnum.includes('regular_curb_overnight_hours')
-          ? 'regular_curb_hours'
-          : 'regular_curb_overnight_hours'
-        : requestedMarketHours;
+    const resolvedMarketHours = this.resolveOptionMarketHours(
+      toolName,
+      params.marketHours,
+      orderType,
+    );
 
     const rawArgs: Record<string, unknown> = usesLegsArray
       ? {
@@ -4141,6 +4219,11 @@ export class OfficialRobinhoodMcpClient {
         { isDeterministicReject: true },
       );
     }
+    const resolvedMarketHours = this.resolveOptionMarketHours(
+      'place_multi_leg_option_order',
+      params.marketHours,
+      'limit',
+    );
     const rawArgs = this.filterArgsBySchema('place_multi_leg_option_order', {
       account_number: params.accountNumber,
       ref_id: params.refId,
@@ -4149,7 +4232,7 @@ export class OfficialRobinhoodMcpClient {
       quantity: params.quantity,
       order_type: 'limit',
       time_in_force: params.timeInForce,
-      market_hours: params.marketHours ?? 'regular_hours',
+      market_hours: resolvedMarketHours,
       ...(params.openingStrategy ? { opening_strategy: params.openingStrategy } : {}),
       legs: params.legs.map((leg) => ({
         option_id: leg.optionId,

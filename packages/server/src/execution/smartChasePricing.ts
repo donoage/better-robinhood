@@ -16,6 +16,8 @@ export interface SmartChaseMicrostructure {
   askSize?: number | null;
   positionEffect?: 'open' | 'close';
   smartFastPace?: boolean;
+  overnightMarkOnly?: boolean;
+  markSubCents?: number;
 }
 
 /**
@@ -36,6 +38,39 @@ export function countSpreadTicks(safeBid: number, safeAsk: number, minTicks: Min
   const belowSpan = Math.max(0, cutoff - safeBid);
   const aboveSpan = Math.max(0, safeAsk - cutoff);
   return Math.max(1, Math.round(belowSpan / belowTick + aboveSpan / aboveTick));
+}
+
+/**
+ * Canonical asymmetric GTH overnightMarkOnly collar bound (max buy cap / min sell floor).
+ * - Open: tighter protection (`max(2 ticks, 3%)`)
+ * - Close: wider fill completion (`max(5 ticks, 15%)`) with 50% / 2-tick sell stub-floor protection
+ */
+export function computeOvernightMarkCollarBound(params: {
+  side: OptionSide;
+  positionEffect: 'open' | 'close';
+  anchorSubCents: number;
+  minTicks: MinTicks;
+}): number {
+  const { side, positionEffect, anchorSubCents, minTicks } = params;
+  const minFloor = Math.max(1, minTicks.belowTickSubCents);
+  const tick = getTickForPrice(anchorSubCents, minTicks);
+  const collarAllowance =
+    positionEffect === 'close'
+      ? Math.max(5 * tick, Math.round(anchorSubCents * 0.15))
+      : Math.max(2 * tick, Math.round(anchorSubCents * 0.03));
+
+  if (side === 'buy') {
+    return Math.max(minFloor, roundToTick(anchorSubCents + collarAllowance, minTicks, 'down'));
+  }
+  let rawCollarFloor = Math.max(tick, anchorSubCents - collarAllowance);
+  if (positionEffect === 'close' && anchorSubCents >= 3 * tick) {
+    const stubFloor = Math.max(
+      2 * tick,
+      roundToTick(Math.round(anchorSubCents * 0.5), minTicks, 'up'),
+    );
+    rawCollarFloor = Math.max(rawCollarFloor, stubFloor);
+  }
+  return Math.max(minFloor, roundToTick(rawCollarFloor, minTicks, 'up'));
 }
 
 /**
@@ -60,6 +95,66 @@ export function buildSmartChaseLadder(
   const stepsLimit = Math.max(1, Math.min(3, maxSteps));
   const safeBid = bidSubCents > 0 ? Math.max(minFloor, roundToTick(bidSubCents, minTicks, 'down')) : 0;
   const safeAsk = askSubCents > 0 ? Math.max(minFloor, roundToTick(askSubCents, minTicks, 'up')) : 0;
+
+  // Enriched GTH overnightMarkOnly quotes (0x0 NBBO, live 15s 24/5 mark > 0):
+  // build a strictly monotonic, tick-valid, collar-bounded ladder anchored to the live mark.
+  if (
+    safeBid <= 0 &&
+    safeAsk <= 0 &&
+    microstructure?.overnightMarkOnly &&
+    typeof microstructure.markSubCents === 'number' &&
+    Number.isFinite(microstructure.markSubCents) &&
+    microstructure.markSubCents > 0
+  ) {
+    const positionEffect = microstructure.positionEffect ?? 'open';
+    const smartFastPace = Boolean(microstructure.smartFastPace);
+    const anchorMark = Math.max(
+      minFloor,
+      roundToTick(microstructure.markSubCents, minTicks, side === 'buy' ? 'up' : 'down'),
+    );
+    const tick = getTickForPrice(anchorMark, minTicks);
+    const collarBound = computeOvernightMarkCollarBound({
+      side,
+      positionEffect,
+      anchorSubCents: anchorMark,
+      minTicks,
+    });
+
+    const ladder: number[] = [anchorMark];
+    if (stepsLimit >= 2) {
+      const step2Ticks =
+        (positionEffect === 'close' || smartFastPace) && anchorMark >= 10 * tick ? 2 : 1;
+      const rawStep2 = stepPriceByTicks(
+        anchorMark,
+        side === 'buy' ? step2Ticks : -step2Ticks,
+        minTicks,
+      );
+      const step2 =
+        side === 'buy'
+          ? Math.max(minFloor, Math.min(collarBound, rawStep2))
+          : Math.max(minFloor, collarBound, rawStep2);
+      if (side === 'buy' ? step2 > ladder[ladder.length - 1]! : step2 < ladder[ladder.length - 1]!) {
+        ladder.push(step2);
+      }
+    }
+    if (stepsLimit >= 3) {
+      const step3Ticks = positionEffect === 'close' ? 6 : 4;
+      const rawStep3 = stepPriceByTicks(
+        anchorMark,
+        side === 'buy' ? step3Ticks : -step3Ticks,
+        minTicks,
+      );
+      const step3 =
+        side === 'buy'
+          ? Math.max(minFloor, Math.min(collarBound, rawStep3))
+          : Math.max(minFloor, collarBound, rawStep3);
+      if (side === 'buy' ? step3 > ladder[ladder.length - 1]! : step3 < ladder[ladder.length - 1]!) {
+        ladder.push(step3);
+      }
+    }
+    return ladder.slice(0, stepsLimit);
+  }
+
   const touch = side === 'buy' ? (safeAsk || safeBid) : (safeBid || safeAsk);
   if (touch <= 0) return [];
 
@@ -258,6 +353,8 @@ export function computeLiveSmartChaseTarget(params: {
   liveHighFillRateSellSubCents?: number | null;
   liveBidSize?: number | null;
   liveAskSize?: number | null;
+  liveOvernightMarkOnly?: boolean;
+  liveMarkSubCents?: number;
 }): number | null {
   const {
     side,
@@ -273,13 +370,82 @@ export function computeLiveSmartChaseTarget(params: {
     liveHighFillRateSellSubCents,
     liveBidSize,
     liveAskSize,
+    liveOvernightMarkOnly = false,
+    liveMarkSubCents,
   } = params;
   const minFloor = Math.max(1, minTicks.belowTickSubCents);
   const safeBid = liveBidSubCents > 0 ? Math.max(minFloor, roundToTick(liveBidSubCents, minTicks, 'down')) : 0;
   const safeAsk = liveAskSubCents > 0 ? Math.max(minFloor, roundToTick(liveAskSubCents, minTicks, 'up')) : 0;
-  // Never substitute the opposite side's price when our crossing touch is $0.00 (no liquidity on our side)
+  // Never substitute the opposite side's price when our crossing touch is $0.00 (no liquidity on our side),
+  // except on enriched GTH overnightMarkOnly quotes where live 15s 24/5 mark > 0 drives collar-bounded walks.
   if ((side === 'buy' && safeAsk <= 0) || (side === 'sell' && safeBid <= 0)) {
-    return null;
+    if (
+      !liveOvernightMarkOnly ||
+      typeof liveMarkSubCents !== 'number' ||
+      !Number.isFinite(liveMarkSubCents) ||
+      liveMarkSubCents <= 0
+    ) {
+      return null;
+    }
+    const liveMark = Math.max(
+      minFloor,
+      roundToTick(liveMarkSubCents, minTicks, side === 'buy' ? 'up' : 'down'),
+    );
+    const anchorTouch = initialTouchSubCents > 0 ? initialTouchSubCents : liveMark;
+    const collarBound = computeOvernightMarkCollarBound({
+      side,
+      positionEffect,
+      anchorSubCents: anchorTouch,
+      minTicks,
+    });
+    const hasResting =
+      typeof currentRestingPriceSubCents === 'number' && currentRestingPriceSubCents > 0;
+    const restingAnchor = hasResting ? currentRestingPriceSubCents : liveMark;
+    const progress = Math.min(1, Math.max(0, (stepIndex + 1) / Math.max(1, totalSteps)));
+
+    if (side === 'buy') {
+      const collarCap = collarBound;
+      const effectiveBase = Math.min(collarCap, Math.max(liveMark, restingAnchor));
+      const rawProgressive = effectiveBase + (collarCap - effectiveBase) * progress;
+      let target = Math.max(
+        minFloor,
+        Math.min(collarCap, roundToTick(rawProgressive, minTicks, 'down')),
+      );
+      if (hasResting) {
+        if (target <= currentRestingPriceSubCents && currentRestingPriceSubCents < collarCap) {
+          target = Math.max(
+            minFloor,
+            Math.min(collarCap, stepPriceByTicks(currentRestingPriceSubCents, 1, minTicks)),
+          );
+        }
+        if (currentRestingPriceSubCents <= collarCap && target < currentRestingPriceSubCents) {
+          target = currentRestingPriceSubCents;
+        }
+      }
+      return target;
+    }
+
+    const collarFloor = collarBound;
+    const effectiveBase = Math.max(collarFloor, Math.min(liveMark, restingAnchor));
+    const rawProgressive = effectiveBase + (collarFloor - effectiveBase) * progress;
+    let target = Math.max(
+      minFloor,
+      collarFloor,
+      roundToTick(rawProgressive, minTicks, 'up'),
+    );
+    if (hasResting) {
+      if (target >= currentRestingPriceSubCents && currentRestingPriceSubCents > collarFloor) {
+        target = Math.max(
+          minFloor,
+          collarFloor,
+          stepPriceByTicks(currentRestingPriceSubCents, -1, minTicks),
+        );
+      }
+      if (currentRestingPriceSubCents >= collarFloor && target > currentRestingPriceSubCents) {
+        target = currentRestingPriceSubCents;
+      }
+    }
+    return target;
   }
   const liveTouch = side === 'buy' ? safeAsk : safeBid;
 
@@ -362,29 +528,20 @@ export function computeLiveSmartChaseTarget(params: {
   }
 
   const anchorTouch = initialTouchSubCents > 0 ? initialTouchSubCents : liveTouch;
-  const tickSize = getTickForPrice(anchorTouch, minTicks);
-  const collarAllowance =
-    positionEffect === 'close'
-      ? Math.max(5 * tickSize, Math.round(anchorTouch * 0.15))
-      : Math.max(2 * tickSize, Math.round(anchorTouch * 0.03));
+  const collarBound = computeOvernightMarkCollarBound({
+    side,
+    positionEffect,
+    anchorSubCents: anchorTouch,
+    minTicks,
+  });
 
   if (side === 'buy') {
-    const collarCap = Math.max(minFloor, roundToTick(anchorTouch + collarAllowance, minTicks, 'down'));
     const liveCap = safeAsk > 0 ? safeAsk : liveTouch;
-    return Math.max(minFloor, roundToTick(Math.min(liveProgressiveTarget, liveCap, collarCap), minTicks, 'down'));
+    return Math.max(minFloor, roundToTick(Math.min(liveProgressiveTarget, liveCap, collarBound), minTicks, 'down'));
   }
 
-  let rawCollarFloor = Math.max(tickSize, anchorTouch - collarAllowance);
-  if (positionEffect === 'close' && anchorTouch >= 3 * tickSize) {
-    const stubFloor = Math.max(
-      2 * tickSize,
-      roundToTick(Math.round(anchorTouch * 0.5), minTicks, 'up'),
-    );
-    rawCollarFloor = Math.max(rawCollarFloor, stubFloor);
-  }
-  const collarFloor = Math.max(minFloor, roundToTick(rawCollarFloor, minTicks, 'up'));
   const liveFloor = safeBid > 0 ? safeBid : liveTouch;
-  return Math.max(minFloor, roundToTick(Math.max(liveProgressiveTarget, liveFloor, collarFloor), minTicks, 'up'));
+  return Math.max(minFloor, roundToTick(Math.max(liveProgressiveTarget, liveFloor, collarBound), minTicks, 'up'));
 }
 
 /**
@@ -407,6 +564,8 @@ export function computeAdaptiveSmartDwellMs(params: {
   brokerRttEwmaMs?: number;
   availableTotalTokens?: number;
   isTouchRepriceCheck?: boolean;
+  isOvernightMarkOnly?: boolean;
+  hasNativeReplace?: boolean;
 }): number {
   const {
     explicitIntervalMs,
@@ -417,6 +576,8 @@ export function computeAdaptiveSmartDwellMs(params: {
     brokerRttEwmaMs = 0,
     availableTotalTokens,
     isTouchRepriceCheck = false,
+    isOvernightMarkOnly = false,
+    hasNativeReplace = true,
   } = params;
 
   if (typeof explicitIntervalMs === 'number' && Number.isFinite(explicitIntervalMs) && explicitIntervalMs > 0) {
@@ -425,7 +586,15 @@ export function computeAdaptiveSmartDwellMs(params: {
 
   let baseMs: number;
   let minFloorMs: number;
-  if (isTouchRepriceCheck) {
+  if (isOvernightMarkOnly) {
+    if (positionEffect === 'close' || smartFastPace) {
+      baseMs = 900;
+      minFloorMs = 500;
+    } else {
+      baseMs = stepIndex === 0 ? 1_500 : 1_200;
+      minFloorMs = 600;
+    }
+  } else if (isTouchRepriceCheck) {
     baseMs = 110;
     minFloorMs = 90;
   } else if (positionEffect === 'close') {
@@ -439,6 +608,13 @@ export function computeAdaptiveSmartDwellMs(params: {
       baseMs = stepIndex === 0 ? 520 : 350;
     } else {
       baseMs = stepIndex === 0 ? 700 : stepIndex === 1 ? 480 : 350;
+    }
+    // Path-B cancel-replace penalty calibration: when the broker lacks native replace_option_order,
+    // each hop incurs a ~1.3–2.0s unquoted cancel-then-resubmit gap. On patient opening Step 1
+    // (2–5 tick spreads), give Mid +140ms extra resting time so market makers can sweep our midpoint
+    // instead of prematurely cancelling into a blind gap. Exits and fast-pace stay untouched.
+    if (!hasNativeReplace && !smartFastPace && stepIndex === 0 && ticks >= 2 && ticks <= 5) {
+      baseMs += 140;
     }
     if (smartFastPace) {
       baseMs = Math.round(baseMs * 0.72);
@@ -460,7 +636,13 @@ export function computeAdaptiveSmartDwellMs(params: {
       : 0;
 
   const rawMs = baseMs - wireFlightCreditMs + lowTokenBufferMs;
-  const maxMs = isTouchRepriceCheck ? 250 : positionEffect === 'close' ? 450 : 1_200;
+  const maxMs = isOvernightMarkOnly
+    ? 2_000
+    : isTouchRepriceCheck
+      ? 250
+      : positionEffect === 'close'
+        ? 450
+        : 1_200;
   return Math.max(minFloorMs, Math.min(maxMs, Math.round(rawMs)));
 }
 

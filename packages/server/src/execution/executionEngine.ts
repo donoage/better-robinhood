@@ -19,6 +19,7 @@ import {
   isAllHoursIndexOrderEligible,
   isValidTickPrice,
   resolveEffectiveRiskCaps,
+  resolveOptionSessionRouting,
   roundToTick,
   sideEffectToAction,
   stepPriceByTicks,
@@ -56,6 +57,7 @@ import {
   buildSmartChaseLadder,
   computeAdaptiveSmartDwellMs,
   computeLiveSmartChaseTarget,
+  computeOvernightMarkCollarBound,
   computeQuoteSpreadTicks,
   formatPriceImprovementNote,
   type SmartChaseMicrostructure,
@@ -323,9 +325,11 @@ export interface ExecutionEngineOptions {
   stateProvider: BrokerStateProvider;
   rateGovernor?: Pick<RateGovernor, 'beginUrgentSaga' | 'endUrgentSaga'> & {
     getAvailableTotalTokens?: () => number;
+    isUrgentSagaActive?: () => boolean;
   };
   clock?: Clock;
   ignoreMarketClosed?: boolean;
+  enableFastFillWatch?: boolean;
   reconcilePollDelayMs?: number;
   sagaPollDelayMs?: number;
   onOrderUpdate?: (order: LocalOrderRecord) => void;
@@ -395,14 +399,17 @@ export class ExecutionEngine {
   private readonly rateGovernor:
     | (Pick<RateGovernor, 'beginUrgentSaga' | 'endUrgentSaga'> & {
         getAvailableTotalTokens?: () => number;
+        isUrgentSagaActive?: () => boolean;
       })
     | undefined;
   private readonly clock: Clock;
   private readonly ignoreMarketClosed: boolean;
+  private readonly enableFastFillWatch: boolean;
   private static readonly PATH_B_BACKOFF_MS = [60, 100, 150, 200] as const;
   private static readonly CANCEL_SETTLE_BACKOFF_MS = [250, 400, 650, 1_000, 1_500] as const;
-  private static readonly FLATTEN_CANCEL_BACKOFF_MS = [150, 300, 500, 800, 1_200, 1_500] as const;
-  private static readonly FLATTEN_CONVERGE_BACKOFF_MS = [150, 300, 500, 1_000] as const;
+  private static readonly FAST_FILL_WATCH_DELAYS_MS = [320, 700] as const;
+  private static readonly FLATTEN_CANCEL_BACKOFF_MS = [80, 150, 280, 500, 900, 1_200] as const;
+  private static readonly FLATTEN_CONVERGE_BACKOFF_MS = [80, 160, 300, 600] as const;
   private static readonly MAX_CANCEL_EPOCHS = 1_000;
 
   private readonly reconcilePollDelayMs: number;
@@ -418,6 +425,7 @@ export class ExecutionEngine {
   private readonly orderTelemetry = new Map<string, OrderTelemetryContext>();
   private readonly activeReplaceControllers = new Map<string, Set<AbortController>>();
   private readonly activeCancelWatchers = new Map<string, AbortController>();
+  private readonly activeFillWatchers = new Map<string, AbortController>();
   private readonly activeReconciles = new Set<string>();
   private readonly multiLegLegsByOrderId = new Map<string, MultiLegOrderIntent['legs']>();
   private readonly multiLegSubmitEpochs = new Map<
@@ -444,11 +452,13 @@ export class ExecutionEngine {
         opts.mcpClient as {
           getRateGovernor?: () => Pick<RateGovernor, 'beginUrgentSaga' | 'endUrgentSaga'> & {
             getAvailableTotalTokens?: () => number;
+            isUrgentSagaActive?: () => boolean;
           };
         }
       ).getRateGovernor?.();
     this.clock = opts.clock ?? defaultClock;
     this.ignoreMarketClosed = opts.ignoreMarketClosed ?? false;
+    this.enableFastFillWatch = opts.enableFastFillWatch ?? false;
     this.reconcilePollDelayMs = opts.reconcilePollDelayMs ?? 1_200;
     this.customSagaPollDelayMs = opts.sagaPollDelayMs;
     this.onOrderUpdate = opts.onOrderUpdate;
@@ -784,6 +794,246 @@ export class ExecutionEngine {
       controller.abort();
     }
     this.activeCancelWatchers.clear();
+    for (const controller of this.activeFillWatchers.values()) {
+      controller.abort();
+    }
+    this.activeFillWatchers.clear();
+  }
+
+  /**
+   * Lightweight 1-RTT single-order fill settlement micro-watch for marketable orders that ACK as
+   * `unconfirmed`/`queued` without a running SMART chase loop. Cuts fill-confirmation & position-unlock
+   * latency from 2.5–5s down to ~700–950ms while using at most 1 token per probe (skipped when
+   * RateGovernor headroom < 3 or an urgent saga is active).
+   */
+  private watchFastFillSettlement(
+    brokerOrderId: string,
+    accountNumber: string,
+    optionId: string,
+    startEpoch: number,
+  ): void {
+    if (!this.enableFastFillWatch) return;
+    if (!brokerOrderId || !accountNumber || this.activeFillWatchers.has(brokerOrderId)) return;
+    if (this.mcpClient.getTransportState() !== 'READY') return;
+    const hasSingleLookup =
+      typeof (
+        this.mcpClient as {
+          getOptionOrderById?: (
+            id: string,
+            acct: string,
+          ) => Promise<BrokerOrder | null | undefined>;
+        }
+      ).getOptionOrderById === 'function';
+    if (!hasSingleLookup) return;
+
+    const controller = new AbortController();
+    this.activeFillWatchers.set(brokerOrderId, controller);
+
+    void (async () => {
+      try {
+        for (const delayMs of ExecutionEngine.FAST_FILL_WATCH_DELAYS_MS) {
+          await this.clock.sleep(delayMs, controller.signal);
+          if (
+            controller.signal.aborted ||
+            this.mcpClient.getTransportState() !== 'READY' ||
+            this.getEffectiveCancelEpoch(optionId) !== startEpoch
+          ) {
+            return;
+          }
+          const local = this.ledger.findOrderByBrokerOrderId(brokerOrderId);
+          if (!local || TERMINAL_ORDER_STATES.has(local.state)) {
+            return;
+          }
+          if (this.rateGovernor?.isUrgentSagaActive?.()) {
+            return;
+          }
+          const availTokens = this.rateGovernor?.getAvailableTotalTokens?.();
+          if (availTokens !== undefined && availTokens < 3) {
+            continue;
+          }
+          const latest = await this.fetchSingleBrokerOrder(brokerOrderId, accountNumber, {
+            syncToLedger: true,
+            skipListFallback: true,
+          }).catch(() => null);
+          if (controller.signal.aborted) return;
+          if (latest && !isBrokerOrderOpen(latest)) {
+            this.notifyOptimisticStateChanged();
+            this.onStateMutated?.();
+            return;
+          }
+        }
+      } catch {
+        // AbortError on shutdown/cancel; periodic poller remains authoritative fallback.
+      } finally {
+        if (this.activeFillWatchers.get(brokerOrderId) === controller) {
+          this.activeFillWatchers.delete(brokerOrderId);
+        }
+      }
+    })();
+  }
+
+  /**
+   * Smart Protective Flatten Step 2: after submitting Step 1 at live Touch (avoiding worse-than-touch
+   * slippage on liquid & wide-spread exits), checks fill status after a tight dwell (180ms RTH /
+   * 900ms GTH mark-only) and, if still working, walks 1 tick through live touch so exits never hang.
+   */
+  private watchProtectiveFlattenEscalation(params: {
+    brokerOrderId: string;
+    accountNumber: string;
+    optionId: string;
+    contractLabel: string;
+    side: OptionSide;
+    expirationDate: string;
+    initialLimitPriceSubCents: number;
+    escalationTicks: number;
+    panicFloorSubCents?: number;
+    panicCeilingSubCents?: number;
+    marketHours: 'regular_hours' | 'regular_curb_hours';
+    isOvernightMarkOnly: boolean;
+    startEpoch: number;
+  }): void {
+    const controller = new AbortController();
+    const unregister = this.registerReplaceController(params.optionId, controller);
+
+    void (async () => {
+      try {
+        const dwellMs = params.isOvernightMarkOnly ? 900 : 180;
+        await this.clock.sleep(dwellMs, controller.signal);
+        if (
+          controller.signal.aborted ||
+          this.mcpClient.getTransportState() !== 'READY' ||
+          this.getEffectiveCancelEpoch(params.optionId) !== params.startEpoch
+        ) {
+          return;
+        }
+        const quoteMaxAgeMs = this.getUrgentQuoteMaxAgeMs(params.expirationDate);
+        const [cur, fetchedQuote] = await Promise.all([
+          this.fetchSingleBrokerOrder(params.brokerOrderId, params.accountNumber),
+          this.ensureFreshQuote(
+            params.optionId,
+            params.accountNumber,
+            quoteMaxAgeMs,
+            RequestLane.URGENT_TRADING,
+          ),
+        ]);
+        if (
+          controller.signal.aborted ||
+          this.getEffectiveCancelEpoch(params.optionId) !== params.startEpoch
+        ) {
+          return;
+        }
+        if (!cur || !isBrokerOrderOpen(cur)) {
+          this.notifyOptimisticStateChanged();
+          this.onStateMutated?.();
+          return;
+        }
+        const liveQuote = fetchedQuote ?? this.stateProvider.getQuote(params.optionId);
+        if (
+          !liveQuote ||
+          this.clock.now() - liveQuote.quoteAsOfMs > quoteMaxAgeMs ||
+          liveQuote.overnightStaleRth ||
+          (liveQuote.bidSubCents > 0 &&
+            liveQuote.askSubCents > 0 &&
+            liveQuote.bidSubCents > liveQuote.askSubCents)
+        ) {
+          return;
+        }
+        if (!this.ignoreMarketClosed) {
+          const liveSession = getMarketSessionStatus(
+            this.clock.now(),
+            liveQuote.symbol,
+            liveQuote.expirationDate,
+            liveQuote.settleOnOpen,
+          );
+          if (liveSession.state === 'CLOSED') {
+            return;
+          }
+        }
+        const minFloor = Math.max(1, liveQuote.minTicks.belowTickSubCents);
+        const rawAnchor =
+          params.side === 'sell'
+            ? liveQuote.bidSubCents > 0
+              ? liveQuote.bidSubCents
+              : liveQuote.markSubCents
+            : liveQuote.askSubCents > 0
+              ? liveQuote.askSubCents
+              : liveQuote.markSubCents > 0
+                ? liveQuote.markSubCents
+                : liveQuote.bidSubCents;
+        if (rawAnchor <= 0) return;
+
+        let target: number = stepPriceByTicks(
+          rawAnchor,
+          params.side === 'sell' ? -params.escalationTicks : params.escalationTicks,
+          liveQuote.minTicks,
+        );
+        // Protect against flash $0.01 stub bids on unfloored sell escalations and flash ask spikes on unfloored buy escalations
+        const tick = getTickForPrice(params.initialLimitPriceSubCents, liveQuote.minTicks);
+        if (
+          params.side === 'sell' &&
+          params.panicFloorSubCents === undefined &&
+          params.initialLimitPriceSubCents >= 3 * tick
+        ) {
+          const stubFloor = Math.max(
+            2 * tick,
+            roundToTick(Math.round(params.initialLimitPriceSubCents * 0.5), liveQuote.minTicks, 'up'),
+          );
+          target = Math.max(stubFloor, target);
+        }
+        if (params.side === 'buy' && params.panicCeilingSubCents === undefined) {
+          const flashAskCeiling = roundToTick(
+            params.initialLimitPriceSubCents +
+              Math.max(5 * tick, Math.round(params.initialLimitPriceSubCents * 0.15)),
+            liveQuote.minTicks,
+            'down',
+          );
+          target = Math.min(flashAskCeiling, target);
+        }
+        if (params.side === 'sell' && params.panicFloorSubCents !== undefined) {
+          target = Math.max(params.panicFloorSubCents, target);
+        }
+        if (params.side === 'buy' && params.panicCeilingSubCents !== undefined) {
+          target = Math.min(params.panicCeilingSubCents, target);
+        }
+        target = Math.max(
+          minFloor,
+          roundToTick(target, liveQuote.minTicks, params.side === 'sell' ? 'down' : 'up'),
+        );
+
+        const restingPx =
+          cur.limitPriceSubCents > 0 ? cur.limitPriceSubCents : params.initialLimitPriceSubCents;
+        const improvesFillProbability =
+          params.side === 'sell' ? target < restingPx : target > restingPx;
+        if (!improvesFillProbability) return;
+        if (this.ledger.hasRunningSaga(params.optionId, undefined, params.accountNumber)) return;
+
+        this.emitToast(
+          'info',
+          `Protective Flatten Escalating · ${params.contractLabel}`,
+          `Touch unfilled — walking exit → $${formatSubCentsToBrokerPrice(target, liveQuote.minTicks)}`,
+        );
+
+        await this.walkOrder(
+          {
+            brokerOrderId: params.brokerOrderId,
+            newLimitPriceSubCents: target,
+            ackCollarOverride:
+              params.panicFloorSubCents === undefined && params.panicCeilingSubCents === undefined,
+          },
+          {
+            preFetchedQuote: liveQuote,
+            marketHours: params.marketHours,
+            clampToFavorablePostCancelNbbo: true,
+            panicFloorSubCents: params.panicFloorSubCents,
+            panicCeilingSubCents: params.panicCeilingSubCents,
+          },
+        );
+      } catch {
+        // AbortError on cancel/flatten preemption or transient broker failure; Step-1 order remains working.
+      } finally {
+        unregister();
+      }
+    })();
   }
 
   private watchPendingCancelSettlement(brokerOrderId: string, accountNumber: string): void {
@@ -1105,10 +1355,10 @@ export class ExecutionEngine {
     intent: SingleLegOrderIntent,
     quote: OptionContractQuote | null,
     excludeOrderIds?: ReadonlySet<string>,
-    extra?: { replacingCloseQty?: number; replacingBrokerOrderId?: string },
+    extra?: { replacingCloseQty?: number; replacingBrokerOrderId?: string; nowMs?: number },
   ): GuardEvaluation {
     const policy = this.ledger.getRiskPolicy();
-    const nowMs = this.clock.now();
+    const nowMs = extra?.nowMs ?? this.clock.now();
     const account =
       this.stateProvider.getAccounts().find((a) => a.accountNumber === intent.accountNumber) ?? null;
     const rawPortfolio = this.stateProvider.getPortfolio();
@@ -1428,6 +1678,11 @@ export class ExecutionEngine {
       bidSubCents: quote.bidSubCents,
       askSubCents: quote.askSubCents,
       markSubCents: quote.markSubCents,
+      bidSize: quote.bidSize ?? null,
+      askSize: quote.askSize ?? null,
+      highFillRateBuySubCents: quote.highFillRateBuySubCents ?? null,
+      highFillRateSellSubCents: quote.highFillRateSellSubCents ?? null,
+      overnightMarkOnly: Boolean(quote.overnightMarkOnly),
       quoteAsOfMs: quote.quoteAsOfMs,
       minTicks: quote.minTicks,
       multiplier: quote.multiplier,
@@ -1454,26 +1709,15 @@ export class ExecutionEngine {
       this.mcpClient.getCapabilities()?.hasReviewOptionOrder
     ) {
       const { side, positionEffect } = actionToSideEffect(intent.action);
-      const previewNow = this.clock.now();
-      const previewMarket = getMarketSessionStatus(
-        previewNow,
-        intent.symbol,
-        intent.expirationDate,
-        quote?.settleOnOpen,
-      );
-      const isExtendedOrAllHours =
-        !this.ignoreMarketClosed &&
-        (previewMarket.state === 'EXTENDED_CURB' ||
-          (previewMarket.state === 'CLOSED' &&
-            isAllHoursIndexOrderEligible(
-              previewNow,
-              intent.symbol,
-              intent.expirationDate,
-              quote?.settleOnOpen,
-            )));
-      const effectiveMarketHours: 'regular_hours' | 'regular_curb_hours' = isExtendedOrAllHours
-        ? 'regular_curb_hours'
-        : intent.marketHours;
+      const previewRouting = resolveOptionSessionRouting({
+        nowMs: this.clock.now(),
+        symbol: intent.symbol,
+        expirationDate: intent.expirationDate,
+        settleOnOpen: quote?.settleOnOpen,
+        ignoreMarketClosed: this.ignoreMarketClosed,
+      });
+      const effectiveMarketHours: 'regular_hours' | 'regular_curb_hours' =
+        previewRouting.isExtendedOrAllHours ? 'regular_curb_hours' : intent.marketHours;
       const previewOrderType = intent.orderType ?? 'limit';
       try {
         brokerReview = await this.mcpClient.reviewOptionOrder({
@@ -1511,6 +1755,7 @@ export class ExecutionEngine {
       suppressStateMutated?: boolean;
       preFetchedQuote?: OptionContractQuote | null;
       telemetryCtx?: OrderTelemetryContext;
+      skipFastFillWatch?: boolean;
     },
   ): Promise<SubmitOrderResult> {
     if (this.startupReconciling) {
@@ -1559,15 +1804,21 @@ export class ExecutionEngine {
           order: LocalOrderRecord;
           evaluation: GuardEvaluation;
           submitCancelEpoch: number;
+          isExtendedCurb: boolean;
+          isAllHoursQueued: boolean;
+          isExtendedOrAllHours: boolean;
+          submittedMarketHours: 'regular_hours' | 'regular_curb_hours';
+          submittedTimeInForce: 'gfd' | 'gtc';
         };
 
     // Atomic write-ahead idempotency + guardrails + contract lock inside BEGIN IMMEDIATE
     const txOutcome: TxOutcome = this.ledger.runImmediateTransaction(() => {
+      const txNow = this.clock.now();
       const existing = this.ledger.findOrderByRefId(refId);
       if (existing) {
         if (existing.payloadHash !== payloadHash) {
           this.ledger.appendAuditEvent({
-            tsMs: this.clock.now(),
+            tsMs: txNow,
             eventType: 'ORDER_IDEMPOTENCY_CONFLICT',
             correlationId,
             refId,
@@ -1579,7 +1830,9 @@ export class ExecutionEngine {
         return {
           kind: 'replay',
           order: existing,
-          evaluation: this.buildGuardEvaluation(intent, quote, new Set([existing.id])),
+          evaluation: this.buildGuardEvaluation(intent, quote, new Set([existing.id]), {
+            nowMs: txNow,
+          }),
         };
       }
 
@@ -1601,10 +1854,12 @@ export class ExecutionEngine {
         );
       }
 
-      const evaluation = this.buildGuardEvaluation(intent, quote, internalOpts?.excludeLockOrderIds);
+      const evaluation = this.buildGuardEvaluation(intent, quote, internalOpts?.excludeLockOrderIds, {
+        nowMs: txNow,
+      });
       if (!evaluation.allowed) {
         this.ledger.appendAuditEvent({
-          tsMs: this.clock.now(),
+          tsMs: txNow,
           eventType: 'ORDER_GUARD_REJECTED',
           correlationId,
           refId,
@@ -1620,7 +1875,24 @@ export class ExecutionEngine {
 
       const { side, positionEffect } = actionToSideEffect(intent.action);
       const orderType = intent.orderType ?? 'limit';
-      const now = this.clock.now();
+      const now = txNow;
+      const submitRouting = resolveOptionSessionRouting({
+        nowMs: txNow,
+        symbol: intent.symbol,
+        expirationDate: intent.expirationDate,
+        settleOnOpen: quote?.settleOnOpen,
+        ignoreMarketClosed: this.ignoreMarketClosed,
+      });
+      const isExtendedCurb = submitRouting.isLiveGth;
+      const isAllHoursQueued = submitRouting.isAllHoursQueued;
+      const isExtendedOrAllHours = submitRouting.isExtendedOrAllHours;
+      const effectiveMarketHours: 'regular_hours' | 'regular_curb_hours' = isExtendedOrAllHours
+        ? 'regular_curb_hours'
+        : intent.marketHours;
+      const submittedMarketHours: 'regular_hours' | 'regular_curb_hours' =
+        reqOrderType === 'market' ? 'regular_hours' : effectiveMarketHours;
+      const submittedTimeInForce: 'gfd' | 'gtc' =
+        reqOrderType === 'market' ? 'gfd' : intent.timeInForce;
 
       // Determine exact initial price for limit, market (reference NBBO), or smart_chase (MID start)
       let initialPriceSubCents = intent.limitPriceSubCents;
@@ -1644,6 +1916,8 @@ export class ExecutionEngine {
                 askSize: quote.askSize,
                 positionEffect,
                 smartFastPace: intent.smartFastPace,
+                overnightMarkOnly: quote.overnightMarkOnly,
+                markSubCents: quote.markSubCents,
               },
             )
           : [];
@@ -1676,6 +1950,7 @@ export class ExecutionEngine {
         quantity: intent.quantity,
         filledQuantity: 0,
         limitPriceSubCents: initialPriceSubCents,
+        marketHours: submittedMarketHours,
         multiplier: quote?.multiplier ?? 100,
         state: 'SUBMITTING',
         rejectReason: null,
@@ -1702,13 +1977,25 @@ export class ExecutionEngine {
           contractLabel: newOrder.contractLabel,
           quantity: intent.quantity,
           limitPriceSubCents: initialPriceSubCents,
+          marketHours: submittedMarketHours,
+          timeInForce: submittedTimeInForce,
           estimatedNotionalCents: evaluation.estimatedNotionalCents,
           estimatedCollateralCents: evaluation.estimatedCollateralCents,
           quoteSnapshot: this.quoteAuditSnapshot(quote),
         },
       });
 
-      return { kind: 'created', order: newOrder, evaluation, submitCancelEpoch: entryCancelEpoch };
+      return {
+        kind: 'created',
+        order: newOrder,
+        evaluation,
+        submitCancelEpoch: entryCancelEpoch,
+        isExtendedCurb,
+        isAllHoursQueued,
+        isExtendedOrAllHours,
+        submittedMarketHours,
+        submittedTimeInForce,
+      };
     });
 
     if (txOutcome.kind === 'replay') {
@@ -1720,6 +2007,13 @@ export class ExecutionEngine {
       };
     }
 
+    const {
+      isExtendedCurb,
+      isAllHoursQueued,
+      isExtendedOrAllHours,
+      submittedMarketHours,
+      submittedTimeInForce,
+    } = txOutcome;
     const localOrder = txOutcome.order;
     this.orderSubmitCancelEpoch.set(localOrder.id, entryCancelEpoch);
     const orderType = intent.orderType ?? 'limit';
@@ -1728,27 +2022,6 @@ export class ExecutionEngine {
 
     // Invoke broker place_option_order ONCE — NEVER retry on timeout/5xx/network error!
     const { side, positionEffect } = actionToSideEffect(intent.action);
-    const submitClockNow = this.clock.now();
-    const submitMarket = getMarketSessionStatus(
-      submitClockNow,
-      intent.symbol,
-      intent.expirationDate,
-      quote?.settleOnOpen,
-    );
-    const isExtendedCurb = !this.ignoreMarketClosed && submitMarket.state === 'EXTENDED_CURB';
-    const isAllHoursQueued =
-      !this.ignoreMarketClosed &&
-      submitMarket.state === 'CLOSED' &&
-      isAllHoursIndexOrderEligible(
-        submitClockNow,
-        intent.symbol,
-        intent.expirationDate,
-        quote?.settleOnOpen,
-      );
-    const isExtendedOrAllHours = isExtendedCurb || isAllHoursQueued;
-    const effectiveMarketHours: 'regular_hours' | 'regular_curb_hours' = isExtendedOrAllHours
-      ? 'regular_curb_hours'
-      : intent.marketHours;
     const submitStartMs = performance.now();
     try {
       const brokerOrder = await this.mcpClient.placeOptionOrder({
@@ -1765,8 +2038,8 @@ export class ExecutionEngine {
             ? formatSubCentsToBrokerPrice(localOrder.limitPriceSubCents, quote?.minTicks)
             : undefined,
         direction: side === 'buy' ? 'debit' : 'credit',
-        timeInForce: brokerOrderType === 'market' ? 'gfd' : intent.timeInForce,
-        marketHours: brokerOrderType === 'market' ? 'regular_hours' : effectiveMarketHours,
+        timeInForce: submittedTimeInForce,
+        marketHours: submittedMarketHours,
         skipBrokerReview: intent.skipBrokerReview,
       });
       const latencyMs = Math.max(1, Math.round(performance.now() - submitStartMs));
@@ -1899,11 +2172,17 @@ export class ExecutionEngine {
       this.clearOrderSubmitEpochIfTerminal(updated);
 
       const modePrefix = orderType === 'market' ? 'MKT ' : orderType === 'smart_chase' ? 'SMART ' : '';
-      const initialTouchSubCents = quote
+      const rawNbboTouch = quote
         ? side === 'buy'
           ? (quote.askSubCents || quote.bidSubCents)
           : (quote.bidSubCents || quote.askSubCents)
         : 0;
+      const initialTouchSubCents =
+        rawNbboTouch > 0
+          ? rawNbboTouch
+          : quote && quote.overnightMarkOnly && quote.markSubCents > 0
+            ? roundToTick(quote.markSubCents, quote.minTicks, side === 'buy' ? 'up' : 'down')
+            : 0;
       const executedPriceForNote =
         brokerOrder.averageFillPriceSubCents && brokerOrder.averageFillPriceSubCents > 0
           ? brokerOrder.averageFillPriceSubCents
@@ -1935,7 +2214,10 @@ export class ExecutionEngine {
       // but market-order fallback is suppressed since market orders are rejected outside 9:30–16:15 ET.
       // During between-session all-hours gaps (`isAllHoursQueued`), orders queue at Robinhood for the
       // next GTH/RTH open, so leave the queued limit untouched instead of burning cancel/replace hops.
-      const smartFallbackToMarket = isExtendedOrAllHours ? false : Boolean(intent.smartFallbackToMarket);
+      const smartFallbackToMarket =
+        isExtendedOrAllHours || Boolean(quote?.overnightMarkOnly)
+          ? false
+          : Boolean(intent.smartFallbackToMarket);
       let remainingSmartSteps: number[] = [];
       let isTouchRepriceCheck = false;
       let willStartSmartChase = false;
@@ -1960,6 +2242,8 @@ export class ExecutionEngine {
             askSize: quote.askSize,
             positionEffect,
             smartFastPace: intent.smartFastPace,
+            overnightMarkOnly: quote.overnightMarkOnly,
+            markSubCents: quote.markSubCents,
           },
         );
         remainingSmartSteps = ladder.filter((px) =>
@@ -2011,13 +2295,43 @@ export class ExecutionEngine {
           steps: remainingSmartSteps,
           explicitIntervalMs: intent.smartStepIntervalMs,
           initialSpreadTicks: computeQuoteSpreadTicks(quote),
+          initialOvernightMarkOnly: Boolean(quote?.overnightMarkOnly),
           isTouchRepriceCheck,
           smartFastPace: Boolean(intent.smartFastPace),
           smartFallbackToMarket,
-          marketHours: effectiveMarketHours,
+          marketHours: submittedMarketHours,
           startEpoch: entryCancelEpoch,
           telemetryCtx,
         });
+      } else if (
+        !preemptedByCancel &&
+        !isAllHoursQueued &&
+        !internalOpts?.suppressStateMutated &&
+        !internalOpts?.skipFastFillWatch &&
+        updated.brokerOrderId &&
+        (nextState === 'ACCEPTED_WORKING' || nextState === 'PARTIALLY_FILLED')
+      ) {
+        const isMarketable =
+          orderType === 'market' ||
+          orderType === 'smart_chase' ||
+          Boolean(internalOpts?.sagaId) ||
+          (quote !== null &&
+            ((!quote.overnightMarkOnly &&
+              ((side === 'buy' && quote.askSubCents > 0 && recordedPrice >= quote.askSubCents) ||
+                (side === 'sell' && quote.bidSubCents > 0 && recordedPrice <= quote.bidSubCents))) ||
+              (quote.overnightMarkOnly &&
+                !quote.overnightStaleRth &&
+                quote.markSubCents > 0 &&
+                ((side === 'buy' && recordedPrice >= quote.markSubCents) ||
+                  (side === 'sell' && recordedPrice <= quote.markSubCents)))));
+        if (isMarketable) {
+          this.watchFastFillSettlement(
+            updated.brokerOrderId,
+            intent.accountNumber,
+            intent.optionId,
+            entryCancelEpoch,
+          );
+        }
       }
 
       return { order: updated, evaluation: txOutcome.evaluation, idempotentReplay: false, latencyMs };
@@ -3105,6 +3419,9 @@ export class ExecutionEngine {
       telemetryCtx?: OrderTelemetryContext;
       marketHours?: 'regular_hours' | 'regular_curb_hours';
       enforceAccountNumber?: string;
+      clampToFavorablePostCancelNbbo?: boolean;
+      panicFloorSubCents?: number;
+      panicCeilingSubCents?: number;
     },
   ): Promise<WalkOrderResult> {
     return this.withUrgentSaga(() => this.walkOrderInternal(rawReq, internalOpts));
@@ -3118,6 +3435,9 @@ export class ExecutionEngine {
       telemetryCtx?: OrderTelemetryContext;
       marketHours?: 'regular_hours' | 'regular_curb_hours';
       enforceAccountNumber?: string;
+      clampToFavorablePostCancelNbbo?: boolean;
+      panicFloorSubCents?: number;
+      panicCeilingSubCents?: number;
     },
   ): Promise<WalkOrderResult> {
     const req = OrderWalkRequestSchema.parse(rawReq);
@@ -3236,16 +3556,21 @@ export class ExecutionEngine {
         );
       }
 
-      const walkMarket = getMarketSessionStatus(
-        this.clock.now(),
-        preQuote.symbol,
-        preQuote.expirationDate,
-        preQuote.settleOnOpen,
-      );
-      const walkMarketHours: 'regular_hours' | 'regular_curb_hours' =
-        !this.ignoreMarketClosed && walkMarket.state === 'EXTENDED_CURB'
+      const preservedParentMarketHours: 'regular_hours' | 'regular_curb_hours' =
+        internalOpts?.marketHours ??
+        (localParent?.marketHours === 'regular_curb_hours'
           ? 'regular_curb_hours'
-          : (internalOpts?.marketHours ?? 'regular_hours');
+          : 'regular_hours');
+      const walkRouting = resolveOptionSessionRouting({
+        nowMs: this.clock.now(),
+        symbol: preQuote.symbol,
+        expirationDate: preQuote.expirationDate,
+        settleOnOpen: preQuote.settleOnOpen,
+        ignoreMarketClosed: this.ignoreMarketClosed,
+      });
+      const walkMarketHours: 'regular_hours' | 'regular_curb_hours' = walkRouting.isExtendedOrAllHours
+        ? 'regular_curb_hours'
+        : preservedParentMarketHours;
       const preWalkIntent: SingleLegOrderIntent = {
         accountNumber: brokerOrder.accountNumber,
         optionId,
@@ -3262,6 +3587,8 @@ export class ExecutionEngine {
         ack0dte: true,
         ackWideSpread: true,
         ackCollarOverride: req.ackCollarOverride,
+        panicFloorSubCents: internalOpts?.panicFloorSubCents,
+        panicCeilingSubCents: internalOpts?.panicCeilingSubCents,
       };
       const preEvalRes = this.buildGuardEvaluation(
         preWalkIntent,
@@ -3737,8 +4064,12 @@ export class ExecutionEngine {
           : Promise.resolve(null),
       ]);
 
-      // Reuse parallelQuote/preQuote if still fresh (within urgent staleness budget), else refresh on Lane 0
-      const candidateQuote = parallelQuote ?? preQuote;
+      // Reuse parallelQuote/cached/preQuote if still fresh (within urgent staleness budget), else refresh on Lane 0
+      const latestCachedQuote = this.stateProvider.getQuote(optionId);
+      let candidateQuote = parallelQuote ?? preQuote;
+      if (latestCachedQuote && latestCachedQuote.quoteAsOfMs > candidateQuote.quoteAsOfMs) {
+        candidateQuote = latestCachedQuote;
+      }
       const freshQuote =
         this.clock.now() - candidateQuote.quoteAsOfMs <= urgentQuoteMaxAgeMs
           ? candidateQuote
@@ -3748,19 +4079,56 @@ export class ExecutionEngine {
               urgentQuoteMaxAgeMs,
               RequestLane.URGENT_TRADING,
             )) ?? candidateQuote);
+
+      // Guard against stale pre-cancel price leak on Path-B cancel-then-replace:
+      // if live NBBO improved favorably during cancel/position-convergence, clamp limit favorably
+      // so sells never undercut the live post-cancel bid and buys never overpay above live ask.
+      let effectiveLimitPriceSubCents = req.newLimitPriceSubCents;
+      if (
+        internalOpts?.clampToFavorablePostCancelNbbo &&
+        freshQuote &&
+        this.clock.now() - freshQuote.quoteAsOfMs <= urgentQuoteMaxAgeMs &&
+        !freshQuote.overnightMarkOnly &&
+        !freshQuote.overnightStaleRth
+      ) {
+        const minFloor = Math.max(1, freshQuote.minTicks.belowTickSubCents);
+        const isCrossed =
+          freshQuote.bidSubCents > 0 &&
+          freshQuote.askSubCents > 0 &&
+          freshQuote.bidSubCents > freshQuote.askSubCents;
+        if (!isCrossed) {
+          if (leg.side === 'sell' && freshQuote.bidSubCents > 0) {
+            const freshBid = Math.max(
+              minFloor,
+              roundToTick(freshQuote.bidSubCents, freshQuote.minTicks, 'down'),
+            );
+            if (freshBid > effectiveLimitPriceSubCents) {
+              effectiveLimitPriceSubCents = freshBid;
+            }
+          } else if (leg.side === 'buy' && freshQuote.askSubCents > 0) {
+            const freshAsk = Math.max(
+              minFloor,
+              roundToTick(freshQuote.askSubCents, freshQuote.minTicks, 'up'),
+            );
+            if (freshAsk < effectiveLimitPriceSubCents) {
+              effectiveLimitPriceSubCents = freshAsk;
+            }
+          }
+        }
+      }
+
       const childRefId = deriveDeterministicUuidV4(
-        `walk:${req.brokerOrderId}:${req.newLimitPriceSubCents}:${remainingQty}:${sagaId}`,
+        `walk:${req.brokerOrderId}:${effectiveLimitPriceSubCents}:${remainingQty}:${sagaId}`,
       );
-      const childMarket = getMarketSessionStatus(
-        this.clock.now(),
-        freshQuote.symbol,
-        freshQuote.expirationDate,
-        freshQuote.settleOnOpen,
-      );
+      const childRouting = resolveOptionSessionRouting({
+        nowMs: this.clock.now(),
+        symbol: freshQuote.symbol,
+        expirationDate: freshQuote.expirationDate,
+        settleOnOpen: freshQuote.settleOnOpen,
+        ignoreMarketClosed: this.ignoreMarketClosed,
+      });
       const childMarketHours: 'regular_hours' | 'regular_curb_hours' =
-        !this.ignoreMarketClosed && childMarket.state === 'EXTENDED_CURB'
-          ? 'regular_curb_hours'
-          : (internalOpts?.marketHours ?? 'regular_hours');
+        childRouting.isExtendedOrAllHours ? 'regular_curb_hours' : preservedParentMarketHours;
       const childIntent: SingleLegOrderIntent = {
         accountNumber: brokerOrder.accountNumber,
         optionId,
@@ -3770,13 +4138,16 @@ export class ExecutionEngine {
         optionType: freshQuote.optionType,
         action,
         quantity: remainingQty,
-        limitPriceSubCents: req.newLimitPriceSubCents,
+        limitPriceSubCents: effectiveLimitPriceSubCents,
         timeInForce: brokerOrder.timeInForce === 'gtc' ? 'gtc' : 'gfd',
         marketHours: childMarketHours,
         skipBrokerReview: true,
         ack0dte: true,
         ackWideSpread: true,
-        ackCollarOverride: req.ackCollarOverride,
+        ackCollarOverride:
+          req.ackCollarOverride || effectiveLimitPriceSubCents !== req.newLimitPriceSubCents,
+        panicFloorSubCents: internalOpts?.panicFloorSubCents,
+        panicCeilingSubCents: internalOpts?.panicCeilingSubCents,
       };
 
       // Final CancelEpoch check right before write-ahead submit
@@ -3824,7 +4195,7 @@ export class ExecutionEngine {
               childRefId,
               childState: childOrder.state,
               remainingQty,
-              newLimitPriceSubCents: req.newLimitPriceSubCents,
+              newLimitPriceSubCents: effectiveLimitPriceSubCents,
               reason: failReason,
             },
             updatedAtMs: pathBNow,
@@ -3840,7 +4211,7 @@ export class ExecutionEngine {
               oldBrokerOrderId: req.brokerOrderId,
               childState: childOrder.state,
               remainingQty,
-              newLimitPriceSubCents: req.newLimitPriceSubCents,
+              newLimitPriceSubCents: effectiveLimitPriceSubCents,
               reason: failReason,
             },
           });
@@ -3856,7 +4227,7 @@ export class ExecutionEngine {
             childOrderId: childOrder.id,
             childRefId,
             remainingQty,
-            newLimitPriceSubCents: req.newLimitPriceSubCents,
+            newLimitPriceSubCents: effectiveLimitPriceSubCents,
           },
           updatedAtMs: pathBNow,
         });
@@ -3870,7 +4241,7 @@ export class ExecutionEngine {
             sagaId,
             oldBrokerOrderId: req.brokerOrderId,
             remainingQty,
-            newLimitPriceSubCents: req.newLimitPriceSubCents,
+            newLimitPriceSubCents: effectiveLimitPriceSubCents,
           },
         });
       });
@@ -4901,6 +5272,8 @@ export class ExecutionEngine {
       }
 
       const closingAction: OptionAction = positionType === 'long' ? 'STC' : 'BTC';
+      const isSmartProtective = Boolean(req.smartProtective);
+      const effectiveInitialAggressionTicks = isSmartProtective ? 0 : req.aggressionTicks;
       let limitPriceSubCents: number;
       let validPanicFloor: number | undefined;
       let validPanicCeiling: number | undefined;
@@ -4914,7 +5287,7 @@ export class ExecutionEngine {
             422,
           );
         }
-        const stepped = stepPriceByTicks(anchor, -req.aggressionTicks, freshQuote.minTicks);
+        const stepped = stepPriceByTicks(anchor, -effectiveInitialAggressionTicks, freshQuote.minTicks);
         if (req.panicFloorSubCents !== undefined) {
           validPanicFloor = roundToTick(req.panicFloorSubCents, freshQuote.minTicks, 'up');
           limitPriceSubCents = Math.max(validPanicFloor, stepped);
@@ -4935,7 +5308,7 @@ export class ExecutionEngine {
             422,
           );
         }
-        const stepped = stepPriceByTicks(anchor, req.aggressionTicks, freshQuote.minTicks);
+        const stepped = stepPriceByTicks(anchor, effectiveInitialAggressionTicks, freshQuote.minTicks);
         if (req.panicCeilingSubCents !== undefined) {
           validPanicCeiling = roundToTick(req.panicCeilingSubCents, freshQuote.minTicks, 'down');
           limitPriceSubCents = Math.min(validPanicCeiling, stepped);
@@ -4950,16 +5323,15 @@ export class ExecutionEngine {
         positionType === 'long' ? 'down' : 'up',
       );
 
-      const flattenMarket = getMarketSessionStatus(
-        this.clock.now(),
-        freshQuote.symbol,
-        freshQuote.expirationDate,
-        freshQuote.settleOnOpen ?? prePos.settleOnOpen,
-      );
-      const flattenMarketHours: 'regular_hours' | 'regular_curb_hours' =
-        !this.ignoreMarketClosed && flattenMarket.state === 'EXTENDED_CURB'
-          ? 'regular_curb_hours'
-          : 'regular_hours';
+      const flattenRouting = resolveOptionSessionRouting({
+        nowMs: this.clock.now(),
+        symbol: freshQuote.symbol,
+        expirationDate: freshQuote.expirationDate,
+        settleOnOpen: freshQuote.settleOnOpen ?? prePos.settleOnOpen,
+        ignoreMarketClosed: this.ignoreMarketClosed,
+      });
+      const isFlattenAllHoursQueued = flattenRouting.isAllHoursQueued;
+      const flattenMarketHours = flattenRouting.marketHours;
       const flattenIntent: SingleLegOrderIntent = {
         accountNumber: req.accountNumber,
         optionId: canonicalOptionId,
@@ -4980,9 +5352,10 @@ export class ExecutionEngine {
         panicCeilingSubCents: validPanicCeiling,
       };
 
+      const flattenSubmitEpoch = this.getEffectiveCancelEpoch(canonicalOptionId);
       const submitRes = await this.submitOrder(
         { refId: explicitRefId ?? randomUUID(), intent: flattenIntent },
-        { sagaId, preFetchedQuote: freshQuote },
+        { sagaId, preFetchedQuote: freshQuote, skipFastFillWatch: isSmartProtective },
       );
 
       const orderRejected =
@@ -4998,6 +5371,7 @@ export class ExecutionEngine {
             qtyToClose,
             qtyClosed: effectiveQtyClosed,
             limitPriceSubCents,
+            smartProtective: isSmartProtective,
             cancelledOrdersCount: openTouchingOrders.length,
             cancelledTriggersCount,
             orderId: submitRes.order.id,
@@ -5019,6 +5393,7 @@ export class ExecutionEngine {
             qtyToClose,
             qtyClosed: effectiveQtyClosed,
             limitPriceSubCents,
+            smartProtective: isSmartProtective,
             cancelledOrdersCount: openTouchingOrders.length,
             cancelledTriggersCount,
             sellFilledDelta,
@@ -5029,6 +5404,34 @@ export class ExecutionEngine {
           },
         });
       });
+
+      // Smart Protective Flatten: Step 1 submitted at live Touch (zero worse-than-touch charity!).
+      // If still working after a short dwell (180ms RTH / 900ms GTH mark-only), escalate 1 tick
+      // through live touch so protective exits never hang on a dropping bid.
+      if (
+        isSmartProtective &&
+        !orderRejected &&
+        !isFlattenAllHoursQueued &&
+        submitRes.order.brokerOrderId &&
+        (submitRes.order.state === 'ACCEPTED_WORKING' ||
+          submitRes.order.state === 'PARTIALLY_FILLED')
+      ) {
+        this.watchProtectiveFlattenEscalation({
+          brokerOrderId: submitRes.order.brokerOrderId,
+          accountNumber: req.accountNumber,
+          optionId: canonicalOptionId,
+          contractLabel: submitRes.order.contractLabel,
+          side: positionType === 'long' ? 'sell' : 'buy',
+          expirationDate: freshQuote.expirationDate,
+          initialLimitPriceSubCents: submitRes.order.limitPriceSubCents,
+          escalationTicks: Math.max(1, req.aggressionTicks || 1),
+          panicFloorSubCents: validPanicFloor,
+          panicCeilingSubCents: validPanicCeiling,
+          marketHours: flattenMarketHours,
+          isOvernightMarkOnly: Boolean(freshQuote.overnightMarkOnly),
+          startEpoch: flattenSubmitEpoch,
+        });
+      }
 
       return {
         sagaId,
@@ -5153,6 +5556,7 @@ export class ExecutionEngine {
     steps: number[];
     explicitIntervalMs?: number;
     initialSpreadTicks: number;
+    initialOvernightMarkOnly?: boolean;
     isTouchRepriceCheck?: boolean;
     smartFastPace?: boolean;
     smartFallbackToMarket: boolean;
@@ -5252,6 +5656,9 @@ export class ExecutionEngine {
         const resolveDwellMs = (stepIndex: number): number => {
           const curQuote = this.stateProvider.getQuote(params.optionId);
           const spreadTicks = curQuote ? computeQuoteSpreadTicks(curQuote) : params.initialSpreadTicks;
+          const isOvernightMarkOnly = Boolean(
+            curQuote ? curQuote.overnightMarkOnly : params.initialOvernightMarkOnly,
+          );
           return computeAdaptiveSmartDwellMs({
             explicitIntervalMs: params.explicitIntervalMs,
             positionEffect: params.positionEffect,
@@ -5263,6 +5670,8 @@ export class ExecutionEngine {
             isTouchRepriceCheck: Boolean(
               (params.isTouchRepriceCheck && stepIndex === 0) || stepIndex >= totalSteps,
             ),
+            isOvernightMarkOnly,
+            hasNativeReplace: Boolean(this.mcpClient.getCapabilities?.()?.hasReplaceOptionOrder),
           });
         };
 
@@ -5441,6 +5850,8 @@ export class ExecutionEngine {
             liveHighFillRateSellSubCents: liveQuote.highFillRateSellSubCents,
             liveBidSize: liveQuote.bidSize,
             liveAskSize: liveQuote.askSize,
+            liveOvernightMarkOnly: liveQuote.overnightMarkOnly,
+            liveMarkSubCents: liveQuote.markSubCents,
           });
           // Never fall back to stale static ladder prices when live quote is missing/stale or has no valid touch!
           if (liveTarget === null) {
@@ -5459,9 +5870,10 @@ export class ExecutionEngine {
           }
 
           // Pass ackCollarOverride=true when walk step is inside tick-rounded live NBBO [safeBid, safeAsk]
+          // or within the asymmetric GTH overnightMarkOnly collar.
           let withinLiveNbbo = false;
           if (liveQuote) {
-            const minFloor = Math.max(100, liveQuote.minTicks.belowTickSubCents);
+            const minFloor = Math.max(1, liveQuote.minTicks.belowTickSubCents);
             const safeBid =
               liveQuote.bidSubCents > 0
                 ? Math.max(minFloor, roundToTick(liveQuote.bidSubCents, liveQuote.minTicks, 'down'))
@@ -5476,6 +5888,32 @@ export class ExecutionEngine {
               withinLiveNbbo = nextPrice <= safeAsk;
             } else if (params.side === 'sell' && safeAsk === 0 && safeBid > 0) {
               withinLiveNbbo = nextPrice >= safeBid;
+            } else if (
+              liveQuote.overnightMarkOnly &&
+              !liveQuote.overnightStaleRth &&
+              liveQuote.markSubCents > 0
+            ) {
+              const liveAnchor =
+                params.initialTouchSubCents > 0
+                  ? params.initialTouchSubCents
+                  : Math.max(
+                      minFloor,
+                      roundToTick(
+                        liveQuote.markSubCents,
+                        liveQuote.minTicks,
+                        params.side === 'buy' ? 'up' : 'down',
+                      ),
+                    );
+              const collarBound = computeOvernightMarkCollarBound({
+                side: params.side,
+                positionEffect: params.positionEffect,
+                anchorSubCents: liveAnchor,
+                minTicks: liveQuote.minTicks,
+              });
+              withinLiveNbbo =
+                params.side === 'buy'
+                  ? nextPrice >= minFloor && nextPrice <= collarBound
+                  : nextPrice >= collarBound;
             }
           }
 
@@ -5500,6 +5938,7 @@ export class ExecutionEngine {
               preFetchedQuote: liveQuote,
               telemetryCtx: chaseTelemetryCtx,
               marketHours: params.marketHours,
+              clampToFavorablePostCancelNbbo: true,
             },
           );
           if (chaseTelemetryCtx && !walkRes.aborted) {
@@ -5641,6 +6080,22 @@ export class ExecutionEngine {
               return;
             }
           }
+        }
+
+        // Hand off the final resting Touch child order for sub-second 1-token fill confirmation
+        // (intermediate chase hops skip watchFastFillSettlement via suppressStateMutated: true).
+        if (
+          !params.smartFallbackToMarket &&
+          !controller.signal.aborted &&
+          this.getEffectiveCancelEpoch(params.optionId) === startEpoch &&
+          currentBrokerOrderId
+        ) {
+          this.watchFastFillSettlement(
+            currentBrokerOrderId,
+            params.accountNumber,
+            params.optionId,
+            startEpoch,
+          );
         }
 
         // Optional final fallback to MARKET order if still open after final touch step
@@ -6262,8 +6717,9 @@ export class ExecutionEngine {
   public evaluateMultiLegGuards(
     intent: MultiLegOrderIntent,
     excludeOrderIds?: ReadonlySet<string>,
+    nowMsOverride?: number,
   ): GuardEvaluation {
-    const nowMs = this.clock.now();
+    const nowMs = nowMsOverride ?? this.clock.now();
     const policy = this.ledger.getRiskPolicy();
     const rawPortfolio = this.stateProvider.getPortfolio();
     const portfolio =
@@ -6369,22 +6825,42 @@ export class ExecutionEngine {
       }
     }
 
-    // Symbol-aware market session check across legs
+    // Block multi-leg submission when any leg still has a stale frozen RTH quote during overnight GTH
+    const staleOvernightLeg = intent.legs.find((leg) =>
+      Boolean(this.stateProvider.getQuote(leg.optionId)?.overnightStaleRth),
+    );
+    if (staleOvernightLeg) {
+      checks.push({
+        allowed: false,
+        code: GUARD_CHECK_CODES.STALE_OVERNIGHT_RTH_QUOTE,
+        severity: 'BLOCK',
+        message: `Leg ${staleOvernightLeg.optionId} has a stale frozen RTH quote during overnight GTH — wait for live 24/5 marks before submitting.`,
+      });
+    }
+
+    // Symbol-aware market session check across legs (allows Cboe GTH/Curb & All-Hours index routing)
     if (!this.ignoreMarketClosed) {
       let closedMessage: string | null = null;
+      let extendedLabel: string | null = null;
+      let allHoursLabel: string | null = null;
       for (const leg of intent.legs) {
         const legQuote = this.stateProvider.getQuote(leg.optionId);
         const legHint = this.stateProvider.getInstrumentHint?.(leg.optionId);
-        const settleOnOpen = legQuote?.settleOnOpen ?? legHint?.settleOnOpen;
-        const marketStatus = getMarketSessionStatus(
+        const legRouting = resolveOptionSessionRouting({
           nowMs,
-          intent.symbol,
-          leg.expirationDate,
-          settleOnOpen,
-        );
-        if (marketStatus.state === 'CLOSED') {
-          closedMessage = marketStatus.label || 'Options market is currently closed.';
+          symbol: intent.symbol,
+          expirationDate: leg.expirationDate,
+          settleOnOpen: legQuote?.settleOnOpen ?? legHint?.settleOnOpen,
+          ignoreMarketClosed: this.ignoreMarketClosed,
+        });
+        if (legRouting.session.state === 'CLOSED' && !legRouting.allHoursEligible) {
+          closedMessage = legRouting.session.label || 'Options market is currently closed.';
           break;
+        }
+        if (legRouting.session.state === 'EXTENDED_CURB') {
+          extendedLabel = extendedLabel ?? legRouting.session.label;
+        } else if (legRouting.isAllHoursQueued) {
+          allHoursLabel = allHoursLabel ?? legRouting.session.label;
         }
       }
       if (closedMessage) {
@@ -6393,6 +6869,15 @@ export class ExecutionEngine {
           code: GUARD_CHECK_CODES.MARKET_CLOSED,
           severity: 'BLOCK',
           message: closedMessage,
+        });
+      } else if (extendedLabel || allHoursLabel) {
+        checks.push({
+          allowed: true,
+          code: GUARD_CHECK_CODES.PRE_MARKET_QUEUED,
+          severity: 'WARN',
+          message: extendedLabel
+            ? `${extendedLabel} — routing live extended-hours multi-leg limit order.`
+            : `All-Hours Index Routing (${allHoursLabel}) — routing extended/overnight multi-leg limit order.`,
         });
       }
     }
@@ -6772,15 +7257,21 @@ export class ExecutionEngine {
 
     type MultiLegTxOutcome =
       | { kind: 'replay'; order: LocalOrderRecord; evaluation: GuardEvaluation }
-      | { kind: 'created'; order: LocalOrderRecord; evaluation: GuardEvaluation };
+      | {
+          kind: 'created';
+          order: LocalOrderRecord;
+          evaluation: GuardEvaluation;
+          effectiveMarketHours: 'regular_hours' | 'regular_curb_hours';
+        };
 
     // Atomic idempotency + per-leg contract lock + active-saga + guardrail check + write-ahead SUBMITTING insert
     const txOutcome: MultiLegTxOutcome = this.ledger.runImmediateTransaction(() => {
+      const txNow = this.clock.now();
       const existing = this.ledger.findOrderByRefId(refId);
       if (existing) {
         if (existing.payloadHash !== payloadHash) {
           this.ledger.appendAuditEvent({
-            tsMs: this.clock.now(),
+            tsMs: txNow,
             eventType: 'ORDER_IDEMPOTENCY_CONFLICT',
             correlationId,
             refId,
@@ -6796,7 +7287,7 @@ export class ExecutionEngine {
         return {
           kind: 'replay',
           order: existing,
-          evaluation: this.evaluateMultiLegGuards(intent, new Set([existing.id])),
+          evaluation: this.evaluateMultiLegGuards(intent, new Set([existing.id]), txNow),
         };
       }
 
@@ -6827,10 +7318,10 @@ export class ExecutionEngine {
         }
       }
 
-      const evaluation = this.evaluateMultiLegGuards(intent);
+      const evaluation = this.evaluateMultiLegGuards(intent, undefined, txNow);
       if (!evaluation.allowed) {
         this.ledger.appendAuditEvent({
-          tsMs: this.clock.now(),
+          tsMs: txNow,
           eventType: 'MULTI_LEG_ORDER_GUARD_REJECTED',
           correlationId,
           refId,
@@ -6844,8 +7335,24 @@ export class ExecutionEngine {
         throw new GuardRejectedError(evaluation);
       }
 
+      const isExtendedOrAllHoursMultiLeg =
+        !this.ignoreMarketClosed &&
+        intent.legs.some((leg) => {
+          const legQuote = this.stateProvider.getQuote(leg.optionId);
+          const legHint = this.stateProvider.getInstrumentHint?.(leg.optionId);
+          return resolveOptionSessionRouting({
+            nowMs: txNow,
+            symbol: intent.symbol,
+            expirationDate: leg.expirationDate,
+            settleOnOpen: legQuote?.settleOnOpen ?? legHint?.settleOnOpen,
+            ignoreMarketClosed: this.ignoreMarketClosed,
+          }).isExtendedOrAllHours;
+        });
+      const effectiveMarketHours: 'regular_hours' | 'regular_curb_hours' =
+        isExtendedOrAllHoursMultiLeg ? 'regular_curb_hours' : intent.marketHours;
+
       const localId = `ml-${randomUUID()}`;
-      const nowMs = this.clock.now();
+      const nowMs = txNow;
       const submittingOrder: LocalOrderRecord = {
         id: localId,
         refId,
@@ -6865,6 +7372,7 @@ export class ExecutionEngine {
         quantity: intent.quantity,
         filledQuantity: 0,
         limitPriceSubCents: intent.limitPriceSubCents,
+        marketHours: effectiveMarketHours,
         multiplier: 100,
         state: 'SUBMITTING',
         rejectReason: null,
@@ -6891,6 +7399,8 @@ export class ExecutionEngine {
           direction: intent.direction,
           quantity: intent.quantity,
           limitPriceSubCents: intent.limitPriceSubCents,
+          marketHours: effectiveMarketHours,
+          timeInForce: intent.timeInForce,
           legs: intent.legs.map((l) => ({
             optionId: l.optionId,
             action: l.action,
@@ -6898,7 +7408,7 @@ export class ExecutionEngine {
           })),
         },
       });
-      return { kind: 'created', order: submittingOrder, evaluation };
+      return { kind: 'created', order: submittingOrder, evaluation, effectiveMarketHours };
     });
 
     if (txOutcome.kind === 'replay') {
@@ -6919,6 +7429,7 @@ export class ExecutionEngine {
       };
     }
 
+    const { effectiveMarketHours } = txOutcome;
     const submittingOrder = txOutcome.order;
     const evaluation = txOutcome.evaluation;
     this.multiLegLegsByOrderId.set(submittingOrder.id, intent.legs);
@@ -6943,7 +7454,7 @@ export class ExecutionEngine {
         quantity: intent.quantity,
         limitPriceDecimal,
         timeInForce: intent.timeInForce,
-        marketHours: intent.marketHours,
+        marketHours: effectiveMarketHours,
         openingStrategy: intent.strategy,
         legs: intent.legs.map((l) => {
           const se = actionToSideEffect(l.action);

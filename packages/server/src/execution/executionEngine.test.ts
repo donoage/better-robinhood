@@ -9332,4 +9332,914 @@ describe('ExecutionEngine & SqliteLedger Pass-1 Hardening + Best-Price SMART Cha
     engine.abortAllActiveChases();
     ledger.close();
   });
+
+  it('GTH overnightMarkOnly (0x0 NBBO, mark>0) SMART order on XSP submits & walks with regular_curb_hours, suppresses market fallback, persists marketHours, and logs full audit snapshot', async () => {
+    // Thu 2026-12-17 23:30 ET (live Cboe GTH overnight EXTENDED_CURB)
+    const gthClock = new FakeClock(Date.UTC(2026, 11, 18, 4, 30, 0));
+    const ledger = new SqliteLedger(':memory:');
+    ledger.saveRiskPolicy(
+      { ...DEFAULT_RISK_POLICY, mode: 'LIVE', allowMarketOrders: true },
+      gthClock.now(),
+    );
+    const rateGovernor = new RateGovernor({ clock: gthClock });
+
+    const xspQuote = makeQuote({
+      optionId: 'opt-gth-xsp-mark-only',
+      symbol: 'XSP',
+      expirationDate: '2026-12-18',
+      strikeSubCents: 6_000_000,
+      minTicks: { belowTickSubCents: 100, aboveTickSubCents: 500, cutoffPriceSubCents: 30_000 },
+      bidSubCents: 0,
+      askSubCents: 0,
+      markSubCents: 15_000, // $1.50 live 15s overnight mark
+      bidSize: null,
+      askSize: null,
+      highFillRateBuySubCents: null,
+      highFillRateSellSubCents: null,
+      overnightMarkOnly: true,
+      quoteAsOfMs: gthClock.now(),
+    });
+    let brokerOrders: BrokerOrder[] = [];
+    let replaceSeq = 0;
+
+    const placeSpy = vi.fn(
+      async (req: {
+        refId: string;
+        orderType?: string;
+        limitPriceDecimal?: string;
+        marketHours?: string;
+      }) => {
+        const limitSubCents = req.limitPriceDecimal
+          ? Math.round(Number(req.limitPriceDecimal) * 10_000)
+          : 15_000;
+        const ord: BrokerOrder = {
+          brokerOrderId: 'brk-gth-xsp-1',
+          refId: req.refId,
+          accountNumber: 'ACCT-A',
+          chainSymbol: 'XSP',
+          direction: 'debit',
+          quantity: 1,
+          processedQuantity: 0,
+          remainingQuantity: 1,
+          limitPriceSubCents: limitSubCents,
+          averageFillPriceSubCents: null,
+          state: 'confirmed',
+          isMultiLeg: false,
+          orderType: req.orderType === 'market' ? 'market' : 'limit',
+          timeInForce: 'gfd',
+          isReplaceable: true,
+          createdAtMs: gthClock.now(),
+          updatedAtMs: gthClock.now(),
+          legs: [
+            {
+              optionId: xspQuote.optionId,
+              side: 'buy',
+              positionEffect: 'open',
+              ratioQuantity: 1,
+              strikeSubCents: 6_000_000,
+              expirationDate: '2026-12-18',
+              optionType: 'call',
+            },
+          ],
+        };
+        brokerOrders = [ord];
+        return ord;
+      },
+    );
+    const replaceSpy = vi.fn(
+      async (req: { brokerOrderId: string; limitPriceDecimal: string }) => {
+        replaceSeq += 1;
+        const prev = brokerOrders[0]!;
+        const nextOrd: BrokerOrder = {
+          ...prev,
+          brokerOrderId: `brk-gth-xsp-rep-${replaceSeq}`,
+          limitPriceSubCents: Math.round(Number(req.limitPriceDecimal) * 10_000),
+          updatedAtMs: gthClock.now(),
+        };
+        brokerOrders = [nextOrd];
+        return nextOrd;
+      },
+    );
+    const cancelSpy = vi.fn();
+
+    const mcpClient = {
+      getTransportState: () => 'READY' as const,
+      getCapabilities: () => ({ hasReplaceOptionOrder: true, hasReviewOptionOrder: false }),
+      getOptionQuotes: vi.fn(
+        async () => new Map([[xspQuote.optionId, { ...xspQuote, quoteAsOfMs: gthClock.now() }]]),
+      ),
+      placeOptionOrder: placeSpy,
+      replaceOptionOrder: replaceSpy,
+      cancelOptionOrder: cancelSpy,
+      getOptionOrders: vi.fn(async () => brokerOrders),
+      getOptionOrder: vi.fn(async (id: string) => brokerOrders.find((o) => o.brokerOrderId === id) ?? null),
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const stateProvider: BrokerStateProvider = {
+      getAccounts: () => [
+        {
+          accountNumber: 'ACCT-A',
+          type: 'margin',
+          brokerageAccountType: 'individual',
+          agenticAllowed: true,
+          optionLevel: 'level_3',
+          state: 'active',
+        },
+      ],
+      getActiveAccountNumber: () => 'ACCT-A',
+      getPortfolio: () => ({
+        accountNumber: 'ACCT-A',
+        totalValueCents: 5_000_000,
+        equityValueCents: 5_000_000,
+        optionsValueCents: 0,
+        cashCents: 5_000_000,
+        buyingPowerCents: 5_000_000,
+        optionsBuyingPowerCents: 5_000_000,
+        dayPnlCents: 0,
+        dayPnlPct: 0,
+        asOfMs: gthClock.now(),
+      }),
+      getOptionPositions: () => [],
+      getBrokerOrders: () => brokerOrders,
+      getQuote: () => ({ ...xspQuote, quoteAsOfMs: gthClock.now() }),
+      upsertQuote: () => {},
+      updateBrokerOrders: (orders) => {
+        brokerOrders = orders;
+      },
+      updateOptionPositions: () => {},
+    };
+
+    const engine = new ExecutionEngine({
+      ledger,
+      mcpClient,
+      stateProvider,
+      rateGovernor,
+      clock: gthClock,
+      ignoreMarketClosed: false,
+    });
+
+    const res = await engine.submitOrder({
+      refId: '55555555-5555-4555-8555-555555555551',
+      intent: makeIntent({
+        optionId: xspQuote.optionId,
+        symbol: 'XSP',
+        strikeSubCents: 6_000_000,
+        expirationDate: '2026-12-18',
+        action: 'BTO',
+        orderType: 'smart_chase',
+        quantity: 1,
+        limitPriceSubCents: 15_000,
+        smartFallbackToMarket: true,
+        ackWideSpread: true,
+      }),
+    });
+
+    expect(res.evaluation.allowed).toBe(true);
+    expect(res.order.state).toBe('ACCEPTED_WORKING');
+    expect(res.order.limitPriceSubCents).toBe(15_000);
+    expect(res.order.marketHours).toBe('regular_curb_hours');
+    expect(ledger.findOrderById(res.order.id)?.marketHours).toBe('regular_curb_hours');
+    expect(placeSpy).toHaveBeenCalledTimes(1);
+    expect(placeSpy.mock.calls[0]?.[0]?.marketHours).toBe('regular_curb_hours');
+
+    const submittingAudit = ledger
+      .listAuditEvents(10)
+      .find((e) => e.eventType === 'ORDER_SUBMITTING' && e.orderId === res.order.id);
+    expect(submittingAudit?.payload['marketHours']).toBe('regular_curb_hours');
+    expect(submittingAudit?.payload['timeInForce']).toBe('gfd');
+    expect(submittingAudit?.payload['quoteSnapshot']).toMatchObject({
+      overnightMarkOnly: true,
+      bidSize: null,
+      askSize: null,
+      highFillRateBuySubCents: null,
+      highFillRateSellSubCents: null,
+    });
+
+    // Advance fake clock past GTH adaptive dwells (1500ms + 1200ms + buffer)
+    for (let i = 0; i < 8; i++) {
+      await new Promise<void>((r) => setImmediate(r));
+      await gthClock.advance(600);
+    }
+
+    // Must have walked monotonically ($1.50 -> $1.52 -> $1.54 collar cap) and NEVER fired a Market order!
+    const walkedPrices = replaceSpy.mock.calls.map((c) => Number(c[0]?.limitPriceDecimal));
+    expect(walkedPrices).toEqual([1.52, 1.54]);
+    expect(placeSpy).toHaveBeenCalledTimes(1);
+    expect(cancelSpy).not.toHaveBeenCalled();
+
+    engine.abortAllActiveChases();
+    rateGovernor.dispose();
+    ledger.close();
+  });
+
+  it('Path-B walkOrder clamps favorably to live post-cancel NBBO when bid rises on SELL or ask drops on BUY (12-18 SPY 727P regression)', async () => {
+    const clock = new FakeClock(Date.UTC(2026, 11, 18, 16, 0, 0)); // RTH
+    const ledger = new SqliteLedger(':memory:');
+    ledger.saveRiskPolicy({ ...DEFAULT_RISK_POLICY, mode: 'LIVE' }, clock.now());
+    const rateGovernor = new RateGovernor({ clock });
+
+    let liveQuote = makeQuote({
+      optionId: 'opt-spy-727p',
+      symbol: 'SPY',
+      expirationDate: '2026-12-24',
+      strikeSubCents: 7_270_000,
+      optionType: 'put',
+      bidSubCents: 20_000, // $2.00
+      askSubCents: 21_000, // $2.10
+      markSubCents: 20_500,
+      bidSize: 45,
+      askSize: 30,
+      highFillRateBuySubCents: 20_700,
+      highFillRateSellSubCents: 20_300,
+      quoteAsOfMs: clock.now(),
+    });
+    const positions: OptionPosition[] = [
+      {
+        accountNumber: 'ACCT-A',
+        optionId: liveQuote.optionId,
+        chainId: 'ch-spy',
+        symbol: 'SPY',
+        strikeSubCents: 7_270_000,
+        expirationDate: '2026-12-24',
+        optionType: 'put',
+        positionType: 'long',
+        quantity: 2,
+        availableQty: 2,
+        workingCloseQty: 0,
+        collateralHeldQty: 0,
+        pendingExerciseQty: 0,
+        averageOpenPriceSubCents: 18_000,
+        markSubCents: 20_500,
+        bidSubCents: 20_000,
+        askSubCents: 21_000,
+        lastTradeSubCents: 20_500,
+        multiplier: 100,
+        quoteAsOfMs: clock.now(),
+      },
+    ];
+    let brokerOrders: BrokerOrder[] = [
+      {
+        brokerOrderId: 'brk-stc-727p-1',
+        refId: '66666666-6666-4666-8666-666666666661',
+        accountNumber: 'ACCT-A',
+        chainSymbol: 'SPY',
+        direction: 'credit',
+        quantity: 2,
+        processedQuantity: 0,
+        remainingQuantity: 2,
+        limitPriceSubCents: 20_500,
+        averageFillPriceSubCents: null,
+        state: 'confirmed',
+        isMultiLeg: false,
+        orderType: 'limit',
+        timeInForce: 'gfd',
+        isReplaceable: false, // force Path-B cancel-then-replace!
+        createdAtMs: clock.now(),
+        updatedAtMs: clock.now(),
+        legs: [
+          {
+            optionId: liveQuote.optionId,
+            side: 'sell',
+            positionEffect: 'close',
+            ratioQuantity: 1,
+            strikeSubCents: 7_270_000,
+            expirationDate: '2026-12-24',
+            optionType: 'put',
+          },
+        ],
+      },
+    ];
+
+    const placeSpy = vi.fn(async (req: { refId: string; limitPriceDecimal?: string; side: 'buy' | 'sell'; positionEffect: 'open' | 'close' }) => {
+      const px = Math.round(Number(req.limitPriceDecimal) * 10_000);
+      const ord: BrokerOrder = {
+        ...brokerOrders[0]!,
+        brokerOrderId: `brk-rep-${placeSpy.mock.calls.length}`,
+        refId: req.refId,
+        direction: req.side === 'buy' ? 'debit' : 'credit',
+        limitPriceSubCents: px,
+        state: 'confirmed',
+        updatedAtMs: clock.now(),
+        legs: [{ ...brokerOrders[0]!.legs[0]!, side: req.side, positionEffect: req.positionEffect }],
+      };
+      brokerOrders = [ord];
+      return ord;
+    });
+    const cancelSpy = vi.fn(async (id: string) => {
+      // Simulate market ticking favorably UP during cancel RTT (bid jumps $2.00 -> $2.10!)
+      await clock.advance(1_200);
+      liveQuote = {
+        ...liveQuote,
+        bidSubCents: 21_000,
+        askSubCents: 21_500,
+        markSubCents: 21_250,
+        quoteAsOfMs: clock.now(),
+      };
+      const cancelled: BrokerOrder = {
+        ...brokerOrders.find((o) => o.brokerOrderId === id)!,
+        state: 'cancelled',
+        remainingQuantity: 0,
+        updatedAtMs: clock.now(),
+      };
+      brokerOrders = [cancelled];
+      return cancelled;
+    });
+
+    const mcpClient = {
+      getTransportState: () => 'READY' as const,
+      getCapabilities: () => ({ hasReplaceOptionOrder: false, hasReviewOptionOrder: false }),
+      getOptionQuotes: vi.fn(async () => new Map([[liveQuote.optionId, { ...liveQuote, quoteAsOfMs: clock.now() }]])),
+      getOptionPositions: vi.fn(async () => positions),
+      placeOptionOrder: placeSpy,
+      cancelOptionOrder: cancelSpy,
+      getOptionOrders: vi.fn(async () => brokerOrders),
+      getOptionOrder: vi.fn(async (id: string) => brokerOrders.find((o) => o.brokerOrderId === id) ?? null),
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const stateProvider: BrokerStateProvider = {
+      getAccounts: () => [
+        {
+          accountNumber: 'ACCT-A',
+          type: 'margin',
+          brokerageAccountType: 'individual',
+          agenticAllowed: true,
+          optionLevel: 'level_3',
+          state: 'active',
+        },
+      ],
+      getActiveAccountNumber: () => 'ACCT-A',
+      getPortfolio: () => ({
+        accountNumber: 'ACCT-A',
+        totalValueCents: 5_000_000,
+        equityValueCents: 5_000_000,
+        optionsValueCents: 0,
+        cashCents: 5_000_000,
+        buyingPowerCents: 5_000_000,
+        optionsBuyingPowerCents: 5_000_000,
+        dayPnlCents: 0,
+        dayPnlPct: 0,
+        asOfMs: clock.now(),
+      }),
+      getOptionPositions: () => positions,
+      getBrokerOrders: () => brokerOrders,
+      getQuote: () => liveQuote,
+      upsertQuote: (q) => {
+        liveQuote = q;
+      },
+      updateBrokerOrders: (orders) => {
+        brokerOrders = orders;
+      },
+      updateOptionPositions: () => {},
+    };
+
+    const engine = new ExecutionEngine({
+      ledger,
+      mcpClient,
+      stateProvider,
+      rateGovernor,
+      clock,
+      ignoreMarketClosed: true,
+    });
+
+    // 1. SELL Path-B walk targeting pre-cancel bid $2.00 -> post-cancel bid rose to $2.10 -> MUST clamp up to $2.10!
+    const sellWalk = await engine.walkOrder(
+      {
+        brokerOrderId: 'brk-stc-727p-1',
+        newLimitPriceSubCents: 20_000,
+        ackCollarOverride: true,
+      },
+      { clampToFavorablePostCancelNbbo: true },
+    );
+    expect(sellWalk.aborted).toBe(false);
+    expect(placeSpy).toHaveBeenCalledTimes(1);
+    expect(placeSpy.mock.calls[0]?.[0]?.limitPriceDecimal).toBe('2.10');
+    expect(sellWalk.order?.limitPriceSubCents).toBe(21_000);
+
+    // Verify enriched quoteAuditSnapshot on live NBBO order
+    const subAudit = ledger
+      .listAuditEvents(15)
+      .find((e) => e.eventType === 'ORDER_SUBMITTING' && e.orderId === sellWalk.order?.id);
+    expect(subAudit?.payload['quoteSnapshot']).toMatchObject({
+      bidSize: 45,
+      askSize: 30,
+      highFillRateBuySubCents: 20_700,
+      highFillRateSellSubCents: 20_300,
+      overnightMarkOnly: false,
+    });
+
+    // 2. BUY Path-B walk targeting pre-cancel ask $2.15 -> post-cancel ask drops to $2.05 -> MUST clamp down to $2.05!
+    brokerOrders = [
+      {
+        brokerOrderId: 'brk-bto-727p-2',
+        refId: '66666666-6666-4666-8666-666666666662',
+        accountNumber: 'ACCT-A',
+        chainSymbol: 'SPY',
+        direction: 'debit',
+        quantity: 1,
+        processedQuantity: 0,
+        remainingQuantity: 1,
+        limitPriceSubCents: 21_200,
+        averageFillPriceSubCents: null,
+        state: 'confirmed',
+        isMultiLeg: false,
+        orderType: 'limit',
+        timeInForce: 'gfd',
+        isReplaceable: false,
+        createdAtMs: clock.now(),
+        updatedAtMs: clock.now(),
+        legs: [
+          {
+            optionId: liveQuote.optionId,
+            side: 'buy',
+            positionEffect: 'open',
+            ratioQuantity: 1,
+            strikeSubCents: 7_270_000,
+            expirationDate: '2026-12-24',
+            optionType: 'put',
+          },
+        ],
+      },
+    ];
+    cancelSpy.mockImplementationOnce(async (id: string) => {
+      await clock.advance(1_200);
+      liveQuote = {
+        ...liveQuote,
+        bidSubCents: 20_000,
+        askSubCents: 20_500,
+        markSubCents: 20_250,
+        quoteAsOfMs: clock.now(),
+      };
+      const cancelled: BrokerOrder = {
+        ...brokerOrders.find((o) => o.brokerOrderId === id)!,
+        state: 'cancelled',
+        remainingQuantity: 0,
+        updatedAtMs: clock.now(),
+      };
+      brokerOrders = [cancelled];
+      return cancelled;
+    });
+    const buyWalk = await engine.walkOrder(
+      {
+        brokerOrderId: 'brk-bto-727p-2',
+        newLimitPriceSubCents: 21_500,
+        ackCollarOverride: true,
+      },
+      { clampToFavorablePostCancelNbbo: true },
+    );
+    expect(buyWalk.aborted).toBe(false);
+    expect(placeSpy).toHaveBeenCalledTimes(2);
+    expect(placeSpy.mock.calls[1]?.[0]?.limitPriceDecimal).toBe('2.05');
+    expect(buyWalk.order?.limitPriceSubCents).toBe(20_500);
+
+    rateGovernor.dispose();
+    ledger.close();
+  });
+
+  it('Multi-leg SPX/XSP spreads allow GTH (EXTENDED_CURB) and between-session All-Hours routing with regular_curb_hours while blocking non-GTH SPY', async () => {
+    // 1. Live GTH overnight (Thu 23:30 ET) and 2. Between-session All-Hours gap (Thu 20:06 ET)
+    const sessions = [
+      {
+        name: 'GTH overnight (EXTENDED_CURB)',
+        nowMs: Date.UTC(2026, 11, 18, 4, 30, 0),
+        refId: '77777777-7777-4777-8777-777777777771',
+      },
+      {
+        name: 'All-Hours maintenance gap (CLOSED + isAllHoursIndexOrderEligible)',
+        nowMs: Date.UTC(2026, 11, 18, 1, 6, 0), // Thu 20:06 ET
+        refId: '77777777-7777-4777-8777-777777777772',
+      },
+    ];
+
+    for (const session of sessions) {
+      const clock = new FakeClock(session.nowMs);
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(
+        { ...DEFAULT_RISK_POLICY, mode: 'LIVE', allowShortOptions: true },
+        clock.now(),
+      );
+      const rateGovernor = new RateGovernor({ clock });
+
+      const leg1Quote = makeQuote({
+        optionId: 'opt-spx-6000c',
+        symbol: 'SPX',
+        expirationDate: '2026-12-24',
+        strikeSubCents: 60_000_000,
+        optionType: 'call',
+        minTicks: { belowTickSubCents: 500, aboveTickSubCents: 1_000, cutoffPriceSubCents: 30_000 },
+        bidSubCents: 0,
+        askSubCents: 0,
+        markSubCents: 50_000,
+        overnightMarkOnly: true,
+        quoteAsOfMs: clock.now(),
+      });
+      const leg2Quote = makeQuote({
+        optionId: 'opt-spx-6010c',
+        symbol: 'SPX',
+        expirationDate: '2026-12-24',
+        strikeSubCents: 60_100_000,
+        optionType: 'call',
+        minTicks: { belowTickSubCents: 500, aboveTickSubCents: 1_000, cutoffPriceSubCents: 30_000 },
+        bidSubCents: 0,
+        askSubCents: 0,
+        markSubCents: 30_000,
+        overnightMarkOnly: true,
+        quoteAsOfMs: clock.now(),
+      });
+      const quoteMap = new Map([
+        [leg1Quote.optionId, leg1Quote],
+        [leg2Quote.optionId, leg2Quote],
+      ]);
+      const placeMultiLegSpy = vi.fn(
+        async (req: { refId: string; marketHours?: string; limitPriceDecimal: string }) => ({
+          brokerOrderId: 'brk-ml-spx-gth',
+          refId: req.refId,
+          accountNumber: 'ACCT-A',
+          chainSymbol: 'SPX',
+          direction: 'debit' as const,
+          quantity: 1,
+          processedQuantity: 0,
+          remainingQuantity: 1,
+          limitPriceSubCents: Math.round(Number(req.limitPriceDecimal) * 10_000),
+          averageFillPriceSubCents: null,
+          state: 'confirmed',
+          isMultiLeg: true,
+          orderType: 'limit' as const,
+          timeInForce: 'gfd' as const,
+          isReplaceable: false,
+          createdAtMs: clock.now(),
+          updatedAtMs: clock.now(),
+          legs: [
+            {
+              optionId: leg1Quote.optionId,
+              side: 'buy' as const,
+              positionEffect: 'open' as const,
+              ratioQuantity: 1,
+              strikeSubCents: 60_000_000,
+              expirationDate: '2026-12-24',
+              optionType: 'call' as const,
+            },
+            {
+              optionId: leg2Quote.optionId,
+              side: 'sell' as const,
+              positionEffect: 'open' as const,
+              ratioQuantity: 1,
+              strikeSubCents: 60_100_000,
+              expirationDate: '2026-12-24',
+              optionType: 'call' as const,
+            },
+          ],
+        }),
+      );
+
+      const mcpClient = {
+        getTransportState: () => 'READY' as const,
+        getCapabilities: () => ({ hasPlaceMultiLegOptionOrder: true }),
+        placeMultiLegOptionOrder: placeMultiLegSpy,
+      } as unknown as OfficialRobinhoodMcpClient;
+
+      let brokerOrders: BrokerOrder[] = [];
+      const stateProvider: BrokerStateProvider = {
+        getAccounts: () => [
+          {
+            accountNumber: 'ACCT-A',
+            type: 'margin',
+            brokerageAccountType: 'individual',
+            agenticAllowed: true,
+            optionLevel: 'level_3',
+            state: 'active',
+          },
+        ],
+        getActiveAccountNumber: () => 'ACCT-A',
+        getPortfolio: () => ({
+          accountNumber: 'ACCT-A',
+          totalValueCents: 5_000_000,
+          equityValueCents: 5_000_000,
+          optionsValueCents: 0,
+          cashCents: 5_000_000,
+          buyingPowerCents: 5_000_000,
+          optionsBuyingPowerCents: 5_000_000,
+          dayPnlCents: 0,
+          dayPnlPct: 0,
+          asOfMs: clock.now(),
+        }),
+        getOptionPositions: () => [],
+        getBrokerOrders: () => brokerOrders,
+        getQuote: (oid) => quoteMap.get(oid) ?? null,
+        upsertQuote: () => {},
+        updateBrokerOrders: (orders) => {
+          brokerOrders = orders;
+        },
+        updateOptionPositions: () => {},
+      };
+
+      const engine = new ExecutionEngine({
+        ledger,
+        mcpClient,
+        stateProvider,
+        rateGovernor,
+        clock,
+        ignoreMarketClosed: false,
+      });
+
+      const res = await engine.submitMultiLegOrder({
+        refId: session.refId,
+        intent: {
+          accountNumber: 'ACCT-A',
+          symbol: 'SPX',
+          strategy: 'bull_call_spread',
+          direction: 'debit',
+          quantity: 1,
+          limitPriceSubCents: 20_000,
+          timeInForce: 'gfd',
+          marketHours: 'regular_hours', // must auto-upgrade to regular_curb_hours!
+          ack0dte: false,
+          ackWideSpread: true,
+          legs: [
+            {
+              optionId: leg1Quote.optionId,
+              symbol: 'SPX',
+              strikeSubCents: 60_000_000,
+              expirationDate: '2026-12-24',
+              optionType: 'call',
+              action: 'BTO',
+              ratioQuantity: 1,
+            },
+            {
+              optionId: leg2Quote.optionId,
+              symbol: 'SPX',
+              strikeSubCents: 60_100_000,
+              expirationDate: '2026-12-24',
+              optionType: 'call',
+              action: 'STO',
+              ratioQuantity: 1,
+            },
+          ],
+        },
+      });
+
+      expect(res.evaluation.allowed, session.name).toBe(true);
+      expect(
+        res.evaluation.checks.some(
+          (c) => c.code === GUARD_CHECK_CODES.PRE_MARKET_QUEUED && c.severity === 'WARN',
+        ),
+        session.name,
+      ).toBe(true);
+      expect(placeMultiLegSpy, session.name).toHaveBeenCalledTimes(1);
+      expect(placeMultiLegSpy.mock.calls[0]?.[0]?.marketHours, session.name).toBe('regular_curb_hours');
+      expect(res.order.marketHours, session.name).toBe('regular_curb_hours');
+
+      // Non-GTH SPY spread MUST remain blocked by MARKET_CLOSED outside RTH
+      const spyEval = engine.evaluateMultiLegGuards({
+        accountNumber: 'ACCT-A',
+        symbol: 'SPY',
+        strategy: 'bull_call_spread',
+        direction: 'debit',
+        quantity: 1,
+        limitPriceSubCents: 10_000,
+        timeInForce: 'gfd',
+        marketHours: 'regular_hours',
+        ack0dte: false,
+        ackWideSpread: true,
+        legs: [
+          {
+            optionId: 'opt-spy-1',
+            symbol: 'SPY',
+            strikeSubCents: 6_000_000,
+            expirationDate: '2026-12-24',
+            optionType: 'call',
+            action: 'BTO',
+            ratioQuantity: 1,
+          },
+          {
+            optionId: 'opt-spy-2',
+            symbol: 'SPY',
+            strikeSubCents: 6_050_000,
+            expirationDate: '2026-12-24',
+            optionType: 'call',
+            action: 'STO',
+            ratioQuantity: 1,
+          },
+        ],
+      });
+      expect(spyEval.allowed, session.name).toBe(false);
+      expect(
+        spyEval.checks.some((c) => c.code === GUARD_CHECK_CODES.MARKET_CLOSED && !c.allowed),
+        session.name,
+      ).toBe(true);
+
+      // Multi-leg spread with any leg marked overnightStaleRth MUST be blocked by STALE_OVERNIGHT_RTH_QUOTE
+      const staleLeg1 = { ...leg1Quote, overnightStaleRth: true };
+      quoteMap.set(leg1Quote.optionId, staleLeg1);
+      const staleEval = engine.evaluateMultiLegGuards({
+        accountNumber: 'ACCT-A',
+        symbol: 'SPX',
+        strategy: 'bull_call_spread',
+        direction: 'debit',
+        quantity: 1,
+        limitPriceSubCents: 50_000,
+        timeInForce: 'gfd',
+        marketHours: 'regular_curb_hours',
+        ack0dte: false,
+        ackWideSpread: true,
+        legs: [
+          {
+            optionId: leg1Quote.optionId,
+            symbol: 'SPX',
+            strikeSubCents: 60_000_000,
+            expirationDate: '2026-12-24',
+            optionType: 'call',
+            action: 'BTO',
+            ratioQuantity: 1,
+          },
+          {
+            optionId: leg2Quote.optionId,
+            symbol: 'SPX',
+            strikeSubCents: 60_100_000,
+            expirationDate: '2026-12-24',
+            optionType: 'call',
+            action: 'STO',
+            ratioQuantity: 1,
+          },
+        ],
+      });
+      expect(staleEval.allowed, session.name).toBe(false);
+      expect(
+        staleEval.checks.some(
+          (c) => c.code === GUARD_CHECK_CODES.STALE_OVERNIGHT_RTH_QUOTE && !c.allowed,
+        ),
+        session.name,
+      ).toBe(true);
+
+      rateGovernor.dispose();
+      ledger.close();
+    }
+  });
+
+  it('walkOrder preserves regular_curb_hours when walking a GTC GTH order during RTH', async () => {
+    // 1. Submit GTC SPX order during live GTH overnight (Mon 2026-12-21 21:15 EST = 2026-12-22T02:15:00Z)
+    const gthMs = Date.UTC(2026, 11, 22, 2, 15, 0);
+    const rthMs = Date.UTC(2026, 11, 22, 15, 0, 0); // Tue 2026-12-22 10:00 EST (RTH)
+    const clock = new FakeClock(gthMs);
+    const ledger = new SqliteLedger(':memory:');
+    ledger.saveRiskPolicy({ ...DEFAULT_RISK_POLICY, mode: 'LIVE' }, clock.now());
+    const rateGovernor = new RateGovernor({ clock });
+
+    let liveQuote = makeQuote({
+      optionId: 'opt-spx-gtc-1',
+      symbol: 'SPX',
+      expirationDate: '2026-12-24',
+      strikeSubCents: 60_000_000,
+      optionType: 'call',
+      minTicks: { belowTickSubCents: 500, aboveTickSubCents: 1_000, cutoffPriceSubCents: 30_000 },
+      bidSubCents: 0,
+      askSubCents: 0,
+      markSubCents: 50_000,
+      overnightMarkOnly: true,
+      quoteAsOfMs: clock.now(),
+    });
+    let brokerOrders: BrokerOrder[] = [];
+    let orderSeq = 0;
+
+    const placeSpy = vi.fn(
+      async (p: {
+        refId: string;
+        quantity: number;
+        limitPriceDecimal?: string;
+        timeInForce?: 'gfd' | 'gtc';
+        marketHours?: 'regular_hours' | 'regular_curb_hours';
+      }): Promise<BrokerOrder> => {
+        orderSeq += 1;
+        const bo: BrokerOrder = {
+          brokerOrderId: `brk-spx-gtc-${orderSeq}`,
+          refId: p.refId,
+          accountNumber: 'ACCT-A',
+          symbol: 'SPX',
+          quantity: p.quantity,
+          processedQuantity: 0,
+          remainingQuantity: p.quantity,
+          limitPriceSubCents: Math.round(Number(p.limitPriceDecimal ?? '5.00') * 10_000),
+          orderType: 'limit',
+          timeInForce: p.timeInForce ?? 'gtc',
+          state: 'confirmed',
+          isReplaceable: false,
+          legs: [{ optionId: liveQuote.optionId, side: 'buy', positionEffect: 'open', ratioQuantity: 1 }],
+          createdAtMs: clock.now(),
+          updatedAtMs: clock.now(),
+        };
+        brokerOrders = [bo];
+        return bo;
+      },
+    );
+
+    const mcpClient = {
+      getTransportState: () => 'READY',
+      getCapabilities: () => ({ hasReplaceOptionOrder: false, hasMarketOptionOrders: true }),
+      getOptionQuotes: vi.fn(async () => new Map([[liveQuote.optionId, { ...liveQuote, quoteAsOfMs: clock.now() }]])),
+      placeOptionOrder: placeSpy,
+      cancelOptionOrder: vi.fn(async (id: string): Promise<BrokerOrder> => {
+        const cancelled: BrokerOrder = {
+          ...brokerOrders.find((o) => o.brokerOrderId === id)!,
+          state: 'cancelled',
+          remainingQuantity: 0,
+          updatedAtMs: clock.now(),
+        };
+        brokerOrders = [cancelled];
+        return cancelled;
+      }),
+      getOptionOrderById: vi.fn(async (id: string) => brokerOrders.find((o) => o.brokerOrderId === id) ?? null),
+      getOptionOrders: vi.fn(async () => brokerOrders),
+      getOptionPositions: vi.fn(async () => []),
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const stateProvider: BrokerStateProvider = {
+      getAccounts: () => [
+        {
+          accountNumber: 'ACCT-A',
+          type: 'margin',
+          brokerageAccountType: 'individual',
+          agenticAllowed: true,
+          optionLevel: 'level_3',
+          state: 'active',
+        },
+      ],
+      getActiveAccountNumber: () => 'ACCT-A',
+      getPortfolio: () => ({
+        accountNumber: 'ACCT-A',
+        totalValueCents: 5_000_000,
+        equityValueCents: 5_000_000,
+        optionsValueCents: 0,
+        cashCents: 5_000_000,
+        buyingPowerCents: 5_000_000,
+        optionsBuyingPowerCents: 5_000_000,
+        dayPnlCents: 0,
+        dayPnlPct: 0,
+        asOfMs: clock.now(),
+      }),
+      getOptionPositions: () => [],
+      getBrokerOrders: () => brokerOrders,
+      getQuote: () => ({ ...liveQuote, quoteAsOfMs: clock.now() }),
+      upsertQuote: () => {},
+      updateBrokerOrders: (orders) => {
+        brokerOrders = orders;
+      },
+      updateOptionPositions: () => {},
+    };
+
+    const engine = new ExecutionEngine({
+      ledger,
+      mcpClient,
+      stateProvider,
+      rateGovernor,
+      clock,
+      ignoreMarketClosed: false,
+    });
+
+    const submitRes = await engine.submitOrder({
+      refId: '99999999-9999-4999-8999-999999999901',
+      intent: {
+        accountNumber: 'ACCT-A',
+        optionId: liveQuote.optionId,
+        symbol: 'SPX',
+        strikeSubCents: liveQuote.strikeSubCents,
+        expirationDate: liveQuote.expirationDate,
+        optionType: 'call',
+        action: 'BTO',
+        orderType: 'limit',
+        quantity: 1,
+        limitPriceSubCents: 50_000,
+        timeInForce: 'gtc',
+        marketHours: 'regular_curb_hours',
+        skipBrokerReview: true,
+        ack0dte: false,
+        ackWideSpread: true,
+        ackCollarOverride: false,
+      },
+    });
+    expect(submitRes.order.marketHours).toBe('regular_curb_hours');
+    expect(placeSpy.mock.calls[0]?.[0]?.marketHours).toBe('regular_curb_hours');
+
+    // 2. Advance clock into RTH (10:00 EST) with normal NBBO and walk the GTC order without explicit marketHours
+    await clock.advance(rthMs - gthMs);
+    liveQuote = {
+      ...liveQuote,
+      bidSubCents: 50_000,
+      askSubCents: 52_000,
+      markSubCents: 51_000,
+      overnightMarkOnly: false,
+      quoteAsOfMs: clock.now(),
+    };
+    const walkRes = await engine.walkOrder({
+      brokerOrderId: 'brk-spx-gtc-1',
+      newLimitPriceSubCents: 51_000,
+      ackCollarOverride: true,
+    });
+    expect(walkRes.aborted).toBe(false);
+    expect(placeSpy).toHaveBeenCalledTimes(2);
+    expect(placeSpy.mock.calls[1]?.[0]?.marketHours).toBe('regular_curb_hours');
+    expect(placeSpy.mock.calls[1]?.[0]?.timeInForce).toBe('gtc');
+    expect(walkRes.order?.marketHours).toBe('regular_curb_hours');
+
+    rateGovernor.dispose();
+    ledger.close();
+  });
 });

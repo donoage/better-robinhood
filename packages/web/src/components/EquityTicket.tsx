@@ -42,6 +42,18 @@ import {
 import { formatMax4EnUs, generateUuidV4 } from '../utils/format';
 import { HoldConfirmButton } from './HoldConfirmButton';
 import { TickerLogo } from './TickerLogo';
+import { CockpitSelect, type CockpitSelectOption } from './CockpitSelect';
+
+const EQUITY_SESSION_OPTIONS: readonly CockpitSelectOption<EquityMarketHours>[] = [
+  { value: 'regular_hours', label: 'Regular (9:30–16:00)' },
+  { value: 'extended_hours', label: 'Extended (7:00–20:00)' },
+  { value: 'all_day_hours', label: '24-Hour Market' },
+];
+
+const EQUITY_TIF_OPTIONS: readonly CockpitSelectOption<EquityTimeInForce>[] = [
+  { value: 'gfd', label: 'Day (GFD)' },
+  { value: 'gtc', label: 'Good Til Cancel (GTC)' },
+];
 
 export interface EquityTicketProps {
   snapshot: CockpitSnapshot | null;
@@ -823,30 +835,45 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
 
       {/* Session & TIF Row */}
       <div className="grid grid-cols-2 gap-1.5">
-        <label className="space-y-0.5">
-          <span className="text-2xs text-[#8F95A0]">SESSION</span>
-          <select
-            value={marketHours}
-            onChange={(e) => setMarketHours(e.target.value as EquityMarketHours)}
-            className="w-full px-2 py-1 rounded bg-[#111214] border border-white/[0.1] font-mono-num text-2xs text-[#E8EAEE]"
+        <div className="space-y-0.5">
+          <label
+            id="equity-ticket-session-label"
+            htmlFor="equity-ticket-session"
+            className="block text-2xs text-[#8F95A0]"
           >
-            <option value="regular_hours">Regular (9:30–16:00)</option>
-            <option value="extended_hours">Extended (7:00–20:00)</option>
-            <option value="all_day_hours">24-Hour Market</option>
-          </select>
-        </label>
-        <label className="space-y-0.5">
-          <span className="text-2xs text-[#8F95A0]">TIME IN FORCE</span>
-          <select
+            SESSION
+          </label>
+          <CockpitSelect
+            id="equity-ticket-session"
+            aria-labelledby="equity-ticket-session-label"
+            value={marketHours}
+            options={EQUITY_SESSION_OPTIONS}
+            onChange={setMarketHours}
+            size="sm"
+            mono
+            triggerClassName="w-full !h-[26px] !text-2xs"
+          />
+        </div>
+        <div className="space-y-0.5">
+          <label
+            id="equity-ticket-tif-label"
+            htmlFor="equity-ticket-tif"
+            className="block text-2xs text-[#8F95A0]"
+          >
+            TIME IN FORCE
+          </label>
+          <CockpitSelect
+            id="equity-ticket-tif"
+            aria-labelledby="equity-ticket-tif-label"
             value={timeInForce}
             disabled={effectiveOrderType === 'market'}
-            onChange={(e) => setTimeInForce(e.target.value as EquityTimeInForce)}
-            className="w-full px-2 py-1 rounded bg-[#111214] border border-white/[0.1] font-mono-num text-2xs text-[#E8EAEE] disabled:opacity-50"
-          >
-            <option value="gfd">Day (GFD)</option>
-            <option value="gtc">Good Til Cancel (GTC)</option>
-          </select>
-        </label>
+            options={EQUITY_TIF_OPTIONS}
+            onChange={setTimeInForce}
+            size="sm"
+            mono
+            triggerClassName="w-full !h-[26px] !text-2xs"
+          />
+        </div>
       </div>
 
       {/* Collapsible Equity L2 Book */}

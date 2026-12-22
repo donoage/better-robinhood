@@ -1587,7 +1587,8 @@ test.describe('Better Robinhood E2E Suite', () => {
     }
 
     // Select Regular Hours session explicitly so fractional market orders work deterministically 24/7
-    await eqTicket.getByLabel(/SESSION/i).selectOption('regular_hours');
+    await eqTicket.getByLabel(/SESSION/i).click();
+    await page.getByRole('option', { name: /Regular \(9:30/i }).click();
 
     // Buy 2.5 fractional shares via Market order
     await eqTicket.getByRole('button', { name: 'MKT', exact: true }).click();

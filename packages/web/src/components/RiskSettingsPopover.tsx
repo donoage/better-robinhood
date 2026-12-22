@@ -7,6 +7,19 @@ import {
 } from '@better-robinhood/shared';
 import { AlertTriangle, Check, ShieldAlert, SlidersHorizontal, X } from 'lucide-react';
 import { PRIVACY_MASK_AMOUNT, redactSensitiveMessage, usePrivacyMode } from '../state/privacyMode';
+import { CockpitSelect, type CockpitSelectOption } from './CockpitSelect';
+
+const ARMED_TRIGGER_OPTIONS: readonly CockpitSelectOption<'HOLD_300MS' | 'ONE_CLICK'>[] = [
+  { value: 'HOLD_300MS', label: 'Hold 160ms (Default)' },
+  { value: 'ONE_CLICK', label: '1-Click Immediate' },
+];
+
+const AUTO_DISARM_OPTIONS: readonly CockpitSelectOption[] = [
+  { value: '300', label: '5 min', hint: '300s' },
+  { value: '600', label: '10 min', hint: '600s' },
+  { value: '900', label: '15 min', hint: '900s' },
+  { value: '1800', label: '30 min', hint: '1800s' },
+];
 
 interface RiskSettingsPopoverProps {
   policy: RiskPolicy;
@@ -370,46 +383,55 @@ export const RiskSettingsPopover: React.FC<RiskSettingsPopoverProps> = ({
 
       {/* ARMED Trigger & Auto-Disarm */}
       <div className="grid grid-cols-2 gap-2.5 mb-3">
-        <label className="block">
-          <span className="text-data text-[#8F95A0] block mb-1">ARMED Trigger</span>
-          <div className="relative">
-            <select
-              value={draft.armedDefaultTrigger}
-              onChange={(e) =>
-                setDraft((d) => ({
-                  ...d,
-                  armedDefaultTrigger: e.target.value as 'HOLD_300MS' | 'ONE_CLICK',
-                }))
-              }
-              className="w-full h-8 pl-2 pr-6 appearance-none rounded-[4px] bg-[#202328] border border-white/[0.11] text-[#E8EAEE] focus:border-white/[0.26] cursor-pointer"
-            >
-              <option value="HOLD_300MS">Hold 160ms (Default)</option>
-              <option value="ONE_CLICK">1-Click Immediate</option>
-            </select>
-          </div>
-        </label>
-        <label className="block">
-          <span className="text-data text-[#8F95A0] block mb-1">Auto-Disarm Timer</span>
-          <div className="relative">
-            <select
-              value={draft.armedAutoDisarmSec}
-              onChange={(e) => {
-                const sec = Number(e.target.value);
-                setDraft((d) => ({
-                  ...d,
-                  armedAutoDisarmSec:
-                    Number.isFinite(sec) && sec >= 60 && sec <= 3600 ? Math.trunc(sec) : 600,
-                }));
-              }}
-              className="w-full h-8 pl-2 pr-6 appearance-none rounded-[4px] bg-[#202328] border border-white/[0.11] font-mono-num text-[#E8EAEE] focus:border-white/[0.26] cursor-pointer"
-            >
-              <option value={300}>5 min (300s)</option>
-              <option value={600}>10 min (600s)</option>
-              <option value={900}>15 min (900s)</option>
-              <option value={1800}>30 min (1800s)</option>
-            </select>
-          </div>
-        </label>
+        <div className="block">
+          <label
+            id="risk-armed-trigger-label"
+            htmlFor="risk-armed-trigger"
+            className="text-data text-[#8F95A0] block mb-1"
+          >
+            ARMED Trigger
+          </label>
+          <CockpitSelect
+            id="risk-armed-trigger"
+            aria-labelledby="risk-armed-trigger-label"
+            value={draft.armedDefaultTrigger}
+            options={ARMED_TRIGGER_OPTIONS}
+            onChange={(next) =>
+              setDraft((d) => ({
+                ...d,
+                armedDefaultTrigger: next,
+              }))
+            }
+            size="md"
+            triggerClassName="w-full"
+          />
+        </div>
+        <div className="block">
+          <label
+            id="risk-auto-disarm-label"
+            htmlFor="risk-auto-disarm"
+            className="text-data text-[#8F95A0] block mb-1"
+          >
+            Auto-Disarm Timer
+          </label>
+          <CockpitSelect
+            id="risk-auto-disarm"
+            aria-labelledby="risk-auto-disarm-label"
+            value={String(draft.armedAutoDisarmSec)}
+            options={AUTO_DISARM_OPTIONS}
+            onChange={(next) => {
+              const sec = Number(next);
+              setDraft((d) => ({
+                ...d,
+                armedAutoDisarmSec:
+                  Number.isFinite(sec) && sec >= 60 && sec <= 3600 ? Math.trunc(sec) : 600,
+              }));
+            }}
+            size="md"
+            mono
+            triggerClassName="w-full"
+          />
+        </div>
       </div>
 
       {/* Toggles */}

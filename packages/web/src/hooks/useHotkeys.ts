@@ -49,6 +49,13 @@ function isEditableTarget(target: EventTarget | null): boolean {
   const tag = target.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
   if (target.isContentEditable) return true;
+  if (
+    target.closest(
+      '[role="combobox"], [role="listbox"], [data-cockpit-select="true"], [data-cockpit-select-menu="true"]',
+    ) !== null
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -286,7 +293,9 @@ export function useHotkeys(actions: CockpitHotkeyActions): void {
         if (isEditableTarget(e.target) && !parsedCmd?.mod && !parsedCmd?.alt) {
           return;
         }
-        const openDialogs = document.querySelectorAll('[aria-modal="true"], [role="dialog"]');
+        const openDialogs = document.querySelectorAll(
+          '[aria-modal="true"], [role="dialog"], [data-cockpit-select-menu="true"]',
+        );
         const paletteDialog = document.querySelector('[data-testid="command-palette"]');
         const hasOtherModal =
           openDialogs.length > (paletteDialog ? 1 : 0) ||
@@ -298,10 +307,11 @@ export function useHotkeys(actions: CockpitHotkeyActions): void {
         }
       }
 
-      // Suppress every other hotkey while a modal, drawer, or dialog popover is open
+      // Suppress every other hotkey while a modal, drawer, dialog popover, or custom select menu is open
       if (
         a.modalOpen ||
-        document.querySelector('[aria-modal="true"], [role="dialog"]') !== null
+        document.querySelector('[aria-modal="true"], [role="dialog"], [data-cockpit-select-menu="true"]') !==
+          null
       ) {
         return;
       }

@@ -2,6 +2,7 @@ import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStat
 import {
   computeSideFavorableMidSubCents,
   getEasternParts,
+  resolveOptionSessionRouting,
   roundToTick,
   TERMINAL_ORDER_STATES,
   WORKING_ORDER_STATE_SET,
@@ -311,6 +312,34 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
       const heldPos = snap.optionPositions.find(
         (p) => p.optionId === quote.optionId && p.accountNumber === activeAccountNumber,
       );
+      const nowMs = snap.serverNowMs || Date.now();
+      const routing = resolveOptionSessionRouting({
+        nowMs,
+        symbol: quote.symbol,
+        expirationDate: quote.expirationDate,
+        settleOnOpen: quote.settleOnOpen ?? heldPos?.settleOnOpen,
+        overnightMarkOnly: quote.overnightMarkOnly,
+        overnightStaleRth: quote.overnightStaleRth,
+        markSubCents: quote.markSubCents,
+      });
+      if (currentOrderType === 'market' && routing.marketOrdersBlocked) {
+        pushToast(
+          'warning',
+          'Market Orders Disabled',
+          'Market orders are disabled outside RTH — switch to SMART or Limit',
+        );
+        return;
+      }
+      const hasLiveQuoteOrMark =
+        quote.bidSubCents > 0 || quote.askSubCents > 0 || quote.markSubCents > 0;
+      if (!hasLiveQuoteOrMark) {
+        pushToast(
+          'warning',
+          'No Live Quote',
+          'Wait for a live option quote or GTH mark before routing.',
+        );
+        return;
+      }
       const qty = isClose
         ? Math.max(1, Math.min(ticketQtyRef.current, heldPos?.availableQty ?? 1))
         : Math.max(1, ticketQtyRef.current);
@@ -340,7 +369,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
       let ack0dte = isClose;
       if (!ack0dte) {
         try {
-          const today = getEasternParts(snap.serverNowMs || Date.now()).dateStr;
+          const today = getEasternParts(nowMs).dateStr;
           ack0dte = window.sessionStorage.getItem(`rh_cockpit_0dte_ack_${today}`) === 'true';
         } catch {
           ack0dte = false;
@@ -348,7 +377,9 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
       }
 
       const allowMktFallback =
-        smartFallbackToMarketRef.current && (snap.policy.allowMarketOrders ?? true);
+        !routing.marketOrdersBlocked &&
+        smartFallbackToMarketRef.current &&
+        (snap.policy.allowMarketOrders ?? true);
 
       const intent: SingleLegOrderIntent = {
         accountNumber: activeAccountNumber,
@@ -362,7 +393,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         quantity: qty,
         limitPriceSubCents,
         timeInForce: 'gfd',
-        marketHours: 'regular_hours',
+        marketHours: routing.marketHours,
         skipBrokerReview: true,
         ack0dte,
         ackWideSpread: true,
@@ -406,10 +437,38 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         );
         return;
       }
+      const nowMs = snap.serverNowMs || Date.now();
+      const routing = resolveOptionSessionRouting({
+        nowMs,
+        symbol: pos.symbol,
+        expirationDate: pos.expirationDate,
+        settleOnOpen: pos.settleOnOpen,
+        overnightMarkOnly: pos.overnightMarkOnly,
+        overnightStaleRth: pos.overnightStaleRth,
+        markSubCents: pos.markSubCents,
+      });
+      if (peg === 'MKT' && routing.marketOrdersBlocked) {
+        pushToast(
+          'warning',
+          'Market Orders Disabled',
+          'Market orders are disabled outside RTH — switch to SMART or Limit',
+        );
+        return;
+      }
+      const hasLiveQuoteOrMark =
+        pos.bidSubCents > 0 || pos.askSubCents > 0 || pos.markSubCents > 0;
+      if (!hasLiveQuoteOrMark) {
+        pushToast(
+          'warning',
+          'No Live Quote',
+          'Wait for a live option quote or GTH mark before buying.',
+        );
+        return;
+      }
       let ack0dte = pos.dte > 0 || !snap.policy.require0dteAck;
       if (!ack0dte) {
         try {
-          const today = getEasternParts(snap.serverNowMs || Date.now()).dateStr;
+          const today = getEasternParts(nowMs).dateStr;
           ack0dte = window.sessionStorage.getItem(`rh_cockpit_0dte_ack_${today}`) === 'true';
         } catch {
           ack0dte = false;
@@ -455,7 +514,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         quantity: Math.max(1, Math.trunc(qty)),
         limitPriceSubCents,
         timeInForce: 'gfd',
-        marketHours: 'regular_hours',
+        marketHours: routing.marketHours,
         skipBrokerReview: true,
         ack0dte,
         ackWideSpread: true,
@@ -463,7 +522,9 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         smartMaxSteps: smartFastPaceRef.current ? 2 : 3,
         smartFastPace: smartFastPaceRef.current,
         smartFallbackToMarket:
-          smartFallbackToMarketRef.current && (snap.policy.allowMarketOrders ?? true),
+          !routing.marketOrdersBlocked &&
+          smartFallbackToMarketRef.current &&
+          (snap.policy.allowMarketOrders ?? true),
       };
       await handleSubmitOrder(generateUuidV4(), intent);
     },
@@ -490,6 +551,42 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         pos.accountNumber !== activeAccountNumber
       ) {
         pushToast('warning', 'Read-Only Position', 'Switch to Agentic account to route exits.');
+        return;
+      }
+      if (pos.overnightStaleRth) {
+        pushToast(
+          'warning',
+          'Stale Overnight RTH Quote',
+          'Overnight GTH quote is still using regular-hours closing mark — wait for live 24/5 mark.',
+        );
+        return;
+      }
+      const nowMs = snap.serverNowMs || Date.now();
+      const routing = resolveOptionSessionRouting({
+        nowMs,
+        symbol: pos.symbol,
+        expirationDate: pos.expirationDate,
+        settleOnOpen: pos.settleOnOpen,
+        overnightMarkOnly: pos.overnightMarkOnly,
+        overnightStaleRth: pos.overnightStaleRth,
+        markSubCents: pos.markSubCents,
+      });
+      if (peg === 'MKT' && routing.marketOrdersBlocked) {
+        pushToast(
+          'warning',
+          'Market Orders Disabled',
+          'Market orders are disabled outside RTH — switch to SMART or Limit',
+        );
+        return;
+      }
+      const hasLiveQuoteOrMark =
+        pos.bidSubCents > 0 || pos.askSubCents > 0 || pos.markSubCents > 0;
+      if (!hasLiveQuoteOrMark) {
+        pushToast(
+          'warning',
+          'No Live Quote',
+          'Wait for a live option quote or GTH mark before exiting.',
+        );
         return;
       }
       const action: OptionAction = pos.positionType === 'short' ? 'BTC' : 'STC';
@@ -529,7 +626,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         quantity: qty,
         limitPriceSubCents,
         timeInForce: 'gfd',
-        marketHours: 'regular_hours',
+        marketHours: routing.marketHours,
         skipBrokerReview: true,
         ack0dte: true,
         ackWideSpread: true,
@@ -537,7 +634,9 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         smartMaxSteps: smartFastPaceRef.current ? 2 : 3,
         smartFastPace: smartFastPaceRef.current,
         smartFallbackToMarket:
-          smartFallbackToMarketRef.current && (snapshotRef.current?.policy.allowMarketOrders ?? true),
+          !routing.marketOrdersBlocked &&
+          smartFallbackToMarketRef.current &&
+          (snapshotRef.current?.policy.allowMarketOrders ?? true),
       };
       await handleSubmitOrder(generateUuidV4(), intent);
     },
@@ -571,6 +670,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
           accountNumber: pos.accountNumber,
           optionId: pos.optionId,
           aggressionTicks: 1,
+          smartProtective: true,
         });
         const failReason = getFlattenFailureReason(res);
         if (failReason) {
@@ -653,6 +753,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
           accountNumber: matchedPos.accountNumber,
           optionId: quote.optionId,
           aggressionTicks: 1,
+          smartProtective: true,
         });
         const failReason = getFlattenFailureReason(res);
         if (failReason) {
@@ -738,6 +839,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
             accountNumber: pos.accountNumber,
             optionId: pos.optionId,
             aggressionTicks: 1,
+            smartProtective: true,
           }),
         ),
       );

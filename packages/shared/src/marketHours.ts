@@ -628,3 +628,74 @@ export function getEquityMarketSessionStatus(nowMs: number): EquityMarketSession
     allowsFractionalOrders: false,
   };
 }
+
+export interface OptionSessionRouting {
+  session: MarketSessionStatus;
+  isRthSession: boolean;
+  allHoursEligible: boolean;
+  hasGthLiveMark: boolean;
+  isLiveGth: boolean;
+  isAllHoursQueued: boolean;
+  isExtendedOrAllHours: boolean;
+  marketHours: 'regular_hours' | 'regular_curb_hours';
+  marketOrdersBlocked: boolean;
+}
+
+/**
+ * Single source of truth for single-leg option session routing & outside-RTH market-order gating.
+ * Respects the RTH boundary so a stale cached `overnightMarkOnly` flag after 09:30 ET never
+ * keeps `regular_curb_hours` or blocks RTH market orders.
+ */
+export function resolveOptionSessionRouting(params: {
+  nowMs: number;
+  symbol: string;
+  expirationDate?: string;
+  settleOnOpen?: boolean;
+  overnightMarkOnly?: boolean;
+  overnightStaleRth?: boolean;
+  markSubCents?: number;
+  ignoreMarketClosed?: boolean;
+}): OptionSessionRouting {
+  const {
+    nowMs,
+    symbol,
+    expirationDate,
+    settleOnOpen,
+    overnightMarkOnly = false,
+    overnightStaleRth = false,
+    markSubCents = 0,
+    ignoreMarketClosed = false,
+  } = params;
+  const session = getMarketSessionStatus(nowMs, symbol, expirationDate, settleOnOpen);
+  const isRthSession =
+    session.state === 'REGULAR_OPEN' || session.state === 'EARLY_CLOSE_SOON';
+  const allHoursEligible = isAllHoursIndexOrderEligible(
+    nowMs,
+    symbol,
+    expirationDate,
+    settleOnOpen,
+  );
+  const hasGthLiveMark = Boolean(overnightMarkOnly && !overnightStaleRth && markSubCents > 0);
+  const isLiveGth =
+    !ignoreMarketClosed &&
+    (session.state === 'EXTENDED_CURB' || (!isRthSession && hasGthLiveMark && allHoursEligible));
+  const isAllHoursQueued =
+    !ignoreMarketClosed && !isLiveGth && session.state === 'CLOSED' && allHoursEligible;
+  const isExtendedOrAllHours = isLiveGth || isAllHoursQueued;
+  const marketHours: 'regular_hours' | 'regular_curb_hours' = isExtendedOrAllHours
+    ? 'regular_curb_hours'
+    : 'regular_hours';
+  const marketOrdersBlocked =
+    isExtendedOrAllHours || (!ignoreMarketClosed && !isRthSession && Boolean(overnightMarkOnly));
+  return {
+    session,
+    isRthSession,
+    allHoursEligible,
+    hasGthLiveMark,
+    isLiveGth,
+    isAllHoursQueued,
+    isExtendedOrAllHours,
+    marketHours,
+    marketOrdersBlocked,
+  };
+}

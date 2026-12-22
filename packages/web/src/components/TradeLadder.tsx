@@ -2,12 +2,12 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import {
   computeDte,
   computeMidSubCents,
+  computeSideFavorableMidSubCents,
   computeSpreadBps,
   formatCentsDisplay,
   getEasternParts,
-  getMarketSessionStatus,
   getTickForPrice,
-  isAllHoursIndexOrderEligible,
+  resolveOptionSessionRouting,
   roundToTick,
   WORKING_ORDER_STATE_SET,
   type BrokerOrder,
@@ -443,27 +443,19 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     const totalShortQty = position && position.positionType === 'short' ? position.quantity : 0;
     const allowShortOptions = policy?.allowShortOptions ?? true;
     const allowMarketOrders = policy?.allowMarketOrders ?? true;
-    const ladderNowMs = serverNowMinuteMs || Date.now();
-    const ladderQuoteSession = quote
-      ? getMarketSessionStatus(
-          ladderNowMs,
-          quote.symbol,
-          quote.expirationDate,
-          quote.settleOnOpen ?? position?.settleOnOpen,
-        )
+    const ladderRouting = quote
+      ? resolveOptionSessionRouting({
+          nowMs: serverNowMinuteMs || Date.now(),
+          symbol: quote.symbol,
+          expirationDate: quote.expirationDate,
+          settleOnOpen: quote.settleOnOpen ?? position?.settleOnOpen,
+          overnightMarkOnly: quote.overnightMarkOnly,
+          overnightStaleRth: quote.overnightStaleRth,
+          markSubCents: quote.markSubCents,
+        })
       : null;
-    const isExtendedCurb =
-      ladderQuoteSession?.state === 'EXTENDED_CURB' ||
-      Boolean(
-        quote &&
-          ladderQuoteSession?.state === 'CLOSED' &&
-          isAllHoursIndexOrderEligible(
-            ladderNowMs,
-            quote.symbol,
-            quote.expirationDate,
-            quote.settleOnOpen ?? position?.settleOnOpen,
-          ),
-      );
+    const isExtendedCurb = Boolean(ladderRouting?.isExtendedOrAllHours);
+    const isMarketDisabledOutsideRth = Boolean(ladderRouting?.marketOrdersBlocked);
     const refAskSubCents = safeAskSubCents > 0 ? safeAskSubCents : roundedMarkSubCents;
     const refBidSubCents = safeBidSubCents > 0 ? safeBidSubCents : roundedMarkSubCents;
 
@@ -883,7 +875,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     const buildOrderIntent = useCallback(
       (params: {
         action: OptionAction;
-        orderType: 'limit' | 'market';
+        orderType: 'limit' | 'market' | 'smart_chase';
         limitPriceSubCents: number;
         qty?: number;
         accountNumber?: string;
@@ -910,8 +902,11 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
           ack0dte: isClose ? true : ack0dte,
           ackWideSpread: true,
           ackCollarOverride: params.ackCollarOverride ?? false,
+          smartMaxSteps: smartFastPace ? 2 : 3,
           smartFastPace,
-          smartFallbackToMarket,
+          smartFallbackToMarket: isMarketDisabledOutsideRth
+            ? false
+            : smartFallbackToMarket && allowMarketOrders,
         };
       },
       [
@@ -920,9 +915,11 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         quantity,
         minTickFloor,
         isExtendedCurb,
+        isMarketDisabledOutsideRth,
         ack0dte,
         smartFastPace,
         smartFallbackToMarket,
+        allowMarketOrders,
       ],
     );
 
@@ -1398,7 +1395,9 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         }
         if (resolved.kind === 'MARKET') {
           if (!allowMarketOrders) return 'Market orders disabled in Risk Settings';
-          if (isExtendedCurb) return 'Market orders disabled in Curb/GTH — use LMT';
+          if (isMarketDisabledOutsideRth) {
+            return 'Market orders disabled outside RTH — use SMART or LMT';
+          }
           if (resolved.side === 'buy' && quote.askSubCents <= 0) {
             return 'Cannot Buy MKT with $0.00 ask';
           }
@@ -1417,7 +1416,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         requires0DteAckForOpen,
         ack0dte,
         allowMarketOrders,
-        isExtendedCurb,
+        isMarketDisabledOutsideRth,
       ],
     );
 
@@ -1449,8 +1448,8 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
               isPassiveLadderPrice(
                 resolved.side,
                 resolved.priceSubCents,
-                quote.bidSubCents,
-                quote.askSubCents,
+                refBidSubCents,
+                refAskSubCents,
               );
             const intent = buildOrderIntent({
               action: resolved.action,
@@ -1550,6 +1549,8 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         activeAccountNumber,
         checkExecutionGate,
         showNotice,
+        refBidSubCents,
+        refAskSubCents,
         buildOrderIntent,
         onSubmitOrder,
         onWalkOrder,
@@ -1662,8 +1663,8 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
             const isPassiveWalk = isPassiveLadderPrice(
               item.side,
               snappedTarget,
-              quote.bidSubCents,
-              quote.askSubCents,
+              refBidSubCents,
+              refAskSubCents,
             );
             await onWalkOrder(item.order, snappedTarget, isPassiveWalk);
           } else if (item.kind === 'trigger' && item.trigger) {
@@ -1709,6 +1710,8 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         isLiveMode,
         isFrozenQuotes,
         showNotice,
+        refBidSubCents,
+        refAskSubCents,
         onWalkOrder,
         onMovePriceTrigger,
         onCancelPriceTrigger,
@@ -1774,9 +1777,107 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       quantity,
     ]);
 
+    const executeSmartSide = useCallback(
+      async (side: LadderSide) => {
+        if (!quote || !activeAccountNumber || busyRef.current) return;
+        if (!isAccountTradable) {
+          showNotice('warn', 'Active account is read-only — switch to Agentic account');
+          return;
+        }
+        if (!isLiveMode) {
+          showNotice('warn', 'READ-ONLY mode active — enable LIVE trading to execute');
+          return;
+        }
+        if (isFrozenQuotes) {
+          showNotice('warn', 'Quotes are FROZEN — execution paused');
+          return;
+        }
+        if (isOvernightStaleRth) {
+          showNotice('warn', 'Stale RTH quote — execution blocked awaiting live 24/5 mark');
+          return;
+        }
+        const { action, blockedReason } = resolveLimitAction(side);
+        if (blockedReason) {
+          showNotice('warn', blockedReason);
+          return;
+        }
+        const isOpeningOrder = action === 'BTO' || action === 'STO';
+        if (isOpeningOrder && requires0DteAckForOpen && !ack0dte) {
+          showNotice('warn', 'Acknowledge 0DTE risk first');
+          return;
+        }
+        const hasGthLiveMark = isOvernightMarkOnly && quote.markSubCents > 0;
+        const hasSideNbbo = side === 'buy' ? safeAskSubCents > 0 : safeBidSubCents > 0;
+        if (!hasGthLiveMark && !hasSideNbbo) {
+          showNotice(
+            'warn',
+            side === 'buy'
+              ? 'No live ask quote for SMART buy — use LIMIT'
+              : 'No live bid quote for SMART sell — use LIMIT',
+          );
+          return;
+        }
+        const smartPrice = hasGthLiveMark
+          ? roundToTick(quote.markSubCents, quote.minTicks, 'nearest')
+          : computeSideFavorableMidSubCents(
+              side,
+              quote.bidSubCents,
+              quote.askSubCents,
+              quote.minTicks,
+              quote.markSubCents,
+            );
+        if (smartPrice <= 0) {
+          showNotice('warn', 'No valid quote price for SMART order');
+          return;
+        }
+        const intent = buildOrderIntent({
+          action,
+          orderType: 'smart_chase',
+          limitPriceSubCents: smartPrice,
+          qty: quantity,
+          accountNumber: activeAccountNumber,
+        });
+        if (!intent) return;
+        setMovingItem(null);
+        setPendingConfirm(null);
+        busyRef.current = true;
+        setBusy(true);
+        try {
+          await onSubmitOrder(generateUuidV4(), intent);
+        } catch (err) {
+          showNotice('error', err instanceof Error ? err.message : 'SMART order failed');
+        } finally {
+          busyRef.current = false;
+          setBusy(false);
+        }
+      },
+      [
+        quote,
+        activeAccountNumber,
+        isAccountTradable,
+        isLiveMode,
+        isFrozenQuotes,
+        isOvernightStaleRth,
+        isOvernightMarkOnly,
+        resolveLimitAction,
+        requires0DteAckForOpen,
+        ack0dte,
+        safeAskSubCents,
+        safeBidSubCents,
+        buildOrderIntent,
+        quantity,
+        onSubmitOrder,
+        showNotice,
+      ],
+    );
+
+    const handleBuySmart = useCallback(() => executeSmartSide('buy'), [executeSmartSide]);
+    const handleSellSmart = useCallback(() => executeSmartSide('sell'), [executeSmartSide]);
+
     const handleJoinBid = useCallback(async () => {
-      if (!quote || !activeAccountNumber || safeBidSubCents <= 0) {
-        showNotice('warn', 'No live Bid price to join');
+      const targetPrice = isOvernightMarkOnly ? roundedMarkSubCents : safeBidSubCents;
+      if (!quote || !activeAccountNumber || targetPrice <= 0) {
+        showNotice('warn', isOvernightMarkOnly ? 'No live GTH Mark price' : 'No live Bid price to join');
         return;
       }
       const { action, blockedReason } = resolveLimitAction('buy');
@@ -1784,18 +1885,20 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         kind: 'LIMIT',
         side: 'buy',
         action,
-        priceSubCents: safeBidSubCents,
+        priceSubCents: targetPrice,
         quantity,
         accountNumber: activeAccountNumber,
         optionId: quote.optionId,
         shortTag: 'LMT',
-        summary: `${action} LMT ${quantity}× @ Bid $${formatSubCentsPlain(safeBidSubCents)}`,
+        summary: `${action} LMT ${quantity}× @ ${isOvernightMarkOnly ? 'Mark' : 'Bid'} $${formatSubCentsPlain(targetPrice)}`,
         tone: 'emerald',
         blockedReason,
       });
     }, [
       quote,
       activeAccountNumber,
+      isOvernightMarkOnly,
+      roundedMarkSubCents,
       safeBidSubCents,
       showNotice,
       resolveLimitAction,
@@ -1804,8 +1907,9 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     ]);
 
     const handleJoinAsk = useCallback(async () => {
-      if (!quote || !activeAccountNumber || safeAskSubCents <= 0) {
-        showNotice('warn', 'No live Ask price to join');
+      const targetPrice = isOvernightMarkOnly ? roundedMarkSubCents : safeAskSubCents;
+      if (!quote || !activeAccountNumber || targetPrice <= 0) {
+        showNotice('warn', isOvernightMarkOnly ? 'No live GTH Mark price' : 'No live Ask price to join');
         return;
       }
       const { action, blockedReason } = resolveLimitAction('sell');
@@ -1813,18 +1917,20 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         kind: 'LIMIT',
         side: 'sell',
         action,
-        priceSubCents: safeAskSubCents,
+        priceSubCents: targetPrice,
         quantity,
         accountNumber: activeAccountNumber,
         optionId: quote.optionId,
         shortTag: 'LMT',
-        summary: `${action} LMT ${quantity}× @ Ask $${formatSubCentsPlain(safeAskSubCents)}`,
+        summary: `${action} LMT ${quantity}× @ ${isOvernightMarkOnly ? 'Mark' : 'Ask'} $${formatSubCentsPlain(targetPrice)}`,
         tone: 'crimson',
         blockedReason,
       });
     }, [
       quote,
       activeAccountNumber,
+      isOvernightMarkOnly,
+      roundedMarkSubCents,
       safeAskSubCents,
       showNotice,
       resolveLimitAction,
@@ -1861,6 +1967,10 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
 
     const handleFlatten = useCallback(async () => {
       if (!position || position.quantity <= 0 || busyRef.current) return;
+      if (isOvernightStaleRth || position.overnightStaleRth) {
+        showNotice('warn', 'Stale RTH quote — execution blocked awaiting live 24/5 mark');
+        return;
+      }
       busyRef.current = true;
       setBusy(true);
       setMovingItem(null);
@@ -1872,7 +1982,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         busyRef.current = false;
         setBusy(false);
       }
-    }, [position, onFlattenPosition]);
+    }, [position, isOvernightStaleRth, showNotice, onFlattenPosition]);
 
     const handleCancelSingleOrder = useCallback(
       async (e: React.MouseEvent, brokerOrderId: string) => {
@@ -2402,8 +2512,9 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       !isLiveMode ||
       !isAccountTradable ||
       isFrozenQuotes ||
+      isOvernightStaleRth ||
       !allowMarketOrders ||
-      isExtendedCurb;
+      isMarketDisabledOutsideRth;
 
     const buySideAction = resolveLimitAction('buy').action;
     const sellSideAction = resolveLimitAction('sell').action;
@@ -2607,85 +2718,195 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
           onMouseEnter={handleHoverWarmQuote}
           className="shrink-0 px-2.5 py-2 border-b border-white/[0.075] bg-[#141517] space-y-1.5"
         >
-          {/* Row 1: Buy MKT | Sell MKT | Join Bid | Join Ask */}
+          {/* Row 1: Buy MKT/SMART | Sell MKT/SMART | Join Bid / Buy Mark | Join Ask / Sell Mark */}
           <div className="grid grid-cols-4 gap-1">
+            {isExtendedCurb ? (
+              <HoldConfirmButton
+                key={`buy-smart:${activeAccountNumber}:${quote.optionId}:${buySideAction}:${quantity}:${safetyMode}`}
+                mode={safetyMode}
+                tone="emerald"
+                size="xs"
+                holdDurationMs={160}
+                requireHoldEvenWhenOneClick={false}
+                disabled={
+                  busy ||
+                  !isLiveMode ||
+                  !isAccountTradable ||
+                  isFrozenQuotes ||
+                  isOvernightStaleRth ||
+                  (isOvernightMarkOnly ? roundedMarkSubCents <= 0 : safeAskSubCents <= 0)
+                }
+                disabledTitle={
+                  isOvernightStaleRth
+                    ? 'Stale RTH quote — execution blocked awaiting live 24/5 mark'
+                    : !isOvernightMarkOnly && safeAskSubCents <= 0
+                      ? 'No live ask quote for SMART buy — use LIMIT'
+                      : undefined
+                }
+                idleTitle={
+                  isOvernightMarkOnly
+                    ? `GTH SMART Buy (${buySideAction}) anchored on 15s Mark $${formatSubCentsPlain(roundedMarkSubCents)}`
+                    : `Curb SMART Buy (${buySideAction}) — Auto-Walk Mid→Ask`
+                }
+                label="Buy SMART"
+                confirmLabel={`SMART ${buySideAction}`}
+                executingLabel="Sending…"
+                onWarmStart={handleIntentWarmQuote}
+                onExecute={handleBuySmart}
+                className="w-full !h-6 !px-1 !text-data font-semibold tracking-tight"
+              />
+            ) : (
+              <HoldConfirmButton
+                key={`buy-mkt:${activeAccountNumber}:${quote.optionId}:${buySideAction}:${quantity}:${safetyMode}`}
+                mode={safetyMode}
+                tone="emerald"
+                size="xs"
+                holdDurationMs={isBuyMktHighRisk ? 220 : 160}
+                requireHoldEvenWhenOneClick={isBuyMktHighRisk}
+                disabled={marketButtonsDisabled || quote.askSubCents <= 0}
+                disabledTitle={
+                  isOvernightStaleRth
+                    ? 'Stale RTH quote — execution blocked awaiting live 24/5 mark'
+                    : isMarketDisabledOutsideRth
+                      ? 'Market orders disabled outside RTH — use SMART or LMT'
+                      : !allowMarketOrders
+                        ? 'Market orders disabled in Risk Settings'
+                        : quote.askSubCents <= 0
+                          ? 'Cannot Buy MKT with $0.00 ask'
+                          : undefined
+                }
+                idleTitle="Market Buy (uses Ask/Mark touch)"
+                label="Buy MKT"
+                confirmLabel={`MKT ${buySideAction}`}
+                executingLabel="Sending…"
+                onWarmStart={handleIntentWarmQuote}
+                onExecute={handleBuyMkt}
+                className="w-full !h-6 !px-1 !text-data font-semibold tracking-tight"
+              />
+            )}
+            {isExtendedCurb ? (
+              <HoldConfirmButton
+                key={`sell-smart:${activeAccountNumber}:${quote.optionId}:${sellSideAction}:${quantity}:${safetyMode}`}
+                mode={safetyMode}
+                tone={isSellSideHighRisk ? 'orange' : 'crimson'}
+                size="xs"
+                holdDurationMs={isSellSideHighRisk ? 220 : 160}
+                requireHoldEvenWhenOneClick={isSellSideHighRisk}
+                disabled={
+                  busy ||
+                  !isLiveMode ||
+                  !isAccountTradable ||
+                  isFrozenQuotes ||
+                  isOvernightStaleRth ||
+                  (isOvernightMarkOnly ? roundedMarkSubCents <= 0 : safeBidSubCents <= 0)
+                }
+                disabledTitle={
+                  isOvernightStaleRth
+                    ? 'Stale RTH quote — execution blocked awaiting live 24/5 mark'
+                    : !isOvernightMarkOnly && safeBidSubCents <= 0
+                      ? 'No live bid quote for SMART sell — use LIMIT'
+                      : undefined
+                }
+                idleTitle={
+                  isOvernightMarkOnly
+                    ? `GTH SMART Sell (${sellSideAction}) anchored on 15s Mark $${formatSubCentsPlain(roundedMarkSubCents)}`
+                    : `Curb SMART Sell (${sellSideAction}) — Auto-Walk Mid→Bid`
+                }
+                label="Sell SMART"
+                confirmLabel={`SMART ${sellSideAction}`}
+                executingLabel="Sending…"
+                onWarmStart={handleIntentWarmQuote}
+                onExecute={handleSellSmart}
+                className="w-full !h-6 !px-1 !text-data font-semibold tracking-tight"
+              />
+            ) : (
+              <HoldConfirmButton
+                key={`sell-mkt:${activeAccountNumber}:${quote.optionId}:${sellSideAction}:${quantity}:${safetyMode}`}
+                mode={safetyMode}
+                tone={isSellSideHighRisk ? 'orange' : 'crimson'}
+                size="xs"
+                holdDurationMs={isSellSideHighRisk ? 220 : 160}
+                requireHoldEvenWhenOneClick={isSellSideHighRisk}
+                disabled={marketButtonsDisabled || quote.bidSubCents <= 0}
+                disabledTitle={
+                  isOvernightStaleRth
+                    ? 'Stale RTH quote — execution blocked awaiting live 24/5 mark'
+                    : isMarketDisabledOutsideRth
+                      ? 'Market orders disabled outside RTH — use SMART or LMT'
+                      : !allowMarketOrders
+                        ? 'Market orders disabled in Risk Settings'
+                        : quote.bidSubCents <= 0
+                          ? 'Cannot Sell MKT with $0.00 bid'
+                          : undefined
+                }
+                idleTitle="Market Sell (uses Bid/Mark touch)"
+                label="Sell MKT"
+                confirmLabel={`MKT ${sellSideAction}`}
+                executingLabel="Sending…"
+                onWarmStart={handleIntentWarmQuote}
+                onExecute={handleSellMkt}
+                className="w-full !h-6 !px-1 !text-data font-semibold tracking-tight"
+              />
+            )}
             <HoldConfirmButton
-              key={`buy-mkt:${activeAccountNumber}:${quote.optionId}:${buySideAction}:${quantity}:${safetyMode}`}
-              mode={safetyMode}
-              tone="emerald"
-              size="xs"
-              holdDurationMs={isBuyMktHighRisk ? 220 : 160}
-              requireHoldEvenWhenOneClick={isBuyMktHighRisk}
-              disabled={marketButtonsDisabled || quote.askSubCents <= 0}
-              idleTitle="Market Buy (uses Ask/Mark touch)"
-              label="Buy MKT"
-              confirmLabel={`MKT ${buySideAction}`}
-              executingLabel="Sending…"
-              onWarmStart={handleIntentWarmQuote}
-              onExecute={handleBuyMkt}
-              className="w-full !h-6 !px-1 !text-data font-semibold tracking-tight"
-            />
-            <HoldConfirmButton
-              key={`sell-mkt:${activeAccountNumber}:${quote.optionId}:${sellSideAction}:${quantity}:${safetyMode}`}
-              mode={safetyMode}
-              tone={isSellSideHighRisk ? 'orange' : 'crimson'}
-              size="xs"
-              holdDurationMs={isSellSideHighRisk ? 220 : 160}
-              requireHoldEvenWhenOneClick={isSellSideHighRisk}
-              disabled={marketButtonsDisabled || quote.bidSubCents <= 0}
-              idleTitle="Market Sell (uses Bid/Mark touch)"
-              label="Sell MKT"
-              confirmLabel={`MKT ${sellSideAction}`}
-              executingLabel="Sending…"
-              onWarmStart={handleIntentWarmQuote}
-              onExecute={handleSellMkt}
-              className="w-full !h-6 !px-1 !text-data font-semibold tracking-tight"
-            />
-            <HoldConfirmButton
-              key={`join-bid:${activeAccountNumber}:${quote.optionId}:${buySideAction}:${quantity}:${safetyMode}`}
+              key={`join-bid:${activeAccountNumber}:${quote.optionId}:${buySideAction}:${quantity}:${safetyMode}:${isOvernightMarkOnly ? 'mark' : 'bid'}`}
               mode={safetyMode}
               tone="emerald"
               size="xs"
               holdDurationMs={160}
               requireHoldEvenWhenOneClick={false}
               disabled={
-                busy || !isLiveMode || !isAccountTradable || isFrozenQuotes || hasOvernightNbboPause || safeBidSubCents <= 0
+                busy ||
+                !isLiveMode ||
+                !isAccountTradable ||
+                isFrozenQuotes ||
+                isOvernightStaleRth ||
+                (isOvernightMarkOnly ? roundedMarkSubCents <= 0 : safeBidSubCents <= 0)
               }
               disabledTitle={
                 isOvernightStaleRth
                   ? 'Stale RTH quote — execution blocked awaiting live 24/5 mark'
-                  : isOvernightMarkOnly
-                    ? 'NBBO paused overnight — click any price row to place a limit order'
-                    : undefined
+                  : undefined
               }
-              idleTitle={`Join Bid @ $${formatSubCentsPlain(safeBidSubCents)}`}
-              label="Join Bid"
-              confirmLabel={`Bid ${buySideAction}`}
+              idleTitle={
+                isOvernightMarkOnly
+                  ? `Limit Buy (${buySideAction}) @ GTH 15s Mark $${formatSubCentsPlain(roundedMarkSubCents)}`
+                  : `Join Bid @ $${formatSubCentsPlain(safeBidSubCents)}`
+              }
+              label={isOvernightMarkOnly ? 'Buy Mark' : 'Join Bid'}
+              confirmLabel={isOvernightMarkOnly ? `Mark ${buySideAction}` : `Bid ${buySideAction}`}
               executingLabel="Sending…"
               onWarmStart={handleIntentWarmQuote}
               onExecute={handleJoinBid}
               className="w-full !h-6 !px-1 !text-data font-medium tracking-tight"
             />
             <HoldConfirmButton
-              key={`join-ask:${activeAccountNumber}:${quote.optionId}:${sellSideAction}:${quantity}:${safetyMode}`}
+              key={`join-ask:${activeAccountNumber}:${quote.optionId}:${sellSideAction}:${quantity}:${safetyMode}:${isOvernightMarkOnly ? 'mark' : 'ask'}`}
               mode={safetyMode}
               tone={isSellSideHighRisk ? 'orange' : 'crimson'}
               size="xs"
               holdDurationMs={isSellSideHighRisk ? 220 : 160}
               requireHoldEvenWhenOneClick={isSellSideHighRisk}
               disabled={
-                busy || !isLiveMode || !isAccountTradable || isFrozenQuotes || hasOvernightNbboPause || safeAskSubCents <= 0
+                busy ||
+                !isLiveMode ||
+                !isAccountTradable ||
+                isFrozenQuotes ||
+                isOvernightStaleRth ||
+                (isOvernightMarkOnly ? roundedMarkSubCents <= 0 : safeAskSubCents <= 0)
               }
               disabledTitle={
                 isOvernightStaleRth
                   ? 'Stale RTH quote — execution blocked awaiting live 24/5 mark'
-                  : isOvernightMarkOnly
-                    ? 'NBBO paused overnight — click any price row to place a limit order'
-                    : undefined
+                  : undefined
               }
-              idleTitle={`Join Ask @ $${formatSubCentsPlain(safeAskSubCents)}`}
-              label="Join Ask"
-              confirmLabel={`Ask ${sellSideAction}`}
+              idleTitle={
+                isOvernightMarkOnly
+                  ? `Limit Sell (${sellSideAction}) @ GTH 15s Mark $${formatSubCentsPlain(roundedMarkSubCents)}`
+                  : `Join Ask @ $${formatSubCentsPlain(safeAskSubCents)}`
+              }
+              label={isOvernightMarkOnly ? 'Sell Mark' : 'Join Ask'}
+              confirmLabel={isOvernightMarkOnly ? `Mark ${sellSideAction}` : `Ask ${sellSideAction}`}
               executingLabel="Sending…"
               onWarmStart={handleIntentWarmQuote}
               onExecute={handleJoinAsk}
@@ -2718,7 +2939,15 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
               size="xs"
               holdDurationMs={220}
               requireHoldEvenWhenOneClick={true}
-              disabled={busy || !hasPosition || !isLiveMode || !isAccountTradable || isFrozenQuotes}
+              disabled={
+                busy ||
+                !hasPosition ||
+                !isLiveMode ||
+                !isAccountTradable ||
+                isFrozenQuotes ||
+                isOvernightStaleRth ||
+                Boolean(position?.overnightStaleRth)
+              }
               disabledTitle={
                 !hasPosition
                   ? 'No open position to flatten'
@@ -2726,7 +2955,9 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                     ? 'Enable LIVE mode to flatten'
                     : isFrozenQuotes
                       ? 'Unavailable while quotes are frozen'
-                      : undefined
+                      : isOvernightStaleRth || position?.overnightStaleRth
+                        ? 'Stale RTH quote — execution blocked awaiting live 24/5 mark'
+                        : undefined
               }
               idleTitle="Flatten full position & disarm open orders"
               label="Flatten"

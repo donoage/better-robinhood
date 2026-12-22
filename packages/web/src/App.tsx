@@ -3576,6 +3576,7 @@ export const App: React.FC = () => {
             selectedExpiration={liveActiveChain?.selectedExpiration}
             accountNumber={snapshot?.activeAccountNumber ?? ''}
             safetyMode={safetyMode}
+            serverNowMs={snapshot?.serverNowMs}
             isFrozenQuotes={isFrozenQuotes}
             isLiveMode={isLiveMode}
             isAccountTradable={Boolean(

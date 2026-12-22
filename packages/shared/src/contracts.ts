@@ -710,6 +710,7 @@ export const OrderFlattenRequestSchema = z.object({
   accountNumber: z.string().min(1),
   optionId: z.string().min(1),
   aggressionTicks: z.number().int().min(0).max(5).default(0),
+  smartProtective: z.boolean().optional(),
   maxQuantity: z.number().int().positive().optional(),
   panicFloorSubCents: z.number().int().positive().optional(),
   panicCeilingSubCents: z.number().int().positive().optional(),

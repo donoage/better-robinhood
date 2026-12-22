@@ -4,10 +4,9 @@ import {
   CONTRACT_LOCKING_STATES,
   formatCentsDisplay,
   formatSubCentsDisplay,
-  getMarketSessionStatus,
-  isAllHoursIndexOrderEligible,
   PENNY_MIN_TICKS,
   resolveIndexQuoteSymbol,
+  resolveOptionSessionRouting,
   type BrokerOrder,
   type CockpitSnapshot,
   type CreatePriceTriggerRequest,
@@ -33,6 +32,14 @@ import {
   usePrivacyMode,
 } from '../state/privacyMode';
 import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
+import { CockpitSelect, type CockpitSelectOption } from './CockpitSelect';
+
+const HOLDINGS_SORT_OPTIONS: readonly CockpitSelectOption<HoldingsSort>[] = [
+  { value: 'expiry', label: 'Expiry' },
+  { value: 'ticker', label: 'Ticker' },
+  { value: 'pnl_dollar', label: 'P&L $' },
+  { value: 'pnl_pct', label: 'P&L %' },
+];
 import { TickerLogo } from './TickerLogo';
 import {
   formatDteBadge,
@@ -396,17 +403,32 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
 
                 const partialQty =
                   pos.availableQty >= 2 ? Math.max(1, Math.floor(pos.availableQty / 2)) : 0;
+                const posRouting = resolveOptionSessionRouting({
+                  nowMs: serverNowMs > 0 ? serverNowMs : Date.now(),
+                  symbol: pos.symbol,
+                  expirationDate: pos.expirationDate,
+                  settleOnOpen: pos.settleOnOpen,
+                  overnightMarkOnly: pos.overnightMarkOnly,
+                  overnightStaleRth: pos.overnightStaleRth,
+                  markSubCents: pos.markSubCents,
+                });
+                const isStaleOvernightRth = Boolean(pos.overnightStaleRth);
+                const hasGthLiveMark = posRouting.hasGthLiveMark;
                 const exitTouchSubCents = isShort ? pos.askSubCents : pos.bidSubCents;
                 const mktDisallowed = exitPeg === 'MKT' && !allowMarketOrders;
+                const mktExtendedBlocked = exitPeg === 'MKT' && posRouting.marketOrdersBlocked;
                 const zeroTouchMkt = exitPeg === 'MKT' && exitTouchSubCents <= 0;
-                const zeroTouchSmart = exitPeg === 'SMART' && exitTouchSubCents <= 0;
-                const exitPegBlocked = mktDisallowed || zeroTouchMkt || zeroTouchSmart;
+                const zeroTouchSmart =
+                  exitPeg === 'SMART' && exitTouchSubCents <= 0 && !hasGthLiveMark;
+                const exitPegBlocked =
+                  mktDisallowed || mktExtendedBlocked || zeroTouchMkt || zeroTouchSmart;
                 const isPosFlattening =
                   isFlatteningAll || Boolean(flatteningOptionIds?.has(pos.optionId));
                 const buttonsDisabled =
                   !isLiveMode ||
                   !pos.tradable ||
                   isFrozenQuotes ||
+                  isStaleOvernightRth ||
                   Boolean(lockedLocal) ||
                   isPosFlattening ||
                   exitPegBlocked;
@@ -414,6 +436,7 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                   !isLiveMode ||
                   !pos.tradable ||
                   isFrozenQuotes ||
+                  isStaleOvernightRth ||
                   Boolean(flattenLockedLocal) ||
                   isPosFlattening;
                 const baseDisabledReason = isPosFlattening
@@ -424,9 +447,11 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                       ? 'Switch to LIVE mode to place exits'
                       : isFrozenQuotes
                         ? 'Quotes FROZEN — refresh before exiting'
-                        : lockedLocal
-                          ? `Position locked (${lockedLocal.state.replace(/_/g, ' ')})`
-                          : undefined;
+                        : isStaleOvernightRth
+                          ? 'Overnight GTH quote stale (awaiting live 24/5 mark)'
+                          : lockedLocal
+                            ? `Position locked (${lockedLocal.state.replace(/_/g, ' ')})`
+                            : undefined;
                 const flatDisabledReason = isPosFlattening
                   ? 'Flatten already in progress…'
                   : !pos.tradable
@@ -435,22 +460,26 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                       ? 'Switch to LIVE mode to place exits'
                       : isFrozenQuotes
                         ? 'Quotes FROZEN — refresh before exiting'
-                        : flattenLockedLocal
-                          ? `Position locked (${flattenLockedLocal.state.replace(/_/g, ' ')})`
-                          : undefined;
+                        : isStaleOvernightRth
+                          ? 'Overnight GTH quote stale (awaiting live 24/5 mark)'
+                          : flattenLockedLocal
+                            ? `Position locked (${flattenLockedLocal.state.replace(/_/g, ' ')})`
+                            : undefined;
                 const disabledReason =
                   baseDisabledReason ??
                   (mktDisallowed
                     ? 'Market orders disabled in Risk Settings'
-                    : zeroTouchMkt
-                      ? isShort
-                        ? 'Cannot market cover with $0.00 ask — use LIMIT'
-                        : 'Cannot market sell with $0.00 bid — use LIMIT'
-                      : zeroTouchSmart
+                    : mktExtendedBlocked
+                      ? 'GTH / All-Hours: Market exit disabled outside RTH — use SMART or LMT'
+                      : zeroTouchMkt
                         ? isShort
-                          ? 'No live ask quote for SMART cover — use LIMIT'
-                          : 'No live bid quote for SMART sell — use LIMIT'
-                        : undefined);
+                          ? 'Cannot market cover with $0.00 ask — use LIMIT'
+                          : 'Cannot market sell with $0.00 bid — use LIMIT'
+                        : zeroTouchSmart
+                          ? isShort
+                            ? 'No live ask quote for SMART cover — use LIMIT'
+                            : 'No live bid quote for SMART sell — use LIMIT'
+                          : undefined);
 
                 // Always-visible quick exit ladder on open positions:
                 // - When all qty is working: Flatten full position only
@@ -485,34 +514,17 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
 
                 const exitTone = isShort ? 'emerald' : 'crimson';
                 const closeActionCode = isShort ? 'BTC' : 'STC';
-                const posSessionNowMs = serverNowMs > 0 ? serverNowMs : Date.now();
-                const posMarketSession = getMarketSessionStatus(
-                  posSessionNowMs,
-                  pos.symbol,
-                  pos.expirationDate,
-                  pos.settleOnOpen,
-                );
-                const isPosExtendedOrAllHours =
-                  posMarketSession.state === 'EXTENDED_CURB' ||
-                  (posMarketSession.state === 'CLOSED' &&
-                    isAllHoursIndexOrderEligible(
-                      posSessionNowMs,
-                      pos.symbol,
-                      pos.expirationDate,
-                      pos.settleOnOpen,
-                    ));
                 const buyMktBlocked =
                   exitPeg === 'MKT' &&
-                  (!allowMarketOrders ||
-                    isPosExtendedOrAllHours ||
-                    Boolean(pos.overnightMarkOnly) ||
-                    pos.askSubCents <= 0);
-                const buySmartBlocked = exitPeg === 'SMART' && pos.askSubCents <= 0;
+                  (!allowMarketOrders || posRouting.marketOrdersBlocked || pos.askSubCents <= 0);
+                const buySmartBlocked =
+                  exitPeg === 'SMART' && pos.askSubCents <= 0 && !hasGthLiveMark;
                 const buyPegBlocked = buyMktBlocked || buySmartBlocked;
                 const buy1Disabled =
                   !isLiveMode ||
                   !pos.tradable ||
                   isFrozenQuotes ||
+                  isStaleOvernightRth ||
                   Boolean(lockedLocal) ||
                   isPosFlattening ||
                   buyPegBlocked;
@@ -520,7 +532,7 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                   baseDisabledReason ??
                   (exitPeg === 'MKT' && !allowMarketOrders
                     ? 'Market orders disabled in Risk Settings'
-                    : exitPeg === 'MKT' && (isPosExtendedOrAllHours || pos.overnightMarkOnly)
+                    : mktExtendedBlocked
                       ? 'GTH / All-Hours: Market buy disabled outside RTH — switch Order peg to SMART or LMT'
                       : exitPeg === 'MKT' && pos.askSubCents <= 0
                         ? 'Cannot market buy with $0.00 ask — use LIMIT'
@@ -2217,26 +2229,22 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
                 </span>
               )}
 
-              <div className="relative inline-flex items-center min-w-0">
-                <ArrowUpDown className="w-2.5 h-2.5 text-[#646A75] absolute left-1.5 pointer-events-none" />
-                <select
-                  value={sortBy}
-                  onChange={(e) => {
-                    const next = e.target.value as HoldingsSort;
-                    pinnedOrderRef.current = [];
-                    dirtyPrefKeysRef.current.add('holdingsSort');
-                    setSortBy(next);
-                    onPersistPreference?.({ holdingsSort: next });
-                  }}
-                  aria-label="Sort positions"
-                  className="h-[22px] pl-4 pr-5 appearance-none rounded bg-white/[0.03] hover:bg-white/[0.07] border border-white/[0.08] text-compact text-[#8F95A0] hover:text-[#E8EAEE] font-medium max-w-[76px] @[360px]:max-w-none transition-colors cursor-pointer"
-                >
-                  <option value="expiry" className="bg-[#141517] text-[#E8EAEE]">Expiry</option>
-                  <option value="ticker" className="bg-[#141517] text-[#E8EAEE]">Ticker</option>
-                  <option value="pnl_dollar" className="bg-[#141517] text-[#E8EAEE]">P&amp;L $</option>
-                  <option value="pnl_pct" className="bg-[#141517] text-[#E8EAEE]">P&amp;L %</option>
-                </select>
-              </div>
+              <CockpitSelect
+                value={sortBy}
+                options={HOLDINGS_SORT_OPTIONS}
+                onChange={(next) => {
+                  pinnedOrderRef.current = [];
+                  dirtyPrefKeysRef.current.add('holdingsSort');
+                  setSortBy(next);
+                  onPersistPreference?.({ holdingsSort: next });
+                }}
+                aria-label="Sort positions"
+                size="xs"
+                align="right"
+                minMenuWidth={104}
+                leadingIcon={<ArrowUpDown className="w-2.5 h-2.5 text-[#646A75]" />}
+                triggerClassName="!h-[22px] font-medium max-w-[92px] @[360px]:max-w-none"
+              />
             </div>
           </div>
         )}

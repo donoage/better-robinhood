@@ -24,6 +24,7 @@ import {
   GTH_CURB_INDEX_SYMBOLS,
   isGthCurbEligibleSymbol,
   isAllHoursIndexOrderEligible,
+  resolveOptionSessionRouting,
   GUARD_CHECK_CODES,
   is24HourMarketOpen,
   computeDte,
@@ -605,5 +606,51 @@ describe('money & 3-field min_ticks math', () => {
     expect(formatSubCentsDisplay(10_050)).toBe('$1.01');
     expect(formatSubCentsDisplay(-10_050)).toBe('-$1.01');
     expect(formatSubCentsDisplay(26_000)).toBe('$2.60');
+  });
+
+  it('resolveOptionSessionRouting respects the 09:30 ET RTH boundary against stale overnightMarkOnly flags and routes GTH/All-Hours cleanly', () => {
+    // 1. At 09:30 ET (REGULAR_OPEN) with stale cached overnightMarkOnly=true: must stay regular_hours & allow Market orders
+    const rthOpenMs = Date.UTC(2026, 11, 21, 14, 30, 0); // Mon 2026-12-21 09:30 EST
+    const rthRouting = resolveOptionSessionRouting({
+      nowMs: rthOpenMs,
+      symbol: 'XSP',
+      expirationDate: '2026-12-23',
+      overnightMarkOnly: true,
+      overnightStaleRth: false,
+      markSubCents: 13_300,
+    });
+    expect(rthRouting.isRthSession).toBe(true);
+    expect(rthRouting.isLiveGth).toBe(false);
+    expect(rthRouting.isExtendedOrAllHours).toBe(false);
+    expect(rthRouting.marketHours).toBe('regular_hours');
+    expect(rthRouting.marketOrdersBlocked).toBe(false);
+
+    // 2. During live GTH overnight (21:15 ET) with live 24/5 mark: routes regular_curb_hours & blocks Market orders
+    const gthEveningMs = Date.UTC(2026, 11, 22, 2, 15, 0); // Mon 2026-12-21 21:15 EST
+    const gthRouting = resolveOptionSessionRouting({
+      nowMs: gthEveningMs,
+      symbol: 'XSP',
+      expirationDate: '2026-12-23',
+      overnightMarkOnly: true,
+      overnightStaleRth: false,
+      markSubCents: 13_300,
+    });
+    expect(gthRouting.isRthSession).toBe(false);
+    expect(gthRouting.hasGthLiveMark).toBe(true);
+    expect(gthRouting.isLiveGth).toBe(true);
+    expect(gthRouting.marketHours).toBe('regular_curb_hours');
+    expect(gthRouting.marketOrdersBlocked).toBe(true);
+
+    // 3. During between-session gap (19:00 ET) for SPX: queues as isAllHoursQueued with regular_curb_hours
+    const gapMs = Date.UTC(2026, 11, 22, 0, 0, 0); // Mon 2026-12-21 19:00 EST
+    const gapRouting = resolveOptionSessionRouting({
+      nowMs: gapMs,
+      symbol: 'SPXW',
+      expirationDate: '2026-12-23',
+    });
+    expect(gapRouting.isLiveGth).toBe(false);
+    expect(gapRouting.isAllHoursQueued).toBe(true);
+    expect(gapRouting.marketHours).toBe('regular_curb_hours');
+    expect(gapRouting.marketOrdersBlocked).toBe(true);
   });
 });

@@ -46,6 +46,7 @@ import {
 } from '../lib/chartUtils';
 import { useIsPaperTheme } from '../hooks/useIsPaperTheme';
 import { TickerLogo } from './TickerLogo';
+import { CockpitSelect } from './CockpitSelect';
 
 export type TosTimeframeId = '5m' | '15m' | '30m' | '1h' | '4h' | '12h' | 'D' | 'Wk' | 'Mo';
 
@@ -1671,27 +1672,18 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
         {/* Right: Timeframe Selector / Badge + Thin Icon & Label Maximize/Restore */}
         <div className="flex items-center gap-1.5 shrink-0">
           {onChangeTimeframe ? (
-            <select
+            <CockpitSelect
               aria-label="Chart timeframe"
               value={timeframeId}
-              onChange={(e) => onChangeTimeframe(e.target.value as TosTimeframeId)}
+              options={ALL_TOS_TIMEFRAMES.map((tf) => ({ value: tf, label: tf }))}
+              onChange={onChangeTimeframe}
               title="Change chart timeframe"
-              className={`h-[20px] pl-1.5 pr-5 rounded-[3px] border font-mono-num text-compact font-bold leading-none cursor-pointer whitespace-nowrap shrink-0 focus:outline-none transition-colors ${
-                isPaper
-                  ? 'bg-[#F6F3EB] text-[#181A1E] border-[#181A1E]/[0.14] hover:border-[#181A1E]/30 focus:border-[#181A1E]/45'
-                  : 'bg-[#141517] text-[#E8EAEE] border-white/[0.10] hover:border-white/[0.20] focus:border-white/[0.35]'
-              }`}
-            >
-              {ALL_TOS_TIMEFRAMES.map((tf) => (
-                <option
-                  key={tf}
-                  value={tf}
-                  className={isPaper ? 'bg-[#F6F3EB] text-[#181A1E]' : 'bg-[#181A1E] text-[#E8EAEE]'}
-                >
-                  {tf}
-                </option>
-              ))}
-            </select>
+              size="xs"
+              mono
+              align="right"
+              minMenuWidth={72}
+              triggerClassName="font-bold leading-none whitespace-nowrap shrink-0"
+            />
           ) : (
             <span
               className={`px-1.5 h-[20px] inline-flex items-center rounded-[3px] border font-mono-num text-compact font-bold leading-none whitespace-nowrap shrink-0 ${

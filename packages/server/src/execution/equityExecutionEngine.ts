@@ -1731,6 +1731,7 @@ export class EquityExecutionEngine {
           brokerRttEwmaMs: this.brokerRttEwmaMs,
           availableTotalTokens: this.rateGovernor?.getAvailableTotalTokens?.(),
           isTouchRepriceCheck: Boolean(isTouchRepriceCheck && stepIndex === 0),
+          hasNativeReplace: Boolean(this.mcpClient.getCapabilities?.()?.hasReplaceEquityOrder),
         });
 
         try {
@@ -2151,10 +2152,41 @@ export class EquityExecutionEngine {
               completedFilledNotionalSubCents += check.confirmedOrder.processedQuantity * oldAvgPx;
             }
 
+            // Zero-RTT post-cancel favorable NBBO clamp: if live NBBO improved during the cancel RTT,
+            // never sell below live bid or buy above live ask!
+            let effectiveReplacePrice = nextPrice;
+            const postCancelQuote = this.getEquityQuote(sym);
+            if (
+              postCancelQuote &&
+              this.clock.now() - postCancelQuote.quoteAsOfMs <=
+                EquityExecutionEngine.URGENT_QUOTE_MAX_AGE_MS &&
+              !(
+                postCancelQuote.bidSubCents > 0 &&
+                postCancelQuote.askSubCents > 0 &&
+                postCancelQuote.bidSubCents > postCancelQuote.askSubCents
+              )
+            ) {
+              if (intent.side === 'sell' && postCancelQuote.bidSubCents > effectiveReplacePrice) {
+                const favorableBid = roundToTick(postCancelQuote.bidSubCents, EQUITY_MIN_TICKS, 'down');
+                if (favorableBid > effectiveReplacePrice) {
+                  effectiveReplacePrice = favorableBid;
+                }
+              } else if (
+                intent.side === 'buy' &&
+                postCancelQuote.askSubCents > 0 &&
+                postCancelQuote.askSubCents < effectiveReplacePrice
+              ) {
+                const favorableAsk = roundToTick(postCancelQuote.askSubCents, EQUITY_MIN_TICKS, 'up');
+                if (favorableAsk > 0 && favorableAsk < effectiveReplacePrice) {
+                  effectiveReplacePrice = favorableAsk;
+                }
+              }
+            }
+
             const replaceRefId = randomUUID();
             const replaceOpeningExposure =
               intent.side === 'buy'
-                ? computeNotionalCents(nextPrice, check.remainingToReplace, 1)
+                ? computeNotionalCents(effectiveReplacePrice, check.remainingToReplace, 1)
                 : 0;
             const replaceLocal = this.ledger.runImmediateTransaction((): LocalOrderRecord | null => {
               if (
@@ -2188,7 +2220,7 @@ export class EquityExecutionEngine {
                 sagaId: hopSagaId,
                 quantity: check.remainingToReplace,
                 filledQuantity: 0,
-                limitPriceSubCents: nextPrice,
+                limitPriceSubCents: effectiveReplacePrice,
                 state: 'SUBMITTING',
                 rejectReason: null,
                 createdAtMs: replaceNow,
@@ -2217,7 +2249,10 @@ export class EquityExecutionEngine {
                 side: intent.side,
                 orderType: 'limit',
                 quantity: check.remainingToReplace,
-                limitPriceDecimal: formatSubCentsToBrokerPrice(nextPrice, EQUITY_MIN_TICKS),
+                limitPriceDecimal: formatSubCentsToBrokerPrice(
+                  effectiveReplacePrice,
+                  EQUITY_MIN_TICKS,
+                ),
                 timeInForce: intent.timeInForce,
                 marketHours: intent.marketHours,
               });
@@ -2258,7 +2293,7 @@ export class EquityExecutionEngine {
               brokerOrderId: currentBroker.brokerOrderId,
               state: nextState,
               filledQuantity: currentBroker.processedQuantity,
-              limitPriceSubCents: currentBroker.limitPriceSubCents ?? nextPrice,
+              limitPriceSubCents: currentBroker.limitPriceSubCents ?? effectiveReplacePrice,
               updatedAtMs: nowMs,
             });
             if (updatedNew) {
@@ -2279,7 +2314,7 @@ export class EquityExecutionEngine {
             if (TERMINAL_ORDER_STATES.has(nextState)) {
               if (nextState === 'FILLED') {
                 recordFilledTelemetry(currentLocal, currentBroker, nowMs);
-                emitFillSavingsToast(currentBroker, nextPrice);
+                emitFillSavingsToast(currentBroker, effectiveReplacePrice);
               }
               return;
             }

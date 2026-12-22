@@ -926,10 +926,18 @@ export class CockpitApiClient {
     });
   }
 
-  public async unlockEquitySymbol(symbol: string): Promise<{ ok?: boolean; unlockedCount?: number }> {
+  public async unlockEquitySymbol(
+    symbol: string,
+    orderId?: string,
+    reason?: string,
+  ): Promise<{ ok?: boolean; unlockedCount?: number }> {
     return this.request('/api/v1/equity-orders/unlock', {
       method: 'POST',
-      body: { symbol },
+      body: {
+        symbol,
+        ...(orderId ? { orderId } : {}),
+        ...(reason ? { reason } : {}),
+      },
     });
   }
 

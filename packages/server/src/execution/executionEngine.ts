@@ -433,6 +433,19 @@ export class ExecutionEngine {
     { globalEpoch: number; legEpochs: Map<string, number> }
   >();
   private startupReconciling = false;
+  private externalStartupReconciling = false;
+
+  private isStartupReconciling(): boolean {
+    return this.startupReconciling || this.externalStartupReconciling;
+  }
+
+  beginStartupReconciling(): void {
+    this.externalStartupReconciling = true;
+  }
+
+  endStartupReconciling(): void {
+    this.externalStartupReconciling = false;
+  }
   private brokerRttEwmaMs = 0;
 
   private recordBrokerRttMs(rttMs: number): void {
@@ -1810,7 +1823,7 @@ export class ExecutionEngine {
       replacingCloseQty?: number;
     },
   ): Promise<SubmitOrderResult> {
-    if (this.startupReconciling) {
+    if (this.isStartupReconciling()) {
       throw new ExecutionError(
         'Startup reconciliation in progress; trading temporarily locked until complete',
         'STARTUP_RECONCILING',
@@ -2856,7 +2869,7 @@ export class ExecutionEngine {
    * Safe to invoke from background poll loops; skips orders already being reconciled.
    */
   async retryStuckReconcilingOrders(minAgeMs = 10_000): Promise<void> {
-    if (this.startupReconciling || this.mcpClient.getTransportState() !== 'READY') {
+    if (this.isStartupReconciling() || this.mcpClient.getTransportState() !== 'READY') {
       return;
     }
     const now = this.clock.now();
@@ -7249,7 +7262,7 @@ export class ExecutionEngine {
   public async submitMultiLegOrder(
     req: MultiLegOrderSubmitRequest,
   ): Promise<SubmitMultiLegOrderResult> {
-    if (this.startupReconciling) {
+    if (this.isStartupReconciling()) {
       throw new ExecutionError(
         'Startup reconciliation in progress; trading temporarily locked until complete',
         'STARTUP_RECONCILING',

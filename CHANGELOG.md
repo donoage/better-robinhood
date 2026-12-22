@@ -2,6 +2,13 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.14] — 2026-12-22
+
+- Unblock desktop cold starts by signaling server readiness immediately after binding and running broker connection/reconciliation asynchronously with startup order guards and clean shutdown cancellation.
+- Fix ToS Grid and Desk chart viewports jumping weeks into the past when historical candle backfills prepend older bars, and guard live-edge shrinks from blanking the visible range.
+- Eliminate redundant full-chain `ALL` reloads on page refresh when the server snapshot already satisfies the saved strike radius, and add serialized exponential-backoff retries with key-version safety to preference persistence so failed patches never drop edits or resurrect a disarmed safety mode.
+- Fix per-order unlocking for stuck equity orders (`eq:<SYMBOL>`) from Holdings, coalesce simultaneous equity exit triggers with live working-close share accounting so gap-downs never fail secondary stops, and align Spread Builder limit prices and steppers to each chain's actual nickel/dime tick increment schedule.
+
 ## [0.2.13] — 2026-12-22
 
 - Fix blank charts and missing initial data after page loads or refreshes by automatically recovering Desk and ToS Grid charts when the transport becomes ready or exits rate-limit cooldown, and by deduplicating CSRF session initialization across reconnects.

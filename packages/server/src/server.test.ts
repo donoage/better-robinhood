@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FakeRobinhoodMcpServer } from '@better-robinhood/fake-mcp';
 import Fastify from 'fastify';
 import { createApp, SESSION_COOKIE_NAME } from './api/createApp.js';
@@ -7897,5 +7897,311 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       await mcp.stop();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('Round-2 P1: POST /api/v1/orders/unlock delegates eq:<SYMBOL> to equityExecutionEngine.unlockSymbol and rejects invalid optionIds', async () => {
+    const mcp = new FakeRobinhoodMcpServer({ port: 0, devBypassToken: 'tok-unlock-r2' });
+    const addr = await mcp.start();
+    const ctx = createApp({
+      mcpUrl: addr.mcpUrl,
+      dbPath: ':memory:',
+      tokenStore: new InMemoryTokenStore({
+        accessToken: 'tok-unlock-r2',
+        refreshToken: null,
+        expiresAtMs: Date.now() + 3_600_000,
+        clientId: 'test-client',
+        redirectUri: 'http://127.0.0.1:41973/oauth/callback',
+        issuer: addr.baseUrl,
+        scope: 'trading',
+        tokenType: 'Bearer',
+      }),
+      disableBackgroundPolling: true,
+      ignoreMarketClosed: true,
+    });
+    try {
+      await ctx.initializeConnection();
+      const bootRes = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/bootstrap',
+        headers: { host: '127.0.0.1:41973' },
+        payload: { code: ctx.getInitialBootCode() },
+      });
+      expect(bootRes.statusCode).toBe(200);
+      const cookie = String(bootRes.headers['set-cookie'] ?? '').split(';')[0] ?? '';
+      const csrfToken = (bootRes.json() as { csrfToken: string }).csrfToken;
+      const acct = ctx.buildSnapshot().activeAccountNumber!;
+      const now = Date.now();
+      ctx.ledger.insertOrder({
+        id: 'eq-stuck-unlock-1',
+        refId: '33333333-3333-4333-8333-333333333333',
+        payloadHash: 'hash-eq-stuck-1',
+        brokerOrderId: null,
+        parentOrderId: null,
+        sagaId: null,
+        accountNumber: acct,
+        assetClass: 'equity',
+        symbol: 'AAPL',
+        optionId: 'eq:AAPL',
+        contractLabel: 'AAPL 5sh',
+        action: 'BTO',
+        orderType: 'limit',
+        side: 'buy',
+        positionEffect: 'open',
+        quantity: 5,
+        filledQuantity: 0,
+        limitPriceSubCents: 2_000_000,
+        multiplier: 1,
+        state: 'RECONCILING',
+        rejectReason: 'Timeout awaiting broker ack',
+        createdAtMs: now,
+        updatedAtMs: now,
+      });
+
+      // Defense-in-depth: POST /api/v1/orders/unlock with eq:AAPL unlocks the stuck equity order!
+      const okRes = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/orders/unlock',
+        headers: {
+          host: '127.0.0.1:41973',
+          origin: 'http://127.0.0.1:41973',
+          cookie,
+          'x-csrf-token': csrfToken,
+        },
+        payload: { optionId: 'eq:aapl', orderId: 'eq-stuck-unlock-1', reason: 'Verified in RH' },
+      });
+      expect(okRes.statusCode).toBe(200);
+      expect(okRes.json()).toMatchObject({ ok: true, unlockedCount: 1 });
+      expect(ctx.ledger.findOrderById('eq-stuck-unlock-1')?.state).toBe('NOT_FOUND_EXPIRED');
+
+      // Malformed eq: prefix still rejected with 400
+      const badRes = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/orders/unlock',
+        headers: {
+          host: '127.0.0.1:41973',
+          origin: 'http://127.0.0.1:41973',
+          cookie,
+          'x-csrf-token': csrfToken,
+        },
+        payload: { optionId: 'eq:../bad' },
+      });
+      expect(badRes.statusCode).toBe(400);
+
+      // POST /api/v1/equity-orders/unlock forwards orderId + reason without unlocking sibling locking orders
+      ctx.ledger.insertOrder({
+        id: 'eq-stuck-unlock-2a',
+        refId: '44444444-4444-4444-8444-444444444444',
+        payloadHash: 'hash-eq-stuck-2a',
+        brokerOrderId: null,
+        parentOrderId: null,
+        sagaId: null,
+        accountNumber: acct,
+        assetClass: 'equity',
+        symbol: 'NVDA',
+        optionId: 'eq:NVDA',
+        contractLabel: 'NVDA 5sh',
+        action: 'BTO',
+        orderType: 'limit',
+        side: 'buy',
+        positionEffect: 'open',
+        quantity: 5,
+        filledQuantity: 0,
+        limitPriceSubCents: 1_200_000,
+        multiplier: 1,
+        state: 'RECONCILING',
+        rejectReason: 'Timeout A',
+        createdAtMs: now,
+        updatedAtMs: now,
+      });
+      ctx.ledger.insertOrder({
+        id: 'eq-stuck-unlock-2b',
+        refId: '55555555-5555-4555-8555-555555555555',
+        payloadHash: 'hash-eq-stuck-2b',
+        brokerOrderId: null,
+        parentOrderId: null,
+        sagaId: null,
+        accountNumber: acct,
+        assetClass: 'equity',
+        symbol: 'NVDA',
+        optionId: 'eq:NVDA',
+        contractLabel: 'NVDA 5sh',
+        action: 'BTO',
+        orderType: 'limit',
+        side: 'buy',
+        positionEffect: 'open',
+        quantity: 5,
+        filledQuantity: 0,
+        limitPriceSubCents: 1_200_000,
+        multiplier: 1,
+        state: 'RECONCILING',
+        rejectReason: 'Timeout B',
+        createdAtMs: now,
+        updatedAtMs: now,
+      });
+      const eqUnlockRes = await ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/equity-orders/unlock',
+        headers: {
+          host: '127.0.0.1:41973',
+          origin: 'http://127.0.0.1:41973',
+          cookie,
+          'x-csrf-token': csrfToken,
+        },
+        payload: { symbol: 'NVDA', orderId: 'eq-stuck-unlock-2a', reason: 'Verified A in RH' },
+      });
+      expect(eqUnlockRes.statusCode).toBe(200);
+      expect(eqUnlockRes.json()).toMatchObject({ ok: true, unlockedCount: 1 });
+      expect(ctx.ledger.findOrderById('eq-stuck-unlock-2a')?.state).toBe('NOT_FOUND_EXPIRED');
+      expect(ctx.ledger.findOrderById('eq-stuck-unlock-2a')?.rejectReason).toBe('Verified A in RH');
+      expect(ctx.ledger.findOrderById('eq-stuck-unlock-2b')?.state).toBe('RECONCILING');
+    } finally {
+      await ctx.close();
+      await mcp.stop();
+    }
+  });
+
+  it('Round-2 P1: BFF listens and serves /healthz while MCP initializeConnection is hung, gates both option and equity orders with 503 STARTUP_RECONCILING, clears connectInFlight on disconnect, and awaits reconnectInFlight before closing SQLite', async () => {
+    const hungFetch = vi.fn(
+      (_input: unknown, init?: { signal?: AbortSignal }) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+        }),
+    );
+
+    const ctx = createApp({
+      mcpUrl: 'https://127.0.0.1:1/mcp/trading',
+      dbPath: ':memory:',
+      fetchFn: hungFetch as unknown as typeof fetch,
+      tokenStore: new InMemoryTokenStore({
+        accessToken: 'tok-cold-start',
+        refreshToken: null,
+        expiresAtMs: Date.now() + 3_600_000,
+        clientId: 'test-client',
+        redirectUri: 'http://127.0.0.1:41973/oauth/callback',
+        issuer: 'https://127.0.0.1:1',
+        scope: 'trading',
+        tokenType: 'Bearer',
+      }),
+      disableBackgroundPolling: true,
+      ignoreMarketClosed: true,
+      isDesktopApp: true,
+    });
+
+    try {
+      await ctx.initPersistence();
+      const bound = await ctx.listen(0);
+      // Kick off initializeConnection in background (mirrors index.ts)
+      const bgInit = ctx.initializeConnection();
+      await Promise.resolve();
+
+      // HTTP /healthz responds immediately even though MCP connect is hung!
+      const healthRes = await fetch(`${bound.url}/healthz`);
+      expect(healthRes.status).toBe(200);
+      expect(ctx.buildSnapshot().transportState).toBe('CONNECTING');
+
+      // BOTH option and equity order engines are locked with 503 STARTUP_RECONCILING while initializeConnection is active
+      await expect(
+        ctx.executionEngine.submitOrder({
+          refId: '66666666-6666-4666-8666-666666666666',
+          intent: {
+            accountNumber: 'ACCT-1',
+            optionId: 'opt-spy-1',
+            symbol: 'SPY',
+            strikeSubCents: 6_000_000,
+            expirationDate: '2026-12-18',
+            optionType: 'call',
+            action: 'BTO',
+            orderType: 'limit',
+            quantity: 1,
+            limitPriceSubCents: 10_000,
+            timeInForce: 'gfd',
+            marketHours: 'regular_hours',
+            skipBrokerReview: true,
+            ack0dte: true,
+            ackWideSpread: true,
+            ackCollarOverride: true,
+          },
+        }),
+      ).rejects.toMatchObject({ code: 'STARTUP_RECONCILING', statusCode: 503 });
+
+      await expect(
+        ctx.equityExecutionEngine.submitEquityOrder({
+          refId: '77777777-7777-4777-8777-777777777777',
+          intent: {
+            accountNumber: 'ACCT-1',
+            symbol: 'AAPL',
+            side: 'buy',
+            orderType: 'limit',
+            quantity: 1,
+            limitPriceSubCents: 2_000_000,
+            timeInForce: 'gfd',
+            marketHours: 'regular_hours',
+            skipBrokerReview: true,
+            ackWideSpread: true,
+            ackCollarOverride: true,
+          },
+        }),
+      ).rejects.toMatchObject({ code: 'STARTUP_RECONCILING', statusCode: 503 });
+
+      // Closing while background initializeConnection is still pending aborts connect, awaits reconnectInFlight,
+      // and shuts down cleanly without touching a closed SQLite ledger.
+      await ctx.close();
+      await bgInit;
+    } finally {
+      // already closed above
+    }
+
+    // Verify disconnect() clears connectInFlight so a new connect() right after disconnect starts a fresh attempt
+    const mcp = new FakeRobinhoodMcpServer({ port: 0, devBypassToken: 'tok-relogin-r2' });
+    const addr = await mcp.start();
+    let allowRealFetch = false;
+    const switchFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (!allowRealFetch) {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted-before-relogin')));
+        });
+      }
+      return fetch(input, init);
+    });
+    const ctxRelogin = createApp({
+      mcpUrl: addr.mcpUrl,
+      dbPath: ':memory:',
+      fetchFn: switchFetch as unknown as typeof fetch,
+      tokenStore: new InMemoryTokenStore({
+        accessToken: 'tok-relogin-r2',
+        refreshToken: null,
+        expiresAtMs: Date.now() + 3_600_000,
+        clientId: 'test-client',
+        redirectUri: 'http://127.0.0.1:41973/oauth/callback',
+        issuer: addr.baseUrl,
+        scope: 'trading',
+        tokenType: 'Bearer',
+      }),
+      disableBackgroundPolling: true,
+      ignoreMarketClosed: true,
+    });
+    try {
+      const firstConnect = ctxRelogin.mcpClient.connect().catch(() => null);
+      await Promise.resolve();
+      await ctxRelogin.mcpClient.disconnect();
+      allowRealFetch = true;
+      const secondConnect = await ctxRelogin.mcpClient.connect();
+      expect(secondConnect.valid).toBe(true);
+      expect(ctxRelogin.mcpClient.getTransportState()).toBe('READY');
+      await firstConnect;
+    } finally {
+      await ctxRelogin.close();
+      await mcp.stop();
+    }
+
+    // Verify index.ts emits BETTER_ROBINHOOD_READY before calling initializeConnection (no await before READY)
+    const indexSrc = readFileSync(new URL('./index.ts', import.meta.url), 'utf8');
+    const readyIdx = indexSrc.indexOf("type: 'BETTER_ROBINHOOD_READY'");
+    const initConnIdx = indexSrc.indexOf('ctx.initializeConnection()');
+    const initPersistIdx = indexSrc.indexOf('await ctx.initPersistence()');
+    expect(initPersistIdx).toBeGreaterThan(-1);
+    expect(readyIdx).toBeGreaterThan(initPersistIdx);
+    expect(initConnIdx).toBeGreaterThan(readyIdx);
+    expect(indexSrc).not.toContain('await ctx.initializeConnection()');
   });
 });

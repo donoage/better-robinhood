@@ -176,47 +176,6 @@ async function main(): Promise<void> {
       throw err;
     }
   }
-  await ctx.initializeConnection();
-
-  const displayBaseUrl = publicUrl || bound.url;
-  const effectiveBootstrapUrl = publicUrl
-    ? `${publicUrl}/#code=${ctx.getInitialBootCode()}`
-    : bound.bootstrapUrl;
-  let launchInfoLine = `  Bootstrap URL:  ${effectiveBootstrapUrl}`;
-  if (!simMode) {
-    try {
-      const launchPath = join(dirname(dbPath), 'launch-url.txt');
-      atomicWriteFile0600(launchPath, `${effectiveBootstrapUrl}\n`);
-      launchInfoLine = `  Launch URL:     saved to ${launchPath} (chmod 600)`;
-    } catch {
-      launchInfoLine = '  Bootstrap URL:  [redacted from log — issue fresh boot code locally]';
-    }
-  }
-
-  if (desktopIpc) {
-    process.stdout.write(
-      `${JSON.stringify({
-        type: 'BETTER_ROBINHOOD_READY',
-        url: bound.url,
-        port: bound.port,
-        bootstrapUrl: bound.bootstrapUrl,
-      })}\n`,
-    );
-  }
-
-  const banner = [
-    '',
-    '====================================================================',
-    `  Better Robinhood Local BFF (${simMode ? 'SIMULATION MODE' : 'LIVE ROBINHOOD MCP'})`,
-    `  BFF URL:        ${displayBaseUrl} (${bound.url})`,
-    launchInfoLine,
-    `  MCP Endpoint:   ${mcpUrl}`,
-    `  Transport:      ${ctx.mcpClient.getTransportState()}`,
-    `  Settings Store: ${ctx.pgStore.isReady() ? 'PostgreSQL + SQLite' : 'SQLite'}`,
-    '====================================================================',
-    '',
-  ].join('\n');
-  process.stdout.write(banner);
 
   let shuttingDown = false;
   const SHUTDOWN_TIMEOUT_MS = 10_000;
@@ -267,6 +226,58 @@ async function main(): Promise<void> {
 
   process.on('SIGINT', () => void shutdown('SIGINT'));
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
+
+  const displayBaseUrl = publicUrl || bound.url;
+  const effectiveBootstrapUrl = publicUrl
+    ? `${publicUrl}/#code=${ctx.getInitialBootCode()}`
+    : bound.bootstrapUrl;
+  let launchInfoLine = `  Bootstrap URL:  ${effectiveBootstrapUrl}`;
+  if (!simMode) {
+    try {
+      const launchPath = join(dirname(dbPath), 'launch-url.txt');
+      atomicWriteFile0600(launchPath, `${effectiveBootstrapUrl}\n`);
+      launchInfoLine = `  Launch URL:     saved to ${launchPath} (chmod 600)`;
+    } catch {
+      launchInfoLine = '  Bootstrap URL:  [redacted from log — issue fresh boot code locally]';
+    }
+  }
+
+  // Emit BETTER_ROBINHOOD_READY as soon as persistence is initialized and the HTTP server is listening,
+  // then run MCP connection + startup reconciliation + initial refresh in the background so slow/offline
+  // Robinhood endpoints never trip Electron's 20s cold-start timeout or freeze the splash window.
+  // Order submissions remain safely gated by STARTUP_RECONCILING (503) and BootSplash tracks transportState.
+  if (desktopIpc) {
+    process.stdout.write(
+      `${JSON.stringify({
+        type: 'BETTER_ROBINHOOD_READY',
+        url: bound.url,
+        port: bound.port,
+        bootstrapUrl: bound.bootstrapUrl,
+      })}\n`,
+    );
+  }
+
+  void ctx.initializeConnection().catch((err) => {
+    if (!shuttingDown) {
+      process.stderr.write(
+        `Background MCP initialization error: ${err instanceof Error ? err.message : String(err)}\n`,
+      );
+    }
+  });
+
+  const banner = [
+    '',
+    '====================================================================',
+    `  Better Robinhood Local BFF (${simMode ? 'SIMULATION MODE' : 'LIVE ROBINHOOD MCP'})`,
+    `  BFF URL:        ${displayBaseUrl} (${bound.url})`,
+    launchInfoLine,
+    `  MCP Endpoint:   ${mcpUrl}`,
+    `  Transport:      ${ctx.mcpClient.getTransportState()}`,
+    `  Settings Store: ${ctx.pgStore.isReady() ? 'PostgreSQL + SQLite' : 'SQLite'}`,
+    '====================================================================',
+    '',
+  ].join('\n');
+  process.stdout.write(banner);
 }
 
 // Only execute CLI server entrypoint when run directly (or explicitly via RH_START_SERVER=1)

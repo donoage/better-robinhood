@@ -18,6 +18,235 @@ export const LEFT_PANE_VIEW_STORAGE_KEY = 'rh_cockpit_left_pane_view_v1';
 export const DEFAULT_DESK_CHART_PCT = 60;
 
 const PREFERENCE_FLUSH_DEBOUNCE_MS = 150;
+export const PREFERENCE_RETRY_BASE_MS = 2_000;
+export const PREFERENCE_RETRY_MAX_MS = 30_000;
+export const PREFERENCE_RETRY_MAX_ATTEMPTS = 8;
+
+export function computePreferenceRetryDelayMs(attempt: number): number {
+  const safeAttempt = Math.max(0, Math.floor(attempt));
+  return Math.min(PREFERENCE_RETRY_MAX_MS, PREFERENCE_RETRY_BASE_MS * 2 ** safeAttempt);
+}
+
+export interface PreferenceFlushControllerOptions {
+  canFlush: () => boolean;
+  patchPreferences: (patch: Record<string, unknown>) => Promise<unknown>;
+  patchPreferencesKeepalive: (patch: Record<string, unknown>) => void;
+  debounceMs?: number;
+}
+
+export interface PreferenceFlushController {
+  enqueue: (patch: Record<string, unknown>) => void;
+  deleteKeys: (keys: readonly string[]) => void;
+  getPendingSnapshot: () => Record<string, unknown>;
+  scheduleFlush: () => void;
+  flushNow: () => void;
+  flushKeepalive: () => void;
+  reset: () => void;
+  dispose: () => void;
+}
+
+/**
+ * Pure debounced PATCH queue with bounded exponential backoff retry (`2s -> 4s -> 8s -> 16s -> 30s`)
+ * so failed preference PATCHes are retried automatically instead of remaining stranded forever.
+ */
+export function createPreferenceFlushController(
+  opts: PreferenceFlushControllerOptions,
+): PreferenceFlushController {
+  const debounceMs = opts.debounceMs ?? PREFERENCE_FLUSH_DEBOUNCE_MS;
+  let disposed = false;
+  let inFlight = false;
+  let generation = 0;
+  let pending: Record<string, unknown> = {};
+  const keyVersions = new Map<string, number>();
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryAttempts = 0;
+
+  const bumpKeyVersion = (key: string): void => {
+    keyVersions.set(key, (keyVersions.get(key) ?? 0) + 1);
+  };
+
+  const clearTimers = () => {
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const flushNow = () => {
+    clearTimers();
+    if (disposed || inFlight || !opts.canFlush() || Object.keys(pending).length === 0) {
+      return;
+    }
+    const myGen = generation;
+    const merged = pending;
+    pending = {};
+    const sentVersions = new Map<string, number>();
+    for (const key of Object.keys(merged)) {
+      sentVersions.set(key, keyVersions.get(key) ?? 0);
+    }
+    inFlight = true;
+    let succeeded = false;
+    void opts
+      .patchPreferences(merged)
+      .then(() => {
+        if (disposed || myGen !== generation) {
+          return;
+        }
+        succeeded = true;
+        retryAttempts = 0;
+      })
+      .catch(() => {
+        if (disposed || myGen !== generation || !opts.canFlush()) {
+          return;
+        }
+        // Only re-merge keys whose version has NOT changed since dispatch (newer edits OR
+        // deleteKeys() from flushSafetyDisarm bump keyVersions and MUST never be overwritten/resurrected).
+        for (const [key, value] of Object.entries(merged)) {
+          if (keyVersions.get(key) === sentVersions.get(key) && !Object.hasOwn(pending, key)) {
+            pending[key] = value;
+          }
+        }
+        const hasNewerEdits = Object.keys(pending).some(
+          (k) => !sentVersions.has(k) || keyVersions.get(k) !== sentVersions.get(k),
+        );
+        if (
+          !hasNewerEdits &&
+          Object.keys(pending).length > 0 &&
+          flushTimer === null &&
+          retryTimer === null &&
+          retryAttempts < PREFERENCE_RETRY_MAX_ATTEMPTS
+        ) {
+          const delayMs = computePreferenceRetryDelayMs(retryAttempts);
+          retryAttempts += 1;
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
+            flushNow();
+          }, delayMs);
+        }
+      })
+      .finally(() => {
+        if (myGen !== generation) {
+          return;
+        }
+        inFlight = false;
+        if (
+          disposed ||
+          !opts.canFlush() ||
+          Object.keys(pending).length === 0 ||
+          flushTimer !== null ||
+          retryTimer !== null
+        ) {
+          return;
+        }
+        const hasNewerEdits = Object.keys(pending).some(
+          (k) => !sentVersions.has(k) || keyVersions.get(k) !== sentVersions.get(k),
+        );
+        if (succeeded || hasNewerEdits) {
+          if (hasNewerEdits) {
+            retryAttempts = 0;
+          }
+          flushTimer = setTimeout(() => {
+            flushTimer = null;
+            flushNow();
+          }, debounceMs);
+        }
+      });
+  };
+
+  const scheduleFlush = () => {
+    if (disposed || !opts.canFlush() || Object.keys(pending).length === 0) {
+      return;
+    }
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    retryAttempts = 0;
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+    }
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      flushNow();
+    }, debounceMs);
+  };
+
+  const enqueue = (patch: Record<string, unknown>) => {
+    for (const [key, value] of Object.entries(patch)) {
+      bumpKeyVersion(key);
+      pending[key] = value;
+    }
+  };
+
+  const deleteKeys = (keys: readonly string[]) => {
+    for (const k of keys) {
+      bumpKeyVersion(k);
+      delete pending[k];
+    }
+    if (Object.keys(pending).length === 0) {
+      clearTimers();
+      retryAttempts = 0;
+    }
+  };
+
+  const flushKeepalive = () => {
+    clearTimers();
+    retryAttempts = 0;
+    if (opts.canFlush() && Object.keys(pending).length > 0) {
+      const merged = pending;
+      pending = {};
+      opts.patchPreferencesKeepalive(merged);
+    }
+  };
+
+  const reset = () => {
+    clearTimers();
+    generation += 1;
+    inFlight = false;
+    retryAttempts = 0;
+    keyVersions.clear();
+    pending = {};
+  };
+
+  const dispose = () => {
+    disposed = true;
+    generation += 1;
+    inFlight = false;
+    keyVersions.clear();
+    flushKeepalive();
+  };
+
+  return {
+    enqueue,
+    deleteKeys,
+    getPendingSnapshot: () => ({ ...pending }),
+    scheduleFlush,
+    flushNow,
+    flushKeepalive,
+    reset,
+    dispose,
+  };
+}
+
+/**
+ * Determines whether cold-load preference hydration needs to trigger a `loadChain` reload
+ * for `hydratedRadius`. Uses the authoritative `curChain.strikeRadius` when present so an
+ * already-hydrated `ALL` (50) chain on page refresh skips the redundant full-chain reload.
+ */
+export function shouldReloadChainForHydratedRadius(
+  curChain: { strikeRadius?: number; strikes: readonly unknown[] },
+  hydratedRadius: StrikeRadius,
+): boolean {
+  if (typeof curChain.strikeRadius === 'number') {
+    return curChain.strikeRadius < hydratedRadius;
+  }
+  return hydratedRadius === 50 || curChain.strikes.length < hydratedRadius * 2 + 1;
+}
 
 const CHILD_PREFERENCE_KEYS: ReadonlySet<string> = new Set([
   'watchlistSort',
@@ -167,54 +396,25 @@ export function usePreferencesSync(options: UsePreferencesSyncOptions): UsePrefe
   const preferencesHydratedRef = useRef<boolean>(false);
   const preferencesFetchedSessionRef = useRef<boolean>(false);
   const dirtyPrefKeysRef = useRef<Set<string>>(new Set());
-  const pendingPrefPatchRef = useRef<Record<string, unknown>>({});
-  const prefFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingHydratedSymbolRef = useRef<{ symbol: string; strikeRadius?: StrikeRadius } | null>(
     null,
   );
   const pendingHydratedRadiusRef = useRef<StrikeRadius | null>(null);
-
-  const flushPendingPreferences = useCallback(() => {
-    if (prefFlushTimerRef.current !== null) {
-      clearTimeout(prefFlushTimerRef.current);
-      prefFlushTimerRef.current = null;
+  const flushControllerRef = useRef<PreferenceFlushController | null>(null);
+  const getFlushController = useCallback((): PreferenceFlushController => {
+    if (!flushControllerRef.current) {
+      flushControllerRef.current = createPreferenceFlushController({
+        canFlush: () => authStateRef.current === 'authenticated' && preferencesHydratedRef.current,
+        patchPreferences: (merged) => cockpitApi.patchPreferences(merged),
+        patchPreferencesKeepalive: (merged) => cockpitApi.patchPreferencesKeepalive(merged),
+      });
     }
-    if (authStateRef.current !== 'authenticated' || !preferencesHydratedRef.current) {
-      return;
-    }
-    if (Object.keys(pendingPrefPatchRef.current).length === 0) {
-      return;
-    }
-    const merged = pendingPrefPatchRef.current;
-    pendingPrefPatchRef.current = {};
-    void cockpitApi.patchPreferences(merged).catch(() => {
-      // Re-merge any keys not overwritten by newer edits so transient errors don't silently lose edits
-      if (authStateRef.current !== 'authenticated' || !preferencesHydratedRef.current) {
-        return;
-      }
-      for (const [key, value] of Object.entries(merged)) {
-        if (!Object.hasOwn(pendingPrefPatchRef.current, key)) {
-          pendingPrefPatchRef.current[key] = value;
-        }
-      }
-    });
+    return flushControllerRef.current;
   }, []);
 
   const schedulePreferenceFlush = useCallback(() => {
-    if (authStateRef.current !== 'authenticated' || !preferencesHydratedRef.current) {
-      return;
-    }
-    if (Object.keys(pendingPrefPatchRef.current).length === 0) {
-      return;
-    }
-    if (prefFlushTimerRef.current !== null) {
-      clearTimeout(prefFlushTimerRef.current);
-    }
-    prefFlushTimerRef.current = setTimeout(() => {
-      prefFlushTimerRef.current = null;
-      flushPendingPreferences();
-    }, PREFERENCE_FLUSH_DEBOUNCE_MS);
-  }, [flushPendingPreferences]);
+    getFlushController().scheduleFlush();
+  }, [getFlushController]);
 
   const flushSafetyDisarm = useCallback(() => {
     const patch: Record<string, unknown> = {
@@ -225,33 +425,26 @@ export function usePreferencesSync(options: UsePreferencesSyncOptions): UsePrefe
     dirtyPrefKeysRef.current.add('safetyMode');
     dirtyPrefKeysRef.current.add('armedExpiresAtMs');
     dirtyPrefKeysRef.current.add('directFireEnabled');
-    delete pendingPrefPatchRef.current.safetyMode;
-    delete pendingPrefPatchRef.current.armedExpiresAtMs;
-    delete pendingPrefPatchRef.current.directFireEnabled;
-    if (
-      prefFlushTimerRef.current !== null &&
-      Object.keys(pendingPrefPatchRef.current).length === 0
-    ) {
-      clearTimeout(prefFlushTimerRef.current);
-      prefFlushTimerRef.current = null;
-    }
+    const controller = getFlushController();
+    controller.deleteKeys(['safetyMode', 'armedExpiresAtMs', 'directFireEnabled']);
     if (authStateRef.current === 'authenticated') {
       void cockpitApi.patchPreferences(patch, { keepalive: true }).catch(() => {
         // Retry SAFE disarm unless the user explicitly re-armed since this call failed
         if (optionsRef.current.safetyModeRef.current === 'SAFE') {
-          Object.assign(pendingPrefPatchRef.current, patch);
-          schedulePreferenceFlush();
+          controller.enqueue(patch);
+          controller.scheduleFlush();
         }
       });
     } else {
-      Object.assign(pendingPrefPatchRef.current, patch);
+      controller.enqueue(patch);
     }
-  }, [schedulePreferenceFlush]);
+  }, [getFlushController]);
 
   const persistPreferences = useCallback(
     (patch: Record<string, unknown>) => {
       const entries = Object.entries(patch);
       if (entries.length === 0) return;
+      const toEnqueue: Record<string, unknown> = {};
       let hasKeys = false;
       let hasChildKeys = false;
       const childUpdates: Record<string, unknown> = {};
@@ -259,7 +452,7 @@ export function usePreferencesSync(options: UsePreferencesSyncOptions): UsePrefe
         if (value === undefined) continue;
         hasKeys = true;
         dirtyPrefKeysRef.current.add(key);
-        pendingPrefPatchRef.current[key] = value;
+        toEnqueue[key] = value;
         if (CHILD_PREFERENCE_KEYS.has(key)) {
           hasChildKeys = true;
           childUpdates[key] = value;
@@ -269,9 +462,11 @@ export function usePreferencesSync(options: UsePreferencesSyncOptions): UsePrefe
       if (hasChildKeys) {
         setServerPreferences((prev) => (prev ? { ...prev, ...childUpdates } : prev));
       }
-      schedulePreferenceFlush();
+      const controller = getFlushController();
+      controller.enqueue(toEnqueue);
+      controller.scheduleFlush();
     },
-    [schedulePreferenceFlush],
+    [getFlushController],
   );
 
   const clearPendingHydratedSymbol = useCallback(() => {
@@ -280,35 +475,27 @@ export function usePreferencesSync(options: UsePreferencesSyncOptions): UsePrefe
 
   // Unload & unmount cleanup: flush any pending debounced preference patch via keepalive PATCH
   useEffect(() => {
-    const flushKeepalive = () => {
-      if (prefFlushTimerRef.current !== null) {
-        clearTimeout(prefFlushTimerRef.current);
-        prefFlushTimerRef.current = null;
-      }
-      if (
-        authStateRef.current === 'authenticated' &&
-        preferencesHydratedRef.current &&
-        Object.keys(pendingPrefPatchRef.current).length > 0
-      ) {
-        const merged = pendingPrefPatchRef.current;
-        pendingPrefPatchRef.current = {};
-        cockpitApi.patchPreferencesKeepalive(merged);
-      }
+    const controller = getFlushController();
+    const onUnload = () => {
+      controller.flushKeepalive();
     };
 
     if (typeof window !== 'undefined') {
-      window.addEventListener('pagehide', flushKeepalive);
-      window.addEventListener('beforeunload', flushKeepalive);
+      window.addEventListener('pagehide', onUnload);
+      window.addEventListener('beforeunload', onUnload);
     }
 
     return () => {
       if (typeof window !== 'undefined') {
-        window.removeEventListener('pagehide', flushKeepalive);
-        window.removeEventListener('beforeunload', flushKeepalive);
+        window.removeEventListener('pagehide', onUnload);
+        window.removeEventListener('beforeunload', onUnload);
       }
-      flushKeepalive();
+      controller.dispose();
+      if (flushControllerRef.current === controller) {
+        flushControllerRef.current = null;
+      }
     };
-  }, []);
+  }, [getFlushController]);
 
   // Reset preference hydration state on logout / unauthorized state
   useEffect(() => {
@@ -316,13 +503,9 @@ export function usePreferencesSync(options: UsePreferencesSyncOptions): UsePrefe
       preferencesHydratedRef.current = false;
       preferencesFetchedSessionRef.current = false;
       dirtyPrefKeysRef.current.clear();
-      pendingPrefPatchRef.current = {};
       pendingHydratedSymbolRef.current = null;
       pendingHydratedRadiusRef.current = null;
-      if (prefFlushTimerRef.current !== null) {
-        clearTimeout(prefFlushTimerRef.current);
-        prefFlushTimerRef.current = null;
-      }
+      flushControllerRef.current?.reset();
       setServerPreferences(null);
     }
   }, [authState]);
@@ -342,10 +525,10 @@ export function usePreferencesSync(options: UsePreferencesSyncOptions): UsePrefe
         const dirty = dirtyPrefKeysRef.current;
 
         // Build child preferences snapshot with any already-mutated user keys overlaid on top
-        const mergedForChildren: Record<string, unknown> = { ...prefs };
-        for (const [k, v] of Object.entries(pendingPrefPatchRef.current)) {
-          mergedForChildren[k] = v;
-        }
+        const mergedForChildren: Record<string, unknown> = {
+          ...prefs,
+          ...getFlushController().getPendingSnapshot(),
+        };
         setServerPreferences(mergedForChildren);
 
         let effectiveSafetyMode: ExecutionSafetyMode = opts.safetyModeRef.current;
@@ -545,7 +728,7 @@ export function usePreferencesSync(options: UsePreferencesSyncOptions): UsePrefe
         if (!triggeredChainLoad && hydratedRadius !== undefined) {
           const curChain = opts.snapshotRef.current?.activeChain ?? null;
           if (curChain) {
-            if (hydratedRadius === 50 || curChain.strikes.length < hydratedRadius * 2 + 1) {
+            if (shouldReloadChainForHydratedRadius(curChain, hydratedRadius)) {
               void opts.loadChainRef.current?.({
                 symbol: curChain.symbol,
                 expiration: curChain.selectedExpiration,
@@ -607,7 +790,7 @@ export function usePreferencesSync(options: UsePreferencesSyncOptions): UsePrefe
       !triggeredSymbolLoad &&
       pendingRadius !== null &&
       !dirtyPrefKeysRef.current.has('strikeRadius') &&
-      (pendingRadius === 50 || curChain.strikes.length < pendingRadius * 2 + 1)
+      shouldReloadChainForHydratedRadius(curChain, pendingRadius)
     ) {
       void opts.loadChainRef.current?.({
         symbol: curChain.symbol,

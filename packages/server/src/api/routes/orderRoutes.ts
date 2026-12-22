@@ -17,6 +17,8 @@ import type { ExecutionEngine } from '../../execution/executionEngine.js';
 import type { TriggerEngine } from '../../execution/triggerEngine.js';
 import type { SqliteLedger } from '../../ledger/sqliteLedger.js';
 
+const EQUITY_UNLOCK_OPTION_ID_RE = /^eq:([A-Z0-9._-]{1,16})$/i;
+
 export interface RegisterOrderRoutesDeps {
   ledger: SqliteLedger;
   executionEngine: ExecutionEngine;
@@ -274,11 +276,33 @@ export function registerOrderRoutes(
     try {
       const body = z
         .object({
-          optionId: z.string().trim().regex(safeOptionIdRe, 'Invalid optionId format'),
+          optionId: z
+            .string()
+            .trim()
+            .refine(
+              (val) =>
+                safeOptionIdRe.test(val) ||
+                (Boolean(equityExecutionEngine) && EQUITY_UNLOCK_OPTION_ID_RE.test(val)),
+              'Invalid optionId format',
+            ),
           reason: z.string().max(500).optional(),
           orderId: z.string().min(1).max(128).optional(),
         })
         .parse(req.body);
+      const eqMatch = EQUITY_UNLOCK_OPTION_ID_RE.exec(body.optionId);
+      if (eqMatch && equityExecutionEngine) {
+        const acct = getActiveAccountNumber();
+        if (!acct) {
+          return reply.code(400).send({ error: 'No active account', code: 'NO_ACCOUNT' });
+        }
+        const unlockedCount = equityExecutionEngine.unlockSymbol(
+          eqMatch[1]!.toUpperCase(),
+          acct,
+          body.reason,
+          body.orderId,
+        );
+        return reply.code(200).send({ ok: true, unlockedCount, unlockedOrders: [] });
+      }
       const unlockedOrders = executionEngine.forceUnlockContract(
         body.optionId,
         body.reason ?? 'Operator verified broker state',
@@ -444,12 +468,23 @@ export function registerOrderRoutes(
 
     app.post('/api/v1/equity-orders/unlock', async (req, reply) => {
       try {
-        const body = z.object({ symbol: z.string().min(1).max(16) }).parse(req.body);
+        const body = z
+          .object({
+            symbol: z.string().min(1).max(16),
+            orderId: z.string().min(1).max(128).optional(),
+            reason: z.string().max(500).optional(),
+          })
+          .parse(req.body);
         const acct = getActiveAccountNumber();
         if (!acct) {
           return reply.code(400).send({ error: 'No active account', code: 'NO_ACCOUNT' });
         }
-        const unlockedCount = equityExecutionEngine.unlockSymbol(body.symbol, acct);
+        const unlockedCount = equityExecutionEngine.unlockSymbol(
+          body.symbol,
+          acct,
+          body.reason,
+          body.orderId,
+        );
         return reply.code(200).send({ ok: true, unlockedCount });
       } catch (err) {
         return sendDomainError(reply, err);

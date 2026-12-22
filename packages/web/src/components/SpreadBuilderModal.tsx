@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   computeDte,
-  PENNY_MIN_TICKS,
   resolveOptionSessionRouting,
   roundToTick,
   SPREAD_STRATEGY_TEMPLATES,
@@ -9,6 +8,7 @@ import {
   SUBCENTS_PER_DOLLAR,
   type BrokerOrder,
   type LocalOrderRecord,
+  type MinTicks,
   type OptionAction,
   type OptionContractQuote,
   type OptionType,
@@ -23,6 +23,7 @@ import {
   computeComboPayoff,
   computeComboQuotes,
   quoteToSpreadLeg,
+  resolveSpreadMinTicks,
   type SpreadLegInput,
 } from '../lib/spreadAnalytics';
 import { useIsPaperTheme } from '../hooks/useIsPaperTheme';
@@ -150,9 +151,15 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
   const [timeInForce, setTimeInForce] = useState<'gfd' | 'gtc'>('gfd');
   const [directionOverride, setDirectionOverride] = useState<'debit' | 'credit' | null>(null);
   const [manualPriceLocked, setManualPriceLocked] = useState<boolean>(false);
-  const [limitPriceSubCents, setLimitPriceSubCents] = useState<number>(
-    () => computeComboQuotes(legs).midSubCents,
-  );
+  const [limitPriceSubCents, setLimitPriceSubCents] = useState<number>(() => {
+    const initQuoteById = new Map<string, OptionContractQuote>();
+    for (const q of quotes) initQuoteById.set(q.optionId, q);
+    const initMinTicks = resolveSpreadMinTicks(
+      legs.map((l) => initQuoteById.get(l.optionId)?.minTicks),
+    );
+    const mid = computeComboQuotes(legs, initMinTicks).midSubCents;
+    return mid > 0 ? (roundToTick(Math.max(100, mid), initMinTicks, 'nearest') as number) : 0;
+  });
   const [priceInput, setPriceInput] = useState<string>(() =>
     formatSubCentsPlain(limitPriceSubCents),
   );
@@ -207,7 +214,14 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
     });
   }, [legs, quoteById, effectiveNowMinuteMs]);
 
-  const comboQuotes = useMemo(() => computeComboQuotes(liveLegs), [liveLegs]);
+  const spreadMinTicks = useMemo(
+    () => resolveSpreadMinTicks(liveLegs.map((l) => quoteById.get(l.optionId)?.minTicks)),
+    [liveLegs, quoteById],
+  );
+  const comboQuotes = useMemo(
+    () => computeComboQuotes(liveLegs, spreadMinTicks),
+    [liveLegs, spreadMinTicks],
+  );
   const effectiveDirection: 'debit' | 'credit' = directionOverride ?? comboQuotes.direction;
   const comboGreeks = useMemo(() => computeComboGreeks(liveLegs, quantity), [liveLegs, quantity]);
 
@@ -298,11 +312,24 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
     return false;
   }, [liveLegs]);
 
-  const syncPriceFromSubCents = useCallback((subCents: number) => {
-    const rounded = roundToTick(Math.max(100, subCents), PENNY_MIN_TICKS, 'nearest') as number;
-    setLimitPriceSubCents(rounded);
-    setPriceInput(formatSubCentsPlain(rounded));
-  }, []);
+  const resolveMinTicksForLegs = useCallback(
+    (targetLegs: readonly SpreadLegInput[]): MinTicks =>
+      resolveSpreadMinTicks(targetLegs.map((l) => quoteById.get(l.optionId)?.minTicks)),
+    [quoteById],
+  );
+
+  const syncPriceFromSubCents = useCallback(
+    (subCents: number, minTicksOverride?: MinTicks) => {
+      const rounded = roundToTick(
+        Math.max(100, subCents),
+        minTicksOverride ?? spreadMinTicks,
+        'nearest',
+      ) as number;
+      setLimitPriceSubCents(rounded);
+      setPriceInput(formatSubCentsPlain(rounded));
+    },
+    [spreadMinTicks],
+  );
 
   // Auto-seed preset legs when quotes arrive after opening with an empty chain
   useEffect(() => {
@@ -317,9 +344,28 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
       setLegs(seeded);
       setDirectionOverride(null);
       setManualPriceLocked(false);
-      syncPriceFromSubCents(computeComboQuotes(seeded).midSubCents);
+      const mt = resolveMinTicksForLegs(seeded);
+      syncPriceFromSubCents(computeComboQuotes(seeded, mt).midSubCents, mt);
     }
-  }, [legs.length, quotes, strategy, underlyingDollars, selectedExpiration, syncPriceFromSubCents]);
+  }, [
+    legs.length,
+    quotes,
+    strategy,
+    underlyingDollars,
+    selectedExpiration,
+    syncPriceFromSubCents,
+    resolveMinTicksForLegs,
+  ]);
+
+  // If leg minTicks hydrate/change (e.g. nickel/dime options), re-align any strictly off-tick limit price
+  useEffect(() => {
+    if (limitPriceSubCents <= 0 || liveLegs.length === 0) return;
+    const aligned = roundToTick(Math.max(100, limitPriceSubCents), spreadMinTicks, 'nearest') as number;
+    if (aligned !== limitPriceSubCents) {
+      setLimitPriceSubCents(aligned);
+      setPriceInput(formatSubCentsPlain(aligned));
+    }
+  }, [limitPriceSubCents, liveLegs.length, spreadMinTicks]);
 
   const applyQuantity = useCallback((nextQty: number) => {
     const clamped = Math.max(1, Math.trunc(nextQty));
@@ -347,8 +393,9 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
     if (presetLegs.length > 0) {
       setLegs(presetLegs);
       setRatioDrafts({});
-      const q = computeComboQuotes(presetLegs);
-      syncPriceFromSubCents(q.midSubCents);
+      const mt = resolveMinTicksForLegs(presetLegs);
+      const q = computeComboQuotes(presetLegs, mt);
+      syncPriceFromSubCents(q.midSubCents, mt);
     }
   };
 
@@ -364,7 +411,8 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
     setLegs(nextLegs);
     setDirectionOverride(null);
     if (!manualPriceLocked && nextLegs.length > 0) {
-      syncPriceFromSubCents(computeComboQuotes(nextLegs).midSubCents);
+      const mt = resolveMinTicksForLegs(nextLegs);
+      syncPriceFromSubCents(computeComboQuotes(nextLegs, mt).midSubCents, mt);
     }
   };
 
@@ -462,7 +510,7 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
     const parsed = Number.parseFloat(cleaned);
     if (Number.isFinite(parsed) && parsed > 0) {
       const sub = Math.round(parsed * SUBCENTS_PER_DOLLAR);
-      setLimitPriceSubCents(roundToTick(sub, PENNY_MIN_TICKS, 'nearest') as number);
+      setLimitPriceSubCents(roundToTick(sub, spreadMinTicks, 'nearest') as number);
     } else {
       setLimitPriceSubCents(0);
     }
@@ -1061,7 +1109,7 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
                     aria-label="Step limit price down"
                     onClick={() => {
                       setManualPriceLocked(true);
-                      syncPriceFromSubCents(stepPriceByTicks(limitPriceSubCents, -1, PENNY_MIN_TICKS));
+                      syncPriceFromSubCents(stepPriceByTicks(limitPriceSubCents, -1, spreadMinTicks));
                     }}
                     className="h-8 w-8 rounded-[4px] border border-white/[0.10] bg-[#141517] flex items-center justify-center hover:bg-white/[0.06]"
                   >
@@ -1081,7 +1129,7 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
                     aria-label="Step limit price up"
                     onClick={() => {
                       setManualPriceLocked(true);
-                      syncPriceFromSubCents(stepPriceByTicks(limitPriceSubCents, 1, PENNY_MIN_TICKS));
+                      syncPriceFromSubCents(stepPriceByTicks(limitPriceSubCents, 1, spreadMinTicks));
                     }}
                     className="h-8 w-8 rounded-[4px] border border-white/[0.10] bg-[#141517] flex items-center justify-center hover:bg-white/[0.06]"
                   >

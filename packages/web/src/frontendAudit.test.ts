@@ -18,7 +18,13 @@ import {
   isIncomingChainRadiusSatisfied,
 } from './lib/chainSyncHelpers.js';
 import { mergeFresherQuotesIntoIncomingSnapshot } from './hooks/useCockpitWebSocket.js';
-import { getFlattenFailureReason } from './hooks/useOrderActions.js';
+import { dispatchUnlockReconciling, getFlattenFailureReason, parseEquityUnlockSymbol } from './hooks/useOrderActions.js';
+import {
+  computePreferenceRetryDelayMs,
+  createPreferenceFlushController,
+  PREFERENCE_RETRY_MAX_ATTEMPTS,
+  shouldReloadChainForHydratedRadius,
+} from './hooks/usePreferencesSync.js';
 import { getEffectiveWatchlistSymbols } from './components/WatchlistPane.js';
 import {
   makeOptionInstrumentKey,
@@ -685,5 +691,288 @@ describe('UI modal & ticket audit regressions (Findings #24, #25, #29)', () => {
     expect(tosSrc).toContain('const latestChain = activeChainNormRef.current;');
     expect(tosSrc).toContain('prevChainSymRef.current = latestChain;');
     expect(tosSrc).toContain('setLinkedSymbol(latestChain);');
+  });
+
+  it('Round-2 P1 #1: dispatchUnlockReconciling routes eq:<SYMBOL> to unlockEquitySymbol and optionIds to unlockReconciling', async () => {
+    expect(parseEquityUnlockSymbol('eq:AAPL')).toBe('AAPL');
+    expect(parseEquityUnlockSymbol('EQ:brk.b')).toBe('BRK.B');
+    expect(parseEquityUnlockSymbol('opt-spy-550c')).toBeNull();
+    expect(parseEquityUnlockSymbol('eq:')).toBeNull();
+
+    const unlockEquitySymbol = vi.fn(async () => ({ ok: true, unlockedCount: 1 }));
+    const unlockReconciling = vi.fn(async () => ({ ok: true }));
+
+    const eqRes = await dispatchUnlockReconciling(
+      { unlockEquitySymbol, unlockReconciling },
+      'eq:nvda',
+      'ord-eq-1',
+    );
+    expect(eqRes).toEqual({ isEquity: true, symbol: 'NVDA' });
+    expect(unlockEquitySymbol).toHaveBeenCalledWith('NVDA', 'ord-eq-1');
+    expect(unlockReconciling).not.toHaveBeenCalled();
+
+    const optRes = await dispatchUnlockReconciling(
+      { unlockEquitySymbol, unlockReconciling },
+      'opt-1234',
+      'ord-opt-1',
+    );
+    expect(optRes).toEqual({ isEquity: false, symbol: null });
+    expect(unlockReconciling).toHaveBeenCalledWith('opt-1234', 'ord-opt-1');
+  });
+
+  it('Round-2 P1 #4: SpreadBuilderModal computes spreadMinTicks via resolveSpreadMinTicks instead of hardcoding PENNY_MIN_TICKS', () => {
+    const modalSrc = readFileSync(resolve(srcDir, 'components', 'SpreadBuilderModal.tsx'), 'utf8');
+    expect(modalSrc).not.toContain('PENNY_MIN_TICKS');
+    expect(modalSrc).toContain('resolveSpreadMinTicks');
+    expect(modalSrc).toContain('stepPriceByTicks(limitPriceSubCents, -1, spreadMinTicks)');
+    expect(modalSrc).toContain('stepPriceByTicks(limitPriceSubCents, 1, spreadMinTicks)');
+    expect(modalSrc).not.toContain('if (manualPriceLocked || limitPriceSubCents <= 0 || liveLegs.length === 0) return;');
+    expect(modalSrc).toContain('computeComboQuotes(seeded, mt)');
+    expect(modalSrc).toContain('computeComboQuotes(presetLegs, mt)');
+    expect(modalSrc).toContain('computeComboQuotes(nextLegs, mt)');
+  });
+
+  it('Round-2 P1 #6A: createPreferenceFlushController retries failed PATCHes with bounded exponential backoff and cleans up on dispose/reset', async () => {
+    vi.useFakeTimers();
+    try {
+      expect(computePreferenceRetryDelayMs(0)).toBe(2_000);
+      expect(computePreferenceRetryDelayMs(1)).toBe(4_000);
+      expect(computePreferenceRetryDelayMs(2)).toBe(8_000);
+      expect(computePreferenceRetryDelayMs(3)).toBe(16_000);
+      expect(computePreferenceRetryDelayMs(4)).toBe(30_000);
+      expect(computePreferenceRetryDelayMs(10)).toBe(30_000);
+
+      let authenticated = true;
+      let calls = 0;
+      const received: Array<Record<string, unknown>> = [];
+      const patchPreferences = vi.fn(async (patch: Record<string, unknown>) => {
+        calls += 1;
+        received.push(patch);
+        if (calls <= 2) {
+          throw new Error(`transient failure #${calls}`);
+        }
+        return { ok: true };
+      });
+      const patchPreferencesKeepalive = vi.fn();
+
+      const ctrl = createPreferenceFlushController({
+        canFlush: () => authenticated,
+        patchPreferences,
+        patchPreferencesKeepalive,
+        debounceMs: 150,
+      });
+
+      ctrl.enqueue({ workspaceView: 'tos' });
+      ctrl.scheduleFlush();
+
+      // 150ms debounce fires attempt #1 -> fails
+      await vi.advanceTimersByTimeAsync(150);
+      expect(patchPreferences).toHaveBeenCalledTimes(1);
+      expect(ctrl.getPendingSnapshot()).toEqual({ workspaceView: 'tos' });
+
+      // Attempt #2 fires after 2,000ms -> fails
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(patchPreferences).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(patchPreferences).toHaveBeenCalledTimes(2);
+
+      // Attempt #3 fires after 4,000ms -> succeeds & resets pending + backoff
+      await vi.advanceTimersByTimeAsync(3_999);
+      expect(patchPreferences).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(patchPreferences).toHaveBeenCalledTimes(3);
+      expect(received[2]).toEqual({ workspaceView: 'tos' });
+      expect(ctrl.getPendingSnapshot()).toEqual({});
+
+      // Subsequent failure starts fresh at 2,000ms (backoff reset after success) and respects dispose
+      patchPreferences.mockRejectedValueOnce(new Error('offline'));
+      ctrl.enqueue({ soundEnabled: false });
+      ctrl.scheduleFlush();
+      await vi.advanceTimersByTimeAsync(150);
+      expect(patchPreferences).toHaveBeenCalledTimes(4);
+      expect(ctrl.getPendingSnapshot()).toEqual({ soundEnabled: false });
+
+      // Disposing clears pending retry timer and flushes via keepalive
+      ctrl.dispose();
+      expect(patchPreferencesKeepalive).toHaveBeenCalledWith({ soundEnabled: false });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(patchPreferences).toHaveBeenCalledTimes(4);
+
+      // Auth logout during retry stops retrying
+      const failAlways = vi.fn(async () => {
+        throw new Error('down');
+      });
+      const ctrl2 = createPreferenceFlushController({
+        canFlush: () => authenticated,
+        patchPreferences: failAlways,
+        patchPreferencesKeepalive: vi.fn(),
+        debounceMs: 150,
+      });
+      ctrl2.enqueue({ privacyMode: true });
+      ctrl2.scheduleFlush();
+      await vi.advanceTimersByTimeAsync(150);
+      expect(failAlways).toHaveBeenCalledTimes(1);
+      authenticated = false;
+      ctrl2.reset();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(failAlways).toHaveBeenCalledTimes(1);
+
+      // Caps retry attempts at PREFERENCE_RETRY_MAX_ATTEMPTS
+      authenticated = true;
+      const failCap = vi.fn(async () => {
+        throw new Error('permanent');
+      });
+      const ctrl3 = createPreferenceFlushController({
+        canFlush: () => authenticated,
+        patchPreferences: failCap,
+        patchPreferencesKeepalive: vi.fn(),
+        debounceMs: 150,
+      });
+      ctrl3.enqueue({ strikeRadius: 12 });
+      ctrl3.scheduleFlush();
+      await vi.advanceTimersByTimeAsync(150 + 500_000);
+      expect(failCap).toHaveBeenCalledTimes(1 + PREFERENCE_RETRY_MAX_ATTEMPTS);
+      ctrl3.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('Round-2 review #1: createPreferenceFlushController prevents failed ARMED_ONE_CLICK PATCH from resurrecting after deleteKeys, serializes overlapping edits, and isolates reset() generations', async () => {
+    vi.useFakeTimers();
+    try {
+      const makeDeferred = <T,>() => {
+        let resolve!: (val: T) => void;
+        let reject!: (err: unknown) => void;
+        const promise = new Promise<T>((res, rej) => {
+          resolve = res;
+          reject = rej;
+        });
+        return { promise, resolve, reject };
+      };
+
+      // (a) Failed ARMED_ONE_CLICK PATCH after deleteKeys() from flushSafetyDisarm MUST NOT resurrect ARMED_ONE_CLICK
+      const defArm = makeDeferred<unknown>();
+      const patch1 = vi.fn(() => defArm.promise);
+      const ctrlA = createPreferenceFlushController({
+        canFlush: () => true,
+        patchPreferences: patch1,
+        patchPreferencesKeepalive: vi.fn(),
+        debounceMs: 150,
+      });
+      ctrlA.enqueue({ safetyMode: 'ARMED_ONE_CLICK', directFireEnabled: true, soundEnabled: false });
+      ctrlA.scheduleFlush();
+      await vi.advanceTimersByTimeAsync(150);
+      expect(patch1).toHaveBeenCalledTimes(1);
+
+      // User disarms to SAFE while ARMED_ONE_CLICK PATCH is still in-flight
+      ctrlA.deleteKeys(['safetyMode', 'armedExpiresAtMs', 'directFireEnabled']);
+
+      // In-flight ARMED_ONE_CLICK PATCH now rejects
+      defArm.reject(new Error('network blip'));
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // safetyMode & directFireEnabled MUST NOT be resurrected; only untouched soundEnabled retries!
+      expect(ctrlA.getPendingSnapshot()).toEqual({ soundEnabled: false });
+      patch1.mockResolvedValueOnce({ ok: true });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(patch1).toHaveBeenCalledTimes(2);
+      expect(patch1).toHaveBeenLastCalledWith({ soundEnabled: false });
+      ctrlA.dispose();
+
+      // (b) Overlapping edits serialize cleanly (at most 1 PATCH in-flight) without losing newer values
+      const defFirst = makeDeferred<unknown>();
+      const defSecond = makeDeferred<unknown>();
+      let callCount = 0;
+      const sentPayloads: Array<Record<string, unknown>> = [];
+      const patch2 = vi.fn((payload: Record<string, unknown>) => {
+        callCount += 1;
+        sentPayloads.push(payload);
+        return callCount === 1 ? defFirst.promise : defSecond.promise;
+      });
+      const ctrlB = createPreferenceFlushController({
+        canFlush: () => true,
+        patchPreferences: patch2,
+        patchPreferencesKeepalive: vi.fn(),
+        debounceMs: 150,
+      });
+      ctrlB.enqueue({ strikeRadius: 12 });
+      ctrlB.scheduleFlush();
+      await vi.advanceTimersByTimeAsync(150);
+      expect(patch2).toHaveBeenCalledTimes(1);
+
+      // User edits strikeRadius again while #1 is still in-flight
+      ctrlB.enqueue({ strikeRadius: 20, workspaceView: 'tos' });
+      ctrlB.scheduleFlush();
+      // Even after debounce fires, #2 does NOT overlap with in-flight #1
+      await vi.advanceTimersByTimeAsync(500);
+      expect(patch2).toHaveBeenCalledTimes(1);
+
+      // #1 rejects -> MUST NOT overwrite newer strikeRadius: 20 with stale 12, and drains #2 cleanly!
+      defFirst.reject(new Error('stale fail'));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(ctrlB.getPendingSnapshot()).toEqual({ strikeRadius: 20, workspaceView: 'tos' });
+      await vi.advanceTimersByTimeAsync(150);
+      expect(patch2).toHaveBeenCalledTimes(2);
+      expect(sentPayloads[1]).toEqual({ strikeRadius: 20, workspaceView: 'tos' });
+      defSecond.resolve({ ok: true });
+      await Promise.resolve();
+      expect(ctrlB.getPendingSnapshot()).toEqual({});
+      ctrlB.dispose();
+
+      // (c) reset() bumps generation so pre-logout in-flight PATCH cannot resurrect keys after re-login
+      let authed = true;
+      const defPreLogout = makeDeferred<unknown>();
+      const patch3 = vi.fn(() => defPreLogout.promise);
+      const ctrlC = createPreferenceFlushController({
+        canFlush: () => authed,
+        patchPreferences: patch3,
+        patchPreferencesKeepalive: vi.fn(),
+        debounceMs: 150,
+      });
+      ctrlC.enqueue({ safetyMode: 'ARMED_ONE_CLICK' });
+      ctrlC.scheduleFlush();
+      await vi.advanceTimersByTimeAsync(150);
+      expect(patch3).toHaveBeenCalledTimes(1);
+
+      // Logout -> reset() -> re-login
+      authed = false;
+      ctrlC.reset();
+      authed = true;
+
+      // Stale pre-logout PATCH rejects AFTER re-login -> MUST be completely ignored!
+      defPreLogout.reject(new Error('401 session expired'));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(ctrlC.getPendingSnapshot()).toEqual({});
+
+      // New session edits work cleanly (inFlight was reset cleanly by generation bump)
+      patch3.mockResolvedValueOnce({ ok: true });
+      ctrlC.enqueue({ soundEnabled: true });
+      ctrlC.scheduleFlush();
+      await vi.advanceTimersByTimeAsync(150);
+      expect(patch3).toHaveBeenCalledTimes(2);
+      expect(patch3).toHaveBeenLastCalledWith({ soundEnabled: true });
+      ctrlC.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('Round-2 P1 #6B: shouldReloadChainForHydratedRadius skips redundant cold-load ALL reload when curChain.strikeRadius >= hydratedRadius', () => {
+    // Authoritative strikeRadius=50 (ALL) already loaded by server -> skip reload!
+    expect(shouldReloadChainForHydratedRadius({ strikeRadius: 50, strikes: new Array(18) }, 50)).toBe(false);
+    // Authoritative strikeRadius=20 already >= hydratedRadius=20 even on sparse 15-strike chain -> skip reload!
+    expect(shouldReloadChainForHydratedRadius({ strikeRadius: 20, strikes: new Array(15) }, 20)).toBe(false);
+    // Authoritative strikeRadius=20 already >= hydratedRadius=12 -> skip reload!
+    expect(shouldReloadChainForHydratedRadius({ strikeRadius: 20, strikes: new Array(41) }, 12)).toBe(false);
+    // Authoritative strikeRadius=12 < hydratedRadius=50 -> MUST reload!
+    expect(shouldReloadChainForHydratedRadius({ strikeRadius: 12, strikes: new Array(25) }, 50)).toBe(true);
+    // Legacy snapshot without strikeRadius falls back to strike count / ALL heuristic
+    expect(shouldReloadChainForHydratedRadius({ strikes: new Array(150) }, 50)).toBe(true);
+    expect(shouldReloadChainForHydratedRadius({ strikes: new Array(25) }, 12)).toBe(false);
+    expect(shouldReloadChainForHydratedRadius({ strikes: new Array(13) }, 12)).toBe(true);
   });
 });

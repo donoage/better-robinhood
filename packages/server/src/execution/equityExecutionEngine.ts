@@ -32,6 +32,7 @@ import {
   equityInstrumentKey,
   evaluateEquityOrderGuards,
   isEquityBrokerOrderOpen,
+  sumOpenWorkingEquitySellQty,
   type EquityQuoteSnapshot,
 } from './equityGuardrails.js';
 import {
@@ -554,6 +555,19 @@ export class EquityExecutionEngine {
 
   private readonly activeReconciles = new Set<string>();
   private startupReconciling = false;
+  private externalStartupReconciling = false;
+
+  private isStartupReconciling(): boolean {
+    return this.startupReconciling || this.externalStartupReconciling;
+  }
+
+  beginStartupReconciling(): void {
+    this.externalStartupReconciling = true;
+  }
+
+  endStartupReconciling(): void {
+    this.externalStartupReconciling = false;
+  }
 
   /**
    * Startup recovery for in-flight equity orders (`SUBMITTING` / `RECONCILING` / `CANCEL_REQUESTED`),
@@ -607,7 +621,7 @@ export class EquityExecutionEngine {
    * Periodic sweep for equity orders stuck in `RECONCILING` for >= minAgeMs.
    */
   async retryStuckReconcilingOrders(minAgeMs = 10_000): Promise<void> {
-    if (this.startupReconciling || this.mcpClient.getTransportState() !== 'READY') {
+    if (this.isStartupReconciling() || this.mcpClient.getTransportState() !== 'READY') {
       return;
     }
     const now = this.clock.now();
@@ -951,18 +965,26 @@ export class EquityExecutionEngine {
     ];
     this.setEquityOrders(nextOrders);
 
+    const sym = brokerOrder.symbol.trim().toUpperCase();
+    const workingCloseQty = sumOpenWorkingEquitySellQty(
+      nextOrders,
+      sym,
+      undefined,
+      brokerOrder.accountNumber,
+    );
     const deltaFill = Number(Math.max(0, brokerOrder.processedQuantity - previousFilledQty).toFixed(6));
+    const currentPositions = this.getEquityPositions();
+    const idx = currentPositions.findIndex(
+      (p) => p.accountNumber === brokerOrder.accountNumber && p.symbol.trim().toUpperCase() === sym,
+    );
+
     if (deltaFill > 0) {
-      const sym = brokerOrder.symbol.trim().toUpperCase();
       const fillPx =
         brokerOrder.averageFillPriceSubCents ??
         brokerOrder.limitPriceSubCents ??
         this.getEquityQuote(sym)?.lastPriceSubCents ??
         0;
-      const positions = [...this.getEquityPositions()];
-      const idx = positions.findIndex(
-        (p) => p.accountNumber === brokerOrder.accountNumber && p.symbol.trim().toUpperCase() === sym,
-      );
+      const positions = [...currentPositions];
       if (brokerOrder.side === 'buy') {
         if (idx >= 0) {
           const cur = positions[idx]!;
@@ -977,8 +999,9 @@ export class EquityExecutionEngine {
           positions[idx] = {
             ...cur,
             quantity: newQty,
+            workingCloseQty,
             availableQty: Number(
-              Math.max(0, newQty - (cur.workingCloseQty ?? 0) - (cur.collateralHeldQty ?? 0)).toFixed(6),
+              Math.max(0, newQty - workingCloseQty - (cur.collateralHeldQty ?? 0)).toFixed(6),
             ),
             averageCostSubCents: newAvg,
             marketValueCents: mv,
@@ -994,8 +1017,8 @@ export class EquityExecutionEngine {
             symbol: sym,
             instrumentId: brokerOrder.instrumentId ?? null,
             quantity: deltaFill,
-            availableQty: deltaFill,
-            workingCloseQty: 0,
+            availableQty: Number(Math.max(0, deltaFill - workingCloseQty).toFixed(6)),
+            workingCloseQty,
             collateralHeldQty: 0,
             pendingOptionsEventsQty: 0,
             averageCostSubCents: fillPx,
@@ -1021,8 +1044,9 @@ export class EquityExecutionEngine {
           positions[idx] = {
             ...cur,
             quantity: rem,
+            workingCloseQty,
             availableQty: Number(
-              Math.max(0, rem - (cur.workingCloseQty ?? 0) - (cur.collateralHeldQty ?? 0)).toFixed(6),
+              Math.max(0, rem - workingCloseQty - (cur.collateralHeldQty ?? 0)).toFixed(6),
             ),
             marketValueCents: mv,
             totalPnlCents: totalPnl,
@@ -1031,6 +1055,20 @@ export class EquityExecutionEngine {
         }
       }
       this.setEquityPositions(positions);
+    } else if (idx >= 0) {
+      const cur = currentPositions[idx]!;
+      const nextAvailableQty = Number(
+        Math.max(0, cur.quantity - workingCloseQty - (cur.collateralHeldQty ?? 0)).toFixed(6),
+      );
+      if (cur.workingCloseQty !== workingCloseQty || cur.availableQty !== nextAvailableQty) {
+        const positions = [...currentPositions];
+        positions[idx] = {
+          ...cur,
+          workingCloseQty,
+          availableQty: nextAvailableQty,
+        };
+        this.setEquityPositions(positions);
+      }
     }
     this.onOptimisticStateChanged?.();
   }
@@ -1088,7 +1126,7 @@ export class EquityExecutionEngine {
     idempotentReplay: boolean;
     latencyMs: number;
   }> {
-    if (this.startupReconciling) {
+    if (this.isStartupReconciling()) {
       throw new ExecutionError(
         'Startup reconciliation in progress; trading temporarily locked until complete',
         'STARTUP_RECONCILING',
@@ -3806,9 +3844,15 @@ export class EquityExecutionEngine {
     }
   }
 
-  unlockSymbol(symbol: string, accountNumber: string): number {
+  unlockSymbol(
+    symbol: string,
+    accountNumber: string,
+    reason?: string,
+    specificOrderId?: string,
+  ): number {
     const symUpper = symbol.trim().toUpperCase();
     const key = equityInstrumentKey(symUpper);
+    const cleanReason = reason?.trim() || 'Manually unlocked by trader';
     const now = this.clock.now();
     const correlationId = randomUUID();
     const unlockedOrders: LocalOrderRecord[] = [];
@@ -3816,11 +3860,12 @@ export class EquityExecutionEngine {
 
     this.ledger.runInTransaction(() => {
       const locks = this.ledger.findLockingOrdersByOptionId(key, undefined, accountNumber);
-      for (const lo of locks) {
+      const targets = specificOrderId ? locks.filter((o) => o.id === specificOrderId) : locks;
+      for (const lo of targets) {
         if (!CONTRACT_LOCKING_STATES.has(lo.state)) continue;
         const updated = this.ledger.updateOrder(lo.id, {
           state: 'NOT_FOUND_EXPIRED',
-          rejectReason: 'Manually unlocked by trader',
+          rejectReason: cleanReason,
           updatedAtMs: now,
         });
         if (updated) {
@@ -3834,35 +3879,41 @@ export class EquityExecutionEngine {
               symbol: symUpper,
               accountNumber: lo.accountNumber,
               previousState: lo.state,
+              reason: cleanReason,
             },
           });
           unlockedOrders.push(updated);
         }
       }
 
-      const stuckSagas = this.ledger.listActiveSagasForOption(key, accountNumber);
-      for (const saga of stuckSagas) {
-        this.ledger.updateSaga(saga.id, {
-          state: 'ABORTED',
-          context: { ...saga.context, manualUnlockReason: 'Manually unlocked by trader' },
-          updatedAtMs: now,
-        });
-        this.ledger.appendAuditEvent({
-          tsMs: now,
-          eventType: 'EQUITY_SAGA_FORCE_UNLOCKED',
-          correlationId,
-          refId: null,
-          orderId: null,
-          payload: {
-            symbol: symUpper,
-            optionId: key,
-            accountNumber,
-            sagaId: saga.id,
-            sagaType: saga.sagaType,
-            reason: 'Manually unlocked by trader',
-          },
-        });
-        abortedSagasCount += 1;
+      const remainingLocks = specificOrderId
+        ? this.ledger.findLockingOrdersByOptionId(key, undefined, accountNumber)
+        : [];
+      if (!specificOrderId || remainingLocks.length === 0) {
+        const stuckSagas = this.ledger.listActiveSagasForOption(key, accountNumber);
+        for (const saga of stuckSagas) {
+          this.ledger.updateSaga(saga.id, {
+            state: 'ABORTED',
+            context: { ...saga.context, manualUnlockReason: cleanReason },
+            updatedAtMs: now,
+          });
+          this.ledger.appendAuditEvent({
+            tsMs: now,
+            eventType: 'EQUITY_SAGA_FORCE_UNLOCKED',
+            correlationId,
+            refId: null,
+            orderId: null,
+            payload: {
+              symbol: symUpper,
+              optionId: key,
+              accountNumber,
+              sagaId: saga.id,
+              sagaType: saga.sagaType,
+              reason: cleanReason,
+            },
+          });
+          abortedSagasCount += 1;
+        }
       }
     });
 

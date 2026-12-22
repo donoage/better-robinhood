@@ -4343,5 +4343,213 @@ describe('TriggerEngine (Underlying Price Exits & OCO Brackets)', () => {
 
       ledger.close();
     });
+
+    it('coalesces simultaneous same-symbol same-account same-style equity EXIT triggers into ONE combined order with atomic firedRefId and OCO sibling cancellation', async () => {
+      const clock = new FakeClock(Date.UTC(2026, 5, 16, 15, 0, 0)); // Tue 11:00 ET
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+
+      const eqPos = {
+        accountNumber: 'RH-AG-4821',
+        symbol: 'NVDA',
+        quantity: 100,
+        availableQty: 100,
+        workingCloseQty: 0,
+        collateralHeldQty: 0,
+        pendingOptionsEventsQty: 0,
+        averageCostSubCents: 1_200_000,
+        lastPriceSubCents: 1_250_000,
+        bidSubCents: 1_249_500,
+        askSubCents: 1_250_500,
+        dayPnlCents: 0,
+        totalPnlCents: 500_000,
+        totalPnlPct: 4.17,
+        marketValueCents: 1_250_000,
+        tradable: true,
+      };
+
+      const submitEquityOrder = vi.fn(
+        async (req: { refId: string; intent: { quantity: number; symbol: string } }) => ({
+          order: {
+            id: 'eq-coalesced-ord-1',
+            refId: req.refId,
+            payloadHash: 'hash-eq-coal-1',
+            brokerOrderId: 'brk-eq-coal-1',
+            parentOrderId: null,
+            sagaId: null,
+            accountNumber: 'RH-AG-4821',
+            assetClass: 'equity' as const,
+            symbol: req.intent.symbol,
+            optionId: `eq:${req.intent.symbol}`,
+            contractLabel: `${req.intent.symbol} ${req.intent.quantity}sh`,
+            action: 'STC' as const,
+            orderType: 'smart_chase' as const,
+            side: 'sell' as const,
+            positionEffect: 'close' as const,
+            quantity: req.intent.quantity,
+            filledQuantity: req.intent.quantity,
+            limitPriceSubCents: 1_100_000,
+            multiplier: 1,
+            state: 'FILLED' as const,
+            rejectReason: null,
+            createdAtMs: clock.now(),
+            updatedAtMs: clock.now(),
+          },
+          brokerOrder: null,
+          evaluation: { allowed: true, checks: [] },
+          idempotentReplay: false,
+          latencyMs: 12,
+        }),
+      );
+      const flattenEquityPosition = vi.fn();
+
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: makeMockExec().engine,
+        equityExecutionEngine: { submitEquityOrder, flattenEquityPosition } as never,
+        clock,
+        ignoreMarketClosed: true,
+        getEquityPositions: () => [eqPos],
+      });
+
+      // Two separate OCO brackets on NVDA (40sh stop @ $120 + TP @ $140, and 60sh stop @ $118 + TP @ $145)
+      const [tp1, sl1] = te.createTriggers(
+        {
+          accountNumber: eqPos.accountNumber,
+          assetClass: 'equity',
+          symbol: 'NVDA',
+          exitStyle: 'SMART',
+          quantity: 40,
+          exitPercent: 40,
+          confirmTicks: 1,
+          takeProfitUnderlyingSubCents: 1_400_000,
+          stopLossUnderlyingSubCents: 1_200_000,
+        },
+        [],
+        1_250_000,
+      );
+      const [tp2, sl2] = te.createTriggers(
+        {
+          accountNumber: eqPos.accountNumber,
+          assetClass: 'equity',
+          symbol: 'NVDA',
+          exitStyle: 'SMART',
+          quantity: 60,
+          exitPercent: 60,
+          confirmTicks: 1,
+          takeProfitUnderlyingSubCents: 1_450_000,
+          stopLossUnderlyingSubCents: 1_180_000,
+        },
+        [],
+        1_250_000,
+      );
+
+      // Gap-down to $110 breaches BOTH stops simultaneously
+      await te.evaluateTick(new Map([['NVDA', 1_100_000]]), [], livePolicy, eqPos.accountNumber, 'tick-gap-1');
+
+      // Executed as ONE combined 100-share exit order (never two racing orders / never 2nd FAILED)
+      expect(submitEquityOrder).toHaveBeenCalledTimes(1);
+      expect(flattenEquityPosition).not.toHaveBeenCalled();
+      expect(submitEquityOrder.mock.calls[0]![0].intent.quantity).toBe(100);
+
+      const finalSl1 = ledger.findPriceTriggerById(sl1!.id)!;
+      const finalSl2 = ledger.findPriceTriggerById(sl2!.id)!;
+      const finalTp1 = ledger.findPriceTriggerById(tp1!.id)!;
+      const finalTp2 = ledger.findPriceTriggerById(tp2!.id)!;
+
+      expect(finalSl1.status).toBe('EXECUTED');
+      expect(finalSl2.status).toBe('EXECUTED');
+      expect(finalSl1.firedOrderId).toBe('eq-coalesced-ord-1');
+      expect(finalSl2.firedOrderId).toBe('eq-coalesced-ord-1');
+      // Shared firedRefId persisted atomically on both coalesced triggers
+      expect(finalSl1.firedRefId).toBeTruthy();
+      expect(finalSl2.firedRefId).toBe(finalSl1.firedRefId);
+      // Both OCO take-profit siblings cancelled atomically
+      expect(finalTp1.status).toBe('CANCELLED_OCO');
+      expect(finalTp2.status).toBe('CANCELLED_OCO');
+
+      ledger.close();
+    });
+
+    it('re-arms ALL coalesced equity EXIT triggers and restores ALL cancelled OCO siblings on transient pre-submit error', async () => {
+      const clock = new FakeClock(Date.UTC(2026, 5, 16, 15, 0, 0));
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+
+      const eqPos = {
+        accountNumber: 'RH-AG-4821',
+        symbol: 'NVDA',
+        quantity: 50,
+        availableQty: 50,
+        workingCloseQty: 0,
+        collateralHeldQty: 0,
+        pendingOptionsEventsQty: 0,
+        averageCostSubCents: 1_200_000,
+        lastPriceSubCents: 1_250_000,
+        bidSubCents: 1_249_500,
+        askSubCents: 1_250_500,
+        dayPnlCents: 0,
+        totalPnlCents: 250_000,
+        totalPnlPct: 4.17,
+        marketValueCents: 625_000,
+        tradable: true,
+      };
+
+      const submitEquityOrder = vi.fn(async () => {
+        throw new ExecutionError('Quote temporarily stale', 'QUOTE_STALE', 503);
+      });
+
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: makeMockExec().engine,
+        equityExecutionEngine: { submitEquityOrder, flattenEquityPosition: vi.fn() } as never,
+        clock,
+        ignoreMarketClosed: true,
+        getEquityPositions: () => [eqPos],
+      });
+
+      const [tp1, sl1] = te.createTriggers(
+        {
+          accountNumber: eqPos.accountNumber,
+          assetClass: 'equity',
+          symbol: 'NVDA',
+          exitStyle: 'SMART',
+          quantity: 20,
+          exitPercent: 40,
+          confirmTicks: 1,
+          takeProfitUnderlyingSubCents: 1_400_000,
+          stopLossUnderlyingSubCents: 1_200_000,
+        },
+        [],
+        1_250_000,
+      );
+      const [tp2, sl2] = te.createTriggers(
+        {
+          accountNumber: eqPos.accountNumber,
+          assetClass: 'equity',
+          symbol: 'NVDA',
+          exitStyle: 'SMART',
+          quantity: 30,
+          exitPercent: 60,
+          confirmTicks: 1,
+          takeProfitUnderlyingSubCents: 1_450_000,
+          stopLossUnderlyingSubCents: 1_180_000,
+        },
+        [],
+        1_250_000,
+      );
+
+      await te.evaluateTick(new Map([['NVDA', 1_100_000]]), [], livePolicy, eqPos.accountNumber, 'tick-gap-2');
+
+      expect(submitEquityOrder).toHaveBeenCalledTimes(1);
+      expect(ledger.findPriceTriggerById(sl1!.id)?.status).toBe('ARMED');
+      expect(ledger.findPriceTriggerById(sl2!.id)?.status).toBe('ARMED');
+      expect(ledger.findPriceTriggerById(sl1!.id)?.firedRefId ?? null).toBeNull();
+      expect(ledger.findPriceTriggerById(sl2!.id)?.firedRefId ?? null).toBeNull();
+      expect(ledger.findPriceTriggerById(tp1!.id)?.status).toBe('ARMED');
+      expect(ledger.findPriceTriggerById(tp2!.id)?.status).toBe('ARMED');
+
+      ledger.close();
+    });
   });
 });

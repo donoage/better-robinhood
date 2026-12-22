@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import type { IRange, LogicalRange, Time } from 'lightweight-charts';
 import {
@@ -20,6 +23,7 @@ import {
 } from './chartsAndAnalytics';
 import {
   canMutateLiveCandle,
+  computePreservedLogicalRangeAfterSetData,
   computeSyncedLogicalRange,
   EXCLUDE_FROM_PRICE_AUTOSCALE,
   getLiveRolloverBucketSec,
@@ -380,5 +384,114 @@ describe('computeIntradayVwap — DST transitions, 34k-bar throughput & O(1) inc
     expect(macdRollStep.macd).toBeCloseTo(macdRollFull.macd, 10);
     expect(macdRollStep.signal).toBeCloseTo(macdRollFull.signal, 10);
     expect(macdRollStep.histogram).toBeCloseTo(macdRollFull.histogram, 10);
+  });
+});
+
+describe('Round-2 P1 #5: computePreservedLogicalRangeAfterSetData (TosChartTile + MultiChartTile)', () => {
+  const makeBarsFrom = (startSec: number, count: number, stepSec = 300): CandleBar[] =>
+    Array.from({ length: count }, (_, idx) => makeBar(startSec + idx * stepSec, 100 + idx * 0.1));
+
+  it('shifts pinned-near-live viewport by newBarsLen - prevBarsLen on live append AND background backfill', () => {
+    const startSec = 1_700_000_000;
+    // Live append (+1 bar) while pinned near live (to = 105 >= 100 - 2)
+    const appended = makeBarsFrom(startSec, 101);
+    expect(
+      computePreservedLogicalRangeAfterSetData({
+        prevBarsLen: 100,
+        prevFirstBarTimeSec: startSec,
+        newBars: appended,
+        curRange: { from: 0, to: 105 } as LogicalRange,
+      }),
+    ).toEqual({ from: 1, to: 106 });
+
+    // Background historical backfill (+200 older bars prepended) while pinned near live
+    const backfilled = makeBarsFrom(startSec - 200 * 300, 300);
+    expect(
+      computePreservedLogicalRangeAfterSetData({
+        prevBarsLen: 100,
+        prevFirstBarTimeSec: startSec,
+        newBars: backfilled,
+        curRange: { from: 10, to: 105 } as LogicalRange,
+      }),
+    ).toEqual({ from: 210, to: 305 });
+
+    // Bar-count shrink 100 -> 10 while pinned near live: clamps from to -1 (no huge left blank void) and keeps right padding
+    const shrunk10 = makeBarsFrom(startSec + 90 * 300, 10);
+    expect(
+      computePreservedLogicalRangeAfterSetData({
+        prevBarsLen: 100,
+        prevFirstBarTimeSec: startSec,
+        newBars: shrunk10,
+        curRange: { from: 0, to: 105 } as LogicalRange,
+      }),
+    ).toEqual({ from: -1, to: 15 });
+
+    // Extreme bar-count shrink 100 -> 1 (with to = 98 >= 100 - 2): clamps to >= 0 (never negative blank screen!) and from >= -1
+    const shrunk1 = makeBarsFrom(startSec + 99 * 300, 1);
+    const range1 = computePreservedLogicalRangeAfterSetData({
+      prevBarsLen: 100,
+      prevFirstBarTimeSec: startSec,
+      newBars: shrunk1,
+      curRange: { from: 0, to: 98 } as LogicalRange,
+    });
+    expect(range1).toEqual({ from: -1, to: 0 });
+    expect(range1!.to).toBeGreaterThanOrEqual(0);
+    expect(range1!.from).toBeGreaterThanOrEqual(-1);
+
+    // 100 -> 1 shrink with standard right padding (+6) preserves padding without left void
+    expect(
+      computePreservedLogicalRangeAfterSetData({
+        prevBarsLen: 100,
+        prevFirstBarTimeSec: startSec,
+        newBars: shrunk1,
+        curRange: { from: 20, to: 105 } as LogicalRange,
+      }),
+    ).toEqual({ from: -1, to: 6 });
+  });
+
+  it('shifts scrolled-back viewport by prependedCount on background backfill and stays put on live right-edge appends', () => {
+    const startSec = 1_700_000_000;
+    const scrolledRange = { from: 15, to: 65 } as LogicalRange; // to=65 < 100-2
+
+    // Live append at right edge (0 older bars prepended) -> returns null (viewport stays locked on bars 15..65)
+    const liveAppended = makeBarsFrom(startSec, 102);
+    expect(
+      computePreservedLogicalRangeAfterSetData({
+        prevBarsLen: 100,
+        prevFirstBarTimeSec: startSec,
+        newBars: liveAppended,
+        curRange: scrolledRange,
+      }),
+    ).toBeNull();
+
+    // Background backfill prepends 250 older bars before prevFirstBarTimeSec -> shifts both from & to by +250!
+    const backfilled = makeBarsFrom(startSec - 250 * 300, 352);
+    expect(
+      computePreservedLogicalRangeAfterSetData({
+        prevBarsLen: 100,
+        prevFirstBarTimeSec: startSec,
+        newBars: backfilled,
+        curRange: scrolledRange,
+      }),
+    ).toEqual({ from: 265, to: 315 });
+
+    // Completely disjoint older dataset (no bar >= prevFirstBarTimeSec) -> returns null (never shifts off-range)
+    const disjointOlder = makeBarsFrom(startSec - 500 * 300, 50);
+    expect(
+      computePreservedLogicalRangeAfterSetData({
+        prevBarsLen: 100,
+        prevFirstBarTimeSec: startSec,
+        newBars: disjointOlder,
+        curRange: scrolledRange,
+      }),
+    ).toBeNull();
+  });
+
+  it('wires computePreservedLogicalRangeAfterSetData into both TosChartTile and MultiChartTile', () => {
+    const libDir = dirname(fileURLToPath(import.meta.url));
+    const tosTileSrc = readFileSync(resolve(libDir, '..', 'components', 'TosChartTile.tsx'), 'utf8');
+    const multiTileSrc = readFileSync(resolve(libDir, '..', 'components', 'MultiChartTile.tsx'), 'utf8');
+    expect(tosTileSrc).toContain('computePreservedLogicalRangeAfterSetData');
+    expect(multiTileSrc).toContain('computePreservedLogicalRangeAfterSetData');
   });
 });

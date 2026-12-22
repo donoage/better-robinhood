@@ -40,6 +40,7 @@ import {
 import {
   attachChartWheelInteractions,
   canMutateLiveCandle,
+  computePreservedLogicalRangeAfterSetData,
   computeSessionReferenceOpen,
   computeSyncedLogicalRange,
   EXCLUDE_FROM_PRICE_AUTOSCALE,
@@ -1454,16 +1455,20 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
 
     const contextKey = `${effectiveSeriesKey}:${interval}:${bounds}`;
     const isSameContext = fittedContextKeyRef.current === contextKey;
+    const prevBars = isSameContext ? barsRef.current : [];
     const prevBarsLen = isSameContext ? prevBarsLenRef.current : 0;
+    const prevFirstBarTimeSec = prevBars.length > 0 ? prevBars[0]!.timeSec : null;
     const newBarsLen = normalizedForSync.length;
     const curRangeBeforeSetData =
       isSameContext && prevBarsLen > 0 ? chart.timeScale().getVisibleLogicalRange() : null;
-    const wasPinnedNearLive = Boolean(
-      curRangeBeforeSetData &&
-        Number.isFinite(curRangeBeforeSetData.to) &&
-        prevBarsLen > 0 &&
-        curRangeBeforeSetData.to >= prevBarsLen - 2,
-    );
+    const preservedRange = isSameContext
+      ? computePreservedLogicalRangeAfterSetData({
+          prevBarsLen,
+          prevFirstBarTimeSec,
+          newBars: normalizedForSync,
+          curRange: curRangeBeforeSetData,
+        })
+      : null;
 
     suppressRangeEmitRef.current = true;
     try {
@@ -1478,19 +1483,10 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
         areaHydratedRef.current = false;
       }
       volumeSeries.setData(volumeData);
-      // Keep viewport pinned to live edge when new bars arrive on 15s/30s/1m/etc. charts
-      if (
-        isSameContext &&
-        wasPinnedNearLive &&
-        curRangeBeforeSetData &&
-        newBarsLen > prevBarsLen
-      ) {
-        const delta = newBarsLen - prevBarsLen;
+      // Preserve viewport both when pinned near live AND when scrolled back during background backfill
+      if (preservedRange) {
         try {
-          chart.timeScale().setVisibleLogicalRange({
-            from: curRangeBeforeSetData.from + delta,
-            to: curRangeBeforeSetData.to + delta,
-          });
+          chart.timeScale().setVisibleLogicalRange(preservedRange);
         } catch {
           // ignore transient range errors
         }

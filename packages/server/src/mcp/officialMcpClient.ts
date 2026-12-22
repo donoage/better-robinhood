@@ -799,6 +799,9 @@ export class OfficialRobinhoodMcpClient {
   private pinnedFingerprint: string | null = null;
   private serverClockOffsetMs = 0;
   private connectInFlight: Promise<SchemaValidationResult> | null = null;
+  private pendingClient: Client | null = null;
+  private pendingTransport: StreamableHTTPClientTransport | null = null;
+  private connectEpoch = 0;
   private readonly notifiedConnectPromises = new WeakSet<Promise<SchemaValidationResult>>();
 
   constructor(opts: OfficialMcpClientOptions) {
@@ -1031,10 +1034,13 @@ export class OfficialRobinhoodMcpClient {
   private async connectWithOrigin(fromScheduled: boolean): Promise<SchemaValidationResult> {
     let run = this.connectInFlight;
     if (!run) {
-      run = this.connectInternal().finally(() => {
-        this.connectInFlight = null;
+      const createdRun = this.connectInternal().finally(() => {
+        if (this.connectInFlight === createdRun) {
+          this.connectInFlight = null;
+        }
       });
-      this.connectInFlight = run;
+      this.connectInFlight = createdRun;
+      run = createdRun;
     }
     if (fromScheduled) {
       this.notifiedConnectPromises.add(run);
@@ -1054,18 +1060,25 @@ export class OfficialRobinhoodMcpClient {
 
   private async connectInternal(): Promise<SchemaValidationResult> {
     await this.disconnectInternal();
+    const myEpoch = this.connectEpoch;
     this.setTransportState('CONNECTING', 'Connecting to Robinhood MCP...');
 
     // Verify we have a valid or refreshable token before opening transport
     try {
       await this.oauthManager.getValidAccessToken();
     } catch (err) {
-      if (err instanceof AuthRequiredError) {
-        this.setTransportState('AUTH_REQUIRED', err.message);
-      } else {
-        this.setTransportState('DEGRADED', err instanceof Error ? err.message : String(err));
+      if (this.connectEpoch === myEpoch) {
+        if (err instanceof AuthRequiredError) {
+          this.setTransportState('AUTH_REQUIRED', err.message);
+        } else {
+          this.setTransportState('DEGRADED', err instanceof Error ? err.message : String(err));
+        }
       }
       throw err;
+    }
+
+    if (this.connectEpoch !== myEpoch) {
+      throw new Error('MCP connection aborted during disconnect');
     }
 
     const customFetch = this.createAuthenticatedFetch();
@@ -1089,8 +1102,24 @@ export class OfficialRobinhoodMcpClient {
       },
     );
 
+    this.pendingClient = client;
+    this.pendingTransport = transport;
+
     try {
       await client.connect(transport);
+      if (this.connectEpoch !== myEpoch) {
+        try {
+          await client.close();
+        } catch {
+          // ignore
+        }
+        try {
+          await transport.close();
+        } catch {
+          // ignore
+        }
+        throw new Error('MCP connection aborted during disconnect');
+      }
       this.client = client;
       this.transport = transport;
       if (transport.sessionId) {
@@ -1098,6 +1127,9 @@ export class OfficialRobinhoodMcpClient {
       }
 
       const listed = await client.listTools();
+      if (this.connectEpoch !== myEpoch) {
+        throw new Error('MCP connection aborted during disconnect');
+      }
       const validation = validateMcpToolsSchema(listed.tools ?? [], this.clock.now());
       this.lastSchemaValidation = validation;
       this.capabilities = validation.capabilities;
@@ -1145,13 +1177,18 @@ export class OfficialRobinhoodMcpClient {
       this.setTransportState('READY', null);
       return validation;
     } catch (err) {
-      await this.disconnectInternal();
-      if (err instanceof AuthRequiredError) {
-        this.setTransportState('AUTH_REQUIRED', err.message);
-      } else {
-        this.setTransportState('DEGRADED', err instanceof Error ? err.message : String(err));
+      if (this.connectEpoch === myEpoch) {
+        await this.disconnectInternal();
+        if (err instanceof AuthRequiredError) {
+          this.setTransportState('AUTH_REQUIRED', err.message);
+        } else {
+          this.setTransportState('DEGRADED', err instanceof Error ? err.message : String(err));
+        }
       }
       throw err;
+    } finally {
+      if (this.pendingClient === client) this.pendingClient = null;
+      if (this.pendingTransport === transport) this.pendingTransport = null;
     }
   }
 
@@ -1175,10 +1212,16 @@ export class OfficialRobinhoodMcpClient {
   }
 
   private async disconnectInternal(): Promise<void> {
+    this.connectEpoch += 1;
+    this.connectInFlight = null;
     const client = this.client;
     const transport = this.transport;
+    const pendingClient = this.pendingClient;
+    const pendingTransport = this.pendingTransport;
     this.client = null;
     this.transport = null;
+    this.pendingClient = null;
+    this.pendingTransport = null;
     this.sessionId = null;
     try {
       if (client) await client.close();
@@ -1186,7 +1229,17 @@ export class OfficialRobinhoodMcpClient {
       // ignore close errors
     }
     try {
+      if (pendingClient && pendingClient !== client) await pendingClient.close();
+    } catch {
+      // ignore close errors
+    }
+    try {
       if (transport) await transport.close();
+    } catch {
+      // ignore close errors
+    }
+    try {
+      if (pendingTransport && pendingTransport !== transport) await pendingTransport.close();
     } catch {
       // ignore close errors
     }

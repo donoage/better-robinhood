@@ -26,6 +26,26 @@ import { formatStrikeCompact, generateUuidV4 } from '../utils/format';
 import { soundEngine } from '../utils/soundEngine';
 
 const WORKING_STATES = WORKING_ORDER_STATE_SET;
+const EQUITY_OPTION_ID_RE = /^eq:([A-Z0-9._-]{1,16})$/i;
+
+export function parseEquityUnlockSymbol(optionId: string): string | null {
+  const match = EQUITY_OPTION_ID_RE.exec(optionId.trim());
+  return match ? match[1]!.toUpperCase() : null;
+}
+
+export async function dispatchUnlockReconciling(
+  api: Pick<typeof cockpitApi, 'unlockEquitySymbol' | 'unlockReconciling'>,
+  optionId: string,
+  orderId?: string,
+): Promise<{ isEquity: boolean; symbol: string | null }> {
+  const equitySymbol = parseEquityUnlockSymbol(optionId);
+  if (equitySymbol) {
+    await api.unlockEquitySymbol(equitySymbol, orderId);
+    return { isEquity: true, symbol: equitySymbol };
+  }
+  await api.unlockReconciling(optionId, orderId);
+  return { isEquity: false, symbol: null };
+}
 
 function formatFlattenToastDetail(
   res: {
@@ -1116,9 +1136,13 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
   const handleUnlockReconciling = useCallback(
     async (optionId: string, orderId?: string) => {
       try {
-        await cockpitApi.unlockReconciling(optionId, orderId);
+        const res = await dispatchUnlockReconciling(cockpitApi, optionId, orderId);
         soundEngine.playGlassyTick();
-        pushToast('success', 'Contract Unlocked', 'Manual verification recorded in audit ledger.');
+        pushToast(
+          'success',
+          res.isEquity && res.symbol ? `${res.symbol} Unlocked` : 'Contract Unlocked',
+          'Manual verification recorded in audit ledger.',
+        );
       } catch (err) {
         soundEngine.playReject();
         pushToast('error', 'Unlock Failed', formatErrorDetail(err));

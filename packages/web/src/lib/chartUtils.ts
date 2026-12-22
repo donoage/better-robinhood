@@ -547,3 +547,78 @@ export function computeSessionReferenceOpen(
   const firstOpen = bars[0]!.open;
   return Number.isFinite(firstOpen) && firstOpen > 0 ? firstOpen : null;
 }
+
+/**
+ * Computes the preserved visible logical range after `setData` replaces a chart's bar array
+ * within the same symbol/interval/bounds context.
+ *
+ * - If pinned near the live right edge (`curRange.to >= prevBarsLen - 2`): shifts both `from`
+ *   and `to` by `newBarsLen - prevBarsLen` so live appends and background historical backfills
+ *   keep the right edge anchored.
+ * - Otherwise (scrolled back in history): counts how many older bars were prepended strictly
+ *   before `prevFirstBarTimeSec` via binary search on ascending `newBars` and shifts both `from`
+ *   and `to` by `prependedCount` so background backfill never teleports the viewport into the past.
+ *
+ * Returns `null` when no range adjustment is needed.
+ */
+export function computePreservedLogicalRangeAfterSetData(params: {
+  prevBarsLen: number;
+  prevFirstBarTimeSec: number | null;
+  newBars: readonly Pick<CandleBar, 'timeSec'>[];
+  curRange: LogicalRange | null;
+}): { from: number; to: number } | null {
+  const { prevBarsLen, prevFirstBarTimeSec, newBars, curRange } = params;
+  const newBarsLen = newBars.length;
+  if (
+    prevBarsLen <= 0 ||
+    newBarsLen <= 0 ||
+    !curRange ||
+    !Number.isFinite(curRange.from) ||
+    !Number.isFinite(curRange.to)
+  ) {
+    return null;
+  }
+
+  const wasPinnedNearLive = curRange.to >= prevBarsLen - 2;
+  if (wasPinnedNearLive) {
+    const delta = newBarsLen - prevBarsLen;
+    if (delta === 0) return null;
+    if (delta < 0) {
+      const minTo = Math.max(0, newBarsLen - 1);
+      const nextTo = Math.max(minTo, curRange.to + delta);
+      const rawFrom = curRange.from + delta;
+      const nextFrom = curRange.from >= -1 ? Math.max(-1, rawFrom) : Math.max(curRange.from, rawFrom);
+      return {
+        from: nextFrom,
+        to: nextTo,
+      };
+    }
+    return {
+      from: curRange.from + delta,
+      to: curRange.to + delta,
+    };
+  }
+
+  if (prevFirstBarTimeSec === null || !Number.isFinite(prevFirstBarTimeSec)) {
+    return null;
+  }
+
+  let lo = 0;
+  let hi = newBarsLen;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (newBars[mid]!.timeSec < prevFirstBarTimeSec) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  const prependedCount = lo;
+  if (prependedCount <= 0 || prependedCount >= newBarsLen) {
+    return null;
+  }
+  return {
+    from: curRange.from + prependedCount,
+    to: curRange.to + prependedCount,
+  };
+}

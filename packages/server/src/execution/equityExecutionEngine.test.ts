@@ -1958,3 +1958,184 @@ describe('EquityExecutionEngine Round-2 audit fixes (C-1, H-1, H-4, H-6, M-2)', 
     ledger.close();
   });
 });
+
+describe('EquityExecutionEngine Round-2 P1 fixes', () => {
+  it('recalculates workingCloseQty and availableQty on EVERY order upsert including ACCEPTED_WORKING (deltaFill === 0) and cancel', async () => {
+    const clock = new FakeClock(1_700_000_000_000);
+    const ledger = createLiveLedger(clock.now());
+    const quote: EquityQuoteSnapshot = {
+      symbol: 'AAPL',
+      lastPriceSubCents: 2_000_000,
+      bidSubCents: 1_999_500,
+      askSubCents: 2_000_500,
+      quoteAsOfMs: clock.now(),
+    };
+    let eqOrders: EquityBrokerOrder[] = [];
+    let eqPositions: EquityPosition[] = [
+      makeEquityPos({
+        symbol: 'AAPL',
+        quantity: 100,
+        availableQty: 100,
+        workingCloseQty: 0,
+        collateralHeldQty: 10,
+      }),
+    ];
+
+    const placeEquityOrder = vi.fn(async (params: { refId: string }) =>
+      makeBrokerOrder({
+        brokerOrderId: 'eq-sell-working-1',
+        refId: params.refId,
+        symbol: 'AAPL',
+        side: 'sell',
+        orderType: 'limit',
+        quantity: 40,
+        processedQuantity: 0,
+        remainingQuantity: 40,
+        limitPriceSubCents: 2_050_000,
+        state: 'confirmed',
+      }),
+    );
+    const cancelEquityOrder = vi.fn(async () =>
+      makeBrokerOrder({
+        brokerOrderId: 'eq-sell-working-1',
+        symbol: 'AAPL',
+        side: 'sell',
+        orderType: 'limit',
+        quantity: 40,
+        processedQuantity: 0,
+        remainingQuantity: 0,
+        limitPriceSubCents: 2_050_000,
+        state: 'cancelled',
+      }),
+    );
+
+    const engine = new EquityExecutionEngine({
+      mcpClient: {
+        getTransportState: () => 'READY',
+        getCapabilities: () => ({ hasPlaceEquityOrder: true, hasGetEquityOrders: true }),
+        placeEquityOrder,
+        cancelEquityOrder,
+        getEquityOrders: vi.fn(async () => eqOrders),
+      } as unknown as OfficialRobinhoodMcpClient,
+      ledger,
+      clock,
+      ignoreMarketClosed: true,
+      getAccount: () => TEST_ACCOUNT,
+      getPortfolio: () => TEST_PORTFOLIO,
+      getEquityQuote: () => quote,
+      fetchFreshEquityQuote: async () => quote,
+      getEquityPositions: () => eqPositions,
+      getEquityOrders: () => eqOrders,
+      setEquityOrders: (o) => {
+        eqOrders = o;
+      },
+      setEquityPositions: (p) => {
+        eqPositions = p;
+      },
+    });
+
+    // 1. Submit working sell limit of 40sh (deltaFill === 0, ACCEPTED_WORKING)
+    const submitRes = await engine.submitEquityOrder({
+      refId: '22222222-2222-4222-8222-222222222222',
+      intent: {
+        accountNumber: TEST_ACCOUNT.accountNumber,
+        symbol: 'AAPL',
+        side: 'sell',
+        orderType: 'limit',
+        quantity: 40,
+        limitPriceSubCents: 2_050_000,
+        timeInForce: 'gfd',
+        marketHours: 'regular_hours',
+        skipBrokerReview: true,
+        ackWideSpread: true,
+        ackCollarOverride: true,
+      },
+    });
+    expect(submitRes.order.state).toBe('ACCEPTED_WORKING');
+    // Immediately reflected in cached EquityPosition even with deltaFill === 0!
+    expect(eqPositions[0]!.workingCloseQty).toBe(40);
+    expect(eqPositions[0]!.availableQty).toBe(50); // 100 - 40 working - 10 collateral
+
+    // 2. Cancel working sell limit (deltaFill === 0, cancelled) -> workingCloseQty returns to 0 immediately
+    await engine.cancelEquityOrder('eq-sell-working-1', TEST_ACCOUNT.accountNumber);
+    expect(eqPositions[0]!.workingCloseQty).toBe(0);
+    expect(eqPositions[0]!.availableQty).toBe(90); // 100 - 0 working - 10 collateral
+
+    engine.close();
+    ledger.close();
+  });
+
+  it('unlockSymbol supports optional reason and specificOrderId without unlocking unrelated orders', () => {
+    const clock = new FakeClock(1_700_000_000_000);
+    const ledger = createLiveLedger(clock.now());
+    const engine = new EquityExecutionEngine({
+      mcpClient: {} as OfficialRobinhoodMcpClient,
+      ledger,
+      clock,
+      getAccount: () => TEST_ACCOUNT,
+      getPortfolio: () => TEST_PORTFOLIO,
+      getEquityQuote: () => null,
+      fetchFreshEquityQuote: async () => null,
+      getEquityPositions: () => [],
+      getEquityOrders: () => [],
+      setEquityOrders: () => {},
+      setEquityPositions: () => {},
+    });
+
+    for (const id of ['eq-lock-1', 'eq-lock-2']) {
+      ledger.insertOrder({
+        id,
+        refId: deriveDeterministicUuidV4(`test:${id}`),
+        payloadHash: `hash-${id}`,
+        brokerOrderId: null,
+        parentOrderId: null,
+        sagaId: null,
+        accountNumber: TEST_ACCOUNT.accountNumber,
+        assetClass: 'equity',
+        symbol: 'AAPL',
+        optionId: 'eq:AAPL',
+        contractLabel: 'AAPL 10sh',
+        action: 'BTO',
+        orderType: 'limit',
+        side: 'buy',
+        positionEffect: 'open',
+        quantity: 10,
+        filledQuantity: 0,
+        limitPriceSubCents: 2_000_000,
+        multiplier: 1,
+        state: 'RECONCILING',
+        rejectReason: '504 timeout',
+        createdAtMs: clock.now(),
+        updatedAtMs: clock.now(),
+      });
+    }
+
+    ledger.insertSaga({
+      id: 'eq-saga-active-1',
+      sagaType: 'FLATTEN',
+      accountNumber: TEST_ACCOUNT.accountNumber,
+      optionId: 'eq:AAPL',
+      state: 'RUNNING',
+      context: { symbol: 'AAPL' },
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    });
+
+    // Unlocking only eq-lock-1 while eq-lock-2 is still locking MUST NOT abort active sagas on the symbol!
+    const unlocked1 = engine.unlockSymbol('aapl', TEST_ACCOUNT.accountNumber, 'Verified flat in RH', 'eq-lock-1');
+    expect(unlocked1).toBe(1);
+    expect(ledger.findOrderById('eq-lock-1')?.state).toBe('NOT_FOUND_EXPIRED');
+    expect(ledger.findOrderById('eq-lock-1')?.rejectReason).toBe('Verified flat in RH');
+    expect(ledger.findOrderById('eq-lock-2')?.state).toBe('RECONCILING');
+    expect(ledger.listActiveSagasForOption('eq:AAPL', TEST_ACCOUNT.accountNumber)).toHaveLength(1);
+
+    // Unlocking the last remaining locking order (eq-lock-2) DOES abort stuck sagas on that symbol!
+    const unlocked2 = engine.unlockSymbol('aapl', TEST_ACCOUNT.accountNumber, 'Verified flat #2', 'eq-lock-2');
+    expect(unlocked2).toBe(2); // 1 order + 1 saga
+    expect(ledger.findOrderById('eq-lock-2')?.state).toBe('NOT_FOUND_EXPIRED');
+    expect(ledger.listActiveSagasForOption('eq:AAPL', TEST_ACCOUNT.accountNumber)).toHaveLength(0);
+
+    engine.close();
+    ledger.close();
+  });
+});

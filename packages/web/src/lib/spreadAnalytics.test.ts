@@ -1,11 +1,19 @@
 import { describe, expect, it } from 'vitest';
-import { PENNY_MIN_TICKS, SUBCENTS_PER_DOLLAR, type OptionContractQuote } from '@better-robinhood/shared';
+import {
+  PENNY_MIN_TICKS,
+  roundToTick,
+  STANDARD_MIN_TICKS,
+  stepPriceByTicks,
+  SUBCENTS_PER_DOLLAR,
+  type OptionContractQuote,
+} from '@better-robinhood/shared';
 import {
   bsOptionPrice,
   buildStrategyPresetLegs,
   computeComboGreeks,
   computeComboPayoff,
   computeComboQuotes,
+  resolveSpreadMinTicks,
   type SpreadLegInput,
 } from './spreadAnalytics';
 
@@ -274,5 +282,73 @@ describe('spreadAnalytics', () => {
     const pLong = bsOptionPrice('call', 100, 100, 30 / 365, 0.25);
     expect(pLong).toBeGreaterThan(pShort);
     expect(pShort).toBeGreaterThan(0);
+  });
+
+  it('Round-2 P1 #4: resolveSpreadMinTicks matches server resolveMultiLegMinTicks and rounds combo quotes on nickel/dime options', () => {
+    expect(resolveSpreadMinTicks([])).toEqual(PENNY_MIN_TICKS);
+    expect(resolveSpreadMinTicks([null, undefined])).toEqual(PENNY_MIN_TICKS);
+    expect(resolveSpreadMinTicks([PENNY_MIN_TICKS, PENNY_MIN_TICKS])).toEqual(PENNY_MIN_TICKS);
+    expect(resolveSpreadMinTicks([PENNY_MIN_TICKS, STANDARD_MIN_TICKS])).toEqual(
+      STANDARD_MIN_TICKS,
+    );
+    expect(
+      resolveSpreadMinTicks([
+        { belowTickSubCents: 100, aboveTickSubCents: 500, cutoffPriceSubCents: 50_000 },
+        { belowTickSubCents: 500, aboveTickSubCents: 1_000, cutoffPriceSubCents: 30_000 },
+        { belowTickSubCents: 200, aboveTickSubCents: 500, cutoffPriceSubCents: 0 },
+      ]),
+    ).toEqual({
+      belowTickSubCents: 500,
+      aboveTickSubCents: 1_000,
+      cutoffPriceSubCents: 30_000,
+    });
+
+    const spreadTicks = resolveSpreadMinTicks([PENNY_MIN_TICKS, STANDARD_MIN_TICKS]);
+    // Below $3.00 -> $0.05 tick; at/above $3.00 -> $0.10 tick
+    expect(roundToTick(12_300, spreadTicks, 'nearest')).toBe(12_500);
+    expect(roundToTick(31_400, spreadTicks, 'nearest')).toBe(31_000);
+    expect(stepPriceByTicks(30_000, 1, spreadTicks)).toBe(31_000);
+    expect(stepPriceByTicks(30_000, -1, spreadTicks)).toBe(29_500);
+
+    // computeComboQuotes respects spreadTicks instead of forcing penny rounding
+    const spxLegs: SpreadLegInput[] = [
+      {
+        id: 'l1',
+        optionId: 'spx-c1',
+        symbol: 'SPX',
+        optionType: 'call',
+        action: 'BTO',
+        strike: 5800,
+        expirationDate: '2026-12-25',
+        ratio: 1,
+        bid: 4.13,
+        ask: 4.33,
+        mark: 4.23,
+        dte: 7,
+      },
+      {
+        id: 'l2',
+        optionId: 'spx-c2',
+        symbol: 'SPX',
+        optionType: 'call',
+        action: 'STO',
+        strike: 5810,
+        expirationDate: '2026-12-25',
+        ratio: 1,
+        bid: 1.0,
+        ask: 1.2,
+        mark: 1.1,
+        dte: 7,
+      },
+    ];
+    const combo = computeComboQuotes(spxLegs, spreadTicks);
+    // Mid is $3.13 -> rounded to $0.10 tick = $3.10 (31_000 sub-cents), NOT $3.13!
+    expect(combo.midSubCents).toBe(31_000);
+
+    // Zero-quote fallback uses Math.max(1, minTicks.belowTickSubCents) (500 = $0.05 on STANDARD_MIN_TICKS, not 100!)
+    const zeroCombo = computeComboQuotes([], STANDARD_MIN_TICKS);
+    expect(zeroCombo.bidSubCents).toBe(500);
+    expect(zeroCombo.midSubCents).toBe(500);
+    expect(zeroCombo.askSubCents).toBe(500);
   });
 });

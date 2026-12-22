@@ -47,6 +47,7 @@ import {
 import {
   attachChartWheelInteractions,
   canMutateLiveCandle,
+  computePreservedLogicalRangeAfterSetData,
   computeSessionReferenceOpen,
   EXCLUDE_FROM_PRICE_AUTOSCALE,
   getLiveRolloverBucketSec,
@@ -1164,6 +1165,22 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       };
     }
 
+    const contextKey = `${symbol}:${timeframeId}:${interval}:${bounds}:${showStudies ? '1' : '0'}`;
+    const isSameContext = fittedContextKeyRef.current === contextKey;
+    const prevBars = isSameContext ? barsRef.current : [];
+    const prevBarsLen = prevBars.length;
+    const prevFirstBarTimeSec = prevBarsLen > 0 ? prevBars[0]!.timeSec : null;
+    const curRangeBeforeSetData =
+      isSameContext && prevBarsLen > 0 ? chart.timeScale().getVisibleLogicalRange() : null;
+    const preservedRange = isSameContext
+      ? computePreservedLogicalRangeAfterSetData({
+          prevBarsLen,
+          prevFirstBarTimeSec,
+          newBars: workingBars,
+          curRange: curRangeBeforeSetData,
+        })
+      : null;
+
     suppressRangeInteractionRef.current = true;
     try {
       candleSeries.setData(candleData);
@@ -1262,9 +1279,9 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       macdTailStateRef.current = null;
     }
 
-    // Fit visible range on first hydration for a given context
-    const contextKey = `${symbol}:${timeframeId}:${interval}:${bounds}:${showStudies ? '1' : '0'}`;
-    if (fittedContextKeyRef.current !== contextKey) {
+    // Fit visible range on first hydration for a given context; on same-context refreshes/backfills,
+    // preserve the user's logical viewport (pinned to live OR scrolled-back history).
+    if (!isSameContext) {
       fittedContextKeyRef.current = contextKey;
       userHasInteractedRef.current = false;
       try {
@@ -1283,6 +1300,15 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
         });
       } catch {
         // ignore transient layout errors when container has zero width
+      } finally {
+        suppressRangeInteractionRef.current = false;
+      }
+    } else if (preservedRange) {
+      suppressRangeInteractionRef.current = true;
+      try {
+        chart.timeScale().setVisibleLogicalRange(preservedRange);
+      } catch {
+        // ignore transient layout errors
       } finally {
         suppressRangeInteractionRef.current = false;
       }

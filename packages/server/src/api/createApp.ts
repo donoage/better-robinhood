@@ -3643,12 +3643,14 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
   let nextDegradedReconnectMs = 0;
 
   async function initializeConnection(): Promise<void> {
+    if (isClosing) return;
     if (reconnectInFlight) return reconnectInFlight;
     const run = (async () => {
       let hasSession = false;
       try {
         hasSession = await oauthManager.hasValidOrRefreshableSession();
       } catch (err) {
+        if (isClosing) return;
         if (err instanceof TemporaryTokenStoreError) {
           mcpClient.setTransportState(
             'DEGRADED',
@@ -3661,29 +3663,51 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         }
         throw err;
       }
+      if (isClosing) return;
       if (!hasSession) {
         mcpClient.setTransportState('AUTH_REQUIRED', 'Sign in with Robinhood OAuth to connect');
         degradedReconnectAttempts = 0;
         nextDegradedReconnectMs = 0;
         return;
       }
+      let schemaValid = false;
+      executionEngine.beginStartupReconciling();
+      equityExecutionEngine.beginStartupReconciling();
       try {
         const schemaRes = await mcpClient.connect();
+        if (isClosing) return;
         if (schemaRes.valid) {
           degradedReconnectAttempts = 0;
           nextDegradedReconnectMs = 0;
           if (pgEnabled) {
             await initPersistence();
+            if (isClosing) return;
           }
           await executionEngine.reconcileOnStartup();
+          if (isClosing) return;
           await equityExecutionEngine.reconcileOnStartup();
+          if (isClosing) return;
           triggerEngine.reconcileOnStartup();
-          await refreshAll(RequestLane.INTERACTIVE);
+          schemaValid = true;
         }
       } catch {
+        if (isClosing) return;
         degradedReconnectAttempts += 1;
         const delayMs = Math.min(30_000, 5_000 * 2 ** Math.min(3, degradedReconnectAttempts - 1));
         nextDegradedReconnectMs = clock.now() + delayMs;
+      } finally {
+        executionEngine.endStartupReconciling();
+        equityExecutionEngine.endStartupReconciling();
+      }
+      if (schemaValid && !isClosing) {
+        try {
+          await refreshAll(RequestLane.INTERACTIVE);
+        } catch {
+          if (isClosing) return;
+          degradedReconnectAttempts += 1;
+          const delayMs = Math.min(30_000, 5_000 * 2 ** Math.min(3, degradedReconnectAttempts - 1));
+          nextDegradedReconnectMs = clock.now() + delayMs;
+        }
       }
     })().finally(() => {
       reconnectInFlight = null;
@@ -4511,7 +4535,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         }
         // Automatically reconcile broker positions, orders & triggers right on wake/stall recovery.
         // Only clear serverWatchdogGap when refreshAll genuinely succeeded (lastPollSuccessMs advanced).
-        if (mcpClient.getTransportState() === 'READY') {
+        if (mcpClient.getTransportState() === 'READY' && !reconnectInFlight) {
           const beforePollMs = lastPollSuccessMs;
           void refreshAll(RequestLane.URGENT_TRADING)
             .then(() => {
@@ -4524,7 +4548,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         }
       }
       const state = mcpClient.getTransportState();
-      if (state === 'READY') {
+      if (state === 'READY' && !reconnectInFlight) {
         void runFastBackgroundTick();
         // O(1) cached fast-path: skip reconciliation promises & SQLite scans when nothing is reconciling/triggered
         const hasReconciling = ledger.findReconcilingOrSubmittingOrders().length > 0;
@@ -4637,6 +4661,13 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       try {
         await app.close();
       } finally {
+        if (reconnectInFlight) {
+          try {
+            await reconnectInFlight;
+          } catch {
+            // ignore shutdown reconnect errors
+          }
+        }
         if (persistenceInitPromise) {
           try {
             await persistenceInitPromise;

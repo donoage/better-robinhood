@@ -3,11 +3,51 @@ import {
   PENNY_MIN_TICKS,
   roundToTick,
   SUBCENTS_PER_DOLLAR,
+  type MinTicks,
   type OptionAction,
   type OptionContractQuote,
   type OptionType,
   type SpreadStrategyTemplateId,
 } from '@better-robinhood/shared';
+
+/**
+ * Combines per-leg `MinTicks` into the coarsest multi-leg spread tick schedule,
+ * matching server `ExecutionEngine.resolveMultiLegMinTicks` exactly:
+ * - `max(belowTickSubCents)` and `max(aboveTickSubCents)` across all legs
+ * - `min(cutoffPriceSubCents)` across legs with a positive cutoff (`> 0`)
+ * Falls back to `PENNY_MIN_TICKS` when no leg provides a valid `MinTicks`.
+ */
+export function resolveSpreadMinTicks(
+  minTicksList: ReadonlyArray<MinTicks | null | undefined>,
+): MinTicks {
+  let first: MinTicks | null = null;
+  let belowTickSubCents = 0;
+  let aboveTickSubCents = 0;
+  let cutoffPriceSubCents = 0;
+
+  for (const mt of minTicksList) {
+    if (!mt) continue;
+    if (first === null) {
+      first = mt;
+      belowTickSubCents = mt.belowTickSubCents;
+      aboveTickSubCents = mt.aboveTickSubCents;
+      cutoffPriceSubCents = mt.cutoffPriceSubCents;
+      continue;
+    }
+    belowTickSubCents = Math.max(belowTickSubCents, mt.belowTickSubCents);
+    aboveTickSubCents = Math.max(aboveTickSubCents, mt.aboveTickSubCents);
+    if (mt.cutoffPriceSubCents > 0) {
+      cutoffPriceSubCents =
+        cutoffPriceSubCents > 0
+          ? Math.min(cutoffPriceSubCents, mt.cutoffPriceSubCents)
+          : mt.cutoffPriceSubCents;
+    }
+  }
+
+  return first === null
+    ? PENNY_MIN_TICKS
+    : { belowTickSubCents, aboveTickSubCents, cutoffPriceSubCents };
+}
 
 export interface SpreadLegInput {
   id: string;
@@ -184,7 +224,10 @@ export function quoteToSpreadLeg(
  * Computes live net bid / mid / ask and debit vs credit direction for a multi-leg combo.
  * Signed convention: positive = net debit (you pay), negative = net credit (you receive).
  */
-export function computeComboQuotes(legs: readonly SpreadLegInput[]): ComboQuoteSummary {
+export function computeComboQuotes(
+  legs: readonly SpreadLegInput[],
+  minTicks: MinTicks = PENNY_MIN_TICKS,
+): ComboQuoteSummary {
   let signedBid = 0;
   let signedAsk = 0;
   let signedMid = 0;
@@ -218,13 +261,15 @@ export function computeComboQuotes(legs: readonly SpreadLegInput[]): ComboQuoteS
 
   const toSub = (dollars: number): number => {
     const raw = Math.round(Math.max(0.01, Math.abs(dollars)) * SUBCENTS_PER_DOLLAR);
-    return roundToTick(raw, PENNY_MIN_TICKS, 'nearest') as number;
+    return roundToTick(raw, minTicks, 'nearest') as number;
   };
 
   // For a credit spread, passive is higher credit (abs(signedBid)), aggressive is lower credit (abs(signedAsk)).
   const bidDollars = isDebit ? Math.max(0, signedBid) : Math.max(0, -signedAsk);
   const askDollars = isDebit ? Math.max(0, signedAsk) : Math.max(0, -signedBid);
   const midDollars = Math.abs(signedMid);
+
+  const minFloorSubCents = Math.max(1, minTicks.belowTickSubCents);
 
   return {
     signedBidDollars: signedBid,
@@ -233,9 +278,9 @@ export function computeComboQuotes(legs: readonly SpreadLegInput[]): ComboQuoteS
     bidDollars,
     midDollars,
     askDollars,
-    bidSubCents: bidDollars > 0 ? toSub(bidDollars) : 100,
-    midSubCents: midDollars > 0 ? toSub(midDollars) : 100,
-    askSubCents: askDollars > 0 ? toSub(askDollars) : 100,
+    bidSubCents: bidDollars > 0 ? toSub(bidDollars) : minFloorSubCents,
+    midSubCents: midDollars > 0 ? toSub(midDollars) : minFloorSubCents,
+    askSubCents: askDollars > 0 ? toSub(askDollars) : minFloorSubCents,
     direction,
     isDebit,
   };

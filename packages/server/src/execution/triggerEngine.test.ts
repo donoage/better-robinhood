@@ -3529,5 +3529,523 @@ describe('TriggerEngine (Underlying Price Exits & OCO Brackets)', () => {
 
       ledger.close();
     });
+
+    it('auto-trims and removes excess fixed-qty stops on partial & full sells while preserving OCO symmetry, resting unfilled limits, percent exits, and entries', async () => {
+      const clock = new FakeClock(1_797_270_000_000);
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+
+      const mock = makeMockExec();
+      let livePos: OptionPosition | null = makePosition({
+        optionId: 'opt-spxw-7295p',
+        symbol: 'SPXW',
+        optionType: 'put',
+        strikeSubCents: 72_950_000,
+        quantity: 3,
+        availableQty: 3,
+        bidSubCents: 11_000,
+        askSubCents: 11_500,
+        markSubCents: 11_300,
+      });
+      const makeLiveQuote = (mark: number): OptionContractQuote => ({
+        optionId: 'opt-spxw-7295p',
+        chainId: 'chain-spy',
+        symbol: 'SPXW',
+        expirationDate: '2026-12-18',
+        strikeSubCents: 72_950_000,
+        optionType: 'put',
+        multiplier: 100,
+        minTicks: PENNY_MIN_TICKS,
+        bidSubCents: mark - 100,
+        askSubCents: mark + 100,
+        markSubCents: mark,
+        lastTradeSubCents: mark,
+        priorCloseSubCents: 12_000,
+        bidSize: 50,
+        askSize: 50,
+        volume: 100,
+        openInterest: 500,
+        delta: -0.15,
+        gamma: 0.01,
+        theta: -0.05,
+        vega: 0.1,
+        impliedVolatility: 0.14,
+        quoteAsOfMs: clock.now(),
+      });
+      let liveMark = 11_300;
+      const toasts: Array<{ level: string; title: string; detail?: string }> = [];
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: mock.engine,
+        clock,
+        getPositions: () => (livePos ? [livePos] : []),
+        getQuote: () => makeLiveQuote(liveMark),
+        onToast: (t) => toasts.push(t),
+      });
+
+      // 1. Exact screenshot scenario: 3 separate 1x stop triggers at Mark <= $0.45 on 3x position
+      const stpIds: string[] = [];
+      for (let i = 0; i < 3; i++) {
+        clock.setNow(clock.now() + 100);
+        const [tr] = te.createTriggers(
+          {
+            accountNumber: livePos.accountNumber,
+            optionId: livePos.optionId,
+            priceBasis: 'OPTION_MARK',
+            triggerRole: 'EXIT',
+            quantity: 1,
+            exitPercent: 33,
+            exitStyle: 'SMART',
+            confirmTicks: 1,
+            condition: 'LTE',
+            targetUnderlyingSubCents: 4_500,
+            allowImmediateTrigger: false,
+          },
+          [livePos],
+          73_100_000,
+        );
+        stpIds.push(tr!.id);
+      }
+
+      // Resting UNFILLED limit sell (workingCloseQty=1, availableQty=2, quantity still 3) -> MUST NOT trim stops!
+      livePos = { ...livePos, workingCloseQty: 1, availableQty: 2, quantity: 3 };
+      const restingRes = te.reconcileOptionExitTriggers(livePos.accountNumber, [livePos]);
+      expect(restingRes.cancelledExcessIds).toEqual([]);
+      expect(restingRes.trimmed).toEqual([]);
+      expect(stpIds.map((id) => ledger.findPriceTriggerById(id)?.status)).toEqual([
+        'ARMED',
+        'ARMED',
+        'ARMED',
+      ]);
+
+      // Manual partial sell of 1x fills -> position drops 3 -> 2 -> newest 1x stop is auto-cancelled!
+      livePos = { ...livePos, workingCloseQty: 0, availableQty: 2, quantity: 2 };
+      const partialRes = te.reconcileOptionExitTriggers(livePos.accountNumber, [livePos]);
+      expect(partialRes.cancelledExcessIds).toEqual([stpIds[2]!]);
+      expect(partialRes.trimmed).toEqual([]);
+      expect(ledger.findPriceTriggerById(stpIds[0]!)?.status).toBe('ARMED');
+      expect(ledger.findPriceTriggerById(stpIds[1]!)?.status).toBe('ARMED');
+      expect(ledger.findPriceTriggerById(stpIds[2]!)?.status).toBe('CANCELLED');
+      expect(ledger.findPriceTriggerById(stpIds[2]!)?.statusReason).toMatch(/Auto-trimmed.*2x/i);
+
+      // Manual full sell of remaining 2x -> position flat -> remaining 2 stops immediately CANCELLED_FLAT!
+      livePos = null;
+      const flatRes = te.reconcileOptionExitTriggers('RH-AG-4821', []);
+      expect(flatRes.cancelledFlatIds).toHaveLength(2);
+      expect(ledger.findPriceTriggerById(stpIds[0]!)?.status).toBe('CANCELLED_FLAT');
+      expect(ledger.findPriceTriggerById(stpIds[1]!)?.status).toBe('CANCELLED_FLAT');
+
+      // 2. Single 3x OCO bracket + percent-based exit + ENTRY trigger:
+      //    partial sell 3 -> 2 trims BOTH OCO legs from 3x -> 2x, keeps percent exit & entry untouched!
+      livePos = makePosition({
+        optionId: 'opt-spxw-7295p',
+        symbol: 'SPXW',
+        optionType: 'put',
+        strikeSubCents: 72_950_000,
+        quantity: 3,
+        availableQty: 3,
+        bidSubCents: 11_000,
+        askSubCents: 11_500,
+        markSubCents: 11_300,
+      });
+      clock.setNow(clock.now() + 100);
+      const ocoPair = te.createTriggers(
+        {
+          accountNumber: livePos.accountNumber,
+          optionId: livePos.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          quantity: 3,
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          confirmTicks: 1,
+          takeProfitUnderlyingSubCents: 20_000,
+          stopLossUnderlyingSubCents: 4_500,
+          allowImmediateTrigger: false,
+        },
+        [livePos],
+        73_100_000,
+      );
+      expect(ocoPair).toHaveLength(2);
+      const [pctStop] = te.createTriggers(
+        {
+          accountNumber: livePos.accountNumber,
+          optionId: livePos.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          confirmTicks: 1,
+          condition: 'LTE',
+          targetUnderlyingSubCents: 4_000,
+          allowImmediateTrigger: false,
+        },
+        [livePos],
+        73_100_000,
+      );
+      const [entryBuy] = te.createTriggers(
+        {
+          accountNumber: livePos.accountNumber,
+          optionId: livePos.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'ENTRY_BUY',
+          quantity: 2,
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          confirmTicks: 1,
+          condition: 'GTE',
+          targetUnderlyingSubCents: 15_000,
+          allowImmediateTrigger: false,
+        },
+        [livePos],
+        73_100_000,
+      );
+
+      // Partial sell 3 -> 2 via evaluateTick (also proves pre-fire trim works on same tick!)
+      livePos = { ...livePos, quantity: 2, availableQty: 2 };
+      clock.setNow(clock.now() + 500);
+      await te.evaluateTick(new Map([['SPXW', 73_100_000]]), [livePos], livePolicy, livePos.accountNumber, 'trim-oco-1');
+      expect(mock.submitOrder).not.toHaveBeenCalled();
+
+      // Both TP and SL OCO legs trimmed from 3 -> 2 (independent sides, NOT wiped as 6 > 2!)
+      for (const leg of ocoPair) {
+        const updated = ledger.findPriceTriggerById(leg.id)!;
+        expect(updated.status).toBe('ARMED');
+        expect(updated.quantity).toBe(2);
+        expect(updated.exitPercent).toBe(100);
+      }
+      // Percent-based stop (quantity: null) & ENTRY_BUY remain untouched
+      expect(ledger.findPriceTriggerById(pctStop!.id)?.status).toBe('ARMED');
+      expect(ledger.findPriceTriggerById(pctStop!.id)?.quantity).toBeNull();
+      expect(ledger.findPriceTriggerById(entryBuy!.id)?.status).toBe('ARMED');
+      expect(ledger.findPriceTriggerById(entryBuy!.id)?.quantity).toBe(2);
+
+      // Now verify stacked mixed quantities (2x + 1x on 3x -> sell 2x leaving 1x: cancels 1x, trims 2x -> 1x)
+      te.cancelTrigger(ocoPair[0]!.id, true);
+      te.cancelTrigger(pctStop!.id, false);
+      livePos = { ...livePos, quantity: 3, availableQty: 3 };
+      clock.setNow(clock.now() + 100);
+      const [stp2] = te.createTriggers(
+        {
+          accountNumber: livePos.accountNumber,
+          optionId: livePos.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          quantity: 2,
+          exitPercent: 67,
+          exitStyle: 'SMART',
+          confirmTicks: 1,
+          condition: 'LTE',
+          targetUnderlyingSubCents: 5_000,
+          allowImmediateTrigger: false,
+        },
+        [livePos],
+        73_100_000,
+      );
+      clock.setNow(clock.now() + 100);
+      const [stp1] = te.createTriggers(
+        {
+          accountNumber: livePos.accountNumber,
+          optionId: livePos.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          quantity: 1,
+          exitPercent: 33,
+          exitStyle: 'SMART',
+          confirmTicks: 1,
+          condition: 'LTE',
+          targetUnderlyingSubCents: 4_500,
+          allowImmediateTrigger: false,
+        },
+        [livePos],
+        73_100_000,
+      );
+      livePos = { ...livePos, quantity: 1, availableQty: 1 };
+      const stackRes = te.reconcileOptionExitTriggers(livePos.accountNumber, [livePos]);
+      expect(stackRes.cancelledExcessIds).toEqual([stp1!.id]);
+      expect(stackRes.trimmed).toEqual([{ id: stp2!.id, previousQty: 2, nextQty: 1 }]);
+      expect(ledger.findPriceTriggerById(stp1!.id)?.status).toBe('CANCELLED');
+      expect(ledger.findPriceTriggerById(stp2!.id)?.status).toBe('ARMED');
+      expect(ledger.findPriceTriggerById(stp2!.id)?.quantity).toBe(1);
+
+      // Drop mark to $0.49 -> fires trimmed 1x stop cleanly (not 2x!)
+      liveMark = 4_900;
+      clock.setNow(clock.now() + 500);
+      await te.evaluateTick(new Map([['SPXW', 73_100_000]]), [livePos], livePolicy, livePos.accountNumber, 'trim-fire-1');
+      expect(mock.submitOrder).toHaveBeenCalledTimes(1);
+      const fireCall = mock.submitOrder.mock.calls[0]?.[0] as { intent: { quantity: number } };
+      expect(fireCall.intent.quantity).toBe(1);
+      // Entry trigger STILL armed even if position goes flat
+      te.reconcileOptionExitTriggers('RH-AG-4821', []);
+      expect(ledger.findPriceTriggerById(entryBuy!.id)?.status).toBe('ARMED');
+
+      ledger.close();
+    });
+
+    it('auto-trims excess fixed-qty equity stop triggers on partial share sale and disarms on full close', () => {
+      const clock = new FakeClock(1_797_270_000_000);
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+      const mock = makeMockExec();
+
+      let eqPos = {
+        accountNumber: 'RH-AG-4821',
+        symbol: 'NVDA',
+        quantity: 10,
+        availableQty: 10,
+        workingCloseQty: 0,
+        collateralHeldQty: 0,
+        pendingOptionsEventsQty: 0,
+        averageCostSubCents: 1_200_000,
+        lastPriceSubCents: 1_300_000,
+        bidSubCents: 1_299_900,
+        askSubCents: 1_300_100,
+        dayPnlCents: 0,
+        totalPnlCents: 10_000,
+        totalPnlPct: 8.33,
+        marketValueCents: 130_000,
+        tradable: true,
+      };
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: mock.engine,
+        clock,
+        getEquityPositions: () => (eqPos.quantity > 0 ? [eqPos] : []),
+      });
+
+      const [sl1] = te.createTriggers(
+        {
+          accountNumber: 'RH-AG-4821',
+          assetClass: 'equity',
+          symbol: 'NVDA',
+          quantity: 5,
+          exitPercent: 50,
+          exitStyle: 'SMART',
+          condition: 'LTE',
+          targetUnderlyingSubCents: 1_250_000,
+        },
+        [],
+        1_300_000,
+      );
+      clock.setNow(clock.now() + 100);
+      const [sl2] = te.createTriggers(
+        {
+          accountNumber: 'RH-AG-4821',
+          assetClass: 'equity',
+          symbol: 'NVDA',
+          quantity: 5,
+          exitPercent: 50,
+          exitStyle: 'SMART',
+          condition: 'LTE',
+          targetUnderlyingSubCents: 1_200_000,
+        },
+        [],
+        1_300_000,
+      );
+
+      // Sell 4 shares -> 6 remaining -> newest 5-share SL trimmed to 1 share (5 + 1 = 6)
+      eqPos = { ...eqPos, quantity: 6, availableQty: 6 };
+      const res1 = te.reconcileEquityExitTriggers('RH-AG-4821', [eqPos]);
+      expect(res1.cancelledExcessIds).toEqual([]);
+      expect(res1.trimmed).toEqual([{ id: sl2!.id, previousQty: 5, nextQty: 1 }]);
+      expect(ledger.findPriceTriggerById(sl1!.id)?.quantity).toBe(5);
+      expect(ledger.findPriceTriggerById(sl2!.id)?.quantity).toBe(1);
+
+      // Sell remaining 6 shares -> both disarmed as CANCELLED_FLAT
+      eqPos = { ...eqPos, quantity: 0, availableQty: 0 };
+      const res2 = te.reconcileEquityExitTriggers('RH-AG-4821', []);
+      expect(res2.cancelledFlatIds).toHaveLength(2);
+      expect(ledger.findPriceTriggerById(sl1!.id)?.status).toBe('CANCELLED_FLAT');
+      expect(ledger.findPriceTriggerById(sl2!.id)?.status).toBe('CANCELLED_FLAT');
+
+      ledger.close();
+    });
+
+    it('preserves dual-mechanism stops (hard stop + trailing stop) when position is unchanged, trims both independently on reduction, and honors concurrent trims during sequential fire', async () => {
+      const clock = new FakeClock(1_797_270_000_000);
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+
+      let livePos = makePosition({
+        optionId: 'opt-dual-spxw',
+        symbol: 'SPXW',
+        optionType: 'put',
+        strikeSubCents: 72_950_000,
+        quantity: 3,
+        availableQty: 3,
+        bidSubCents: 11_000,
+        askSubCents: 11_500,
+        markSubCents: 11_300,
+      });
+      let liveMark = 11_300;
+      const makeQ = (m: number): OptionContractQuote => ({
+        optionId: 'opt-dual-spxw',
+        chainId: 'chain-spy',
+        symbol: 'SPXW',
+        expirationDate: '2026-12-18',
+        strikeSubCents: 72_950_000,
+        optionType: 'put',
+        multiplier: 100,
+        minTicks: PENNY_MIN_TICKS,
+        bidSubCents: m - 100,
+        askSubCents: m + 100,
+        markSubCents: m,
+        lastTradeSubCents: m,
+        priorCloseSubCents: 12_000,
+        bidSize: 50,
+        askSize: 50,
+        volume: 100,
+        openInterest: 500,
+        delta: -0.15,
+        gamma: 0.01,
+        theta: -0.05,
+        vega: 0.1,
+        impliedVolatility: 0.14,
+        quoteAsOfMs: clock.now(),
+      });
+
+      const submittedQtys: number[] = [];
+      let teRef!: TriggerEngine;
+      const submitOrder = vi.fn(async (req: { intent: { quantity: number } }) => {
+        submittedQtys.push(req.intent.quantity);
+        // Simulate: when the first MKT trigger (1x) fills, a manual 1x sell also lands -> pos drops 4 -> 2,
+        // concurrently trimming the second queued SMART trigger from 2x -> 1x before it fires!
+        if (submittedQtys.length === 1 && livePos.quantity === 4) {
+          livePos = { ...livePos, quantity: 2, availableQty: 2 };
+          teRef.reconcileOptionExitTriggers(livePos.accountNumber, [livePos]);
+        }
+        return {
+          order: { id: `ord-${submittedQtys.length}`, state: 'FILLED', filledQuantity: req.intent.quantity },
+          evaluation: { allowed: true },
+          idempotentReplay: false,
+          latencyMs: 5,
+        };
+      });
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: { ...makeMockExec().engine, submitOrder } as unknown as ExecutionEngine,
+        clock,
+        getPositions: () => [livePos],
+        getQuote: () => makeQ(liveMark),
+      });
+      teRef = te;
+
+      // 1. Dual-mechanism stops on 3x position: 3x hard floor + 3x trailing stop
+      const [hardStop] = te.createTriggers(
+        {
+          accountNumber: livePos.accountNumber,
+          optionId: livePos.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          quantity: 3,
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          condition: 'LTE',
+          targetUnderlyingSubCents: 4_500,
+        },
+        [livePos],
+        73_100_000,
+      );
+      clock.setNow(clock.now() + 100);
+      const [trailStop] = te.createTriggers(
+        {
+          accountNumber: livePos.accountNumber,
+          optionId: livePos.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          quantity: 3,
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          trailOffsetSubCents: 2_000,
+        },
+        [livePos],
+        73_100_000,
+      );
+
+      // Tick with unchanged quantity=3 -> BOTH hard floor & trailing stop MUST remain ARMED at 3x!
+      clock.setNow(clock.now() + 500);
+      await te.evaluateTick(new Map([['SPXW', 73_100_000]]), [livePos], livePolicy, livePos.accountNumber, 'dual-1');
+      expect(ledger.findPriceTriggerById(hardStop!.id)?.status).toBe('ARMED');
+      expect(ledger.findPriceTriggerById(hardStop!.id)?.quantity).toBe(3);
+      expect(ledger.findPriceTriggerById(trailStop!.id)?.status).toBe('ARMED');
+      expect(ledger.findPriceTriggerById(trailStop!.id)?.quantity).toBe(3);
+
+      // Sell 1x (3 -> 2) -> BOTH hard floor & trailing stop independently trim from 3x -> 2x!
+      livePos = { ...livePos, quantity: 2, availableQty: 2 };
+      const trimRes = te.reconcileOptionExitTriggers(livePos.accountNumber, [livePos]);
+      expect(trimRes.cancelledExcessIds).toEqual([]);
+      expect(trimRes.trimmed).toHaveLength(2);
+      expect(ledger.findPriceTriggerById(hardStop!.id)?.quantity).toBe(2);
+      expect(ledger.findPriceTriggerById(trailStop!.id)?.quantity).toBe(2);
+
+      // 2. Concurrent trim during sequential fire of distinct exitStyles (MKT 1x + SMART 2x + SMART 1x on 4x)
+      te.cancelTrigger(hardStop!.id, false);
+      te.cancelTrigger(trailStop!.id, false);
+      livePos = { ...livePos, quantity: 4, availableQty: 4 };
+      const mktPolicy: RiskPolicy = { ...livePolicy, allowMarketOrders: true };
+      ledger.saveRiskPolicy(mktPolicy, clock.now());
+
+      te.createTriggers(
+        {
+          accountNumber: livePos.accountNumber,
+          optionId: livePos.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          quantity: 1,
+          exitPercent: 25,
+          exitStyle: 'MKT',
+          condition: 'LTE',
+          targetUnderlyingSubCents: 5_000,
+        },
+        [livePos],
+        73_100_000,
+      );
+      clock.setNow(clock.now() + 100);
+      const [smartLower] = te.createTriggers(
+        {
+          accountNumber: livePos.accountNumber,
+          optionId: livePos.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          quantity: 1,
+          exitPercent: 25,
+          exitStyle: 'SMART',
+          condition: 'LTE',
+          targetUnderlyingSubCents: 3_000,
+        },
+        [livePos],
+        73_100_000,
+      );
+      clock.setNow(clock.now() + 100);
+      const [smartMid] = te.createTriggers(
+        {
+          accountNumber: livePos.accountNumber,
+          optionId: livePos.optionId,
+          priceBasis: 'OPTION_MARK',
+          triggerRole: 'EXIT',
+          quantity: 2,
+          exitPercent: 50,
+          exitStyle: 'SMART',
+          condition: 'LTE',
+          targetUnderlyingSubCents: 4_500,
+        },
+        [livePos],
+        73_100_000,
+      );
+
+      // Mark drops to $0.44 -> both MKT (1x) and SMART mid (2x) enter toFire sequentially.
+      // During MKT's submitOrder, pos drops 4 -> 2, trimming smartMid from 2x -> 1x (preserving smartLower 1x).
+      // smartMid MUST fire 1x (from fresh SQLite row), NOT stale 2x!
+      liveMark = 4_400;
+      clock.setNow(clock.now() + 500);
+      await te.evaluateTick(new Map([['SPXW', 73_100_000]]), [livePos], mktPolicy, livePos.accountNumber, 'seq-trim-1');
+
+      expect(submittedQtys).toEqual([1, 1]);
+      expect(ledger.findPriceTriggerById(smartMid!.id)?.status).toBe('EXECUTED');
+      expect(ledger.findPriceTriggerById(smartLower!.id)?.status).toBe('ARMED');
+      expect(ledger.findPriceTriggerById(smartLower!.id)?.quantity).toBe(1);
+
+      ledger.close();
+    });
   });
 });

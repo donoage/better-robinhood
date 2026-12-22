@@ -1404,6 +1404,7 @@ export class SqliteLedger {
       priceBasis?: TriggerPriceBasis;
       triggerRole?: TriggerRole;
       quantity?: number | null;
+      exitPercent?: number;
       targetUnderlyingSubCents?: number;
       trailOffsetSubCents?: number | null;
       trailPercentBps?: number | null;
@@ -1429,6 +1430,10 @@ export class SqliteLedger {
     if (patch.quantity !== undefined) {
       sets.push('quantity = ?');
       params.push(patch.quantity);
+    }
+    if (patch.exitPercent !== undefined) {
+      sets.push('exit_percent = ?');
+      params.push(patch.exitPercent);
     }
     if (patch.targetUnderlyingSubCents !== undefined) {
       sets.push('target_underlying_sub_cents = ?');

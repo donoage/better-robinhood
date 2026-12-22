@@ -62,6 +62,25 @@ function formatTriggerContractLabel(contract: {
   return `${contract.symbol} ${contract.expirationDate.slice(5)} $${strike}${cp}`;
 }
 
+function isOptionStopLossTrigger(
+  pos: Pick<OptionPosition, 'positionType' | 'optionType'>,
+  trigger: Pick<PriceTrigger, 'priceBasis' | 'condition'>,
+): boolean {
+  if (trigger.priceBasis === 'OPTION_MARK') {
+    return (
+      (pos.positionType === 'long' && trigger.condition === 'LTE') ||
+      (pos.positionType === 'short' && trigger.condition === 'GTE')
+    );
+  }
+  const bullishExposure =
+    (pos.positionType === 'long' && pos.optionType === 'call') ||
+    (pos.positionType === 'short' && pos.optionType === 'put');
+  return (
+    (bullishExposure && trigger.condition === 'LTE') ||
+    (!bullishExposure && trigger.condition === 'GTE')
+  );
+}
+
 function resolveOptionMarkSubCents(
   quote: OptionContractQuote | null,
   pos?: OptionPosition | null,
@@ -126,6 +145,8 @@ export class TriggerEngine {
   >();
   private readonly warnedMarketDisabledIds = new Set<string>();
   private readonly warnedFractionalExtendedIds = new Set<string>();
+  private readonly lastObservedOptionQty = new Map<string, number>();
+  private readonly lastObservedEquityQty = new Map<string, number>();
 
   constructor(opts: TriggerEngineOptions) {
     this.ledger = opts.ledger;
@@ -647,6 +668,17 @@ export class TriggerEngine {
             : priceBasis === 'OPTION_MARK'
               ? 'Option Price Trigger'
               : 'Price Trigger';
+    if (!isEntry) {
+      if (isEquity && eqPos && eqPos.quantity > 0) {
+        this.lastObservedEquityQty.set(`${req.accountNumber}:${equitySymbol}`, eqPos.quantity);
+      } else if (!isEquity && pos && pos.quantity > 0) {
+        this.lastObservedOptionQty.set(
+          `${req.accountNumber}:${resolvedOptionId.toLowerCase()}`,
+          pos.quantity,
+        );
+      }
+    }
+
     this.emitToast('success', `Armed ${kindLabel} · ${contractLabel}`, `${summary} → ${actionDesc}`);
     this.onTriggersChanged?.();
     return created;
@@ -929,6 +961,520 @@ export class TriggerEngine {
   }
 
   /**
+   * Reconciles ARMED option EXIT triggers against the account's current held option positions:
+   * - Flat / flipped position: immediately disarms all EXIT triggers on that contract (`CANCELLED_FLAT`).
+   * - Reduced position (`pos.quantity < prevQty`): trims or cancels excess fixed-quantity EXIT triggers
+   *   independently per exit mechanism (`stop`/`target` × `priceBasis` × static/trailing) so manual/partial
+   *   sells never leave orphaned excess stops while preserving OCO symmetry, dual-mechanism stops, and percent exits.
+   */
+  reconcileOptionExitTriggers(
+    accountNumber: string,
+    positions: readonly OptionPosition[],
+    opts?: { notify?: boolean },
+  ): {
+    cancelledFlatIds: string[];
+    cancelledExcessIds: string[];
+    trimmed: Array<{ id: string; previousQty: number; nextQty: number }>;
+  } {
+    const now = this.clock.now();
+    const posByOptLower = new Map<string, OptionPosition>();
+    for (const p of positions) {
+      if (p.accountNumber !== accountNumber) continue;
+      posByOptLower.set(p.optionId.trim().toLowerCase(), p);
+    }
+
+    const cancelledFlat: Array<{ id: string; contractLabel: string }> = [];
+    const cancelledExcess: Array<{
+      id: string;
+      contractLabel: string;
+      side: 'stop' | 'target';
+      positionQty: number;
+    }> = [];
+    const trimmed: Array<{
+      id: string;
+      contractLabel: string;
+      side: 'stop' | 'target';
+      previousQty: number;
+      nextQty: number;
+      positionQty: number;
+    }> = [];
+
+    // Update lastObservedOptionQty for all contracts in this account snapshot and track reductions.
+    const reducedContracts = new Set<string>();
+    const acctPrefix = `${accountNumber}:`;
+    for (const [optLower, p] of posByOptLower.entries()) {
+      const key = `${acctPrefix}${optLower}`;
+      const prevQty = this.lastObservedOptionQty.get(key);
+      if (p.quantity > 0) {
+        if (prevQty !== undefined && p.quantity < prevQty) {
+          reducedContracts.add(optLower);
+        }
+        this.lastObservedOptionQty.set(key, p.quantity);
+      } else {
+        this.lastObservedOptionQty.delete(key);
+      }
+    }
+    for (const existingKey of [...this.lastObservedOptionQty.keys()]) {
+      if (!existingKey.startsWith(acctPrefix)) continue;
+      const optLower = existingKey.slice(acctPrefix.length);
+      if (!posByOptLower.has(optLower)) {
+        this.lastObservedOptionQty.delete(existingKey);
+      }
+    }
+
+    this.ledger.runImmediateTransaction(() => {
+      const armedExits = this.ledger
+        .findArmedPriceTriggers()
+        .filter(
+          (t) =>
+            t.accountNumber === accountNumber &&
+            t.assetClass !== 'equity' &&
+            t.triggerRole === 'EXIT' &&
+            !this.executingTriggerIds.has(t.id),
+        );
+      if (armedExits.length === 0) return;
+
+      const byOptionLower = new Map<string, PriceTrigger[]>();
+      for (const t of armedExits) {
+        const key = t.optionId.trim().toLowerCase();
+        let list = byOptionLower.get(key);
+        if (!list) {
+          list = [];
+          byOptionLower.set(key, list);
+        }
+        list.push(t);
+      }
+
+      for (const [optLower, group] of byOptionLower.entries()) {
+        const pos = posByOptLower.get(optLower) ?? null;
+
+        for (const t of group) {
+          if (!pos || pos.quantity <= 0 || pos.positionType !== t.positionType) {
+            this.ledger.updatePriceTrigger(t.id, {
+              status: 'CANCELLED_FLAT',
+              statusReason: 'Position closed before trigger fired',
+              updatedAtMs: now,
+            });
+            this.ledger.appendAuditEvent({
+              tsMs: now,
+              eventType: 'TRIGGER_DISARMED_FLAT',
+              correlationId: randomUUID(),
+              refId: null,
+              orderId: null,
+              payload: { triggerId: t.id, contractLabel: t.contractLabel },
+            });
+            this.lastEvalPriceMap.delete(t.id);
+            this.warnedMarketDisabledIds.delete(t.id);
+            cancelledFlat.push({ id: t.id, contractLabel: t.contractLabel });
+          }
+        }
+
+        if (!pos || pos.quantity <= 0 || !reducedContracts.has(optLower)) continue;
+
+        const openFixed = group.filter(
+          (t) => pos.positionType === t.positionType && t.quantity != null && t.quantity > 0,
+        );
+        if (openFixed.length === 0) continue;
+
+        const buckets = new Map<string, { side: 'stop' | 'target'; items: PriceTrigger[] }>();
+        for (const t of openFixed) {
+          const side: 'stop' | 'target' = isOptionStopLossTrigger(pos, t) ? 'stop' : 'target';
+          const isTrailing = t.trailOffsetSubCents != null || t.trailPercentBps != null;
+          const bKey = `${side}:${t.priceBasis}:${isTrailing ? 'trail' : 'static'}`;
+          let bucket = buckets.get(bKey);
+          if (!bucket) {
+            bucket = { side, items: [] };
+            buckets.set(bKey, bucket);
+          }
+          bucket.items.push(t);
+        }
+
+        for (const bucket of buckets.values()) {
+          this.trimExcessTriggerBucket({
+            items: bucket.items,
+            side: bucket.side,
+            positionQty: pos.quantity,
+            isEquity: false,
+            now,
+            cancelledExcess,
+            trimmed,
+          });
+        }
+      }
+    });
+
+    if (cancelledFlat.length > 0) {
+      this.emitFlatDisarmToasts(cancelledFlat);
+    }
+    if (cancelledExcess.length > 0 || trimmed.length > 0) {
+      this.emitTrimToasts(cancelledExcess, trimmed, 'x');
+    }
+
+    const changed = cancelledFlat.length > 0 || cancelledExcess.length > 0 || trimmed.length > 0;
+    if (changed && opts?.notify !== false) {
+      this.onTriggersChanged?.();
+    }
+
+    return {
+      cancelledFlatIds: cancelledFlat.map((c) => c.id),
+      cancelledExcessIds: cancelledExcess.map((c) => c.id),
+      trimmed: trimmed.map(({ id, previousQty, nextQty }) => ({ id, previousQty, nextQty })),
+    };
+  }
+
+  /**
+   * Reconciles ARMED equity EXIT triggers against the account's current held share positions:
+   * - Flat position: disarms all equity EXIT triggers (`CANCELLED_FLAT`).
+   * - Reduced share position (`held.quantity < prevQty`): trims or cancels excess fixed-quantity EXIT triggers
+   *   independently per exit mechanism (`stop`/`target` × static/trailing).
+   */
+  reconcileEquityExitTriggers(
+    accountNumber: string,
+    positions: readonly EquityPosition[],
+    opts?: { notify?: boolean },
+  ): {
+    cancelledFlatIds: string[];
+    cancelledExcessIds: string[];
+    trimmed: Array<{ id: string; previousQty: number; nextQty: number }>;
+  } {
+    const now = this.clock.now();
+    const EPS = 1e-6;
+    const posBySym = new Map<string, EquityPosition>();
+    for (const p of positions) {
+      if (p.accountNumber !== accountNumber) continue;
+      posBySym.set(p.symbol.trim().toUpperCase(), p);
+    }
+
+    const cancelledFlat: Array<{ id: string; contractLabel: string }> = [];
+    const cancelledExcess: Array<{
+      id: string;
+      contractLabel: string;
+      side: 'stop' | 'target';
+      positionQty: number;
+    }> = [];
+    const trimmed: Array<{
+      id: string;
+      contractLabel: string;
+      side: 'stop' | 'target';
+      previousQty: number;
+      nextQty: number;
+      positionQty: number;
+    }> = [];
+
+    const reducedSymbols = new Set<string>();
+    const acctPrefix = `${accountNumber}:`;
+    for (const [sym, p] of posBySym.entries()) {
+      const key = `${acctPrefix}${sym}`;
+      const prevQty = this.lastObservedEquityQty.get(key);
+      if (p.quantity > EPS) {
+        if (prevQty !== undefined && p.quantity < prevQty - EPS) {
+          reducedSymbols.add(sym);
+        }
+        this.lastObservedEquityQty.set(key, p.quantity);
+      } else {
+        this.lastObservedEquityQty.delete(key);
+      }
+    }
+    for (const existingKey of [...this.lastObservedEquityQty.keys()]) {
+      if (!existingKey.startsWith(acctPrefix)) continue;
+      const sym = existingKey.slice(acctPrefix.length);
+      if (!posBySym.has(sym)) {
+        this.lastObservedEquityQty.delete(existingKey);
+      }
+    }
+
+    this.ledger.runImmediateTransaction(() => {
+      const armedExits = this.ledger
+        .findArmedPriceTriggers()
+        .filter(
+          (t) =>
+            t.accountNumber === accountNumber &&
+            t.assetClass === 'equity' &&
+            t.triggerRole === 'EXIT' &&
+            !this.executingTriggerIds.has(t.id),
+        );
+      if (armedExits.length === 0) return;
+
+      const bySym = new Map<string, PriceTrigger[]>();
+      for (const t of armedExits) {
+        const sym = t.underlyingSymbol.trim().toUpperCase();
+        let list = bySym.get(sym);
+        if (!list) {
+          list = [];
+          bySym.set(sym, list);
+        }
+        list.push(t);
+      }
+
+      for (const [sym, group] of bySym.entries()) {
+        const held = posBySym.get(sym) ?? null;
+        if (!held || held.quantity <= EPS) {
+          for (const t of group) {
+            this.ledger.updatePriceTrigger(t.id, {
+              status: 'CANCELLED_FLAT',
+              statusReason: 'Share position closed before trigger fired',
+              updatedAtMs: now,
+            });
+            this.ledger.appendAuditEvent({
+              tsMs: now,
+              eventType: 'TRIGGER_DISARMED_FLAT',
+              correlationId: randomUUID(),
+              refId: null,
+              orderId: null,
+              payload: { triggerId: t.id, contractLabel: t.contractLabel },
+            });
+            this.lastEvalPriceMap.delete(t.id);
+            this.warnedMarketDisabledIds.delete(t.id);
+            cancelledFlat.push({ id: t.id, contractLabel: t.contractLabel });
+          }
+          continue;
+        }
+
+        if (!reducedSymbols.has(sym)) continue;
+
+        const openFixed = group.filter((t) => t.quantity != null && t.quantity > EPS);
+        if (openFixed.length === 0) continue;
+
+        const buckets = new Map<string, { side: 'stop' | 'target'; items: PriceTrigger[] }>();
+        for (const t of openFixed) {
+          const side: 'stop' | 'target' = t.condition === 'LTE' ? 'stop' : 'target';
+          const isTrailing = t.trailOffsetSubCents != null || t.trailPercentBps != null;
+          const bKey = `${side}:${isTrailing ? 'trail' : 'static'}`;
+          let bucket = buckets.get(bKey);
+          if (!bucket) {
+            bucket = { side, items: [] };
+            buckets.set(bKey, bucket);
+          }
+          bucket.items.push(t);
+        }
+
+        for (const bucket of buckets.values()) {
+          this.trimExcessTriggerBucket({
+            items: bucket.items,
+            side: bucket.side,
+            positionQty: held.quantity,
+            isEquity: true,
+            now,
+            cancelledExcess,
+            trimmed,
+          });
+        }
+      }
+    });
+
+    if (cancelledFlat.length > 0) {
+      this.emitFlatDisarmToasts(cancelledFlat);
+    }
+    if (cancelledExcess.length > 0 || trimmed.length > 0) {
+      this.emitTrimToasts(cancelledExcess, trimmed, ' sh');
+    }
+
+    const changed = cancelledFlat.length > 0 || cancelledExcess.length > 0 || trimmed.length > 0;
+    if (changed && opts?.notify !== false) {
+      this.onTriggersChanged?.();
+    }
+
+    return {
+      cancelledFlatIds: cancelledFlat.map((c) => c.id),
+      cancelledExcessIds: cancelledExcess.map((c) => c.id),
+      trimmed: trimmed.map(({ id, previousQty, nextQty }) => ({ id, previousQty, nextQty })),
+    };
+  }
+
+  private trimExcessTriggerBucket(params: {
+    items: readonly PriceTrigger[];
+    side: 'stop' | 'target';
+    positionQty: number;
+    isEquity: boolean;
+    now: number;
+    cancelledExcess: Array<{
+      id: string;
+      contractLabel: string;
+      side: 'stop' | 'target';
+      positionQty: number;
+    }>;
+    trimmed: Array<{
+      id: string;
+      contractLabel: string;
+      side: 'stop' | 'target';
+      previousQty: number;
+      nextQty: number;
+      positionQty: number;
+    }>;
+  }): void {
+    const { items, side, positionQty, isEquity, now, cancelledExcess, trimmed } = params;
+    if (items.length === 0) return;
+    const eps = isEquity ? 1e-6 : 0;
+    const unitSuffix = isEquity ? ' sh' : 'x';
+    const totalQty = items.reduce((sum, t) => sum + (t.quantity ?? 0), 0);
+    if (totalQty <= positionQty + eps) return;
+
+    let excess = totalQty - positionQty;
+    // Trim newest triggers first with OCO-group tie-breaking so linked OCO pairs trim symmetrically.
+    const sorted = [...items].sort((a, b) => {
+      if (b.createdAtMs !== a.createdAtMs) return b.createdAtMs - a.createdAtMs;
+      const grpCmp = (b.ocoGroupId ?? '').localeCompare(a.ocoGroupId ?? '');
+      if (grpCmp !== 0) return grpCmp;
+      return b.id.localeCompare(a.id);
+    });
+
+    for (const t of sorted) {
+      if (excess <= eps) break;
+      const curQty = t.quantity!;
+      const rawNextQty = isEquity
+        ? Math.round((curQty - excess) * 1_000_000) / 1_000_000
+        : Math.round(curQty - excess);
+      if (curQty <= excess + eps || rawNextQty <= eps) {
+        this.ledger.updatePriceTrigger(t.id, {
+          status: 'CANCELLED',
+          statusReason: `Auto-trimmed after position reduced to ${positionQty}${unitSuffix}`,
+          updatedAtMs: now,
+        });
+        this.ledger.appendAuditEvent({
+          tsMs: now,
+          eventType: 'TRIGGER_TRIMMED',
+          correlationId: randomUUID(),
+          refId: null,
+          orderId: null,
+          payload: {
+            triggerId: t.id,
+            contractLabel: t.contractLabel,
+            side,
+            action: 'CANCELLED',
+            previousQty: curQty,
+            nextQty: 0,
+            positionQty,
+          },
+        });
+        this.lastEvalPriceMap.delete(t.id);
+        this.warnedMarketDisabledIds.delete(t.id);
+        cancelledExcess.push({
+          id: t.id,
+          contractLabel: t.contractLabel,
+          side,
+          positionQty,
+        });
+        excess = Math.max(0, excess - curQty);
+      } else {
+        const nextQty = isEquity ? rawNextQty : Math.max(1, rawNextQty);
+        const nextExitPercent = Math.max(
+          1,
+          Math.min(100, Math.round((nextQty / positionQty) * 100)),
+        );
+        this.ledger.updatePriceTrigger(t.id, {
+          quantity: nextQty,
+          exitPercent: nextExitPercent,
+          updatedAtMs: now,
+        });
+        this.ledger.appendAuditEvent({
+          tsMs: now,
+          eventType: 'TRIGGER_TRIMMED',
+          correlationId: randomUUID(),
+          refId: null,
+          orderId: null,
+          payload: {
+            triggerId: t.id,
+            contractLabel: t.contractLabel,
+            side,
+            action: 'REDUCED',
+            previousQty: curQty,
+            nextQty,
+            positionQty,
+          },
+        });
+        trimmed.push({
+          id: t.id,
+          contractLabel: t.contractLabel,
+          side,
+          previousQty: curQty,
+          nextQty,
+          positionQty,
+        });
+        excess = 0;
+      }
+    }
+  }
+
+  private emitFlatDisarmToasts(cancelledFlat: readonly { id: string; contractLabel: string }[]): void {
+    const flatByLabel = new Map<string, number>();
+    for (const item of cancelledFlat) {
+      flatByLabel.set(item.contractLabel, (flatByLabel.get(item.contractLabel) ?? 0) + 1);
+    }
+    for (const [label, count] of flatByLabel.entries()) {
+      this.emitToast(
+        'info',
+        `Trigger Disarmed · ${label}`,
+        count === 1
+          ? 'Position is flat — exit trigger auto-cancelled.'
+          : `Position is flat — ${count} exit triggers auto-cancelled.`,
+      );
+    }
+  }
+
+  private emitTrimToasts(
+    cancelledExcess: Array<{
+      id: string;
+      contractLabel: string;
+      side: 'stop' | 'target';
+      positionQty: number;
+    }>,
+    trimmed: Array<{
+      id: string;
+      contractLabel: string;
+      side: 'stop' | 'target';
+      previousQty: number;
+      nextQty: number;
+      positionQty: number;
+    }>,
+    unitSuffix: string,
+  ): void {
+    type Summary = {
+      positionQty: number;
+      cancelled: Array<{ side: 'stop' | 'target' }>;
+      reduced: Array<{ side: 'stop' | 'target'; previousQty: number; nextQty: number }>;
+    };
+    const byLabel = new Map<string, Summary>();
+    for (const c of cancelledExcess) {
+      const cur = byLabel.get(c.contractLabel) ?? {
+        positionQty: c.positionQty,
+        cancelled: [],
+        reduced: [],
+      };
+      cur.cancelled.push({ side: c.side });
+      byLabel.set(c.contractLabel, cur);
+    }
+    for (const r of trimmed) {
+      const cur = byLabel.get(r.contractLabel) ?? {
+        positionQty: r.positionQty,
+        cancelled: [],
+        reduced: [],
+      };
+      cur.reduced.push({ side: r.side, previousQty: r.previousQty, nextQty: r.nextQty });
+      byLabel.set(r.contractLabel, cur);
+    }
+    for (const [label, summary] of byLabel.entries()) {
+      const allSides = new Set([
+        ...summary.cancelled.map((x) => x.side),
+        ...summary.reduced.map((x) => x.side),
+      ]);
+      const sideWord =
+        allSides.size === 1 ? (allSides.has('stop') ? 'stop' : 'target') : 'exit';
+      let detail: string;
+      if (summary.cancelled.length > 0 && summary.reduced.length === 0) {
+        const n = summary.cancelled.length;
+        detail = `Position reduced to ${summary.positionQty}${unitSuffix} — removed ${n} excess ${sideWord} ${n === 1 ? 'trigger' : 'triggers'}.`;
+      } else if (summary.cancelled.length === 0 && summary.reduced.length === 1) {
+        const only = summary.reduced[0]!;
+        detail = `Position reduced to ${summary.positionQty}${unitSuffix} — trimmed ${sideWord} trigger from ${only.previousQty}${unitSuffix} to ${only.nextQty}${unitSuffix}.`;
+      } else {
+        const total = summary.cancelled.length + summary.reduced.length;
+        detail = `Position reduced to ${summary.positionQty}${unitSuffix} — auto-adjusted ${total} excess ${sideWord} triggers.`;
+      }
+      this.emitToast('info', `Trigger Trimmed · ${label}`, detail);
+    }
+  }
+
+  /**
    * Reconciles any triggers left in `TRIGGERED` state from an unexpected server crash.
    * Checks whether the deterministic `refId` order exists in the SQLite orders ledger and finalizes
    * the trigger as `EXECUTED` or `FAILED` so no trigger stays orphaned as `TRIGGERED`.
@@ -1105,11 +1651,66 @@ export class TriggerEngine {
     if (effectiveActiveAccount === null) return;
 
     const armedAll = this.ledger.findArmedPriceTriggers();
-    const armed =
+    let armed =
       effectiveActiveAccount !== undefined
         ? armedAll.filter((t) => t.accountNumber === effectiveActiveAccount)
         : armedAll;
     if (armed.length === 0) return;
+
+    const now = this.clock.now();
+    const storedPolicy = this.ledger.getRiskPolicy();
+    let changed = false;
+
+    // Reconcile armed EXIT triggers against freshly loaded positions BEFORE evaluating/firing
+    // so flat positions auto-disarm immediately and reduced positions trim excess fixed-qty stops.
+    const accountsWithOptionExits = new Set<string>();
+    const accountsWithEquityExits = new Set<string>();
+    for (const t of armed) {
+      if (t.triggerRole !== 'EXIT' || this.executingTriggerIds.has(t.id)) continue;
+      if (t.assetClass === 'equity') {
+        accountsWithEquityExits.add(t.accountNumber);
+      } else {
+        accountsWithOptionExits.add(t.accountNumber);
+      }
+    }
+    let reconciledAny = false;
+    for (const acct of accountsWithOptionExits) {
+      const acctPositions = this.getPositions ? this.getPositions(acct) : positions;
+      if (acctPositions === null) continue;
+      const res = this.reconcileOptionExitTriggers(acct, acctPositions, { notify: false });
+      if (
+        res.cancelledFlatIds.length > 0 ||
+        res.cancelledExcessIds.length > 0 ||
+        res.trimmed.length > 0
+      ) {
+        reconciledAny = true;
+        changed = true;
+      }
+    }
+    for (const acct of accountsWithEquityExits) {
+      const eqPositions = this.getEquityPositions ? this.getEquityPositions(acct) : null;
+      if (eqPositions === null) continue;
+      const res = this.reconcileEquityExitTriggers(acct, eqPositions, { notify: false });
+      if (
+        res.cancelledFlatIds.length > 0 ||
+        res.cancelledExcessIds.length > 0 ||
+        res.trimmed.length > 0
+      ) {
+        reconciledAny = true;
+        changed = true;
+      }
+    }
+    if (reconciledAny) {
+      const refreshedAll = this.ledger.findArmedPriceTriggers();
+      armed =
+        effectiveActiveAccount !== undefined
+          ? refreshedAll.filter((t) => t.accountNumber === effectiveActiveAccount)
+          : refreshedAll;
+      if (armed.length === 0) {
+        this.onTriggersChanged?.();
+        return;
+      }
+    }
 
     const fallbackPosByKey = new Map<string, OptionPosition>();
     if (positions) {
@@ -1118,9 +1719,6 @@ export class TriggerEngine {
       }
     }
 
-    const now = this.clock.now();
-    const storedPolicy = this.ledger.getRiskPolicy();
-    let changed = false;
     const toFire: Array<{
       trigger: PriceTrigger;
       pos: OptionPosition | null;
@@ -1184,28 +1782,7 @@ export class TriggerEngine {
         null;
 
       if (!isEntry && (!pos || pos.quantity <= 0 || pos.positionType !== trigger.positionType)) {
-        // Position manually closed — auto-disarm so exit trigger never misfires!
-        this.ledger.updatePriceTrigger(trigger.id, {
-          status: 'CANCELLED_FLAT',
-          statusReason: 'Position closed before trigger fired',
-          updatedAtMs: now,
-        });
-        this.ledger.appendAuditEvent({
-          tsMs: now,
-          eventType: 'TRIGGER_DISARMED_FLAT',
-          correlationId: randomUUID(),
-          refId: null,
-          orderId: null,
-          payload: { triggerId: trigger.id, contractLabel: trigger.contractLabel },
-        });
-        this.emitToast(
-          'info',
-          `Trigger Disarmed · ${trigger.contractLabel}`,
-          'Position is flat — exit trigger auto-cancelled.',
-        );
-        this.lastEvalPriceMap.delete(trigger.id);
-        this.warnedMarketDisabledIds.delete(trigger.id);
-        changed = true;
+        // Already reconciled above; skip defensively if position vanished mid-tick
         continue;
       }
 
@@ -1548,14 +2125,8 @@ export class TriggerEngine {
           (p) => p.accountNumber === trigger.accountNumber && p.symbol.trim().toUpperCase() === sym,
         ) ?? null;
       if (!held || held.quantity <= 0) {
-        this.ledger.updatePriceTrigger(trigger.id, {
-          status: 'CANCELLED_FLAT',
-          statusReason: 'Share position closed before trigger fired',
-          updatedAtMs: now,
-        });
-        this.lastEvalPriceMap.delete(trigger.id);
-        this.warnedMarketDisabledIds.delete(trigger.id);
-        return { changed: true, fireObservedPx: null };
+        // Already reconciled above; skip defensively if position vanished mid-tick
+        return { changed: false, fireObservedPx: null };
       }
     }
 
@@ -1797,20 +2368,20 @@ export class TriggerEngine {
             : 'regular_hours';
       const isOutsideRth = !this.ignoreMarketClosed && !eqSession.isRegularHours;
 
-      // Compute effective quantity BEFORE claiming trigger: outside RTH, floor fractional shares
-      // to whole shares and pause cleanly if < 1 rather than sending an illegal fractional order.
+      // Compute effective quantity from freshly loaded trigger row (captures any concurrent auto-trim)
+      // BEFORE claiming: outside RTH, floor fractional shares to whole shares and pause if < 1.
       let resolvedTargetQty: number;
       if (!isEntry && eqPos) {
         const rawTargetQty =
-          trigger.quantity != null && trigger.quantity > 0
-            ? Math.min(trigger.quantity, eqPos.quantity)
-            : Number(((eqPos.quantity * trigger.exitPercent) / 100).toFixed(6));
+          freshTrigger.quantity != null && freshTrigger.quantity > 0
+            ? Math.min(freshTrigger.quantity, eqPos.quantity)
+            : Number(((eqPos.quantity * freshTrigger.exitPercent) / 100).toFixed(6));
         resolvedTargetQty =
           isOutsideRth && Math.abs(rawTargetQty - Math.round(rawTargetQty)) > 1e-6
             ? Math.floor(rawTargetQty)
             : rawTargetQty;
       } else {
-        const rawEntryQty = trigger.quantity ?? 1;
+        const rawEntryQty = freshTrigger.quantity ?? 1;
         resolvedTargetQty =
           isOutsideRth && Math.abs(rawEntryQty - Math.round(rawEntryQty)) > 1e-6
             ? Math.floor(rawEntryQty)
@@ -1836,6 +2407,7 @@ export class TriggerEngine {
         now,
       );
       if (!claimRes) return;
+      const activeEqTrigger = claimRes.trigger;
       armedSiblingIds = claimRes.cancelledSiblingIds;
       claimed = true;
 
@@ -1851,15 +2423,18 @@ export class TriggerEngine {
                   eqPos.quantity - (eqPos.workingCloseQty ?? 0) - (eqPos.collateralHeldQty ?? 0),
                 ).toFixed(6),
               );
-        const needsFlatten = trigger.exitStyle === 'FLATTEN' || targetQty > availableQty + 1e-6;
+        const needsFlatten =
+          activeEqTrigger.exitStyle === 'FLATTEN' || targetQty > availableQty + 1e-6;
         if (needsFlatten) {
           const flatRes = await this.equityExecutionEngine.flattenEquityPosition({
             refId,
-            accountNumber: trigger.accountNumber,
+            accountNumber: activeEqTrigger.accountNumber,
             symbol: sym,
             aggressionTicks: 1,
             maxQuantity:
-              trigger.exitPercent === 100 && trigger.quantity == null && !isOutsideRth
+              activeEqTrigger.exitPercent === 100 &&
+              activeEqTrigger.quantity == null &&
+              !isOutsideRth
                 ? undefined
                 : targetQty,
             marketHours,
@@ -2241,6 +2816,7 @@ export class TriggerEngine {
       if (!claimRes) {
         return claimedExtraIdSet; // Already fired or cancelled by OCO sibling
       }
+      const activeTrigger = claimRes.trigger;
       armedSiblingIds = [...claimRes.cancelledSiblingIds];
       claimedTrigger = true;
 
@@ -2262,21 +2838,23 @@ export class TriggerEngine {
           now,
         );
         if (extraClaim) {
-          claimedExtraTriggers.push(extra);
+          claimedExtraTriggers.push(extraClaim.trigger);
           claimedExtraIdSet.add(extra.id);
           armedSiblingIds.push(...extraClaim.cancelledSiblingIds);
         }
       }
 
-      const symOp = trigger.condition === 'GTE' ? '≥' : '≤';
+      const symOp = activeTrigger.condition === 'GTE' ? '≥' : '≤';
       const triggerTargetLabel =
-        trigger.priceBasis === 'OPTION_MARK' ? trigger.contractLabel : trigger.underlyingSymbol;
+        activeTrigger.priceBasis === 'OPTION_MARK'
+          ? activeTrigger.contractLabel
+          : activeTrigger.underlyingSymbol;
       const correlationId = randomUUID();
       const singleTriggerQty = (t: PriceTrigger) =>
         t.quantity != null && t.quantity > 0
           ? Math.min(t.quantity, pos.quantity)
           : Math.max(1, Math.round((pos.quantity * t.exitPercent) / 100));
-      const combinedRequestedQty = [trigger, ...claimedExtraTriggers].reduce(
+      const combinedRequestedQty = [activeTrigger, ...claimedExtraTriggers].reduce(
         (sum, t) => sum + singleTriggerQty(t),
         0,
       );
@@ -2289,39 +2867,39 @@ export class TriggerEngine {
         refId: null,
         orderId: null,
         payload: {
-          triggerId: trigger.id,
+          triggerId: activeTrigger.id,
           ...(claimedExtraTriggers.length > 0
             ? { coalescedTriggerIds: claimedExtraTriggers.map((t) => t.id) }
             : {}),
-          ocoGroupId: trigger.ocoGroupId,
-          underlyingSymbol: trigger.underlyingSymbol,
-          priceBasis: trigger.priceBasis,
-          triggerRole: trigger.triggerRole,
+          ocoGroupId: activeTrigger.ocoGroupId,
+          underlyingSymbol: activeTrigger.underlyingSymbol,
+          priceBasis: activeTrigger.priceBasis,
+          triggerRole: activeTrigger.triggerRole,
           quantity: desiredQty,
           observedUnderlyingSubCents: observedPx,
-          targetUnderlyingSubCents: trigger.targetUnderlyingSubCents,
-          condition: trigger.condition,
-          exitPercent: trigger.exitPercent,
-          exitStyle: trigger.exitStyle,
+          targetUnderlyingSubCents: activeTrigger.targetUnderlyingSubCents,
+          condition: activeTrigger.condition,
+          exitPercent: activeTrigger.exitPercent,
+          exitStyle: activeTrigger.exitStyle,
         },
       });
 
       this.emitToast(
         'warning',
-        `⚡ TRIGGER FIRED: ${triggerTargetLabel} ${symOp} ${fmtDollars(trigger.targetUnderlyingSubCents)}`,
+        `⚡ TRIGGER FIRED: ${triggerTargetLabel} ${symOp} ${fmtDollars(activeTrigger.targetUnderlyingSubCents)}`,
         `Observed ${fmtDollars(observedPx)} — executing ${
           claimedExtraTriggers.length > 0
             ? `${desiredQty}x (${1 + claimedExtraTriggers.length} coalesced triggers)`
-            : trigger.quantity
-              ? `${trigger.quantity}x`
-              : `${trigger.exitPercent}%`
-        } ${trigger.exitStyle} exit on ${trigger.contractLabel}`,
+            : activeTrigger.quantity
+              ? `${desiredQty}x`
+              : `${activeTrigger.exitPercent}%`
+        } ${activeTrigger.exitStyle} exit on ${activeTrigger.contractLabel}`,
       );
 
       const liveOptQuote = this.getQuote?.(pos.optionId) ?? null;
       const wantsFullExit =
         desiredQty >= pos.quantity ||
-        [trigger, ...claimedExtraTriggers].some((t) => t.quantity == null && t.exitPercent === 100);
+        [activeTrigger, ...claimedExtraTriggers].some((t) => t.quantity == null && t.exitPercent === 100);
       // On enriched GTH overnightMarkOnly quotes (bid=0, ask=0, mark>0), smart_chase is blocked by
       // SMART_CHASE_NO_VALID_QUOTE — route via flattenPosition's mark-anchored regular_curb_hours limit
       // so overnight stop-loss/take-profit exits execute cleanly instead of spinning in a re-arm loop.
@@ -2415,17 +2993,10 @@ export class TriggerEngine {
       }
 
       const action: OptionAction = pos.positionType === 'short' ? 'BTC' : 'STC';
-      const orderType = trigger.exitStyle === 'MKT' ? 'market' : 'smart_chase';
-      const bullishExposure =
-        (pos.positionType === 'long' && pos.optionType === 'call') ||
-        (pos.positionType === 'short' && pos.optionType === 'put');
-      const isTriggerStopLoss = (t: PriceTrigger): boolean =>
-        t.priceBasis === 'OPTION_MARK'
-          ? (pos.positionType === 'long' && t.condition === 'LTE') ||
-            (pos.positionType === 'short' && t.condition === 'GTE')
-          : (bullishExposure && t.condition === 'LTE') ||
-            (!bullishExposure && t.condition === 'GTE');
-      const isStopLoss = [trigger, ...claimedExtraTriggers].some(isTriggerStopLoss);
+      const orderType = activeTrigger.exitStyle === 'MKT' ? 'market' : 'smart_chase';
+      const isStopLoss = [activeTrigger, ...claimedExtraTriggers].some((t) =>
+        isOptionStopLossTrigger(pos, t),
+      );
 
       const limitPriceSubCents =
         liveOptQuote?.markSubCents ||

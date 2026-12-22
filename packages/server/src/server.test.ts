@@ -7040,4 +7040,209 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       }),
     ).rejects.toThrow(/does not allow extended\/overnight option market_hours/i);
   });
+
+  it('auto-removes excess stop triggers immediately on manual partial STC sell and disarms remaining on full sell', async () => {
+    const rthNow = Date.UTC(2026, 11, 14, 16, 12, 0); // Mon 2026-12-14 11:12 ET (RTH open)
+    const appClock = new FakeClock(rthNow);
+    const mcp = new FakeRobinhoodMcpServer({ port: 0, nowMs: rthNow, devBypassToken: 'trim-stop-tok' });
+    const mcpInfo = await mcp.start();
+    stopCallbacks.push(() => mcp.stop());
+
+    const tokenStore = new InMemoryTokenStore({
+      accessToken: 'trim-stop-tok',
+      refreshToken: null,
+      expiresAtMs: rthNow + 86_400_000 * 5,
+      clientId: 'sim-client',
+      redirectUri: 'http://127.0.0.1:41973/oauth/callback',
+      issuer: mcpInfo.baseUrl,
+    });
+    const ctx = createApp({
+      port: 0,
+      mcpUrl: mcpInfo.mcpUrl,
+      isSimServer: false,
+      dbPath: ':memory:',
+      tokenStore,
+      clock: appClock,
+      staticDir: null,
+      disableBackgroundPolling: true,
+      ignoreMarketClosed: true,
+      logLevel: 'silent',
+    });
+    stopCallbacks.push(() => ctx.close());
+
+    const runWithClock = async <T>(promise: Promise<T>): Promise<T> => {
+      let done = false;
+      let result!: T;
+      let err: unknown;
+      let hasErr = false;
+      const tracked = promise.then(
+        (v) => {
+          result = v;
+          done = true;
+        },
+        (e) => {
+          err = e;
+          hasErr = true;
+          done = true;
+        },
+      );
+      while (!done) {
+        await new Promise<void>((r) => setImmediate(r));
+        if (!done && appClock.pendingCount() > 0) await appClock.advance(250);
+      }
+      await tracked;
+      if (hasErr) throw err;
+      return result;
+    };
+
+    await runWithClock(ctx.initializeConnection());
+    const bootCode = ctx.getInitialBootCode();
+    const bootRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/bootstrap',
+      headers: { host: '127.0.0.1:41973' },
+      payload: { code: bootCode },
+    });
+    expect(bootRes.statusCode).toBe(200);
+    const bootJson = bootRes.json() as { csrfToken: string };
+    const setCookie = bootRes.headers['set-cookie'];
+    const sessionCookie = (Array.isArray(setCookie) ? setCookie[0]! : String(setCookie)).split(';')[0]!;
+    const authHeaders = {
+      host: '127.0.0.1:41973',
+      origin: 'http://127.0.0.1:41973',
+      cookie: sessionCookie,
+      'x-csrf-token': bootJson.csrfToken,
+    };
+
+    // Switch to LIVE mode
+    const liveRes = await ctx.app.inject({
+      method: 'PATCH',
+      url: '/api/v1/policy',
+      headers: authHeaders,
+      payload: { mode: 'LIVE', allowMarketOrders: true },
+    });
+    expect(liveRes.statusCode).toBe(200);
+
+    // Cancel any seeded working orders so all contracts on the position are unencumbered
+    await runWithClock(
+      ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/orders/cancel-all',
+        headers: authHeaders,
+        payload: {},
+      }),
+    );
+    await runWithClock(ctx.refreshAll());
+
+    const snap = ctx.buildSnapshot();
+    const longPos = snap.optionPositions.find(
+      (p) => p.positionType === 'long' && p.quantity >= 3 && p.availableQty === p.quantity,
+    );
+    expect(longPos).toBeDefined();
+    const initQty = longPos!.quantity;
+    const stopTarget = Math.max(500, Math.floor((longPos!.markSubCents * 0.5) / 100) * 100);
+
+    // Arm `initQty` separate 1x stop triggers (matching the 3x STP 1 ladder setup)
+    const armedIds: string[] = [];
+    for (let i = 0; i < initQty; i++) {
+      appClock.setNow(appClock.now() + 50);
+      const createRes = await runWithClock(
+        ctx.app.inject({
+          method: 'POST',
+          url: '/api/v1/triggers',
+          headers: authHeaders,
+          payload: {
+            accountNumber: snap.activeAccountNumber!,
+            optionId: longPos!.optionId,
+            priceBasis: 'OPTION_MARK',
+            triggerRole: 'EXIT',
+            quantity: 1,
+            exitPercent: Math.max(1, Math.round(100 / initQty)),
+            exitStyle: 'SMART',
+            confirmTicks: 1,
+            condition: 'LTE',
+            targetUnderlyingSubCents: stopTarget,
+          },
+        }),
+      );
+      expect(createRes.statusCode).toBe(201);
+      const createdJson = createRes.json() as { triggers: Array<{ id: string }> };
+      armedIds.push(createdJson.triggers[0]!.id);
+    }
+
+    // Manually sell 1x (marketable limit at bid -> fills immediately)
+    const partialSellRes = await runWithClock(
+      ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/orders/submit',
+        headers: authHeaders,
+        payload: {
+          refId: '99999999-9999-4999-8999-999999999901',
+          intent: {
+            accountNumber: snap.activeAccountNumber!,
+            optionId: longPos!.optionId,
+            symbol: longPos!.symbol,
+            expirationDate: longPos!.expirationDate,
+            strikeSubCents: longPos!.strikeSubCents,
+            optionType: longPos!.optionType,
+            action: 'STC',
+            orderType: 'limit',
+            quantity: 1,
+            limitPriceSubCents: longPos!.bidSubCents,
+            timeInForce: 'gfd',
+          },
+        },
+      }),
+    );
+    expect(partialSellRes.statusCode).toBe(201);
+
+    // Immediately check GET /api/v1/triggers -> 1 excess stop was auto-cancelled, (initQty - 1) stay ARMED!
+    const afterPartial = await ctx.app.inject({
+      method: 'GET',
+      url: '/api/v1/triggers',
+      headers: authHeaders,
+    });
+    expect(afterPartial.statusCode).toBe(200);
+    const triggersAfterPartial = (afterPartial.json() as { triggers: Array<{ id: string; status: string }> }).triggers;
+    const armedAfterPartial = triggersAfterPartial.filter((t) => armedIds.includes(t.id) && t.status === 'ARMED');
+    const cancelledAfterPartial = triggersAfterPartial.filter((t) => armedIds.includes(t.id) && t.status === 'CANCELLED');
+    expect(armedAfterPartial).toHaveLength(initQty - 1);
+    expect(cancelledAfterPartial).toHaveLength(1);
+
+    // Manually sell remaining (initQty - 1) contracts -> ALL remaining stops immediately CANCELLED_FLAT!
+    const fullSellRes = await runWithClock(
+      ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/orders/submit',
+        headers: authHeaders,
+        payload: {
+          refId: '99999999-9999-4999-8999-999999999902',
+          intent: {
+            accountNumber: snap.activeAccountNumber!,
+            optionId: longPos!.optionId,
+            symbol: longPos!.symbol,
+            expirationDate: longPos!.expirationDate,
+            strikeSubCents: longPos!.strikeSubCents,
+            optionType: longPos!.optionType,
+            action: 'STC',
+            orderType: 'limit',
+            quantity: initQty - 1,
+            limitPriceSubCents: longPos!.bidSubCents,
+            timeInForce: 'gfd',
+          },
+        },
+      }),
+    );
+    expect(fullSellRes.statusCode).toBe(201);
+
+    const afterFull = await ctx.app.inject({
+      method: 'GET',
+      url: '/api/v1/triggers',
+      headers: authHeaders,
+    });
+    expect(afterFull.statusCode).toBe(200);
+    const triggersAfterFull = (afterFull.json() as { triggers: Array<{ id: string; status: string }> }).triggers;
+    expect(triggersAfterFull.filter((t) => armedIds.includes(t.id) && t.status === 'ARMED')).toHaveLength(0);
+    expect(triggersAfterFull.filter((t) => armedIds.includes(t.id) && t.status === 'CANCELLED_FLAT')).toHaveLength(initQty - 1);
+  });
 });

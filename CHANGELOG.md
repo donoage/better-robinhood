@@ -2,6 +2,15 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.11] — 2026-12-22
+
+### Execution Safety & Auto-Trimming Exit Triggers
+- **Automatic Stop & Exit Trigger Trimming on Partial / Manual Sells (`TriggerEngine`, `SqliteLedger`, `createApp`):** Closing fills (partial or full, whether placed via Smart Sell, Limit, Market, Partial Flatten, or externally) now immediately reconcile armed option and equity `EXIT` triggers against remaining held quantity:
+  - **Full close / flip (`quantity = 0`):** Immediately disarms all remaining exit triggers on that contract/symbol as `CANCELLED_FLAT` without waiting for the next quote tick.
+  - **Partial close (e.g., selling `1×` out of `3×`):** Automatically cancels excess `1×` stops or trims multi-contract stop quantities (and updates `exitPercent`) newest-first with OCO-group tie-breaking so linked OCO brackets trim symmetrically.
+  - **Independent exit mechanisms & non-destructive guards:** Buckets fixed-quantity triggers independently by `(stop/target × priceBasis × static/trailing)` so hard-floor stops, trailing stops, and underlying stops coexist cleanly and each trims independently only when held quantity decreases; resting unfilled limit sells, percent-based exits, and `ENTRY_*` triggers are left untouched.
+- **Sequential-Fire Freshness & Position-Mutation Safety:** Updated `executeTriggeredExit` and `executeEquityTrigger` to compute order sizes from the freshly claimed SQLite trigger row (honoring concurrent trims during sequential fires), prevented partial single-contract `updateOptionPositions` updates from promoting unloaded accounts to loaded, and guarded background option/equity position polls with monotonic mutation sequences so stale pre-buy polls cannot cancel newly armed stops.
+
 ## [0.2.10] — 2026-12-22
 
 ### Price Ladders & Bidirectional Chart Crosshairs

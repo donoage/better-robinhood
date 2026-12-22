@@ -175,6 +175,14 @@ describe('Desktop release & packaging configuration', () => {
     expect(publishStep?.run).toContain('Better-Robinhood-Linux-x64.deb');
     expect(publishStep?.run).toContain('*.AppImage *.deb');
     expect(publishStep?.run).toContain('latest-linux.yml');
+    expect(publishStep?.run).toContain('build-release-notes.mjs');
+    expect(publishStep?.run).toContain('--changelog ../CHANGELOG.md');
+    expect(publishStep?.run).toContain('--notes-file "$NOTES_FILE"');
+    const releaseNotesSrc = readFileSync(
+      resolve(desktopDir, 'scripts', 'build-release-notes.mjs'),
+      'utf8',
+    );
+    expect(releaseNotesSrc).toContain('latest-linux.yml');
   });
 
   it('smoke-staged-runtime.mjs targets linux-unpacked binary matching electron-builder executableName', () => {

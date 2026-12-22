@@ -310,6 +310,10 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
       - name: Verify release tag matches package versions
         env:
           TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
@@ -408,8 +412,11 @@ jobs:
             Better-Robinhood-mac-Intel.dmg \
             Better-Robinhood-Windows.exe \
             Better-Robinhood-Linux-x64.AppImage \
-            Better-Robinhood-Linux-x64.deb; do
-            test -f "$alias_file" || { echo "Missing expected release alias: $alias_file" >&2; exit 1; }
+            Better-Robinhood-Linux-x64.deb \
+            latest-mac.yml \
+            latest.yml \
+            latest-linux.yml; do
+            test -f "$alias_file" || { echo "Missing expected release artifact: $alias_file" >&2; exit 1; }
           done
 
           ls -lh
@@ -418,53 +425,28 @@ jobs:
           shopt -u nullglob
           sha256sum -- "${CHECKSUM_FILES[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
-          RELEASE_NOTES=$(python3 - "$TAG" <<'PY'
-          import os, sys
-          tag = sys.argv[1]
-          repo = os.environ.get("GITHUB_REPOSITORY", "donoage/better-robinhood")
-          mac_signed = os.environ.get("MACOS_SIGNED") == "true"
-          win_signed = os.environ.get("WIN_SIGNED") == "true"
-          mac_note = (
-              "**macOS (Apple Signed & Notarized):** Open the `.dmg`, drag **Better Robinhood** into **Applications**, and double-click to launch. Automatic in-app updates are enabled."
-              if mac_signed
-              else "**macOS (Unsigned Preview Build):** Open the `.dmg`, drag **Better Robinhood** into **Applications**, then allow via **System Settings → Privacy & Security → Open Anyway**."
-          )
-          win_note = (
-              "**Windows (Authenticode Code-Signed):** Run the `.exe` installer to install and launch."
-              if win_signed
-              else "**Windows:** Run the `.exe`. If Windows SmartScreen appears on unsigned preview builds, click **More info** → **Run anyway**."
-          )
-          linux_note = (
-              "**Linux:** Make the `.AppImage` executable (`chmod +x Better-Robinhood-Linux-x64.AppImage`) and run it, or install the `.deb` package with `sudo apt install ./Better-Robinhood-Linux-x64.deb`."
-          )
-          print(f"""## Download Better Robinhood {tag} (No Coding or Terminal Required)
-
-          | Your Computer | Direct Download |
-          | :--- | :--- |
-          | **Mac (Apple Silicon — M1 / M2 / M3 / M4)** | [**Download Better-Robinhood-mac-Apple-Silicon.dmg**](https://github.com/{repo}/releases/download/{tag}/Better-Robinhood-mac-Apple-Silicon.dmg) |
-          | **Mac (Intel — older Macs)** | [**Download Better-Robinhood-mac-Intel.dmg**](https://github.com/{repo}/releases/download/{tag}/Better-Robinhood-mac-Intel.dmg) |
-          | **Windows (64-bit PC)** | [**Download Better-Robinhood-Windows.exe**](https://github.com/{repo}/releases/download/{tag}/Better-Robinhood-Windows.exe) |
-          | **Linux (AppImage — Universal 64-bit)** | [**Download Better-Robinhood-Linux-x64.AppImage**](https://github.com/{repo}/releases/download/{tag}/Better-Robinhood-Linux-x64.AppImage) |
-          | **Linux (Debian / Ubuntu `.deb` — 64-bit)** | [**Download Better-Robinhood-Linux-x64.deb**](https://github.com/{repo}/releases/download/{tag}/Better-Robinhood-Linux-x64.deb) |
-
-          > **Install (No Terminal Required):**
-          > - {mac_note}
-          > - {win_note}
-          > - {linux_note}
-
-          Includes automatic in-app update manifests (`latest-mac.yml` / `latest.yml` / `latest-linux.yml`). Verify downloads against `SHA256SUMS.txt`.""")
-          PY
-          )
+          NOTES_FILE="${RUNNER_TEMP:-/tmp}/better-robinhood-release-notes-${TAG}.md"
+          trap 'rm -f "$NOTES_FILE"' EXIT
+          node ../packages/desktop/scripts/build-release-notes.mjs \
+            --tag "$TAG" \
+            --repo "${GITHUB_REPOSITORY:-donoage/better-robinhood}" \
+            --changelog ../CHANGELOG.md \
+            --mac-signed "$MACOS_SIGNED" \
+            --win-signed "$WIN_SIGNED" \
+            --out "$NOTES_FILE"
           if gh release view "$TAG" >/dev/null 2>&1; then
             if [ "$IS_TAG_PUSH" != "true" ]; then
               echo "Refusing to overwrite existing release $TAG from non-tag workflow_dispatch" >&2
               exit 1
             fi
             gh release upload "$TAG" --clobber -- *
+            gh release edit "$TAG" \
+              --title "Better Robinhood $TAG" \
+              --notes-file "$NOTES_FILE"
           else
             gh release create "$TAG" \
               --target "$TARGET_SHA" \
               --title "Better Robinhood $TAG" \
-              --notes "$RELEASE_NOTES" \
+              --notes-file "$NOTES_FILE" \
               -- *
           fi

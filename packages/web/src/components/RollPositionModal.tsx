@@ -64,6 +64,11 @@ export const RollPositionModal: React.FC<RollPositionModalProps> = ({
 }) => {
   const privacyMode = usePrivacyMode();
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const expScrollRef = useRef<HTMLDivElement | null>(null);
+  const strikeRowRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const lastScrolledExpRef = useRef<string>('');
   const fetchAbortRef = useRef<AbortController | null>(null);
   const reqSeqRef = useRef<number>(0);
   const executingRef = useRef<boolean>(false);
@@ -99,7 +104,7 @@ export const RollPositionModal: React.FC<RollPositionModalProps> = ({
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -108,7 +113,22 @@ export const RollPositionModal: React.FC<RollPositionModalProps> = ({
       window.removeEventListener('keydown', onKeyDown);
       if (prevFocus && document.contains(prevFocus)) prevFocus.focus();
     };
-  }, [onClose]);
+  }, []);
+
+  // Convert vertical mouse wheel over the horizontal expiration strip into smooth horizontal scroll
+  useEffect(() => {
+    const el = expScrollRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth) return;
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && e.deltaY !== 0) {
+        if (e.cancelable) e.preventDefault();
+        el.scrollLeft += e.deltaY;
+      }
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
 
   const loadExpirationChain = async (expOverride?: string) => {
     fetchAbortRef.current?.abort();
@@ -188,6 +208,19 @@ export const RollPositionModal: React.FC<RollPositionModalProps> = ({
     setSelectedTargetId(closest.optionId);
   }, [candidateContracts, position.strikeSubCents, selectedTargetId]);
 
+  // Center-scroll the selected strike row on open and whenever target expiration changes
+  useEffect(() => {
+    if (!selectedTargetId || !selectedExp) return;
+    if (lastScrolledExpRef.current === selectedExp) return;
+    const rowEl = strikeRowRefs.current.get(selectedTargetId);
+    if (!rowEl) return;
+    lastScrolledExpRef.current = selectedExp;
+    const frame = requestAnimationFrame(() => {
+      rowEl.scrollIntoView({ block: 'center' });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [selectedTargetId, selectedExp, candidateContracts]);
+
   const selectedTarget = useMemo(
     () => candidateContracts.find((c) => c.optionId === selectedTargetId) ?? null,
     [candidateContracts, selectedTargetId],
@@ -208,10 +241,31 @@ export const RollPositionModal: React.FC<RollPositionModalProps> = ({
       ? Math.round((netPerShareSubCents * position.quantity * position.multiplier) / 100)
       : null;
 
+  // Natural (marketable) net roll:
+  // Long roll: Sell current at bid (+position.bidSubCents), Buy target at ask (-selectedTarget.askSubCents)
+  // Short roll: Buy current at ask (-position.askSubCents), Sell target at bid (+selectedTarget.bidSubCents)
+  const naturalNetPerShareSubCents = useMemo(() => {
+    if (!selectedTarget) return null;
+    if (isShort) {
+      if (selectedTarget.bidSubCents > 0 && position.askSubCents > 0) {
+        return selectedTarget.bidSubCents - position.askSubCents;
+      }
+      return null;
+    }
+    if (position.bidSubCents > 0 && selectedTarget.askSubCents > 0) {
+      return position.bidSubCents - selectedTarget.askSubCents;
+    }
+    return null;
+  }, [selectedTarget, isShort, position.bidSubCents, position.askSubCents]);
+  const naturalTotalNetCents =
+    naturalNetPerShareSubCents !== null
+      ? Math.round((naturalNetPerShareSubCents * position.quantity * position.multiplier) / 100)
+      : null;
+
   const expirations = useMemo(() => {
     if (!chain) return [];
     const later = chain.expirations.filter((e) => e >= position.expirationDate);
-    return (later.length > 0 ? later : chain.expirations).slice(0, 8);
+    return later.length > 0 ? later : chain.expirations;
   }, [chain, position.expirationDate]);
 
   const canExecuteLiveRoll =
@@ -227,11 +281,16 @@ export const RollPositionModal: React.FC<RollPositionModalProps> = ({
     if (!selectedTarget || !canExecuteLiveRoll || executingRef.current) return;
     executingRef.current = true;
     setExecuting(true);
+    setErrorMsg(null);
     try {
       const ok = await onFlattenAndStageRoll(position, selectedTarget);
       if (ok) {
-        onClose();
+        onCloseRef.current();
       }
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Failed to close current leg and stage roll',
+      );
     } finally {
       executingRef.current = false;
       setExecuting(false);
@@ -298,7 +357,10 @@ export const RollPositionModal: React.FC<RollPositionModalProps> = ({
                 <span>Refresh</span>
               </button>
             </div>
-            <div className="flex flex-wrap gap-1">
+            <div
+              ref={expScrollRef}
+              className="flex items-center gap-1 overflow-x-auto cockpit-scroll pb-1"
+            >
               {expirations.map((exp) => {
                 const active = exp === selectedExp;
                 const dte = computeDte(exp, Date.now());
@@ -309,7 +371,7 @@ export const RollPositionModal: React.FC<RollPositionModalProps> = ({
                     type="button"
                     disabled={loading}
                     onClick={() => void loadExpirationChain(exp)}
-                    className={`h-6 px-2 rounded-[4px] border font-mono-num text-compact transition-colors ${
+                    className={`h-6 px-2 shrink-0 whitespace-nowrap rounded-[4px] border font-mono-num text-compact transition-colors ${
                       active
                         ? 'bg-[#E8EAEE] border-[#E8EAEE] text-[#141517] font-bold'
                         : 'bg-[#181A1E] border-white/[0.08] text-[#9BA1AE] hover:text-[#E8EAEE] hover:border-white/[0.16]'
@@ -328,18 +390,24 @@ export const RollPositionModal: React.FC<RollPositionModalProps> = ({
             <div className="text-compact uppercase tracking-wider font-semibold text-[#858C98]">
               Target Strike ({position.optionType === 'call' ? 'Calls' : 'Puts'})
             </div>
-            {errorMsg ? (
-              <div className="rounded-[4px] bg-[#3B1E1C] border border-[#D1594D]/40 px-3 py-2 text-data text-[#F2BCB6]">
+            {errorMsg && (
+              <div
+                role="alert"
+                className="rounded-[4px] bg-[#3B1E1C] border border-[#D1594D]/40 px-3 py-2 text-data text-[#F2BCB6]"
+              >
                 {privacyMode ? redactSensitiveMessage(errorMsg) : errorMsg}
               </div>
-            ) : loading && candidateContracts.length === 0 ? (
+            )}
+            {loading && candidateContracts.length === 0 ? (
               <div className="py-6 text-center font-mono-num text-data text-[#646A75]">
                 Loading roll strikes…
               </div>
             ) : candidateContracts.length === 0 ? (
-              <div className="py-6 text-center font-mono-num text-data text-[#646A75]">
-                No alternative {position.optionType} strikes available for this expiration.
-              </div>
+              !errorMsg && (
+                <div className="py-6 text-center font-mono-num text-data text-[#646A75]">
+                  No alternative {position.optionType} strikes available for this expiration.
+                </div>
+              )
             ) : (
               <div className="max-h-[190px] overflow-y-auto cockpit-scroll rounded-[6px] border border-white/[0.08] divide-y divide-white/[0.05] bg-[#181A1E]/70">
                 {candidateContracts.map((q) => {
@@ -353,6 +421,10 @@ export const RollPositionModal: React.FC<RollPositionModalProps> = ({
                   return (
                     <button
                       key={q.optionId}
+                      ref={(el) => {
+                        if (el) strikeRowRefs.current.set(q.optionId, el);
+                        else strikeRowRefs.current.delete(q.optionId);
+                      }}
                       type="button"
                       onClick={() => setSelectedTargetId(q.optionId)}
                       className={`w-full px-3 py-1.5 flex items-center justify-between gap-2 font-mono-num text-data transition-colors ${
@@ -404,23 +476,43 @@ export const RollPositionModal: React.FC<RollPositionModalProps> = ({
                   {isShort ? 'STO' : 'BTO'} {formatContractLabel(selectedTarget)}
                 </span>
               </div>
-              <div className="flex items-center justify-between text-compact pt-1 border-t border-white/[0.06]">
-                <span className="text-[#858C98]">Est. Net Roll (Mid)</span>
-                {netPerShareSubCents !== null && totalNetCents !== null ? (
-                  <span
-                    className={`font-bold ${
-                      netPerShareSubCents >= 0 ? 'text-[#33B8AB]' : 'text-[#E6C27D]'
-                    }`}
-                  >
-                    {netPerShareSubCents >= 0 ? 'Credit' : 'Debit'} $
-                    {formatSubCentsPlain(Math.abs(netPerShareSubCents))}/sh ·{' '}
-                    {privacyMode
-                      ? PRIVACY_MASK_AMOUNT
-                      : `${totalNetCents >= 0 ? '+' : '-'}${formatCentsDisplay(Math.abs(totalNetCents))}`}
-                  </span>
-                ) : (
-                  <span className="text-[#858C98]">—</span>
-                )}
+              <div className="space-y-1 pt-1 border-t border-white/[0.06]">
+                <div className="flex items-center justify-between text-compact">
+                  <span className="text-[#858C98]">Est. Net Roll (Mid)</span>
+                  {netPerShareSubCents !== null && totalNetCents !== null ? (
+                    <span
+                      className={`font-bold ${
+                        netPerShareSubCents >= 0 ? 'text-[#33B8AB]' : 'text-[#E6C27D]'
+                      }`}
+                    >
+                      {netPerShareSubCents >= 0 ? 'Credit' : 'Debit'} $
+                      {formatSubCentsPlain(Math.abs(netPerShareSubCents))}/sh ·{' '}
+                      {privacyMode
+                        ? PRIVACY_MASK_AMOUNT
+                        : `${totalNetCents >= 0 ? '+' : '-'}${formatCentsDisplay(Math.abs(totalNetCents))}`}
+                    </span>
+                  ) : (
+                    <span className="text-[#858C98]">—</span>
+                  )}
+                </div>
+                <div className="flex items-center justify-between text-compact">
+                  <span className="text-[#7A8190]">Est. Net Roll (Natural)</span>
+                  {naturalNetPerShareSubCents !== null && naturalTotalNetCents !== null ? (
+                    <span
+                      className={`font-semibold ${
+                        naturalNetPerShareSubCents >= 0 ? 'text-[#33B8AB]/85' : 'text-[#E6C27D]/85'
+                      }`}
+                    >
+                      {naturalNetPerShareSubCents >= 0 ? 'Credit' : 'Debit'} $
+                      {formatSubCentsPlain(Math.abs(naturalNetPerShareSubCents))}/sh ·{' '}
+                      {privacyMode
+                        ? PRIVACY_MASK_AMOUNT
+                        : `${naturalTotalNetCents >= 0 ? '+' : '-'}${formatCentsDisplay(Math.abs(naturalTotalNetCents))}`}
+                    </span>
+                  ) : (
+                    <span className="text-[#646A75]">—</span>
+                  )}
+                </div>
               </div>
               <p className="font-sans text-2xs text-[#7A8190] leading-snug">
                 Robinhood MCP routes single-leg orders sequentially: closing your current leg first

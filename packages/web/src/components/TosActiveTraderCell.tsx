@@ -1,6 +1,7 @@
 import React, {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -31,6 +32,8 @@ import {
 import {
   Activity,
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   Crosshair,
   Layers,
   Link2,
@@ -46,7 +49,18 @@ import {
 } from '../state/privacyMode';
 import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
 import { TickerLogo } from './TickerLogo';
-import { buildLadderPriceRows } from './tradeLadderLogic';
+import {
+  makeEquityInstrumentKey,
+  makeOptionInstrumentKey,
+  publishLadderHover,
+  subscribeChartHover,
+} from '../lib/ladderChartSync';
+import {
+  buildLadderPriceRows,
+  getTriggerChipKind,
+  getTriggerColumnSide,
+  type ExtendedPriceTrigger,
+} from './tradeLadderLogic';
 import { CockpitSelect, type CockpitSelectOption } from './CockpitSelect';
 
 const ORDER_TEMPLATE_OPTIONS: readonly CockpitSelectOption<OrderTemplate>[] = [
@@ -260,16 +274,27 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
     const [editingSymbol, setEditingSymbol] = useState<boolean>(false);
     const [symbolDraft, setSymbolDraft] = useState<string>(equitySymbol);
     const symbolInputRef = useRef<HTMLInputElement | null>(null);
+    const cancelSymbolOnBlurRef = useRef<boolean>(false);
+    const domChartHoverRowRef = useRef<HTMLElement | null>(null);
+    const equityLadderRowsRef = useRef<EquityLadderRow[]>([]);
 
-    // Anchor price & virtualized DOM scroll state for zero-reflow auto-centering
+    // Anchor price & virtualized DOM scroll state (never auto-centers while/after user scrolls)
     const [anchorSubCents, setAnchorSubCents] = useState<number>(0);
+    const [equityAnchorSubCents, setEquityAnchorSubCents] = useState<number>(0);
     const [isHoveringDom, setIsHoveringDom] = useState<boolean>(false);
+    const [userScrolledAway, setUserScrolledAway] = useState<boolean>(false);
+    const [recenterNonce, setRecenterNonce] = useState<number>(0);
     const [domScrollTop, setDomScrollTop] = useState<number>(0);
     const [domViewportHeight, setDomViewportHeight] = useState<number>(320);
     const domScrollRef = useRef<HTMLDivElement | null>(null);
     const domScrollTopRef = useRef<number>(0);
     const domViewportHeightRef = useRef<number>(320);
     const domScrollRafRef = useRef<number | null>(null);
+    const programmaticClearRafRef = useRef<number | null>(null);
+    const isProgrammaticScrollRef = useRef<boolean>(false);
+    const pendingRecenterRef = useRef<boolean>(false);
+    const userScrolledAwayRef = useRef<boolean>(false);
+    userScrolledAwayRef.current = userScrolledAway;
     const lastCenteredKeyRef = useRef<string>('');
     const splitContainerRef = useRef<HTMLDivElement | null>(null);
     const lastOptionIdRef = useRef<string | null>(null);
@@ -311,9 +336,98 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           window.cancelAnimationFrame(domScrollRafRef.current);
           domScrollRafRef.current = null;
         }
+        if (programmaticClearRafRef.current !== null) {
+          window.cancelAnimationFrame(programmaticClearRafRef.current);
+          programmaticClearRafRef.current = null;
+        }
+        publishLadderHover(null);
         dragCleanupRef.current?.();
       };
     }, []);
+
+    // Subscribe to Chart crosshair -> highlight matching DOM row at 60fps (0 React re-renders)
+    const chartSyncOptionId = quote?.optionId ?? null;
+    const chartSyncBelowTick = quote?.minTicks.belowTickSubCents ?? 100;
+    const chartSyncAboveTick = quote?.minTicks.aboveTickSubCents ?? 100;
+    const chartSyncCutoff = quote?.minTicks.cutoffPriceSubCents ?? 0;
+    useEffect(() => {
+      const clearHighlight = () => {
+        if (domChartHoverRowRef.current) {
+          domChartHoverRowRef.current.removeAttribute('data-chart-hover');
+          domChartHoverRowRef.current = null;
+        }
+      };
+      if (!showAt || mainView !== 'AT') {
+        clearHighlight();
+        return;
+      }
+      const myKey =
+        mode === 'option'
+          ? chartSyncOptionId
+            ? makeOptionInstrumentKey(chartSyncOptionId)
+            : null
+          : equitySymbol
+            ? makeEquityInstrumentKey(equitySymbol)
+            : null;
+      if (!myKey) {
+        clearHighlight();
+        return;
+      }
+      const optTickSpec = {
+        belowTickSubCents: chartSyncBelowTick,
+        aboveTickSubCents: chartSyncAboveTick,
+        cutoffPriceSubCents: chartSyncCutoff,
+      };
+      const unsub = subscribeChartHover((ev) => {
+        if (!ev || ev.instrumentKey !== myKey || ev.priceSubCents <= 0) {
+          clearHighlight();
+          return;
+        }
+        const scroller = domScrollRef.current;
+        if (!scroller) {
+          clearHighlight();
+          return;
+        }
+        let targetRowPrice = 0;
+        if (mode === 'option') {
+          targetRowPrice = roundToTick(ev.priceSubCents, optTickSpec, 'nearest');
+        } else {
+          // Match nearest rendered equity DOM row (handles $0.01, $0.10 >= $1k, $0.25 >= $4k, and L2 levels)
+          const eqRows = equityLadderRowsRef.current;
+          let bestDist = Infinity;
+          for (const r of eqRows) {
+            const dist = Math.abs(r.priceSubCents - ev.priceSubCents);
+            if (dist < bestDist) {
+              bestDist = dist;
+              targetRowPrice = r.priceSubCents;
+            }
+          }
+          if (targetRowPrice <= 0) {
+            targetRowPrice = roundToTick(ev.priceSubCents, EQUITY_MIN_TICKS, 'nearest');
+          }
+        }
+        const rowEl = scroller.querySelector<HTMLElement>(`[data-dom-row-price="${targetRowPrice}"]`);
+        if (rowEl === domChartHoverRowRef.current) return;
+        clearHighlight();
+        if (rowEl) {
+          rowEl.setAttribute('data-chart-hover', 'true');
+          domChartHoverRowRef.current = rowEl;
+        }
+      });
+      return () => {
+        unsub();
+        clearHighlight();
+      };
+    }, [
+      showAt,
+      mainView,
+      mode,
+      chartSyncOptionId,
+      chartSyncBelowTick,
+      chartSyncAboveTick,
+      chartSyncCutoff,
+      equitySymbol,
+    ]);
 
     useEffect(() => {
       setSymbolDraft(equitySymbol);
@@ -449,10 +563,12 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
 
       if (optId !== lastOptionIdRef.current) {
         lastOptionIdRef.current = optId;
+        userScrolledAwayRef.current = false;
+        setUserScrolledAway(false);
         setAnchorSubCents(targetCenter);
         return;
       }
-      if (isHoveringDom || targetCenter <= 0) return;
+      if (isHoveringDom || userScrolledAway || targetCenter <= 0) return;
       if (anchorSubCents <= 0) {
         setAnchorSubCents(targetCenter);
         return;
@@ -471,6 +587,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       minTicks,
       minTickFloor,
       isHoveringDom,
+      userScrolledAway,
       anchorSubCents,
     ]);
 
@@ -542,17 +659,56 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       });
     }, [mode, quote?.optionId, snapshot?.brokerOrders, activeAccountNumber]);
 
-    const { workingBuyCount, workingSellCount, buyOrdersByPrice, sellOrdersByPrice } = useMemo(() => {
+    const armedOptionTriggers = useMemo<ExtendedPriceTrigger[]>(() => {
+      if (mode !== 'option' || !quote?.optionId || !snapshot?.priceTriggers) {
+        return [];
+      }
+      return (snapshot.priceTriggers as ExtendedPriceTrigger[]).filter((t) => {
+        if (t.optionId !== quote.optionId) return false;
+        if (activeAccountNumber && t.accountNumber !== activeAccountNumber) return false;
+        if (t.status !== 'ARMED' && t.status !== 'TRIGGERED') return false;
+        return t.priceBasis === 'OPTION_MARK';
+      });
+    }, [mode, quote?.optionId, snapshot?.priceTriggers, activeAccountNumber]);
+
+    const {
+      workingBuyCount,
+      workingSellCount,
+      buyOrdersByPrice,
+      sellOrdersByPrice,
+      equityBuyOrdersByPrice,
+      equitySellOrdersByPrice,
+      buyTriggersByPrice,
+      sellTriggersByPrice,
+    } = useMemo(() => {
       let buyCount = 0;
       let sellCount = 0;
       const buyMap = new Map<number, BrokerOrder[]>();
       const sellMap = new Map<number, BrokerOrder[]>();
+      const eqBuyMap = new Map<number, typeof equityWorkingOrders>();
+      const eqSellMap = new Map<number, typeof equityWorkingOrders>();
+      const buyTrigMap = new Map<number, ExtendedPriceTrigger[]>();
+      const sellTrigMap = new Map<number, ExtendedPriceTrigger[]>();
       if (mode === 'equity') {
         for (const order of equityWorkingOrders) {
+          const px =
+            order.limitPriceSubCents != null && order.limitPriceSubCents > 0
+              ? roundToTick(order.limitPriceSubCents, EQUITY_MIN_TICKS, 'nearest')
+              : 0;
           if (order.side === 'buy') {
             buyCount += 1;
+            if (px > 0) {
+              const list = eqBuyMap.get(px) ?? [];
+              list.push(order);
+              eqBuyMap.set(px, list);
+            }
           } else {
             sellCount += 1;
+            if (px > 0) {
+              const list = eqSellMap.get(px) ?? [];
+              list.push(order);
+              eqSellMap.set(px, list);
+            }
           }
         }
         return {
@@ -560,6 +716,10 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           workingSellCount: sellCount,
           buyOrdersByPrice: buyMap,
           sellOrdersByPrice: sellMap,
+          equityBuyOrdersByPrice: eqBuyMap,
+          equitySellOrdersByPrice: eqSellMap,
+          buyTriggersByPrice: buyTrigMap,
+          sellTriggersByPrice: sellTrigMap,
         };
       }
       for (const order of contractWorkingOrders) {
@@ -581,13 +741,37 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           sellMap.set(px, list);
         }
       }
+      for (const trigger of armedOptionTriggers) {
+        const px = roundToTick(trigger.targetUnderlyingSubCents, minTicks, 'nearest');
+        const side = getTriggerColumnSide(trigger);
+        if (side === 'buy') {
+          const list = buyTrigMap.get(px) ?? [];
+          list.push(trigger);
+          buyTrigMap.set(px, list);
+        } else {
+          const list = sellTrigMap.get(px) ?? [];
+          list.push(trigger);
+          sellTrigMap.set(px, list);
+        }
+      }
       return {
         workingBuyCount: buyCount,
         workingSellCount: sellCount,
         buyOrdersByPrice: buyMap,
         sellOrdersByPrice: sellMap,
+        equityBuyOrdersByPrice: eqBuyMap,
+        equitySellOrdersByPrice: eqSellMap,
+        buyTriggersByPrice: buyTrigMap,
+        sellTriggersByPrice: sellTrigMap,
       };
-    }, [mode, equityWorkingOrders, contractWorkingOrders, minTicks, roundedMarkSubCents]);
+    }, [
+      mode,
+      equityWorkingOrders,
+      contractWorkingOrders,
+      armedOptionTriggers,
+      minTicks,
+      roundedMarkSubCents,
+    ]);
 
     // Full tick-aligned price ladder for Option DOM (161 rungs centered on live mark/anchor, O(N) incremental)
     const hasOptionQuote = mode === 'option' && Boolean(quote);
@@ -715,6 +899,21 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
             ? Math.round((equityBestBid + equityBestAsk) / 2)
             : 0;
 
+    // Keep equity fallback anchor stable so $0.01 ticks never shift DOM rows under the cursor
+    useEffect(() => {
+      if (mode !== 'equity') return;
+      if (lastEquitySymRef.current !== equitySymbol) {
+        lastEquitySymRef.current = equitySymbol;
+        userScrolledAwayRef.current = false;
+        setUserScrolledAway(false);
+        setEquityAnchorSubCents(equityLivePrice > 0 ? equityLivePrice : 0);
+        return;
+      }
+      if (equityAnchorSubCents <= 0 && equityLivePrice > 0) {
+        setEquityAnchorSubCents(equityLivePrice);
+      }
+    }, [mode, equitySymbol, equityLivePrice, equityAnchorSubCents]);
+
     const { equityLadderRows, equityCenterKey, equityMaxDepthQty, hasRealEquityBook } = useMemo(() => {
       if (mode !== 'equity') {
         return {
@@ -778,21 +977,26 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
 
       const rows: EquityLadderRow[] = [];
       let centerKey = '';
-      if (equityLivePrice > 0) {
+      const anchorPx = equityAnchorSubCents > 0 ? equityAnchorSubCents : equityLivePrice;
+      if (anchorPx > 0) {
         const tickStep =
-          equityLivePrice >= 40_000_000
+          anchorPx >= 40_000_000
             ? 2500
-            : equityLivePrice >= 10_000_000
+            : anchorPx >= 10_000_000
               ? 1000
               : 100;
-        const center = Math.max(tickStep, Math.round(equityLivePrice / tickStep) * tickStep);
+        const center = Math.max(tickStep, Math.round(anchorPx / tickStep) * tickStep);
+        const liveSnapped =
+          equityLivePrice > 0
+            ? Math.max(tickStep, Math.round(equityLivePrice / tickStep) * tickStep)
+            : center;
         const seenPx = new Set<number>();
         for (let offset = LADDER_HALF_ROWS; offset >= -LADDER_HALF_ROWS; offset--) {
           const px = Math.max(tickStep, center + offset * tickStep);
           if (seenPx.has(px)) continue;
           seenPx.add(px);
           const key = `tick-${px}`;
-          if (offset === 0) centerKey = key;
+          if (px === liveSnapped || (centerKey === '' && offset === 0)) centerKey = key;
           rows.push({
             key,
             priceSubCents: px,
@@ -800,7 +1004,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
             askQty: 0,
             isBid: equityBestBid > 0 && Math.abs(px - equityBestBid) < tickStep,
             isAsk: equityBestAsk > 0 && Math.abs(px - equityBestAsk) < tickStep,
-            isLast: offset === 0,
+            isLast: px === liveSnapped,
             isAvg: avgPx > 0 && Math.abs(px - avgPx) < tickStep,
           });
         }
@@ -816,10 +1020,12 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       sortedEquityBids,
       sortedEquityAsks,
       equityPosition,
+      equityAnchorSubCents,
       equityLivePrice,
       equityBestBid,
       equityBestAsk,
     ]);
+    equityLadderRowsRef.current = equityLadderRows;
 
     const isHoveringDomRef = useRef(isHoveringDom);
     isHoveringDomRef.current = isHoveringDom;
@@ -847,22 +1053,72 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       const container = domScrollRef.current;
       const idx = activeCenterIdxRef.current;
       if (!container || idx < 0) return;
-      const viewH = domViewportHeightRef.current > 0 ? domViewportHeightRef.current : 320;
+      const viewH =
+        container.clientHeight > 0
+          ? container.clientHeight
+          : domViewportHeightRef.current > 0
+            ? domViewportHeightRef.current
+            : 320;
       const maxScroll = Math.max(0, totalRowsRef.current * DOM_ROW_HEIGHT_PX - viewH);
       const targetTop = Math.max(
         0,
         Math.min(maxScroll, Math.round(idx * DOM_ROW_HEIGHT_PX - viewH / 2 + DOM_ROW_HEIGHT_PX / 2)),
       );
       if (forceWrite || Math.abs(domScrollTopRef.current - targetTop) >= 1) {
+        isProgrammaticScrollRef.current = true;
+        if (programmaticClearRafRef.current !== null) {
+          window.cancelAnimationFrame(programmaticClearRafRef.current);
+        }
         domScrollTopRef.current = targetTop;
         container.scrollTop = targetTop;
         setDomScrollTop(targetTop);
+        programmaticClearRafRef.current = window.requestAnimationFrame(() => {
+          programmaticClearRafRef.current = null;
+          isProgrammaticScrollRef.current = false;
+        });
       }
     }, []);
 
+    const handleUserDomScrollIntent = useCallback(() => {
+      if (isProgrammaticScrollRef.current) {
+        isProgrammaticScrollRef.current = false;
+        if (programmaticClearRafRef.current !== null) {
+          window.cancelAnimationFrame(programmaticClearRafRef.current);
+          programmaticClearRafRef.current = null;
+        }
+      }
+      pendingRecenterRef.current = false;
+    }, []);
+
     const handleDomScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
-      const nextTop = e.currentTarget.scrollTop;
+      const container = e.currentTarget;
+      const nextTop = container.scrollTop;
       domScrollTopRef.current = nextTop;
+
+      if (!isProgrammaticScrollRef.current && activeCenterIdxRef.current >= 0) {
+        const viewH = container.clientHeight || domViewportHeightRef.current || 320;
+        const maxScroll = Math.max(0, totalRowsRef.current * DOM_ROW_HEIGHT_PX - viewH);
+        const expectedCenter = Math.max(
+          0,
+          Math.min(
+            maxScroll,
+            Math.round(activeCenterIdxRef.current * DOM_ROW_HEIGHT_PX - viewH / 2 + DOM_ROW_HEIGHT_PX / 2),
+          ),
+        );
+        const delta = Math.abs(nextTop - expectedCenter);
+        if (delta > DOM_ROW_HEIGHT_PX * 1.5) {
+          if (!userScrolledAwayRef.current) {
+            userScrolledAwayRef.current = true;
+            setUserScrolledAway(true);
+          }
+        } else if (delta <= 10) {
+          if (userScrolledAwayRef.current) {
+            userScrolledAwayRef.current = false;
+            setUserScrolledAway(false);
+          }
+        }
+      }
+
       if (domScrollRafRef.current !== null) return;
       domScrollRafRef.current = window.requestAnimationFrame(() => {
         domScrollRafRef.current = null;
@@ -870,7 +1126,27 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       });
     }, []);
 
-    // Track DOM viewport height & re-center only on actual height changes (2x1 <-> 2x2 <-> 2x3 or splitter drag)
+    const handleExplicitCenterDom = useCallback(() => {
+      userScrolledAwayRef.current = false;
+      setUserScrolledAway(false);
+      if (mode === 'option' && roundedMarkSubCents > 0) {
+        setAnchorSubCents(roundedMarkSubCents);
+      } else if (mode === 'equity' && equityLivePrice > 0) {
+        setEquityAnchorSubCents(equityLivePrice);
+      }
+      pendingRecenterRef.current = true;
+      setRecenterNonce((n) => n + 1);
+    }, [mode, roundedMarkSubCents, equityLivePrice]);
+
+    // Execute explicit recenter right after updated anchor/rows commit to the DOM
+    useLayoutEffect(() => {
+      if (!pendingRecenterRef.current) return;
+      if (!showAt || mainView !== 'AT' || activeCenterIdx < 0) return;
+      pendingRecenterRef.current = false;
+      scrollDomToCenter(true);
+    }, [recenterNonce, optionLadderPrices, equityLadderRows, activeCenterIdx, showAt, mainView, scrollDomToCenter]);
+
+    // Track DOM viewport height & re-center ONLY when user has not scrolled away
     useEffect(() => {
       if (!showAt || mainView !== 'AT') return;
       const container = domScrollRef.current;
@@ -891,7 +1167,9 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           window.cancelAnimationFrame(rafId);
           rafId = window.requestAnimationFrame(() => {
             setDomViewportHeight(h);
-            if (!isHoveringDomRef.current) scrollDomToCenter();
+            if (!isHoveringDomRef.current && !userScrolledAwayRef.current) {
+              scrollDomToCenter();
+            }
           });
         }
       });
@@ -902,34 +1180,31 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       };
     }, [showAt, mainView, scrollDomToCenter]);
 
-    // Auto-center only on contract/symbol/view switch, AT remount, or when active price drifts outside middle band
+    // Auto-center ONLY on initial mount or contract/symbol/mode switch — never fight user scrolling!
     useEffect(() => {
-      if (!showAt || mainView !== 'AT') {
-        lastCenteredKeyRef.current = '';
-        domScrollTopRef.current = -1;
-        return;
-      }
+      if (!showAt || mainView !== 'AT') return;
       if (activeCenterIdx < 0) return;
-      const symChanged = mode === 'equity' && lastEquitySymRef.current !== equitySymbol;
-      if (symChanged) {
-        lastEquitySymRef.current = equitySymbol;
-      }
       const contextKey = `${mode}|${mode === 'option' ? (quote?.optionId ?? '') : equitySymbol}`;
       const isNewContext = lastCenteredKeyRef.current !== contextKey;
-      if (isHoveringDom && !symChanged && !isNewContext) return;
-
-      if (isNewContext || symChanged) {
+      if (isNewContext) {
         lastCenteredKeyRef.current = contextKey;
+        userScrolledAwayRef.current = false;
+        setUserScrolledAway(false);
         scrollDomToCenter(true);
         return;
       }
-
-      const viewH = domViewportHeightRef.current || 320;
-      const rowY = activeCenterIdx * DOM_ROW_HEIGHT_PX;
-      const curTop = domScrollTopRef.current;
-      const margin = viewH * 0.2;
-      if (curTop < 0 || rowY < curTop + margin || rowY > curTop + viewH - margin) {
-        scrollDomToCenter(curTop < 0);
+      // Restore previously saved scroll offset if user peeked at L2/Greeks and returned
+      const container = domScrollRef.current;
+      if (container && domScrollTopRef.current >= 0 && Math.abs(container.scrollTop - domScrollTopRef.current) >= 4) {
+        isProgrammaticScrollRef.current = true;
+        container.scrollTop = domScrollTopRef.current;
+        if (programmaticClearRafRef.current !== null) {
+          window.cancelAnimationFrame(programmaticClearRafRef.current);
+        }
+        programmaticClearRafRef.current = window.requestAnimationFrame(() => {
+          programmaticClearRafRef.current = null;
+          isProgrammaticScrollRef.current = false;
+        });
       }
     }, [
       mode,
@@ -938,9 +1213,17 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       quote?.optionId,
       equitySymbol,
       activeCenterIdx,
-      isHoveringDom,
       scrollDomToCenter,
     ]);
+
+    const domLiveOffscreenDir: 'above' | 'below' | null = useMemo(() => {
+      if (!showAt || mainView !== 'AT' || activeCenterIdx < 0) return null;
+      const rowTop = activeCenterIdx * DOM_ROW_HEIGHT_PX;
+      const rowBottom = rowTop + DOM_ROW_HEIGHT_PX;
+      if (rowBottom < domScrollTop + 4) return 'above';
+      if (rowTop > domScrollTop + domViewportHeight - 4) return 'below';
+      return null;
+    }, [showAt, mainView, activeCenterIdx, domScrollTop, domViewportHeight]);
 
     // Vertical resize handle drag between DOM (AT) and Time & Sales (TS)
     const handleStartSplitDrag = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
@@ -1448,18 +1731,20 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         }
         return;
       }
-      if (contractWorkingOrders.length === 0) {
-        flashStatus('info', 'No working orders');
+      if (contractWorkingOrders.length === 0 && armedOptionTriggers.length === 0) {
+        flashStatus('info', 'No working orders or triggers');
         return;
       }
       if (busyRef.current) return;
       busyRef.current = true;
       setBusy(true);
       try {
-        await Promise.allSettled(
-          contractWorkingOrders.map((order) => onCancelOrder(order.brokerOrderId)),
-        );
-        flashStatus('ok', `Cancel sent (${contractWorkingOrders.length})`);
+        await Promise.allSettled([
+          ...contractWorkingOrders.map((order) => onCancelOrder(order.brokerOrderId)),
+          ...armedOptionTriggers.map((t) => cockpitApi.cancelPriceTrigger(t.id, false)),
+        ]);
+        const totalCancelled = contractWorkingOrders.length + armedOptionTriggers.length;
+        flashStatus('ok', `Cancel sent (${totalCancelled})`);
       } finally {
         busyRef.current = false;
         setBusy(false);
@@ -1471,6 +1756,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       equityWorkingOrders,
       onCancelEquityOrder,
       contractWorkingOrders,
+      armedOptionTriggers,
       onCancelOrder,
     ]);
 
@@ -1495,6 +1781,52 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         }
       },
       [isAccountTradable, onCancelOrder, flashStatus],
+    );
+
+    const handleCancelSingleEquityOrder = useCallback(
+      async (e: React.MouseEvent, brokerOrderId: string) => {
+        e.stopPropagation();
+        if (!isAccountTradable || !onCancelEquityOrder) {
+          flashStatus('warn', 'Read-Only');
+          return;
+        }
+        if (busyRef.current) return;
+        busyRef.current = true;
+        setBusy(true);
+        try {
+          await onCancelEquityOrder(brokerOrderId);
+          flashStatus('ok', 'Cancel requested');
+        } catch {
+          flashStatus('error', 'Cancel failed');
+        } finally {
+          busyRef.current = false;
+          setBusy(false);
+        }
+      },
+      [isAccountTradable, onCancelEquityOrder, flashStatus],
+    );
+
+    const handleCancelSingleTrigger = useCallback(
+      async (e: React.MouseEvent, triggerId: string) => {
+        e.stopPropagation();
+        if (!isAccountTradable) {
+          flashStatus('warn', 'Read-Only');
+          return;
+        }
+        if (busyRef.current) return;
+        busyRef.current = true;
+        setBusy(true);
+        try {
+          await cockpitApi.cancelPriceTrigger(triggerId, false);
+          flashStatus('ok', 'Trigger disarmed');
+        } catch {
+          flashStatus('error', 'Failed to disarm trigger');
+        } finally {
+          busyRef.current = false;
+          setBusy(false);
+        }
+      },
+      [isAccountTradable, flashStatus],
     );
 
     const executeFlattenNow = useCallback(
@@ -1901,12 +2233,26 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                       value={symbolDraft}
                       onChange={(e) => setSymbolDraft(e.target.value.toUpperCase())}
                       onBlur={() => {
+                        if (cancelSymbolOnBlurRef.current) {
+                          cancelSymbolOnBlurRef.current = false;
+                          return;
+                        }
+                        const cleaned = symbolDraft
+                          .trim()
+                          .toUpperCase()
+                          .replace(/[^A-Z0-9.\-^/]/g, '');
                         setEditingSymbol(false);
-                        setSymbolDraft(equitySymbol);
+                        if (cleaned && cleaned !== equitySymbol.toUpperCase()) {
+                          onChangeEquitySymbol?.(cleaned);
+                        } else {
+                          setSymbolDraft(equitySymbol);
+                        }
                       }}
                       onKeyDown={(e) => {
                         if (e.key === 'Escape') {
+                          e.preventDefault();
                           e.stopPropagation();
+                          cancelSymbolOnBlurRef.current = true;
                           setEditingSymbol(false);
                           setSymbolDraft(equitySymbol);
                         }
@@ -1987,13 +2333,24 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
               </span>
             )}
 
-            <span
-              className={`px-1 py-px rounded-[4px] text-2xs font-semibold border whitespace-nowrap ${
+            <button
+              type="button"
+              disabled={netPosValue === 0}
+              onClick={() => {
+                const absQty = Math.trunc(Math.abs(netPosValue));
+                if (absQty > 0) applyQty(absQty);
+              }}
+              title={
+                netPosValue !== 0
+                  ? 'Click to set order quantity to open position size'
+                  : 'Flat position'
+              }
+              className={`px-1 py-px rounded-[4px] text-2xs font-semibold border whitespace-nowrap transition-colors ${
                 netPosValue > 0
-                  ? 'bg-[#26A69A]/14 border-[#26A69A]/35 text-[#64CFC4]'
+                  ? 'bg-[#26A69A]/14 border-[#26A69A]/35 text-[#64CFC4] hover:bg-[#26A69A]/24 cursor-pointer'
                   : netPosValue < 0
-                    ? 'bg-[#D1594D]/14 border-[#D1594D]/35 text-[#EDA199]'
-                    : 'bg-white/[0.04] border-white/[0.08] text-[#858C98]'
+                    ? 'bg-[#D1594D]/14 border-[#D1594D]/35 text-[#EDA199] hover:bg-[#D1594D]/24 cursor-pointer'
+                    : 'bg-white/[0.04] border-white/[0.08] text-[#858C98] cursor-default'
               }`}
             >
               Pos:{' '}
@@ -2004,7 +2361,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                   : netPosValue > 0
                     ? `+${netPosValue}`
                     : String(netPosValue)}
-            </span>
+            </button>
           </div>
         </div>
 
@@ -2067,11 +2424,18 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
               type="button"
               disabled={busy}
               onClick={() => void handleCancelAllClick()}
+              title={
+                mode === 'option'
+                  ? 'Cancel all working orders and armed option-mark stops on this contract'
+                  : 'Cancel all working equity orders for this symbol'
+              }
               className="h-[22px] min-w-0 px-1 rounded-[4px] bg-[#1E2025] hover:bg-[#262930] border border-white/[0.09] text-[#CFD4DC] font-display text-compact font-medium tracking-tight whitespace-nowrap overflow-hidden truncate disabled:opacity-45 transition-colors"
             >
               Cancel{
-                (mode === 'equity' ? equityWorkingOrders.length : contractWorkingOrders.length) > 0
-                  ? ` (${mode === 'equity' ? equityWorkingOrders.length : contractWorkingOrders.length})`
+                (mode === 'equity'
+                  ? equityWorkingOrders.length
+                  : contractWorkingOrders.length + armedOptionTriggers.length) > 0
+                  ? ` (${mode === 'equity' ? equityWorkingOrders.length : contractWorkingOrders.length + armedOptionTriggers.length})`
                   : ''
               }
             </button>
@@ -2104,12 +2468,29 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                 inputMode="numeric"
                 aria-label="Order quantity"
                 value={qtyDraft}
+                onFocus={(e) => e.currentTarget.select()}
                 onChange={(e) => {
                   const cleaned = e.target.value.replace(/[^0-9]/g, '');
                   setQtyDraft(cleaned);
                   const parsed = Number.parseInt(cleaned, 10);
                   if (Number.isFinite(parsed) && parsed > 0) {
                     setQty(Math.min(99_999, parsed));
+                  }
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    const parsed = Number.parseInt(qtyDraft, 10);
+                    if (Number.isFinite(parsed) && parsed > 0) {
+                      applyQty(parsed);
+                    } else {
+                      setQtyDraft(String(qty));
+                    }
+                    e.currentTarget.blur();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setQtyDraft(String(qty));
+                    e.currentTarget.blur();
                   }
                 }}
                 onBlur={() => setQtyDraft(String(qty))}
@@ -2140,6 +2521,30 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                   {preset}
                 </button>
               ))}
+              {Math.trunc(Math.abs(netPosValue)) >= 2 && (
+                <button
+                  type="button"
+                  onClick={() => applyQty(Math.max(1, Math.floor(Math.abs(netPosValue) / 2)))}
+                  title={`Half position (${privacyMode ? PRIVACY_MASK_QTY : Math.max(1, Math.floor(Math.abs(netPosValue) / 2))})`}
+                  className="h-[20px] px-1.5 rounded-[4px] font-mono-num text-compact font-semibold border border-[#D4A14B]/30 bg-[#1E2025] text-[#D4A14B] hover:border-[#D4A14B]/60 whitespace-nowrap transition-colors"
+                >
+                  ½
+                </button>
+              )}
+              {Math.trunc(Math.abs(netPosValue)) >= 1 && (
+                <button
+                  type="button"
+                  onClick={() => applyQty(Math.trunc(Math.abs(netPosValue)))}
+                  title={`Full position (${privacyMode ? PRIVACY_MASK_QTY : Math.trunc(Math.abs(netPosValue))})`}
+                  className={`h-[20px] px-1.5 rounded-[4px] font-mono-num text-compact font-semibold border whitespace-nowrap transition-colors ${
+                    qty === Math.trunc(Math.abs(netPosValue))
+                      ? 'bg-[#352814] border-[#D4A14B]/55 text-[#E8C684]'
+                      : 'bg-[#1E2025] border-[#D4A14B]/30 text-[#E8C684] hover:border-[#D4A14B]/60'
+                  }`}
+                >
+                  POS
+                </button>
+              )}
             </div>
           </div>
 
@@ -2503,14 +2908,14 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           {showAt && mainView === 'AT' && (
             <button
               type="button"
+              data-testid={`tos-dom-center-btn-${slotId}`}
               title="Center ladder on live price"
-              onClick={() => {
-                if (mode === 'option' && roundedMarkSubCents > 0) {
-                  setAnchorSubCents(roundedMarkSubCents);
-                }
-                window.requestAnimationFrame(() => scrollDomToCenter());
-              }}
-              className="h-[18px] px-1.5 shrink-0 rounded-[4px] bg-[#1E2025] hover:bg-[#262930] border border-white/[0.09] font-mono-num text-2xs font-medium text-[#CFD4DC] inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+              onClick={handleExplicitCenterDom}
+              className={`h-[18px] px-1.5 shrink-0 rounded-[4px] border font-mono-num text-2xs font-medium inline-flex items-center gap-1 whitespace-nowrap transition-colors ${
+                userScrolledAway || domLiveOffscreenDir !== null
+                  ? 'bg-[#2B2214] border-[#D4A14B]/55 text-[#E8C684] hover:bg-[#352814]'
+                  : 'bg-[#1E2025] hover:bg-[#262930] border-white/[0.09] text-[#CFD4DC]'
+              }`}
             >
               <Crosshair className="w-2.5 h-2.5 shrink-0" strokeWidth={1.6} />
               <span>Center</span>
@@ -2532,7 +2937,10 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                   setIsHoveringDom(true);
                   handleHoverWarmQuote();
                 }}
-                onMouseLeave={() => setIsHoveringDom(false)}
+                onMouseLeave={() => {
+                  setIsHoveringDom(false);
+                  publishLadderHover(null);
+                }}
               >
                 {mainView === 'AT' ? (
                   <>
@@ -2552,35 +2960,90 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                       <span className="text-center whitespace-nowrap text-[#DE6E62]/90">SELL</span>
                     </div>
 
-                    {/* Virtualized DOM Rows with delegated click/pointerDown handlers */}
-                    <div
-                      ref={domScrollRef}
-                      onScroll={handleDomScroll}
-                      onPointerDown={(e) => {
-                        const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>(
-                          'button[data-dom-side]',
-                        );
-                        if (btn) handleIntentWarmQuote();
-                      }}
-                      onClick={(e) => {
-                        const target = e.target as HTMLElement | null;
-                        const cancelBtn = target?.closest<HTMLButtonElement>('button[data-dom-cancel-order]');
-                        if (cancelBtn) {
-                          const orderId = cancelBtn.dataset.domCancelOrder;
-                          if (orderId) void handleCancelSingleOrder(e, orderId);
-                          return;
-                        }
-                        const cellBtn = target?.closest<HTMLButtonElement>('button[data-dom-side]');
-                        if (cellBtn) {
-                          const px = Number(cellBtn.dataset.domPrice);
-                          const side = cellBtn.dataset.domSide;
-                          if (Number.isFinite(px) && px > 0 && (side === 'buy' || side === 'sell')) {
-                            handleDomCellClick(e, px, side);
+                    {/* Virtualized DOM Stage with zero-shift floating live-price recenter pills */}
+                    <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
+                      {domLiveOffscreenDir === 'above' && (
+                        <button
+                          type="button"
+                          onClick={handleExplicitCenterDom}
+                          className="absolute top-0 inset-x-0 z-20 py-0.5 px-2 bg-[#162726]/95 border-b border-[#26A69A]/45 font-mono-num text-2xs font-semibold text-[#A7E6DF] hover:bg-[#1D3533] flex items-center justify-center gap-1"
+                        >
+                          <ArrowUp className="w-2.5 h-2.5" />
+                          <span>
+                            Live $
+                            {formatSubCentsPlain(
+                              mode === 'option' ? roundedMarkSubCents : equityLivePrice,
+                            )}{' '}
+                            · Center
+                          </span>
+                        </button>
+                      )}
+                      <div
+                        ref={domScrollRef}
+                        onWheel={handleUserDomScrollIntent}
+                        onTouchMove={handleUserDomScrollIntent}
+                        onScroll={handleDomScroll}
+                        onPointerMove={(e) => {
+                          const target = e.target as HTMLElement | null;
+                          const rowEl = target?.closest<HTMLElement>('[data-dom-row-price]');
+                          const rowPx = Number(rowEl?.dataset.domRowPrice);
+                          const sideAttr = target?.closest<HTMLElement>('[data-dom-side]')?.dataset.domSide;
+                          const side = sideAttr === 'buy' || sideAttr === 'sell' ? sideAttr : null;
+                          const key =
+                            mode === 'option'
+                              ? quote?.optionId
+                                ? makeOptionInstrumentKey(quote.optionId)
+                                : null
+                              : equitySymbol
+                                ? makeEquityInstrumentKey(equitySymbol)
+                                : null;
+                          if (key && Number.isFinite(rowPx) && rowPx > 0) {
+                            publishLadderHover({ instrumentKey: key, priceSubCents: rowPx, side });
+                          } else {
+                            publishLadderHover(null);
                           }
-                        }
-                      }}
-                      className="relative flex-1 min-h-0 overflow-y-auto cockpit-scroll [contain:layout_style_paint]"
-                    >
+                        }}
+                        onPointerDown={(e) => {
+                          const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>(
+                            'button[data-dom-side]',
+                          );
+                          if (btn) handleIntentWarmQuote();
+                        }}
+                        onClick={(e) => {
+                          const target = e.target as HTMLElement | null;
+                          const cancelTrigBtn = target?.closest<HTMLButtonElement>(
+                            'button[data-dom-cancel-trigger]',
+                          );
+                          if (cancelTrigBtn) {
+                            const trigId = cancelTrigBtn.dataset.domCancelTrigger;
+                            if (trigId) void handleCancelSingleTrigger(e, trigId);
+                            return;
+                          }
+                          const cancelEqBtn = target?.closest<HTMLButtonElement>(
+                            'button[data-dom-cancel-equity-order]',
+                          );
+                          if (cancelEqBtn) {
+                            const orderId = cancelEqBtn.dataset.domCancelEquityOrder;
+                            if (orderId) void handleCancelSingleEquityOrder(e, orderId);
+                            return;
+                          }
+                          const cancelBtn = target?.closest<HTMLButtonElement>('button[data-dom-cancel-order]');
+                          if (cancelBtn) {
+                            const orderId = cancelBtn.dataset.domCancelOrder;
+                            if (orderId) void handleCancelSingleOrder(e, orderId);
+                            return;
+                          }
+                          const cellBtn = target?.closest<HTMLButtonElement>('button[data-dom-side]');
+                          if (cellBtn) {
+                            const px = Number(cellBtn.dataset.domPrice);
+                            const side = cellBtn.dataset.domSide;
+                            if (Number.isFinite(px) && px > 0 && (side === 'buy' || side === 'sell')) {
+                              handleDomCellClick(e, px, side);
+                            }
+                          }
+                        }}
+                        className="relative flex-1 min-h-0 overflow-y-auto cockpit-scroll [contain:layout_style_paint]"
+                      >
                       {mode === 'option' ? (
                         !quote ? (
                           <div className="h-full flex items-center justify-center p-3 text-center text-compact text-[#686F7B]">
@@ -2623,6 +3086,8 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                                       roundedAvgCostSubCents > 0 && rowPrice === roundedAvgCostSubCents;
                                     const rowBuyOrders = buyOrdersByPrice.get(rowPrice);
                                     const rowSellOrders = sellOrdersByPrice.get(rowPrice);
+                                    const rowBuyTriggers = buyTriggersByPrice.get(rowPrice);
+                                    const rowSellTriggers = sellTriggersByPrice.get(rowPrice);
                                     const bidSize = isBid ? (quote.bidSize ?? 0) : 0;
                                     const askSize = isAsk ? (quote.askSize ?? 0) : 0;
                                     const bidPct =
@@ -2633,6 +3098,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                                     return (
                                       <div
                                         key={rowPrice}
+                                        data-dom-row-price={rowPrice}
                                         className={`grid ${
                                           showTs
                                             ? 'grid-cols-[minmax(28px,1fr)_36px_46px_36px_minmax(28px,1fr)]'
@@ -2658,7 +3124,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                                           </div>
                                         )}
 
-                                        {/* Buy Order Click Cell */}
+                                        {/* Buy Order / Trigger Click Cell */}
                                         <div className="relative flex items-center justify-center border-l border-white/[0.045]">
                                           {rowBuyOrders && rowBuyOrders.length > 0 ? (
                                             <button
@@ -2675,13 +3141,23 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                                                     0,
                                                   )}
                                             </button>
+                                          ) : rowBuyTriggers && rowBuyTriggers.length > 0 ? (
+                                            <button
+                                              type="button"
+                                              title="Click to disarm option-mark trigger"
+                                              data-dom-cancel-trigger={rowBuyTriggers[0]!.id}
+                                              className="w-[92%] h-[16px] rounded-[3px] bg-[#352814] hover:bg-[#4C2623] border border-[#D4A14B]/55 text-[#E8C684] text-2xs font-semibold inline-flex items-center justify-center whitespace-nowrap"
+                                            >
+                                              {getTriggerChipKind(rowBuyTriggers[0]!)}
+                                            </button>
                                           ) : (
                                             <button
                                               type="button"
                                               aria-label={`Buy limit at ${rowPriceText}`}
+                                              title="Click = Limit Buy · Shift+Click = Option-Mark Stop"
                                               data-dom-side="buy"
                                               data-dom-price={rowPrice}
-                                              className="w-full h-full hover:bg-[#26A69A]/18 text-transparent hover:text-[#64CFC4] text-2xs font-semibold"
+                                              className="w-full h-full hover:bg-[#26A69A]/18 text-transparent hover:text-[#64CFC4] focus-visible:text-[#64CFC4] focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[#E8EAEE]/70 text-2xs font-semibold"
                                             >
                                               BUY
                                             </button>
@@ -2745,7 +3221,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                                           </span>
                                         </div>
 
-                                        {/* Sell Order Click Cell */}
+                                        {/* Sell Order / Trigger Click Cell */}
                                         <div className="relative flex items-center justify-center">
                                           {rowSellOrders && rowSellOrders.length > 0 ? (
                                             <button
@@ -2762,13 +3238,23 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                                                     0,
                                                   )}
                                             </button>
+                                          ) : rowSellTriggers && rowSellTriggers.length > 0 ? (
+                                            <button
+                                              type="button"
+                                              title="Click to disarm option-mark trigger"
+                                              data-dom-cancel-trigger={rowSellTriggers[0]!.id}
+                                              className="w-[92%] h-[16px] rounded-[3px] bg-[#352814] hover:bg-[#4C2623] border border-[#D4A14B]/55 text-[#E8C684] text-2xs font-semibold inline-flex items-center justify-center whitespace-nowrap"
+                                            >
+                                              {getTriggerChipKind(rowSellTriggers[0]!)}
+                                            </button>
                                           ) : (
                                             <button
                                               type="button"
                                               aria-label={`Sell limit at ${rowPriceText}`}
+                                              title="Click = Limit Sell · Shift+Click = Option-Mark Stop"
                                               data-dom-side="sell"
                                               data-dom-price={rowPrice}
-                                              className="w-full h-full hover:bg-[#D1594D]/18 text-transparent hover:text-[#EDA199] text-2xs font-semibold"
+                                              className="w-full h-full hover:bg-[#D1594D]/18 text-transparent hover:text-[#EDA199] focus-visible:text-[#EDA199] focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[#E8EAEE]/70 text-2xs font-semibold"
                                             >
                                               SELL
                                             </button>
@@ -2816,9 +3302,13 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                                         ? Math.min(100, (row.askQty / equityMaxDepthQty) * 100)
                                         : 0;
 
+                                    const eqBuyOrders = equityBuyOrdersByPrice.get(row.priceSubCents);
+                                    const eqSellOrders = equitySellOrdersByPrice.get(row.priceSubCents);
+
                                     return (
                                       <div
                                         key={row.key}
+                                        data-dom-row-price={row.priceSubCents}
                                         className={`grid ${
                                           showTs
                                             ? 'grid-cols-[minmax(28px,1fr)_36px_46px_36px_minmax(28px,1fr)]'
@@ -2842,15 +3332,34 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                                         )}
 
                                         <div className="flex items-center justify-center border-l border-white/[0.045]">
-                                          <button
-                                            type="button"
-                                            aria-label={`Equity buy cell ${formatSubCentsPlain(row.priceSubCents)}`}
-                                            data-dom-side="buy"
-                                            data-dom-price={row.priceSubCents}
-                                            className="w-full h-full hover:bg-[#26A69A]/14 text-transparent hover:text-[#64CFC4]/85 text-2xs font-semibold"
-                                          >
-                                            {hasPlaceEquityCap ? 'BUY' : 'VIEW'}
-                                          </button>
+                                          {eqBuyOrders && eqBuyOrders.length > 0 ? (
+                                            <button
+                                              type="button"
+                                              title="Click to cancel working equity buy order"
+                                              data-dom-cancel-equity-order={eqBuyOrders[0]!.brokerOrderId}
+                                              className="w-[92%] h-[16px] rounded-[3px] bg-[#163834] hover:bg-[#4C2623] border border-[#26A69A]/45 text-[#A7E6DF] text-2xs font-semibold inline-flex items-center justify-center whitespace-nowrap"
+                                            >
+                                              B
+                                              {privacyMode
+                                                ? '•'
+                                                : formatEquityQty(
+                                                    eqBuyOrders.reduce(
+                                                      (acc, o) => acc + (o.remainingQuantity || o.quantity),
+                                                      0,
+                                                    ),
+                                                  )}
+                                            </button>
+                                          ) : (
+                                            <button
+                                              type="button"
+                                              aria-label={`Equity buy cell ${formatSubCentsPlain(row.priceSubCents)}`}
+                                              data-dom-side="buy"
+                                              data-dom-price={row.priceSubCents}
+                                              className="w-full h-full hover:bg-[#26A69A]/14 text-transparent hover:text-[#64CFC4]/85 focus-visible:text-[#64CFC4] focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[#E8EAEE]/70 text-2xs font-semibold"
+                                            >
+                                              {hasPlaceEquityCap ? 'BUY' : 'VIEW'}
+                                            </button>
+                                          )}
                                         </div>
 
                                         <div className="relative flex items-center justify-end pr-1.5 border-l border-white/[0.045] overflow-hidden">
@@ -2908,31 +3417,68 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                                         </div>
 
                                         <div className="flex items-center justify-center">
-                                          <button
-                                            type="button"
-                                            aria-label={`Equity sell cell ${formatSubCentsPlain(row.priceSubCents)}`}
-                                            data-dom-side="sell"
-                                            data-dom-price={row.priceSubCents}
-                                            className="w-full h-full hover:bg-[#D1594D]/14 text-transparent hover:text-[#EDA199]/85 text-2xs font-semibold"
-                                          >
-                                            {hasPlaceEquityCap ? 'SELL' : 'VIEW'}
-                                          </button>
+                                          {eqSellOrders && eqSellOrders.length > 0 ? (
+                                            <button
+                                              type="button"
+                                              title="Click to cancel working equity sell order"
+                                              data-dom-cancel-equity-order={eqSellOrders[0]!.brokerOrderId}
+                                              className="w-[92%] h-[16px] rounded-[3px] bg-[#3B1E1C] hover:bg-[#4C2623] border border-[#D1594D]/45 text-[#F2BCB6] text-2xs font-semibold inline-flex items-center justify-center whitespace-nowrap"
+                                            >
+                                              S
+                                              {privacyMode
+                                                ? '•'
+                                                : formatEquityQty(
+                                                    eqSellOrders.reduce(
+                                                      (acc, o) => acc + (o.remainingQuantity || o.quantity),
+                                                      0,
+                                                    ),
+                                                  )}
+                                            </button>
+                                          ) : (
+                                            <button
+                                              type="button"
+                                              aria-label={`Equity sell cell ${formatSubCentsPlain(row.priceSubCents)}`}
+                                              data-dom-side="sell"
+                                              data-dom-price={row.priceSubCents}
+                                              className="w-full h-full hover:bg-[#D1594D]/14 text-transparent hover:text-[#EDA199]/85 focus-visible:text-[#EDA199] focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[#E8EAEE]/70 text-2xs font-semibold"
+                                            >
+                                              {hasPlaceEquityCap ? 'SELL' : 'VIEW'}
+                                            </button>
+                                          )}
                                         </div>
                                       </div>
                                     );
                                   })}
                                 </div>
                               </div>
-                              {!hasRealEquityBook && (
-                                <div className="px-2 py-1 text-center font-mono-num text-2xs text-[#686F7B] bg-[#111214]">
-                                  L2 Depth Unavailable · Centered on Last
-                                </div>
-                              )}
                             </>
                           );
                         })()
                       )}
+                      </div>
+                      {domLiveOffscreenDir === 'below' && (
+                        <button
+                          type="button"
+                          onClick={handleExplicitCenterDom}
+                          className="absolute bottom-0 inset-x-0 z-20 py-0.5 px-2 bg-[#162726]/95 border-t border-[#26A69A]/45 font-mono-num text-2xs font-semibold text-[#A7E6DF] hover:bg-[#1D3533] flex items-center justify-center gap-1"
+                        >
+                          <ArrowDown className="w-2.5 h-2.5" />
+                          <span>
+                            Live $
+                            {formatSubCentsPlain(
+                              mode === 'option' ? roundedMarkSubCents : equityLivePrice,
+                            )}{' '}
+                            · Center
+                          </span>
+                        </button>
+                      )}
                     </div>
+
+                    {mode === 'equity' && equityLadderRows.length > 0 && !hasRealEquityBook && (
+                      <div className="shrink-0 px-2 py-0.5 text-center font-mono-num text-2xs text-[#686F7B] bg-[#111214] border-t border-white/[0.06]">
+                        L2 Depth Unavailable · Anchored on Last
+                      </div>
+                    )}
 
                     {/* Subtle Footer Strip for Option Center when drifted */}
                     {mode === 'option' &&
@@ -2941,10 +3487,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                       anchorSubCents !== roundedMarkSubCents && (
                         <button
                           type="button"
-                          onClick={() => {
-                            setAnchorSubCents(roundedMarkSubCents);
-                            window.requestAnimationFrame(() => scrollDomToCenter());
-                          }}
+                          onClick={handleExplicitCenterDom}
                           className="shrink-0 h-[18px] px-2 bg-[#181A1E] hover:bg-[#22252C] border-t border-white/[0.075] flex items-center justify-center font-mono-num text-2xs font-medium text-[#64CFC4]"
                         >
                           Center @ ${formatSubCentsPlain(roundedMarkSubCents)}
@@ -3278,6 +3821,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       prev.snapshot.accounts === next.snapshot.accounts &&
       prev.snapshot.brokerOrders === next.snapshot.brokerOrders &&
       prev.snapshot.equityOrders === next.snapshot.equityOrders &&
+      prev.snapshot.priceTriggers === next.snapshot.priceTriggers &&
       prev.snapshot.equityCapabilities === next.snapshot.equityCapabilities &&
       Math.floor((prev.snapshot.serverNowMs ?? 0) / 60_000) ===
         Math.floor((next.snapshot.serverNowMs ?? 0) / 60_000)

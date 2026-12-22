@@ -94,6 +94,7 @@ export interface TopBarProps {
   onOpenHelpModal: () => void;
   onOpenCommandPalette: () => void;
   onOpenSpreadBuilder?: () => void;
+  onSelectSymbol?: (symbol: string) => void;
   activePresetId?: string | null;
   hotkeyOverrides?: HotkeyOverrides;
   getCurrentWorkspaceLayout?: () => WorkspaceLayoutSnapshot;
@@ -328,6 +329,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     onOpenHelpModal,
     onOpenCommandPalette,
     onOpenSpreadBuilder,
+    onSelectSymbol,
     activePresetId = null,
     hotkeyOverrides,
     getCurrentWorkspaceLayout,
@@ -1006,9 +1008,12 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               <div className="hidden min-[1520px]:flex items-center gap-3 shrink-0 whitespace-nowrap">
                 <div className="w-px h-6 bg-white/[0.08] shrink-0" aria-hidden="true" />
                 {vix && (
-                  <div
-                    className="leading-none"
-                    title={`CBOE VIX Volatility Index: ${(vix.priceSubCents / SUBCENTS_PER_DOLLAR).toFixed(2)} (${formatPct(vix.changePct, true, 2)})`}
+                  <button
+                    type="button"
+                    data-testid="topbar-pulse-vix"
+                    onClick={() => onSelectSymbol?.('VIX')}
+                    className="leading-none text-left rounded px-1.5 py-0.5 -mx-1.5 hover:bg-white/[0.06] transition-colors cursor-pointer"
+                    title={`CBOE VIX Volatility Index: ${(vix.priceSubCents / SUBCENTS_PER_DOLLAR).toFixed(2)} (${formatPct(vix.changePct, true, 2)}) — click to load VIX`}
                   >
                     <div className="flex items-center gap-1 text-2xs uppercase tracking-[0.08em] text-[#7A8190] font-semibold mb-0.5">
                       <TickerLogo symbol={vix.symbol} size={13} />
@@ -1026,12 +1031,15 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                         {formatPct(vix.changePct, true, 1)}
                       </span>
                     </div>
-                  </div>
+                  </button>
                 )}
                 {spx && (
-                  <div
-                    className="hidden min-[1620px]:block leading-none"
-                    title={`S&P 500 Index: ${(spx.priceSubCents / SUBCENTS_PER_DOLLAR).toFixed(2)} (${formatPct(spx.changePct, true, 2)})`}
+                  <button
+                    type="button"
+                    data-testid="topbar-pulse-spx"
+                    onClick={() => onSelectSymbol?.('SPX')}
+                    className="hidden min-[1620px]:block leading-none text-left rounded px-1.5 py-0.5 -mx-1.5 hover:bg-white/[0.06] transition-colors cursor-pointer"
+                    title={`S&P 500 Index: ${(spx.priceSubCents / SUBCENTS_PER_DOLLAR).toFixed(2)} (${formatPct(spx.changePct, true, 2)}) — click to load SPX`}
                   >
                     <div className="flex items-center gap-1 text-2xs uppercase tracking-[0.08em] text-[#7A8190] font-semibold mb-0.5">
                       <TickerLogo symbol={spx.symbol} size={13} />
@@ -1049,7 +1057,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                         {formatPct(spx.changePct, true, 1)}
                       </span>
                     </div>
-                  </div>
+                  </button>
                 )}
               </div>
             );

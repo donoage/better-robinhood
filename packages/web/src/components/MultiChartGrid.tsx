@@ -66,8 +66,10 @@ export interface MultiChartGridProps {
 
 const WALL_STORAGE_KEY = 'rh_cockpit_multichart_prefs_v1';
 const DESK_LAYOUT_STORAGE_KEY = 'rh_cockpit_desk_chart_layout_v1';
+const DESK_SLOTS_STORAGE_KEY = 'rh_cockpit_desk_chart_slots_v1';
 const DESK_SHOW_CONTRACT_STORAGE_KEY = 'rh_cockpit_desk_show_contract_chart_v1';
 const DESK_CONTRACT_SPLIT_STORAGE_KEY = 'rh_cockpit_desk_contract_split_pct_v1';
+const VALID_SLOT_SYMBOL_RE = /^[A-Z0-9.\-^]{1,12}$/;
 const DEFAULT_CONTRACT_SPLIT_PCT = 54;
 const MIN_CONTRACT_SPLIT_PCT = 30;
 const MAX_CONTRACT_SPLIT_PCT = 70;
@@ -185,7 +187,7 @@ function parseSlotsPref(raw: unknown): string[] | null {
   let validCount = 0;
   for (let i = 0; i < 6; i++) {
     const s = typeof raw[i] === 'string' ? resolveIndexQuoteSymbol(raw[i]!) : '';
-    if (s && /^[A-Z0-9.]{1,10}$/.test(s)) {
+    if (s && VALID_SLOT_SYMBOL_RE.test(s)) {
       slots[i] = s;
       validCount += 1;
     }
@@ -230,7 +232,7 @@ function loadPersistedPrefs(): PersistedPrefs {
     const slots: string[] = [...DEFAULT_SLOTS];
     for (let i = 0; i < 6; i++) {
       const s = typeof rawSlots[i] === 'string' ? resolveIndexQuoteSymbol(rawSlots[i]!) : '';
-      if (s && /^[A-Z0-9.]{1,10}$/.test(s)) {
+      if (s && VALID_SLOT_SYMBOL_RE.test(s)) {
         slots[i] = s;
       }
     }
@@ -245,6 +247,24 @@ function savePersistedPrefs(prefs: PersistedPrefs): void {
     window.localStorage.setItem(WALL_STORAGE_KEY, JSON.stringify(prefs));
   } catch {
     // ignore storage quota / privacy errors
+  }
+}
+
+function loadDeskSlots(): string[] | null {
+  try {
+    const raw = window.localStorage.getItem(DESK_SLOTS_STORAGE_KEY);
+    if (!raw) return null;
+    return parseSlotsPref(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+}
+
+function saveDeskSlots(slots: string[]): void {
+  try {
+    window.localStorage.setItem(DESK_SLOTS_STORAGE_KEY, JSON.stringify(slots));
+  } catch {
+    // ignore storage errors
   }
 }
 
@@ -359,7 +379,7 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
       () => parseSlotsPref(serverPreferences?.wallSlots) ?? initialPrefs.slots,
     );
     const [deskSlots, setDeskSlots] = useState<string[]>(() => {
-      const base = parseSlotsPref(serverPreferences?.deskSlots) ?? initialPrefs.slots;
+      const base = parseSlotsPref(serverPreferences?.deskSlots) ?? loadDeskSlots() ?? initialPrefs.slots;
       if (!embeddedDeskMode) return base;
       const visibleCount = deskLayout;
       if (base.slice(0, visibleCount).includes(activeUpper)) {
@@ -711,6 +731,10 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
       saveDeskLayout(deskLayout);
     }, [deskLayout]);
 
+    useEffect(() => {
+      saveDeskSlots(deskSlots);
+    }, [deskSlots]);
+
     // In embedded Desk mode, show activeChainSymbol in the grid when it changes —
     // keep existing 2-chart / 4-chart tile positions stable if the symbol is already visible,
     // and otherwise replace the currently active chart slot!
@@ -738,10 +762,18 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
           ),
         );
         activeSlotIdxRef.current = targetSlot;
-        setDeskSlots((prev) => placeSymbolInSlot(prev, activeUpper, targetSlot));
+        const nextDesk = placeSymbolInSlot(deskSlotsRef.current, activeUpper, targetSlot);
+        if (nextDesk !== deskSlotsRef.current) {
+          deskSlotsRef.current = nextDesk;
+          setDeskSlots(nextDesk);
+          if (hydratedPrefsRef.current) {
+            dirtyPrefKeysRef.current.add('deskSlots');
+            onPersistPreference?.({ deskSlots: nextDesk });
+          }
+        }
         setMaximizedSlotIdx((cur) => (cur !== null && cur >= 0 ? targetSlot : cur));
       }
-    }, [embeddedDeskMode, activeUpper]);
+    }, [embeddedDeskMode, activeUpper, onPersistPreference]);
 
     // Handle external focus requests cleanly outside state updater (never triggers duplicate chain loads!)
     useEffect(() => {

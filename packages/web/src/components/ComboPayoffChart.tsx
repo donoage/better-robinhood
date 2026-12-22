@@ -120,12 +120,20 @@ export const ComboPayoffChart: React.FC<ComboPayoffChartProps> = React.memo(
     const hoveredPoint = hoverIdx !== null && geom ? geom.coords[hoverIdx] ?? null : null;
 
     const updateHover = (clientX: number, svgEl: SVGSVGElement) => {
-      if (!geom) return;
+      if (!geom || geom.coords.length === 0) return;
       const rect = svgEl.getBoundingClientRect();
       if (rect.width <= 0) return;
       const relX = ((clientX - rect.left) / rect.width) * W;
-      const ratio = clamp((relX - padL) / plotW, 0, 1);
-      setHoverIdx(Math.round(ratio * (geom.coords.length - 1)));
+      let bestIdx = 0;
+      let bestDist = Math.abs(geom.coords[0]!.x - relX);
+      for (let i = 1; i < geom.coords.length; i += 1) {
+        const dist = Math.abs(geom.coords[i]!.x - relX);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = i;
+        }
+      }
+      setHoverIdx(bestIdx);
     };
 
     // OpenMarket Dark / Paper SVG tokens

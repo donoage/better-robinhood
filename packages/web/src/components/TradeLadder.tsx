@@ -23,7 +23,6 @@ import {
   ArrowDown,
   ArrowUp,
   Crosshair,
-  Lock,
   Minus,
   MoveVertical,
   Plus,
@@ -47,14 +46,21 @@ import {
   formatSubCentsPlain,
   generateUuidV4,
 } from '../utils/format';
+import {
+  makeOptionInstrumentKey,
+  publishLadderHover,
+  subscribeChartHover,
+} from '../lib/ladderChartSync';
 import { HoldConfirmButton } from './HoldConfirmButton';
 import { TickerLogo } from './TickerLogo';
 import {
   buildLadderPriceRows,
   computeLadderHoverBadges,
   computeTickOpenPnlDollars,
+  computeViewportOffscreenActive,
   countRemainingTicksBelow,
   formatTrailBps,
+  getPriceOffscreenDirection,
   getTriggerColumnSide,
   isPassiveLadderPrice,
   LADDER_EXPAND_STEP_TICKS,
@@ -169,11 +175,16 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     const [isEditingQty, setIsEditingQty] = useState<boolean>(false);
     const [confirmEnableLive, setConfirmEnableLive] = useState<boolean>(false);
 
-    // Anchor price & dynamic top/bottom expansion for the vertical ladder; kept stable while hovering
+    // Anchor price & dynamic top/bottom expansion for the vertical ladder; never auto-centers while/after user scrolls
     const [anchorSubCents, setAnchorSubCents] = useState<number>(0);
     const [extraTicksAbove, setExtraTicksAbove] = useState<number>(0);
     const [extraTicksBelow, setExtraTicksBelow] = useState<number>(0);
     const [isHoveringLadder, setIsHoveringLadder] = useState<boolean>(false);
+    const [userScrolledAway, setUserScrolledAway] = useState<boolean>(false);
+    const [visibleRowRange, setVisibleRowRange] = useState<{ start: number; end: number }>({
+      start: 0,
+      end: 250,
+    });
 
     // Move mode, Drag-and-Drop, safety confirmation/hold, and busy/notice states
     const [movingItem, setMovingItem] = useState<MovingLadderItem | null>(null);
@@ -214,13 +225,22 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     draggingItemRef.current = draggingItem;
     const dragOverPriceRef = useRef<number | null>(null);
     dragOverPriceRef.current = dragOverPrice;
+    const ladderSectionRef = useRef<HTMLElement | null>(null);
     const ladderScrollRef = useRef<HTMLDivElement | null>(null);
     const ladderContainerHeightRef = useRef<number>(0);
     const ladderScrollTopRef = useRef<number>(0);
     const centerRowRef = useRef<HTMLDivElement | null>(null);
     const isHoveringLadderRef = useRef<boolean>(false);
     isHoveringLadderRef.current = isHoveringLadder;
+    const userScrolledAwayRef = useRef<boolean>(false);
+    userScrolledAwayRef.current = userScrolledAway;
+    const isProgrammaticScrollRef = useRef<boolean>(false);
+    const programmaticScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const scrollRafRef = useRef<number | null>(null);
     const lastOptionIdRef = useRef<string | null>(null);
+    const activeOptionIdRef = useRef<string | null>(null);
+    activeOptionIdRef.current = quote?.optionId ?? null;
+    const chartHighlightedRowRef = useRef<HTMLElement | null>(null);
     const manualAnchorRef = useRef<boolean>(false);
     const pendingScrollBehaviorRef = useRef<ScrollBehavior | null>(null);
     const pendingPrependScrollHeightRef = useRef<number | null>(null);
@@ -260,8 +280,67 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         if (holdFiredResetTimerRef.current !== null) {
           clearTimeout(holdFiredResetTimerRef.current);
         }
+        if (programmaticScrollTimerRef.current !== null) {
+          clearTimeout(programmaticScrollTimerRef.current);
+        }
+        if (scrollRafRef.current !== null) {
+          window.cancelAnimationFrame(scrollRafRef.current);
+        }
+        publishLadderHover(null);
       };
     }, []);
+
+    // Clear published ladder hover when switching contracts
+    useEffect(() => {
+      publishLadderHover(null);
+    }, [quote?.optionId]);
+
+    // Subscribe to Contract Chart vertical crosshair -> highlight matching snapped price row at 60fps (0 React re-renders)
+    const chartSyncOptionId = quote?.optionId ?? null;
+    const chartSyncBelowTick = quote?.minTicks.belowTickSubCents ?? 100;
+    const chartSyncAboveTick = quote?.minTicks.aboveTickSubCents ?? 100;
+    const chartSyncCutoff = quote?.minTicks.cutoffPriceSubCents ?? 0;
+    useEffect(() => {
+      const clearHighlight = () => {
+        if (chartHighlightedRowRef.current) {
+          chartHighlightedRowRef.current.removeAttribute('data-chart-hover');
+          chartHighlightedRowRef.current = null;
+        }
+      };
+      if (!chartSyncOptionId) {
+        clearHighlight();
+        return;
+      }
+      const myKey = makeOptionInstrumentKey(chartSyncOptionId);
+      const tickSpec = {
+        belowTickSubCents: chartSyncBelowTick,
+        aboveTickSubCents: chartSyncAboveTick,
+        cutoffPriceSubCents: chartSyncCutoff,
+      };
+      const unsub = subscribeChartHover((ev) => {
+        if (!ev || ev.instrumentKey !== myKey || ev.priceSubCents <= 0) {
+          clearHighlight();
+          return;
+        }
+        const snapped = roundToTick(ev.priceSubCents, tickSpec, 'nearest');
+        const scroller = ladderScrollRef.current;
+        if (!scroller) {
+          clearHighlight();
+          return;
+        }
+        const rowEl = scroller.querySelector<HTMLElement>(`[data-ladder-price="${snapped}"]`);
+        if (rowEl === chartHighlightedRowRef.current) return;
+        clearHighlight();
+        if (rowEl) {
+          rowEl.setAttribute('data-chart-hover', 'true');
+          chartHighlightedRowRef.current = rowEl;
+        }
+      });
+      return () => {
+        unsub();
+        clearHighlight();
+      };
+    }, [chartSyncOptionId, chartSyncBelowTick, chartSyncAboveTick, chartSyncCutoff]);
 
     // Reset staged inline confirmation & any active cell hold whenever contract, account, mode, or position changes
     useEffect(() => {
@@ -440,6 +519,17 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         0,
         row.offsetTop - container.clientHeight / 2 + row.clientHeight / 2,
       );
+      isProgrammaticScrollRef.current = true;
+      if (programmaticScrollTimerRef.current !== null) {
+        clearTimeout(programmaticScrollTimerRef.current);
+      }
+      programmaticScrollTimerRef.current = setTimeout(
+        () => {
+          programmaticScrollTimerRef.current = null;
+          isProgrammaticScrollRef.current = false;
+        },
+        behavior === 'smooth' ? 420 : 80,
+      );
       ladderScrollTopRef.current = targetTop;
       container.scrollTo({ top: targetTop, behavior });
     }, []);
@@ -450,6 +540,8 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       if (nextOptionId !== lastOptionIdRef.current) {
         lastOptionIdRef.current = nextOptionId;
         manualAnchorRef.current = false;
+        userScrolledAwayRef.current = false;
+        setUserScrolledAway(false);
         pendingPrependScrollHeightRef.current = null;
         setExtraTicksAbove(0);
         setExtraTicksBelow(0);
@@ -466,11 +558,11 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         }
         return;
       }
-      if (anchorSubCents <= 0 && roundedMarkSubCents > 0 && !isHoveringLadder && !manualAnchorRef.current) {
+      if (anchorSubCents <= 0 && roundedMarkSubCents > 0 && !manualAnchorRef.current) {
         setAnchorSubCents(roundedMarkSubCents);
         pendingScrollBehaviorRef.current = 'auto';
       }
-    }, [quote?.optionId, roundedMarkSubCents, anchorSubCents, isHoveringLadder]);
+    }, [quote?.optionId, roundedMarkSubCents, anchorSubCents]);
 
     // Execute queued scroll-to-center right after contract switch, anchor, or range changes render
     useEffect(() => {
@@ -620,25 +712,102 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       return map;
     }, [priceRows, position]);
 
-    // Keep live mark row dead-center when viewport resizes or TRAIL/OCO mode strip changes height
+    // Track visible row indices for viewport-accurate offscreen indicators (without ever yanking scroll)
+    const syncVisibleRowRange = useCallback(() => {
+      const container = ladderScrollRef.current;
+      if (!container || priceRows.length === 0) return;
+      const viewH = container.clientHeight || ladderContainerHeightRef.current || 0;
+      if (viewH <= 0) return;
+      const rowH = Math.max(18, centerRowRef.current?.clientHeight || 22);
+      const topOffset = canExpandAbove ? 24 : 0;
+      const scrollTop = container.scrollTop;
+      const start = Math.max(
+        0,
+        Math.min(priceRows.length - 1, Math.floor(Math.max(0, scrollTop - topOffset) / rowH)),
+      );
+      const end = Math.max(
+        start,
+        Math.min(priceRows.length - 1, Math.floor(Math.max(0, scrollTop - topOffset + viewH - 4) / rowH)),
+      );
+      setVisibleRowRange((prev) =>
+        prev.start === start && prev.end === end ? prev : { start, end },
+      );
+    }, [priceRows.length, canExpandAbove]);
+
+    const handleUserScrollIntent = useCallback(() => {
+      // User wheel/touch input always immediately cancels any in-flight programmatic scroll
+      if (isProgrammaticScrollRef.current) {
+        isProgrammaticScrollRef.current = false;
+        if (programmaticScrollTimerRef.current !== null) {
+          clearTimeout(programmaticScrollTimerRef.current);
+          programmaticScrollTimerRef.current = null;
+        }
+      }
+      pendingScrollBehaviorRef.current = null;
+    }, []);
+
+    const handleLadderScroll = useCallback(
+      (e: React.UIEvent<HTMLDivElement>) => {
+        const container = e.currentTarget;
+        const nextTop = container.scrollTop;
+        ladderScrollTopRef.current = nextTop;
+
+        if (!isProgrammaticScrollRef.current) {
+          const row = centerRowRef.current;
+          if (row && container.clientHeight > 0) {
+            const centerTop = Math.max(
+              0,
+              row.offsetTop - container.clientHeight / 2 + row.clientHeight / 2,
+            );
+            const delta = Math.abs(nextTop - centerTop);
+            if (delta > 28) {
+              if (!userScrolledAwayRef.current) {
+                userScrolledAwayRef.current = true;
+                setUserScrolledAway(true);
+              }
+            } else if (delta <= 14 && !manualAnchorRef.current) {
+              if (userScrolledAwayRef.current) {
+                userScrolledAwayRef.current = false;
+                setUserScrolledAway(false);
+              }
+            }
+          }
+        }
+
+        if (scrollRafRef.current === null) {
+          scrollRafRef.current = window.requestAnimationFrame(() => {
+            scrollRafRef.current = null;
+            syncVisibleRowRange();
+          });
+        }
+      },
+      [syncVisibleRowRange],
+    );
+
+    // Track viewport resize & center ONLY on initial mount when user has not scrolled away.
+    // Deliberately excludes clickMode so toggling LMT/STP/TRAIL/OCO never jumps the ladder.
     const hasLadderViewport = Boolean(quote) && effectiveAnchorSubCents > 0;
     useEffect(() => {
       const container = ladderScrollRef.current;
       if (!hasLadderViewport || !container) return;
 
       let rafId: number | null = null;
-      const recenterIfUnpinned = () => {
-        if (isHoveringLadderRef.current || manualAnchorRef.current) return;
+      const syncOrInitialCenter = () => {
         if (rafId !== null) window.cancelAnimationFrame(rafId);
         rafId = window.requestAnimationFrame(() => {
           rafId = null;
-          if (!isHoveringLadderRef.current && !manualAnchorRef.current) {
+          if (
+            !isHoveringLadderRef.current &&
+            !manualAnchorRef.current &&
+            !userScrolledAwayRef.current
+          ) {
             scrollToCenterRow('auto');
           }
+          syncVisibleRowRange();
         });
       };
 
-      recenterIfUnpinned();
+      syncOrInitialCenter();
 
       if (typeof ResizeObserver === 'undefined') {
         return () => {
@@ -649,7 +818,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       const observer = new ResizeObserver((entries) => {
         const h = entries[0]?.contentRect?.height ?? container.clientHeight;
         if (h > 0) ladderContainerHeightRef.current = h;
-        recenterIfUnpinned();
+        syncOrInitialCenter();
       });
       if (container.clientHeight > 0) {
         ladderContainerHeightRef.current = container.clientHeight;
@@ -660,10 +829,10 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         observer.disconnect();
         if (rafId !== null) window.cancelAnimationFrame(rafId);
       };
-    }, [hasLadderViewport, clickMode, scrollToCenterRow]);
+    }, [hasLadderViewport, scrollToCenterRow, syncVisibleRowRange]);
 
-    // Follow live mark when not hovering and not manually jumped: re-anchor if mark leaves priceRows
-    // (including across $3.00 tick-size cutoffs) or scrolls out of the visible viewport.
+    // Never auto-center when the user is scrolling, has scrolled away, or is hovering.
+    // Only re-anchor if untouched and the live mark completely leaves the 201-row price array.
     useEffect(() => {
       if (
         !hasQuote ||
@@ -671,6 +840,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         anchorSubCents <= 0 ||
         isHoveringLadder ||
         manualAnchorRef.current ||
+        userScrolledAway ||
         priceRows.length === 0
       ) {
         return;
@@ -679,47 +849,22 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       if (markRowIdx === -1) {
         setAnchorSubCents(roundedMarkSubCents);
         pendingScrollBehaviorRef.current = 'smooth';
-        return;
       }
-      const container = ladderScrollRef.current;
-      const viewH = ladderContainerHeightRef.current || container?.clientHeight || 0;
-      if (container && viewH > 0) {
-        const rowH = 22;
-        const topOffset = canExpandAbove ? 24 : 0;
-        const rowTop = topOffset + markRowIdx * rowH;
-        const rowBottom = rowTop + rowH;
-        const viewTop = ladderScrollTopRef.current;
-        const viewBottom = viewTop + viewH;
-        if (rowTop < viewTop + 16 || rowBottom > viewBottom - 16) {
-          if (roundedMarkSubCents === anchorSubCents) {
-            scrollToCenterRow('smooth');
-          } else {
-            setAnchorSubCents(roundedMarkSubCents);
-            pendingScrollBehaviorRef.current = 'smooth';
-          }
-        }
-      }
-    }, [hasQuote, roundedMarkSubCents, anchorSubCents, isHoveringLadder, priceRows, canExpandAbove, scrollToCenterRow]);
+    }, [hasQuote, roundedMarkSubCents, anchorSubCents, isHoveringLadder, userScrolledAway, priceRows]);
 
-    // Index working orders & armed option triggers by snapped tick row
+    // Index working orders & armed option triggers by snapped tick row + viewport-aware offscreen summary
     const {
       buyOrdersByPrice,
       sellOrdersByPrice,
       buyTriggersByPrice,
       sellTriggersByPrice,
-      offscreenAboveCount,
-      offscreenBelowCount,
-      nearestOffscreenAbovePrice,
-      nearestOffscreenBelowPrice,
+      activeSnappedPrices,
     } = useMemo(() => {
       const buyOrders = new Map<number, BrokerOrder[]>();
       const sellOrders = new Map<number, BrokerOrder[]>();
       const buyTriggers = new Map<number, ExtendedPriceTrigger[]>();
       const sellTriggers = new Map<number, ExtendedPriceTrigger[]>();
-      let aboveCount = 0;
-      let belowCount = 0;
-      let nearestAbove = 0;
-      let nearestBelow = 0;
+      const snappedAll: number[] = [];
 
       if (!quote) {
         return {
@@ -727,32 +872,21 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
           sellOrdersByPrice: sellOrders,
           buyTriggersByPrice: buyTriggers,
           sellTriggersByPrice: sellTriggers,
-          offscreenAboveCount: 0,
-          offscreenBelowCount: 0,
-          nearestOffscreenAbovePrice: 0,
-          nearestOffscreenBelowPrice: 0,
+          activeSnappedPrices: snappedAll,
         };
       }
-
-      const recordOffscreen = (snapped: number) => {
-        if (maxLadderPrice > 0 && snapped > maxLadderPrice) {
-          aboveCount += 1;
-          if (nearestAbove === 0 || snapped < nearestAbove) nearestAbove = snapped;
-          return true;
-        }
-        if (minLadderPrice > 0 && snapped < minLadderPrice) {
-          belowCount += 1;
-          if (nearestBelow === 0 || snapped > nearestBelow) nearestBelow = snapped;
-          return true;
-        }
-        return false;
-      };
 
       for (const order of workingOrders) {
         const leg = order.legs[0];
         if (!leg) continue;
         const snapped = roundToTick(order.limitPriceSubCents, quote.minTicks, 'nearest');
-        if (recordOffscreen(snapped)) continue;
+        snappedAll.push(snapped);
+        if (
+          (maxLadderPrice > 0 && snapped > maxLadderPrice) ||
+          (minLadderPrice > 0 && snapped < minLadderPrice)
+        ) {
+          continue;
+        }
         const map = leg.side === 'buy' ? buyOrders : sellOrders;
         const bucket = map.get(snapped);
         if (bucket) {
@@ -764,7 +898,13 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
 
       for (const trigger of armedOptionTriggers) {
         const snapped = roundToTick(trigger.targetUnderlyingSubCents, quote.minTicks, 'nearest');
-        if (recordOffscreen(snapped)) continue;
+        snappedAll.push(snapped);
+        if (
+          (maxLadderPrice > 0 && snapped > maxLadderPrice) ||
+          (minLadderPrice > 0 && snapped < minLadderPrice)
+        ) {
+          continue;
+        }
         const side = getTriggerColumnSide(trigger);
         const map = side === 'buy' ? buyTriggers : sellTriggers;
         const bucket = map.get(snapped);
@@ -780,17 +920,43 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         sellOrdersByPrice: sellOrders,
         buyTriggersByPrice: buyTriggers,
         sellTriggersByPrice: sellTriggers,
-        offscreenAboveCount: aboveCount,
-        offscreenBelowCount: belowCount,
-        nearestOffscreenAbovePrice: nearestAbove,
-        nearestOffscreenBelowPrice: nearestBelow,
+        activeSnappedPrices: snappedAll,
       };
     }, [quote, workingOrders, armedOptionTriggers, maxLadderPrice, minLadderPrice]);
+
+    const {
+      aboveCount: offscreenAboveCount,
+      belowCount: offscreenBelowCount,
+      nearestAbovePrice: nearestOffscreenAbovePrice,
+      nearestBelowPrice: nearestOffscreenBelowPrice,
+    } = useMemo(
+      () =>
+        computeViewportOffscreenActive(
+          activeSnappedPrices,
+          priceRows,
+          visibleRowRange.start,
+          visibleRowRange.end,
+        ),
+      [activeSnappedPrices, priceRows, visibleRowRange.start, visibleRowRange.end],
+    );
+
+    const markOffscreenDir = useMemo(
+      () =>
+        getPriceOffscreenDirection(
+          roundedMarkSubCents,
+          priceRows,
+          visibleRowRange.start,
+          visibleRowRange.end,
+        ),
+      [roundedMarkSubCents, priceRows, visibleRowRange.start, visibleRowRange.end],
+    );
 
     const handleJumpToPrice = useCallback(
       (targetPriceSubCents: number) => {
         if (!quote || targetPriceSubCents <= 0) return;
         manualAnchorRef.current = true;
+        userScrolledAwayRef.current = true;
+        setUserScrolledAway(true);
         pendingPrependScrollHeightRef.current = null;
         const snapped = roundToTick(targetPriceSubCents, quote.minTicks, 'nearest');
         const rangeChanged = extraTicksAbove !== 0 || extraTicksBelow !== 0;
@@ -811,6 +977,8 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     const handleCenterLadder = useCallback(() => {
       if (!quote) return;
       manualAnchorRef.current = false;
+      userScrolledAwayRef.current = false;
+      setUserScrolledAway(false);
       pendingPrependScrollHeightRef.current = null;
       const target =
         roundedMarkSubCents > 0
@@ -842,6 +1010,41 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       extraTicksBelow,
       scrollToCenterRow,
     ]);
+
+    // Spacebar quick-recenter when hovering or focused inside the ladder (never steals from inputs/buttons or open modals)
+    useEffect(() => {
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.defaultPrevented) return;
+        if (e.code !== 'Space' || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+        if (
+          document.querySelector(
+            '[aria-modal="true"], [role="dialog"], [data-cockpit-select-menu="true"]',
+          ) !== null
+        ) {
+          return;
+        }
+        const target = e.target as HTMLElement | null;
+        if (
+          target &&
+          (target.tagName === 'INPUT' ||
+            target.tagName === 'TEXTAREA' ||
+            target.tagName === 'SELECT' ||
+            target.tagName === 'BUTTON' ||
+            target.isContentEditable ||
+            Boolean(target.closest('button, [role="button"], [role="listbox"]')))
+        ) {
+          return;
+        }
+        const insideLadder =
+          isHoveringLadderRef.current ||
+          Boolean(ladderSectionRef.current?.contains(document.activeElement));
+        if (!insideLadder) return;
+        e.preventDefault();
+        handleCenterLadder();
+      };
+      window.addEventListener('keydown', onKeyDown);
+      return () => window.removeEventListener('keydown', onKeyDown);
+    }, [handleCenterLadder]);
 
     // Build a SingleLegOrderIntent with consistent cockpit defaults
     const buildOrderIntent = useCallback(
@@ -2227,14 +2430,14 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     );
 
     const handleStableCancelOrder = useCallback(
-      (e: React.MouseEvent<HTMLButtonElement>, brokerOrderId: string) => {
+      (e: React.MouseEvent<HTMLElement>, brokerOrderId: string) => {
         void cancelSingleOrderRef.current(e, brokerOrderId);
       },
       [],
     );
 
     const handleStableCancelTrigger = useCallback(
-      (e: React.MouseEvent<HTMLButtonElement>, triggerId: string) => {
+      (e: React.MouseEvent<HTMLElement>, triggerId: string) => {
         void cancelSingleTriggerRef.current(e, triggerId);
       },
       [],
@@ -2314,12 +2517,25 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
 
     const handleDelegatedPointerMove = useCallback(
       (e: React.PointerEvent<HTMLDivElement>) => {
+        const target = e.target as HTMLElement | null;
+        const rowEl = target?.closest<HTMLElement>('[data-ladder-price]');
+        const rowPrice = Number(rowEl?.dataset.ladderPrice);
+        const btn = target?.closest<HTMLButtonElement>('button[data-cell-side]');
+        const side = btn?.dataset.cellSide as LadderSide | undefined;
+
+        const optId = activeOptionIdRef.current;
+        if (optId && Number.isFinite(rowPrice) && rowPrice > 0) {
+          publishLadderHover({
+            instrumentKey: makeOptionInstrumentKey(optId),
+            priceSubCents: rowPrice,
+            side: side === 'buy' || side === 'sell' ? side : null,
+          });
+        } else {
+          publishLadderHover(null);
+        }
+
         const activeHold = holdingCellRef.current;
         if (!activeHold) return;
-        const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('button[data-cell-side]');
-        const rowEl = btn?.closest<HTMLElement>('[data-ladder-price]');
-        const rowPrice = Number(rowEl?.dataset.ladderPrice);
-        const side = btn?.dataset.cellSide as LadderSide | undefined;
         if (!btn || rowPrice !== activeHold.rowPrice || side !== activeHold.side) {
           handleRowCellPointerEnd();
         }
@@ -2499,6 +2715,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
 
     return (
       <section
+        ref={ladderSectionRef}
         aria-label="Active Trader Price Ladder"
         data-trade-ladder="true"
         className="h-full w-full flex flex-col rounded-[6px] cockpit-panel bg-[#141517] border border-white/[0.075] overflow-hidden select-none"
@@ -2909,8 +3126,13 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
             <button
               type="button"
               onClick={handleCenterLadder}
-              title="Re-center price ladder on live Mark"
-              className="h-6 rounded-[4px] border text-data font-medium inline-flex items-center justify-center gap-1 transition-colors bg-[#1E2025] border-white/[0.09] text-[#9AA1AC] hover:bg-[#262930] hover:border-white/[0.18] hover:text-[#E8EAEE]"
+              data-testid="ladder-center-btn"
+              title="Re-center price ladder on live Mark (Space while hovering ladder)"
+              className={`h-6 rounded-[4px] border text-data font-medium inline-flex items-center justify-center gap-1 transition-colors ${
+                userScrolledAway || markOffscreenDir !== null
+                  ? 'bg-[#2B2214] border-[#D4A14B]/55 text-[#E8C684] hover:bg-[#352814]'
+                  : 'bg-[#1E2025] border-white/[0.09] text-[#9AA1AC] hover:bg-[#262930] hover:border-white/[0.18] hover:text-[#E8EAEE]'
+              }`}
             >
               <Crosshair className="w-3 h-3" />
               <span>Center</span>
@@ -2984,6 +3206,36 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                   </button>
                 );
               })}
+              {hasPosition && position && position.availableQty >= 2 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChangeQuantity(Math.max(1, Math.floor(position.availableQty / 2)))
+                  }
+                  title={`Set order quantity to half available position (${privacyMode ? PRIVACY_MASK_QTY : Math.max(1, Math.floor(position.availableQty / 2))}×)`}
+                  className={`h-6 px-1.5 rounded-[4px] font-mono-num text-compact font-semibold border transition-colors ${
+                    quantity === Math.max(1, Math.floor(position.availableQty / 2))
+                      ? 'bg-[#352814] border-[#D4A14B]/55 text-[#E8C684]'
+                      : 'bg-[#1E2025] border-[#D4A14B]/25 text-[#D4A14B] hover:border-[#D4A14B]/55'
+                  }`}
+                >
+                  ½
+                </button>
+              )}
+              {hasPosition && position && position.availableQty > 0 && (
+                <button
+                  type="button"
+                  onClick={() => onChangeQuantity(Math.min(500, position.availableQty))}
+                  title={`Set order quantity to full available position (${privacyMode ? PRIVACY_MASK_QTY : position.availableQty}×)`}
+                  className={`h-6 px-1.5 rounded-[4px] font-mono-num text-compact font-semibold border transition-colors ${
+                    quantity === Math.min(500, position.availableQty)
+                      ? 'bg-[#352814] border-[#D4A14B]/55 text-[#E8C684]'
+                      : 'bg-[#1E2025] border-[#D4A14B]/25 text-[#E8C684] hover:border-[#D4A14B]/55'
+                  }`}
+                >
+                  POS
+                </button>
+              )}
             </div>
           </div>
 
@@ -3227,11 +3479,22 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
           <div className="flex items-center gap-1.5 min-w-0">
             {hasPosition && position ? (
               <>
-                <span
-                  className={`px-1.5 py-px rounded-[4px] font-mono-num text-compact font-bold shrink-0 ${
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (position.availableQty > 0) {
+                      onChangeQuantity(Math.min(500, position.availableQty));
+                    }
+                  }}
+                  title={
+                    position.availableQty > 0
+                      ? `Click to set order quantity to available position (${privacyMode ? PRIVACY_MASK_QTY : position.availableQty}×)`
+                      : 'Position quantity'
+                  }
+                  className={`px-1.5 py-px rounded-[4px] font-mono-num text-compact font-bold shrink-0 transition-colors ${
                     isLongPos
-                      ? 'bg-[#163834] text-[#A7E6DF] border border-[#26A69A]/40'
-                      : 'bg-[#3B1E1C] text-[#F2BCB6] border border-[#D1594D]/40'
+                      ? 'bg-[#163834] text-[#A7E6DF] border border-[#26A69A]/40 hover:bg-[#1D4943]'
+                      : 'bg-[#3B1E1C] text-[#F2BCB6] border border-[#D1594D]/40 hover:bg-[#4C2623]'
                   }`}
                 >
                   POS:{' '}
@@ -3240,10 +3503,19 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                     : isLongPos
                       ? `+${position.quantity} LONG`
                       : `-${position.quantity} SHORT`}
-                </span>
-                <span className="font-mono-num text-compact text-[#9AA1AC] shrink-0">
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (roundedAvgCostSubCents > 0) {
+                      handleJumpToPrice(roundedAvgCostSubCents);
+                    }
+                  }}
+                  title="Jump ladder to position Avg Cost row"
+                  className="font-mono-num text-compact text-[#9AA1AC] hover:text-[#E8C684] underline-offset-2 hover:underline shrink-0 transition-colors"
+                >
                   AVG ${formatSubCentsPlain(position.averageCostPerShareSubCents)}
-                </span>
+                </button>
               </>
             ) : (
               <span className="font-mono-num text-compact text-[#686F7B] font-medium">
@@ -3253,15 +3525,19 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            {isHoveringLadder ? (
-              <span
-                title="Ladder center stays locked while hovering so prices never jump under your cursor"
-                className="inline-flex items-center gap-1 px-1.5 py-px rounded-[4px] font-mono-num text-compact font-medium bg-[#352814] text-[#E8C684] border border-[#D4A14B]/35"
+            {userScrolledAway && (
+              <button
+                type="button"
+                onClick={handleCenterLadder}
+                data-testid="ladder-free-scroll-pill"
+                title="Auto-center paused while scrolled — click or press Space to recenter on live Mark"
+                className="inline-flex items-center gap-1 px-1.5 py-px rounded-[4px] font-mono-num text-compact font-medium bg-[#352814] hover:bg-[#43331A] text-[#E8C684] border border-[#D4A14B]/40 transition-colors"
               >
-                <Lock className="w-2.5 h-2.5" />
-                <span>Scroll Locked</span>
-              </span>
-            ) : hasPosition && position ? (
+                <Crosshair className="w-2.5 h-2.5" />
+                <span>Recenter</span>
+              </button>
+            )}
+            {hasPosition && position ? (
               <span
                 className={`font-mono-num text-data font-bold ${
                   position.unrealizedPnlCents >= 0 ? 'text-[#33B8AB]' : 'text-[#DE6E62]'
@@ -3280,11 +3556,11 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
               <span className="font-mono-num text-compact text-[#DE6E62] font-medium">
                 Frozen
               </span>
-            ) : (
+            ) : !userScrolledAway ? (
               <span className={`font-mono-num text-compact font-medium ${executionBadge.className}`}>
                 {executionBadge.label}
               </span>
-            )}
+            ) : null}
           </div>
         </div>
 
@@ -3353,7 +3629,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
 
         {/* ZERO-SHIFT LADDER STAGE: transient banners/gates/offscreen indicators float as absolute overlays so price rows NEVER shift under a stationary cursor */}
         <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
-          {(pendingConfirm || movingItem || notice || offscreenAboveCount > 0) && (
+          {(pendingConfirm || movingItem || notice || offscreenAboveCount > 0 || markOffscreenDir === 'above') && (
             <div className="pointer-events-none absolute top-0 inset-x-0 z-20 flex flex-col">
               {pendingConfirm ? (
                 <div
@@ -3458,15 +3734,26 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                   </span>
                 </button>
               )}
+              {markOffscreenDir === 'above' && roundedMarkSubCents > 0 && (
+                <button
+                  type="button"
+                  data-testid="ladder-recenter-above-pill"
+                  onClick={handleCenterLadder}
+                  className="pointer-events-auto w-full py-0.5 px-2 bg-[#162726]/95 border-b border-[#26A69A]/45 text-compact font-mono-num text-[#A7E6DF] hover:bg-[#1D3533] flex items-center justify-center gap-1"
+                >
+                  <ArrowUp className="w-2.5 h-2.5" />
+                  <span>Live Mark ${formatSubCentsPlain(roundedMarkSubCents)} · Center</span>
+                </button>
+              )}
             </div>
           )}
 
           {/* 5-COLUMN SCROLLABLE PRICE LADDER BODY (delegated handlers + CSS containment) */}
           <div
             ref={ladderScrollRef}
-            onScroll={(e) => {
-              ladderScrollTopRef.current = e.currentTarget.scrollTop;
-            }}
+            onWheel={handleUserScrollIntent}
+            onTouchMove={handleUserScrollIntent}
+            onScroll={handleLadderScroll}
             onMouseEnter={() => {
               setIsHoveringLadder(true);
               handleHoverWarmQuote();
@@ -3474,6 +3761,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
             onMouseLeave={() => {
               setIsHoveringLadder(false);
               handleRowCellPointerEnd();
+              publishLadderHover(null);
             }}
             onDragOver={handleDelegatedDragOver}
             onDragLeave={handleDelegatedDragLeave}
@@ -3594,18 +3882,33 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
             {offscreenBelowCount > 0 && <div className="h-6 shrink-0" aria-hidden="true" />}
           </div>
 
-          {/* Off-screen orders/triggers indicator BELOW viewport (floating overlay — zero row shift) */}
-          {offscreenBelowCount > 0 && (
-            <button
-              type="button"
-              onClick={() => handleJumpToPrice(nearestOffscreenBelowPrice)}
-              className="absolute bottom-0 inset-x-0 z-20 w-full py-0.5 px-2 bg-[#241E14] border-t border-[#D4A14B]/35 text-compact font-mono-num text-[#E8C684] hover:bg-[#352814] flex items-center justify-center gap-1"
-            >
-              <ArrowDown className="w-2.5 h-2.5" />
-              <span>
-                {offscreenBelowCount} active below (${formatSubCentsPlain(nearestOffscreenBelowPrice)})
-              </span>
-            </button>
+          {/* Off-screen orders/triggers & live mark indicators BELOW viewport (floating overlay — zero row shift) */}
+          {(offscreenBelowCount > 0 || (markOffscreenDir === 'below' && roundedMarkSubCents > 0)) && (
+            <div className="pointer-events-none absolute bottom-0 inset-x-0 z-20 flex flex-col">
+              {markOffscreenDir === 'below' && roundedMarkSubCents > 0 && (
+                <button
+                  type="button"
+                  data-testid="ladder-recenter-below-pill"
+                  onClick={handleCenterLadder}
+                  className="pointer-events-auto w-full py-0.5 px-2 bg-[#162726]/95 border-t border-[#26A69A]/45 text-compact font-mono-num text-[#A7E6DF] hover:bg-[#1D3533] flex items-center justify-center gap-1"
+                >
+                  <ArrowDown className="w-2.5 h-2.5" />
+                  <span>Live Mark ${formatSubCentsPlain(roundedMarkSubCents)} · Center</span>
+                </button>
+              )}
+              {offscreenBelowCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => handleJumpToPrice(nearestOffscreenBelowPrice)}
+                  className="pointer-events-auto w-full py-0.5 px-2 bg-[#241E14] border-t border-[#D4A14B]/35 text-compact font-mono-num text-[#E8C684] hover:bg-[#352814] flex items-center justify-center gap-1"
+                >
+                  <ArrowDown className="w-2.5 h-2.5" />
+                  <span>
+                    {offscreenBelowCount} active below (${formatSubCentsPlain(nearestOffscreenBelowPrice)})
+                  </span>
+                </button>
+              )}
+            </div>
           )}
         </div>
 

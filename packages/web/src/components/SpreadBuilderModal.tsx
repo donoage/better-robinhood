@@ -108,6 +108,8 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
   const isPaper = useIsPaperTheme();
   const privacyMode = usePrivacyMode();
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const [localMinuteMs, setLocalMinuteMs] = useState<number>(
     () => Math.floor(Date.now() / 60_000) * 60_000,
   );
@@ -143,8 +145,11 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
     buildStrategyPresetLegs(initialStrategy, quotes, underlyingDollars, selectedExpiration),
   );
   const [quantity, setQuantity] = useState<number>(1);
+  const [qtyInput, setQtyInput] = useState<string>('1');
+  const [ratioDrafts, setRatioDrafts] = useState<Record<string, string>>({});
   const [timeInForce, setTimeInForce] = useState<'gfd' | 'gtc'>('gfd');
   const [directionOverride, setDirectionOverride] = useState<'debit' | 'credit' | null>(null);
+  const [manualPriceLocked, setManualPriceLocked] = useState<boolean>(false);
   const [limitPriceSubCents, setLimitPriceSubCents] = useState<number>(
     () => computeComboQuotes(legs).midSubCents,
   );
@@ -157,7 +162,7 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [submittedResult, setSubmittedResult] = useState<MultiLegOrderSubmittedPayload | null>(null);
 
-  // Focus & Escape handling
+  // Focus & Escape handling (stable onCloseRef + [] deps so WS snapshot re-renders never steal focus)
   useEffect(() => {
     const prevFocus =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -166,7 +171,7 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -175,7 +180,7 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
       window.removeEventListener('keydown', onKeyDown);
       if (prevFocus && document.contains(prevFocus)) prevFocus.focus();
     };
-  }, [onClose]);
+  }, []);
 
   // Index quotes by optionId for live refresh & fast lookups
   const quoteById = useMemo(() => {
@@ -299,6 +304,29 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
     setPriceInput(formatSubCentsPlain(rounded));
   }, []);
 
+  // Auto-seed preset legs when quotes arrive after opening with an empty chain
+  useEffect(() => {
+    if (legs.length > 0 || quotes.length === 0) return;
+    const seeded = buildStrategyPresetLegs(
+      strategy,
+      quotes,
+      underlyingDollars,
+      selectedExpiration,
+    );
+    if (seeded.length > 0) {
+      setLegs(seeded);
+      setDirectionOverride(null);
+      setManualPriceLocked(false);
+      syncPriceFromSubCents(computeComboQuotes(seeded).midSubCents);
+    }
+  }, [legs.length, quotes, strategy, underlyingDollars, selectedExpiration, syncPriceFromSubCents]);
+
+  const applyQuantity = useCallback((nextQty: number) => {
+    const clamped = Math.max(1, Math.trunc(nextQty));
+    setQuantity(clamped);
+    setQtyInput(String(clamped));
+  }, []);
+
   const handleSelectStrategy = (templateId: SpreadStrategyTemplateId) => {
     if (templateId === 'calendar' && availableExpirations.length < 2) {
       setErrorMsg('Calendar spread requires quotes from at least 2 expirations.');
@@ -306,6 +334,7 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
     }
     setStrategy(templateId);
     setDirectionOverride(null);
+    setManualPriceLocked(false);
     setErrorMsg(null);
     setSubmittedResult(null);
     if (templateId === 'custom') return;
@@ -317,6 +346,7 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
     );
     if (presetLegs.length > 0) {
       setLegs(presetLegs);
+      setRatioDrafts({});
       const q = computeComboQuotes(presetLegs);
       syncPriceFromSubCents(q.midSubCents);
     }
@@ -329,6 +359,14 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
         .sort((a, b) => a.strikeSubCents - b.strikeSubCents),
     [quotes],
   );
+
+  const commitLegsChange = (nextLegs: SpreadLegInput[]) => {
+    setLegs(nextLegs);
+    setDirectionOverride(null);
+    if (!manualPriceLocked && nextLegs.length > 0) {
+      syncPriceFromSubCents(computeComboQuotes(nextLegs).midSubCents);
+    }
+  };
 
   const handleUpdateLeg = (
     legId: string,
@@ -343,43 +381,43 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
     setStrategy('custom');
     setSubmittedResult(null);
     setErrorMsg(null);
-    setLegs((prev) =>
-      prev.map((leg) => {
-        if (leg.id !== legId) return leg;
-        const nextAction = patch.action ?? leg.action;
-        const nextRatio = patch.ratio !== undefined ? Math.max(1, Math.min(10, patch.ratio)) : leg.ratio;
+    const nextLegs = liveLegs.map((leg) => {
+      if (leg.id !== legId) return leg;
+      const nextAction = patch.action ?? leg.action;
+      const nextRatio =
+        patch.ratio !== undefined ? Math.max(1, Math.min(10, patch.ratio)) : leg.ratio;
 
-        if (patch.optionId) {
-          const matched = quoteById.get(patch.optionId);
-          if (matched) return quoteToSpreadLeg(matched, nextAction, nextRatio, leg.id);
-        }
+      if (patch.optionId) {
+        const matched = quoteById.get(patch.optionId);
+        if (matched) return quoteToSpreadLeg(matched, nextAction, nextRatio, leg.id, effectiveNowMinuteMs);
+      }
 
-        if (patch.optionType !== undefined || patch.expirationDate !== undefined) {
-          const targetExp = patch.expirationDate ?? leg.expirationDate;
-          const targetType = patch.optionType ?? leg.optionType;
-          const candidates = getQuotesForExpAndSide(targetExp, targetType);
-          if (candidates.length > 0) {
-            let closest = candidates[0]!;
-            let bestDist = Math.abs(closest.strikeSubCents / SUBCENTS_PER_DOLLAR - leg.strike);
-            for (const c of candidates) {
-              const d = Math.abs(c.strikeSubCents / SUBCENTS_PER_DOLLAR - leg.strike);
-              if (d < bestDist) {
-                closest = c;
-                bestDist = d;
-              }
+      if (patch.optionType !== undefined || patch.expirationDate !== undefined) {
+        const targetExp = patch.expirationDate ?? leg.expirationDate;
+        const targetType = patch.optionType ?? leg.optionType;
+        const candidates = getQuotesForExpAndSide(targetExp, targetType);
+        if (candidates.length > 0) {
+          let closest = candidates[0]!;
+          let bestDist = Math.abs(closest.strikeSubCents / SUBCENTS_PER_DOLLAR - leg.strike);
+          for (const c of candidates) {
+            const d = Math.abs(c.strikeSubCents / SUBCENTS_PER_DOLLAR - leg.strike);
+            if (d < bestDist) {
+              closest = c;
+              bestDist = d;
             }
-            return quoteToSpreadLeg(closest, nextAction, nextRatio, leg.id);
           }
+          return quoteToSpreadLeg(closest, nextAction, nextRatio, leg.id, effectiveNowMinuteMs);
         }
+      }
 
-        return { ...leg, action: nextAction, ratio: nextRatio };
-      }),
-    );
+      return { ...leg, action: nextAction, ratio: nextRatio };
+    });
+    commitLegsChange(nextLegs);
   };
 
   const handleAddLeg = () => {
-    if (legs.length >= 4 || quotes.length === 0) return;
-    const usedIds = new Set(legs.map((l) => l.optionId));
+    if (liveLegs.length >= 4 || quotes.length === 0) return;
+    const usedIds = new Set(liveLegs.map((l) => l.optionId));
     const defaultExp =
       selectedExpiration ?? availableExpirations[0]?.exp ?? quotes[0]!.expirationDate;
     const candidate =
@@ -388,21 +426,38 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
     if (!candidate) return;
     setStrategy('custom');
     setSubmittedResult(null);
-    setLegs((prev) => [
-      ...prev,
-      quoteToSpreadLeg(candidate, 'BTO', 1, `leg-${Date.now()}-${prev.length + 1}`),
-    ]);
+    setErrorMsg(null);
+    const nextLegs = [
+      ...liveLegs,
+      quoteToSpreadLeg(
+        candidate,
+        'BTO',
+        1,
+        `leg-${Date.now()}-${liveLegs.length + 1}`,
+        effectiveNowMinuteMs,
+      ),
+    ];
+    commitLegsChange(nextLegs);
   };
 
   const handleRemoveLeg = (legId: string) => {
-    if (legs.length <= 2) return;
+    if (liveLegs.length <= 2) return;
     setStrategy('custom');
     setSubmittedResult(null);
-    setLegs((prev) => prev.filter((l) => l.id !== legId));
+    setErrorMsg(null);
+    setRatioDrafts((prev) => {
+      if (!(legId in prev)) return prev;
+      const next = { ...prev };
+      delete next[legId];
+      return next;
+    });
+    const nextLegs = liveLegs.filter((l) => l.id !== legId);
+    commitLegsChange(nextLegs);
   };
 
   const handlePriceInputChange = (val: string) => {
     setPriceInput(val);
+    setManualPriceLocked(true);
     const cleaned = val.replace(/[^0-9.]/g, '');
     const parsed = Number.parseFloat(cleaned);
     if (Number.isFinite(parsed) && parsed > 0) {
@@ -410,6 +465,15 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
       setLimitPriceSubCents(roundToTick(sub, PENNY_MIN_TICKS, 'nearest') as number);
     } else {
       setLimitPriceSubCents(0);
+    }
+  };
+
+  const handlePriceInputBlur = () => {
+    if (limitPriceSubCents > 0) {
+      setPriceInput(formatSubCentsPlain(limitPriceSubCents));
+    } else if (comboQuotes.midSubCents > 0) {
+      setManualPriceLocked(false);
+      syncPriceFromSubCents(comboQuotes.midSubCents);
     }
   };
 
@@ -737,16 +801,35 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
                       <label className="inline-flex items-center gap-1 text-2xs text-[#858C98]">
                         <span>×</span>
                         <input
-                          type="number"
-                          min={1}
-                          max={10}
+                          type="text"
+                          inputMode="numeric"
                           aria-label={`Leg ${idx + 1} ratio`}
-                          value={leg.ratio}
-                          onChange={(e) =>
-                            handleUpdateLeg(leg.id, {
-                              ratio: Math.max(1, Math.min(10, Number.parseInt(e.target.value, 10) || 1)),
-                            })
-                          }
+                          value={ratioDrafts[leg.id] ?? String(leg.ratio)}
+                          onChange={(e) => {
+                            const raw = e.target.value.replace(/[^0-9]/g, '');
+                            setRatioDrafts((prev) => ({ ...prev, [leg.id]: raw }));
+                            const parsed = Number.parseInt(raw, 10);
+                            if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 10) {
+                              handleUpdateLeg(leg.id, { ratio: parsed });
+                            }
+                          }}
+                          onBlur={() => {
+                            const raw = ratioDrafts[leg.id];
+                            if (raw !== undefined) {
+                              const parsed = Number.parseInt(raw, 10);
+                              const clamped = Number.isFinite(parsed)
+                                ? Math.max(1, Math.min(10, parsed))
+                                : 1;
+                              if (clamped !== leg.ratio) {
+                                handleUpdateLeg(leg.id, { ratio: clamped });
+                              }
+                              setRatioDrafts((prev) => {
+                                const next = { ...prev };
+                                delete next[leg.id];
+                                return next;
+                              });
+                            }
+                          }}
                           className="w-11 h-7 px-1.5 text-center rounded-[4px] border border-white/[0.10] bg-[#141517] text-[#E8EAEE]"
                         />
                       </label>
@@ -799,41 +882,86 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
           {/* Embedded Combo Payoff Diagram */}
           <ComboPayoffChart payoff={payoff} underlyingPrice={underlyingDollars} height={156} />
 
-          {/* Combo Greeks & Net Quote Summary */}
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono-num">
-            <div className="rounded-[6px] border border-white/[0.08] bg-[#181A1E] px-2.5 py-2">
-              <div className="text-2xs text-[#7A8190] uppercase">Net Delta</div>
-              <div className="text-data font-bold text-[#E8EAEE]">
-                {comboGreeks.delta >= 0 ? '+' : ''}
-                {comboGreeks.delta.toFixed(3)}
+          {/* Combo Greeks & Net Quote Summary (scaled by contract multiplier for PortfolioGreeksFooter parity) */}
+          {(() => {
+            const mult = liveLegs[0]?.multiplier ?? 100;
+            const shareDelta = comboGreeks.delta * mult;
+            const shareGamma = comboGreeks.gamma * mult;
+            const dollarThetaDay = comboGreeks.theta * mult;
+            const dollarVega = comboGreeks.vega * mult;
+            return (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono-num">
+                <div
+                  className="rounded-[6px] border border-white/[0.08] bg-[#181A1E] px-2.5 py-2"
+                  title={
+                    privacyMode
+                      ? 'Net Delta hidden in Privacy Mode'
+                      : `Share-equivalent delta (${comboGreeks.delta >= 0 ? '+' : ''}${comboGreeks.delta.toFixed(3)} per share × ${mult})`
+                  }
+                >
+                  <div className="text-2xs text-[#7A8190] uppercase">Net Delta</div>
+                  <div className="text-data font-bold text-[#E8EAEE]">
+                    {privacyMode
+                      ? `${PRIVACY_MASK_AMOUNT} Δ`
+                      : `${shareDelta >= 0 ? '+' : ''}${shareDelta.toFixed(1)} Δ`}
+                  </div>
+                </div>
+                <div
+                  className="rounded-[6px] border border-white/[0.08] bg-[#181A1E] px-2.5 py-2"
+                  title={
+                    privacyMode
+                      ? 'Net Gamma hidden in Privacy Mode'
+                      : `Share-equivalent gamma (${comboGreeks.gamma >= 0 ? '+' : ''}${comboGreeks.gamma.toFixed(4)} per share × ${mult})`
+                  }
+                >
+                  <div className="text-2xs text-[#7A8190] uppercase">Net Gamma</div>
+                  <div className="text-data font-bold text-[#E8EAEE]">
+                    {privacyMode
+                      ? `${PRIVACY_MASK_AMOUNT} Γ`
+                      : `${shareGamma >= 0 ? '+' : ''}${shareGamma.toFixed(2)} Γ`}
+                  </div>
+                </div>
+                <div
+                  className="rounded-[6px] border border-white/[0.08] bg-[#181A1E] px-2.5 py-2"
+                  title={
+                    privacyMode
+                      ? 'Net Theta hidden in Privacy Mode'
+                      : `Daily dollar time decay (${comboGreeks.theta >= 0 ? '+' : ''}${comboGreeks.theta.toFixed(3)}/sh × ${mult})`
+                  }
+                >
+                  <div className="text-2xs text-[#7A8190] uppercase">Net Theta / day</div>
+                  <div
+                    className={`text-data font-bold ${
+                      privacyMode
+                        ? 'text-[#E8EAEE]'
+                        : dollarThetaDay >= 0
+                          ? 'text-[#33B8AB]'
+                          : 'text-[#DE6E62]'
+                    }`}
+                  >
+                    {privacyMode
+                      ? `${PRIVACY_MASK_AMOUNT}/d`
+                      : `${dollarThetaDay >= 0 ? '+' : '-'}$${Math.abs(dollarThetaDay).toFixed(2)}/d`}
+                  </div>
+                </div>
+                <div
+                  className="rounded-[6px] border border-white/[0.08] bg-[#181A1E] px-2.5 py-2"
+                  title={
+                    privacyMode
+                      ? 'Net Vega hidden in Privacy Mode'
+                      : `Dollar P&L per +1% IV (${comboGreeks.vega >= 0 ? '+' : ''}${comboGreeks.vega.toFixed(3)}/sh × ${mult})`
+                  }
+                >
+                  <div className="text-2xs text-[#7A8190] uppercase">Net Vega / 1% IV</div>
+                  <div className="text-data font-bold text-[#E8EAEE]">
+                    {privacyMode
+                      ? PRIVACY_MASK_AMOUNT
+                      : `${dollarVega >= 0 ? '+' : '-'}$${Math.abs(dollarVega).toFixed(2)}`}
+                  </div>
+                </div>
               </div>
-            </div>
-            <div className="rounded-[6px] border border-white/[0.08] bg-[#181A1E] px-2.5 py-2">
-              <div className="text-2xs text-[#7A8190] uppercase">Net Gamma</div>
-              <div className="text-data font-bold text-[#E8EAEE]">
-                {comboGreeks.gamma >= 0 ? '+' : ''}
-                {comboGreeks.gamma.toFixed(4)}
-              </div>
-            </div>
-            <div className="rounded-[6px] border border-white/[0.08] bg-[#181A1E] px-2.5 py-2">
-              <div className="text-2xs text-[#7A8190] uppercase">Net Theta / day</div>
-              <div
-                className={`text-data font-bold ${
-                  comboGreeks.theta >= 0 ? 'text-[#33B8AB]' : 'text-[#DE6E62]'
-                }`}
-              >
-                {comboGreeks.theta >= 0 ? '+' : ''}
-                {comboGreeks.theta.toFixed(3)}
-              </div>
-            </div>
-            <div className="rounded-[6px] border border-white/[0.08] bg-[#181A1E] px-2.5 py-2">
-              <div className="text-2xs text-[#7A8190] uppercase">Net Vega</div>
-              <div className="text-data font-bold text-[#E8EAEE]">
-                {comboGreeks.vega >= 0 ? '+' : ''}
-                {comboGreeks.vega.toFixed(3)}
-              </div>
-            </div>
-          </div>
+            );
+          })()}
 
           {/* Order Ticket Controls */}
           <div className="rounded-[6px] border border-white/[0.08] bg-[#181A1E] p-3 space-y-3 font-mono-num">
@@ -844,23 +972,34 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
-                    onClick={() => setQuantity((q) => Math.max(1, q - 1))}
+                    onClick={() => applyQuantity(quantity - 1)}
                     aria-label="Decrease quantity"
                     className="h-8 w-8 rounded-[4px] border border-white/[0.10] bg-[#141517] flex items-center justify-center hover:bg-white/[0.06]"
                   >
                     <Minus className="w-3.5 h-3.5" />
                   </button>
                   <input
-                    type="number"
-                    min={1}
-                    value={quantity}
+                    type="text"
+                    inputMode="numeric"
+                    value={qtyInput}
                     aria-label="Spread quantity"
-                    onChange={(e) => setQuantity(Math.max(1, Number.parseInt(e.target.value, 10) || 1))}
+                    onChange={(e) => {
+                      const raw = e.target.value.replace(/[^0-9]/g, '');
+                      setQtyInput(raw);
+                      const parsed = Number.parseInt(raw, 10);
+                      if (Number.isFinite(parsed) && parsed >= 1) {
+                        setQuantity(parsed);
+                      }
+                    }}
+                    onBlur={() => {
+                      const parsed = Number.parseInt(qtyInput, 10);
+                      applyQuantity(Number.isFinite(parsed) && parsed >= 1 ? parsed : 1);
+                    }}
                     className="h-8 w-full px-2 text-center rounded-[4px] border border-white/[0.10] bg-[#141517] text-[#E8EAEE] font-bold"
                   />
                   <button
                     type="button"
-                    onClick={() => setQuantity((q) => q + 1)}
+                    onClick={() => applyQuantity(quantity + 1)}
                     aria-label="Increase quantity"
                     className="h-8 w-8 rounded-[4px] border border-white/[0.10] bg-[#141517] flex items-center justify-center hover:bg-white/[0.06]"
                   >
@@ -872,7 +1011,7 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
                     <button
                       key={preset}
                       type="button"
-                      onClick={() => setQuantity(preset)}
+                      onClick={() => applyQuantity(preset)}
                       className={`flex-1 h-5 rounded-[3px] text-2xs border ${
                         quantity === preset
                           ? 'bg-[#E8EAEE] border-[#E8EAEE] text-[#141517] font-bold'
@@ -887,27 +1026,43 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
 
               {/* Limit Price + Quick Bid / Mid / Ask */}
               <div className="space-y-1">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-1">
                   <span className="text-2xs uppercase text-[#858C98] font-semibold">
                     Limit Price ({effectiveDirection})
                   </span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setDirectionOverride(effectiveDirection === 'debit' ? 'credit' : 'debit')
-                    }
-                    className="text-2xs text-[#26A69A] hover:underline"
-                  >
-                    Switch to {effectiveDirection === 'debit' ? 'Credit' : 'Debit'}
-                  </button>
+                  <div className="flex items-center gap-1.5">
+                    {manualPriceLocked && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setManualPriceLocked(false);
+                          syncPriceFromSubCents(comboQuotes.midSubCents);
+                        }}
+                        title="Re-sync limit price to combo Mid and auto-track leg edits"
+                        className="px-1.5 py-px rounded-[3px] border border-[#26A69A]/40 bg-[#163834] text-2xs text-[#A7E6DF] hover:bg-[#1D4943]"
+                      >
+                        Mid ↺
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDirectionOverride(effectiveDirection === 'debit' ? 'credit' : 'debit')
+                      }
+                      className="text-2xs text-[#26A69A] hover:underline"
+                    >
+                      {effectiveDirection === 'debit' ? '→ Credit' : '→ Debit'}
+                    </button>
+                  </div>
                 </div>
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
                     aria-label="Step limit price down"
-                    onClick={() =>
-                      syncPriceFromSubCents(stepPriceByTicks(limitPriceSubCents, -1, PENNY_MIN_TICKS))
-                    }
+                    onClick={() => {
+                      setManualPriceLocked(true);
+                      syncPriceFromSubCents(stepPriceByTicks(limitPriceSubCents, -1, PENNY_MIN_TICKS));
+                    }}
                     className="h-8 w-8 rounded-[4px] border border-white/[0.10] bg-[#141517] flex items-center justify-center hover:bg-white/[0.06]"
                   >
                     <Minus className="w-3.5 h-3.5" />
@@ -918,14 +1073,16 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
                     aria-label="Spread limit price"
                     value={priceInput}
                     onChange={(e) => handlePriceInputChange(e.target.value)}
+                    onBlur={handlePriceInputBlur}
                     className="h-8 w-full px-2 text-center rounded-[4px] border border-white/[0.10] bg-[#141517] text-[#E8EAEE] font-bold"
                   />
                   <button
                     type="button"
                     aria-label="Step limit price up"
-                    onClick={() =>
-                      syncPriceFromSubCents(stepPriceByTicks(limitPriceSubCents, 1, PENNY_MIN_TICKS))
-                    }
+                    onClick={() => {
+                      setManualPriceLocked(true);
+                      syncPriceFromSubCents(stepPriceByTicks(limitPriceSubCents, 1, PENNY_MIN_TICKS));
+                    }}
                     className="h-8 w-8 rounded-[4px] border border-white/[0.10] bg-[#141517] flex items-center justify-center hover:bg-white/[0.06]"
                   >
                     <Plus className="w-3.5 h-3.5" />
@@ -934,21 +1091,34 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
                 <div className="grid grid-cols-3 gap-1">
                   <button
                     type="button"
-                    onClick={() => syncPriceFromSubCents(comboQuotes.bidSubCents)}
+                    onClick={() => {
+                      setManualPriceLocked(true);
+                      syncPriceFromSubCents(comboQuotes.bidSubCents);
+                    }}
                     className="h-5 rounded-[3px] border border-white/[0.08] bg-[#141517] hover:border-[#26A69A]/50 text-2xs text-[#33B8AB]"
                   >
                     Bid {comboQuotes.bidDollars.toFixed(2)}
                   </button>
                   <button
                     type="button"
-                    onClick={() => syncPriceFromSubCents(comboQuotes.midSubCents)}
-                    className="h-5 rounded-[3px] border border-white/[0.08] bg-[#141517] hover:border-white/30 text-2xs text-[#E8EAEE] font-semibold"
+                    onClick={() => {
+                      setManualPriceLocked(false);
+                      syncPriceFromSubCents(comboQuotes.midSubCents);
+                    }}
+                    className={`h-5 rounded-[3px] border text-2xs font-semibold ${
+                      !manualPriceLocked
+                        ? 'border-[#26A69A]/45 bg-[#163834]/70 text-[#A7E6DF]'
+                        : 'border-white/[0.08] bg-[#141517] hover:border-white/30 text-[#E8EAEE]'
+                    }`}
                   >
                     Mid {comboQuotes.midDollars.toFixed(2)}
                   </button>
                   <button
                     type="button"
-                    onClick={() => syncPriceFromSubCents(comboQuotes.askSubCents)}
+                    onClick={() => {
+                      setManualPriceLocked(true);
+                      syncPriceFromSubCents(comboQuotes.askSubCents);
+                    }}
                     className="h-5 rounded-[3px] border border-white/[0.08] bg-[#141517] hover:border-[#DE6E62]/50 text-2xs text-[#DE6E62]"
                   >
                     Ask {comboQuotes.askDollars.toFixed(2)}

@@ -16,6 +16,8 @@ import {
   roundToTick,
   stepPriceByTicks,
   SUBCENTS_PER_DOLLAR,
+  WORKING_ORDER_STATE_SET,
+  type BrokerOrder,
   type CockpitSnapshot,
   type EquityPriceBookSnapshot,
   type GuardEvaluation,
@@ -69,6 +71,7 @@ export interface QuickTicketHandle {
   stepTick: (delta: -1 | 1) => void;
   adjustQty: (delta: -1 | 1) => void;
   triggerPrimarySubmit: () => void;
+  cancelPendingConfirm: () => boolean;
 }
 
 export interface QuickTicketProps {
@@ -90,6 +93,12 @@ export interface QuickTicketProps {
   onChangeQuantity: (qty: number) => void;
   onFlipCallPut?: (target: 'call' | 'put') => void;
   onSubmitOrder: (refId: string, intent: SingleLegOrderIntent) => Promise<boolean>;
+  onWalkOrder?: (
+    order: BrokerOrder,
+    newLimitSubCents: number,
+    ackCollarOverride?: boolean,
+  ) => Promise<void>;
+  onCancelOrder?: (brokerOrderId: string) => Promise<void>;
   onToggleTradingMode: (nextMode: 'READ_ONLY' | 'LIVE') => Promise<void>;
   onCloseBlade?: () => void;
   smartFastPace?: boolean;
@@ -207,6 +216,8 @@ export const QuickTicket = React.memo(
         onChangeQuantity,
         onFlipCallPut,
         onSubmitOrder,
+        onWalkOrder,
+        onCancelOrder,
         onToggleTradingMode,
         onCloseBlade,
         smartFastPace: controlledSmartFastPace,
@@ -276,10 +287,15 @@ export const QuickTicket = React.memo(
       const secondaryRefIdRef = useRef<string>(generateUuidV4());
       const priceInputRef = useRef<HTMLInputElement | null>(null);
       const qtyInputRef = useRef<HTMLInputElement | null>(null);
+      const cancelPriceOnBlurRef = useRef(false);
+      const cancelQtyOnBlurRef = useRef(false);
+      const qtyBeforeEditRef = useRef<number>(quantity);
+      const userEditedLimitRef = useRef<string | null>(null);
       const ticketBodyScrollRef = useRef<HTMLDivElement | null>(null);
 
       // Keyboard 2-step state for Cmd/Ctrl+Enter in SAFE mode (no 1Hz nowMs polling!)
       const [kbdConfirmWaiting, setKbdConfirmWaiting] = useState(false);
+      const kbdConfirmWaitingRef = useRef(false);
       const kbdConfirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
       const clearKbdConfirm = useCallback(() => {
@@ -287,14 +303,17 @@ export const QuickTicket = React.memo(
           clearTimeout(kbdConfirmTimerRef.current);
           kbdConfirmTimerRef.current = null;
         }
+        kbdConfirmWaitingRef.current = false;
         setKbdConfirmWaiting(false);
       }, []);
 
       const armKbdConfirm = useCallback(() => {
         clearKbdConfirm();
+        kbdConfirmWaitingRef.current = true;
         setKbdConfirmWaiting(true);
         kbdConfirmTimerRef.current = setTimeout(() => {
           kbdConfirmTimerRef.current = null;
+          kbdConfirmWaitingRef.current = false;
           setKbdConfirmWaiting(false);
         }, 8_000);
       }, [clearKbdConfirm]);
@@ -767,6 +786,25 @@ export const QuickTicket = React.memo(
       const qExpirationDate = quote?.expirationDate ?? '';
       const qOptionType = quote?.optionType ?? 'call';
 
+      // Reset manual limit-price preservation flag whenever the selected contract changes
+      useEffect(() => {
+        if (userEditedLimitRef.current !== qOptionId) {
+          userEditedLimitRef.current = null;
+        }
+      }, [qOptionId]);
+
+      const contractWorkingOrders = useMemo(() => {
+        if (!qOptionId || !snapshot?.brokerOrders) return [];
+        return snapshot.brokerOrders.filter(
+          (o) =>
+            (!activeAccountNumber || o.accountNumber === activeAccountNumber) &&
+            !o.isMultiLeg &&
+            WORKING_ORDER_STATE_SET.has(o.state.toLowerCase()) &&
+            o.remainingQuantity > 0 &&
+            o.legs[0]?.optionId === qOptionId,
+        );
+      }, [qOptionId, snapshot?.brokerOrders, activeAccountNumber]);
+
       const currentIntent: SingleLegOrderIntent | null = useMemo(() => {
         if (!qOptionId || !activeAccountNumber || quantity <= 0 || qStrikeSubCents <= 0) {
           return null;
@@ -1132,6 +1170,7 @@ export const QuickTicket = React.memo(
           const parsed = parseDecimalToSubCents(priceInputText);
           if (parsed > 0) {
             const snapped = roundToTick(parsed, quote.minTicks, 'nearest');
+            userEditedLimitRef.current = quote.optionId;
             onChangeLimitPrice(snapped);
             setPriceInputText(formatSubCentsPlain(snapped));
             return snapped;
@@ -1263,6 +1302,7 @@ export const QuickTicket = React.memo(
 
       const pegBid = useCallback(() => {
         if (!quote || quote.bidSubCents <= 0) return;
+        userEditedLimitRef.current = quote.optionId;
         onChangeOrderType('limit');
         onChangeLimitPrice(roundToTick(quote.bidSubCents, quote.minTicks, 'nearest'));
       }, [quote, onChangeOrderType, onChangeLimitPrice]);
@@ -1272,6 +1312,7 @@ export const QuickTicket = React.memo(
         const hasNbbo = quote.bidSubCents > 0 || quote.askSubCents > 0;
         const hasLiveOvernightMark = !quote.overnightStaleRth && quote.markSubCents > 0;
         if (!hasNbbo && !hasLiveOvernightMark) return;
+        userEditedLimitRef.current = quote.optionId;
         onChangeOrderType('limit');
         onChangeLimitPrice(
           computeSideFavorableMidSubCents(
@@ -1286,6 +1327,7 @@ export const QuickTicket = React.memo(
 
       const pegAsk = useCallback(() => {
         if (!quote || quote.askSubCents <= 0) return;
+        userEditedLimitRef.current = quote.optionId;
         onChangeOrderType('limit');
         onChangeLimitPrice(roundToTick(quote.askSubCents, quote.minTicks, 'nearest'));
       }, [quote, onChangeOrderType, onChangeLimitPrice]);
@@ -1293,6 +1335,7 @@ export const QuickTicket = React.memo(
       const handleSelectPriceFromRail = useCallback(
         (priceSubCents: number) => {
           if (!quote || priceSubCents <= 0) return;
+          userEditedLimitRef.current = quote.optionId;
           onChangeOrderType('limit');
           onChangeLimitPrice(roundToTick(priceSubCents, quote.minTicks, 'nearest'));
         },
@@ -1305,6 +1348,7 @@ export const QuickTicket = React.memo(
           const basePrice =
             orderType === 'limit' ? limitPriceSubCents : effectiveDisplayPriceSubCents;
           if (basePrice <= 0) return;
+          userEditedLimitRef.current = quote.optionId;
           onChangeOrderType('limit');
           onChangeLimitPrice(stepPriceByTicks(basePrice, delta, quote.minTicks));
         },
@@ -1344,6 +1388,11 @@ export const QuickTicket = React.memo(
           pegAsk,
           stepTick,
           adjustQty,
+          cancelPendingConfirm: () => {
+            if (!kbdConfirmWaitingRef.current) return false;
+            clearKbdConfirm();
+            return true;
+          },
           triggerPrimarySubmit: () => {
             if (submittingRef.current) return;
             if (isEditingPrice) {
@@ -1403,7 +1452,12 @@ export const QuickTicket = React.memo(
 
       const handleSelectOrderType = useCallback(
         (nextType: OrderExecutionType) => {
-          if (nextType === 'limit' && orderType !== 'limit' && quote) {
+          if (
+            nextType === 'limit' &&
+            orderType !== 'limit' &&
+            quote &&
+            userEditedLimitRef.current !== quote.optionId
+          ) {
             const passiveMid = computeSideFavorableMidSubCents(
               isBuySide ? 'buy' : 'sell',
               quote.bidSubCents,
@@ -1423,7 +1477,7 @@ export const QuickTicket = React.memo(
       const selectActionWithClamp = useCallback(
         (nextAction: OptionAction) => {
           onChangeAction(nextAction);
-          if (quote) {
+          if (quote && userEditedLimitRef.current !== quote.optionId) {
             const nextIsBuy = nextAction === 'BTO' || nextAction === 'BTC';
             if (nextIsBuy !== isBuySide) {
               const passiveMid = computeSideFavorableMidSubCents(
@@ -2111,7 +2165,7 @@ export const QuickTicket = React.memo(
             )}
 
             {orderType === 'limit' && (
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <div className="flex items-center gap-1.5">
                   <button
                     type="button"
@@ -2132,10 +2186,29 @@ export const QuickTicket = React.memo(
                       type="text"
                       inputMode="decimal"
                       value={priceInputText}
-                      onFocus={() => setIsEditingPrice(true)}
+                      onFocus={() => {
+                        cancelPriceOnBlurRef.current = false;
+                        setIsEditingPrice(true);
+                      }}
                       onChange={(e) => setPriceInputText(e.target.value)}
-                      onBlur={flushManualPrice}
+                      onBlur={() => {
+                        if (cancelPriceOnBlurRef.current) {
+                          cancelPriceOnBlurRef.current = false;
+                          setIsEditingPrice(false);
+                          setPriceInputText(formatSubCentsPlain(limitPriceSubCents));
+                          return;
+                        }
+                        flushManualPrice();
+                      }}
                       onKeyDown={(e) => {
+                        if (e.key === 'Escape') {
+                          e.preventDefault();
+                          cancelPriceOnBlurRef.current = true;
+                          setIsEditingPrice(false);
+                          setPriceInputText(formatSubCentsPlain(limitPriceSubCents));
+                          e.currentTarget.blur();
+                          return;
+                        }
                         if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey) {
                           flushManualPrice();
                           e.currentTarget.blur();
@@ -2154,6 +2227,72 @@ export const QuickTicket = React.memo(
                     className="h-8 w-8 rounded-[4px] bg-[#1E2025] hover:bg-[#262930] border border-white/[0.08] text-[#C6CCD5] hover:text-[#E8EAEE] inline-flex items-center justify-center transition-colors shrink-0"
                   >
                     <Plus className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {/* 1-Click Quick Limit Price Pills (-5t / Bid / Mid / Ask / +5t) */}
+                <div
+                  role="group"
+                  aria-label="Quick limit price presets"
+                  data-testid="quick-limit-price-pills"
+                  className="grid grid-cols-5 gap-1"
+                >
+                  <button
+                    type="button"
+                    onClick={() => stepTick(-5)}
+                    disabled={effectiveDisplayPriceSubCents <= 0}
+                    title="Decrease limit price by 5 ticks"
+                    className="h-5 rounded-[3px] bg-[#1E2025] hover:bg-[#262930] border border-white/[0.07] font-mono-num text-2xs font-semibold text-[#9AA1AC] hover:text-[#E8EAEE] transition-colors disabled:opacity-35"
+                  >
+                    -5t
+                  </button>
+                  <button
+                    type="button"
+                    onClick={pegBid}
+                    disabled={safeBidSubCents <= 0}
+                    title="Peg limit to Bid (Hotkey: B)"
+                    className={`h-5 rounded-[3px] border font-mono-num text-2xs font-semibold transition-colors disabled:opacity-35 ${
+                      safeBidSubCents > 0 && limitPriceSubCents === safeBidSubCents
+                        ? 'bg-[#26A69A]/18 border-[#26A69A]/45 text-[#64CFC4]'
+                        : 'bg-[#1E2025] hover:bg-[#262930] border-white/[0.07] text-[#33B8AB]'
+                    }`}
+                  >
+                    Bid
+                  </button>
+                  <button
+                    type="button"
+                    onClick={pegMid}
+                    disabled={liveMidSubCents <= 0}
+                    title="Peg limit to Mid (Hotkey: M)"
+                    className={`h-5 rounded-[3px] border font-mono-num text-2xs font-semibold transition-colors disabled:opacity-35 ${
+                      liveMidSubCents > 0 && limitPriceSubCents === liveMidSubCents
+                        ? 'bg-[#E8EAEE] border-[#E8EAEE] text-[#141517] font-bold'
+                        : 'bg-[#1E2025] hover:bg-[#262930] border-white/[0.07] text-[#C6CCD5] hover:text-[#E8EAEE]'
+                    }`}
+                  >
+                    Mid
+                  </button>
+                  <button
+                    type="button"
+                    onClick={pegAsk}
+                    disabled={safeAskSubCents <= 0}
+                    title="Peg limit to Ask (Hotkey: A)"
+                    className={`h-5 rounded-[3px] border font-mono-num text-2xs font-semibold transition-colors disabled:opacity-35 ${
+                      safeAskSubCents > 0 && limitPriceSubCents === safeAskSubCents
+                        ? 'bg-[#D1594D]/18 border-[#D1594D]/45 text-[#EDA199]'
+                        : 'bg-[#1E2025] hover:bg-[#262930] border-white/[0.07] text-[#DE6E62]'
+                    }`}
+                  >
+                    Ask
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => stepTick(5)}
+                    disabled={effectiveDisplayPriceSubCents <= 0}
+                    title="Increase limit price by 5 ticks"
+                    className="h-5 rounded-[3px] bg-[#1E2025] hover:bg-[#262930] border border-white/[0.07] font-mono-num text-2xs font-semibold text-[#9AA1AC] hover:text-[#E8EAEE] transition-colors disabled:opacity-35"
+                  >
+                    +5t
                   </button>
                 </div>
 
@@ -2218,7 +2357,11 @@ export const QuickTicket = React.memo(
                   type="text"
                   inputMode="numeric"
                   value={qtyInputText}
-                  onFocus={() => setIsEditingQty(true)}
+                  onFocus={() => {
+                    cancelQtyOnBlurRef.current = false;
+                    qtyBeforeEditRef.current = quantity;
+                    setIsEditingQty(true);
+                  }}
                   onChange={(e) => {
                     const digits = e.target.value.replace(/[^0-9]/g, '');
                     setQtyInputText(digits);
@@ -2230,8 +2373,26 @@ export const QuickTicket = React.memo(
                       }
                     }
                   }}
-                  onBlur={flushManualQty}
+                  onBlur={() => {
+                    if (cancelQtyOnBlurRef.current) {
+                      cancelQtyOnBlurRef.current = false;
+                      setIsEditingQty(false);
+                      onChangeQuantity(qtyBeforeEditRef.current);
+                      setQtyInputText(String(qtyBeforeEditRef.current));
+                      return;
+                    }
+                    flushManualQty();
+                  }}
                   onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      cancelQtyOnBlurRef.current = true;
+                      setIsEditingQty(false);
+                      onChangeQuantity(qtyBeforeEditRef.current);
+                      setQtyInputText(String(qtyBeforeEditRef.current));
+                      e.currentTarget.blur();
+                      return;
+                    }
                     if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey) {
                       flushManualQty();
                       e.currentTarget.blur();
@@ -2264,32 +2425,53 @@ export const QuickTicket = React.memo(
                 )}
               </div>
 
-              {/* Bold Monochrome Quantity Presets */}
+              {/* Bold Monochrome Quantity Presets (deduplicated by computed qty in Close mode) */}
               {isCloseAction ? (
-                <div className="grid grid-cols-4 gap-1">
-                  {[
-                    { label: '1', val: 1 },
-                    { label: '25%', val: Math.max(1, Math.floor(availableCloseQty * 0.25)) },
-                    { label: '50%', val: Math.max(1, Math.floor(availableCloseQty * 0.5)) },
-                    {
-                      label: `All ${privacyMode ? PRIVACY_MASK_QTY : availableCloseQty}`,
-                      val: Math.max(1, availableCloseQty),
-                    },
-                  ].map((chip) => (
-                    <button
-                      key={chip.label}
-                      type="button"
-                      onClick={() => onChangeQuantity(chip.val)}
-                      className={`h-6 rounded-[4px] font-mono-num text-compact transition-colors ${
-                        quantity === chip.val
-                          ? 'bg-[#E8EAEE] text-[#141517] font-bold'
-                          : 'bg-[#1E2025] text-[#9AA1AC] hover:text-[#E8EAEE] hover:bg-[#262930] font-medium'
-                      }`}
+                (() => {
+                  const allVal = Math.max(1, availableCloseQty);
+                  const allLabel = `All ${privacyMode ? PRIVACY_MASK_QTY : availableCloseQty}`;
+                  const closeChips: Array<{ key: string; label: string; val: number }> = [];
+                  if (availableCloseQty <= 1) {
+                    closeChips.push({ key: 'all', label: allLabel, val: allVal });
+                  } else {
+                    const seenVals = new Set<number>();
+                    const candidates = [
+                      { key: '1', label: '1', val: 1 },
+                      { key: '25', label: '25%', val: Math.floor(availableCloseQty * 0.25) },
+                      { key: '50', label: '50%', val: Math.floor(availableCloseQty * 0.5) },
+                    ];
+                    for (const c of candidates) {
+                      if (c.val >= 1 && c.val < allVal && !seenVals.has(c.val)) {
+                        seenVals.add(c.val);
+                        closeChips.push(c);
+                      }
+                    }
+                    closeChips.push({ key: 'all', label: allLabel, val: allVal });
+                  }
+                  return (
+                    <div
+                      className="grid gap-1"
+                      style={{
+                        gridTemplateColumns: `repeat(${closeChips.length}, minmax(0, 1fr))`,
+                      }}
                     >
-                      {chip.label}
-                    </button>
-                  ))}
-                </div>
+                      {closeChips.map((chip) => (
+                        <button
+                          key={chip.key}
+                          type="button"
+                          onClick={() => onChangeQuantity(chip.val)}
+                          className={`h-6 rounded-[4px] font-mono-num text-compact transition-colors ${
+                            quantity === chip.val
+                              ? 'bg-[#E8EAEE] text-[#141517] font-bold'
+                              : 'bg-[#1E2025] text-[#9AA1AC] hover:text-[#E8EAEE] hover:bg-[#262930] font-medium'
+                          }`}
+                        >
+                          {chip.label}
+                        </button>
+                      ))}
+                    </div>
+                  );
+                })()
               ) : (
                 <div className="grid grid-cols-5 gap-1">
                   {[1, 2, 5, 10, 25].map((n) => (
@@ -2555,6 +2737,114 @@ export const QuickTicket = React.memo(
             )}
           </div>
 
+          {/* Active Working Order Inline Strip for Selected Contract */}
+          {contractWorkingOrders.length > 0 && (
+            <div
+              data-testid="ticket-working-orders-strip"
+              className="shrink-0 px-3 py-1.5 border-t border-[#D4A14B]/30 bg-[#1B1813] space-y-1"
+            >
+              {contractWorkingOrders.slice(0, 2).map((wo) => {
+                const leg = wo.legs[0];
+                const woSide = leg?.side ?? 'buy';
+                const woAction =
+                  woSide === 'buy'
+                    ? leg?.positionEffect === 'close'
+                      ? 'BTC'
+                      : 'BTO'
+                    : leg?.positionEffect === 'open'
+                      ? 'STO'
+                      : 'STC';
+                const walkMidSub = computeSideFavorableMidSubCents(
+                  woSide,
+                  quote.bidSubCents,
+                  quote.askSubCents,
+                  quote.minTicks,
+                  quote.markSubCents,
+                );
+                const woStateLower = wo.state.toLowerCase();
+                const isWoCancelling =
+                  woStateLower === 'pending_cancel' ||
+                  woStateLower === 'pending_cancelled' ||
+                  woStateLower === 'pending_canceled' ||
+                  woStateLower === 'cancelling' ||
+                  woStateLower === 'canceling';
+                const canWalkMid =
+                  Boolean(onWalkOrder) &&
+                  isLiveMode &&
+                  isAccountTradable &&
+                  !isFrozenQuotes &&
+                  !quote.overnightStaleRth &&
+                  !isWoCancelling &&
+                  !hasContractLock &&
+                  walkMidSub > 0 &&
+                  walkMidSub !== wo.limitPriceSubCents;
+                return (
+                  <div
+                    key={wo.brokerOrderId}
+                    className="flex items-center justify-between gap-1.5 font-mono-num text-compact"
+                  >
+                    <div className="flex items-center gap-1 min-w-0 truncate">
+                      <span className="text-[#D4A14B] font-semibold shrink-0">Working:</span>
+                      <span
+                        className={`font-bold shrink-0 ${
+                          woSide === 'buy' ? 'text-[#33B8AB]' : 'text-[#EDA199]'
+                        }`}
+                      >
+                        {woAction}
+                      </span>
+                      <span className="text-[#E8EAEE] font-semibold shrink-0">
+                        {privacyMode ? PRIVACY_MASK_QTY : `${wo.remainingQuantity}×`}
+                      </span>
+                      <span className="text-[#9AA1AC] truncate">
+                        @ ${formatSubCentsPlain(wo.limitPriceSubCents)}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      {onWalkOrder && (
+                        <HoldConfirmButton
+                          mode={safetyMode}
+                          tone="amber"
+                          size="xs"
+                          holdDurationMs={160}
+                          requireHoldEvenWhenOneClick={false}
+                          disabled={!canWalkMid}
+                          onExecute={() => onWalkOrder(wo, walkMidSub)}
+                          idleTitle={
+                            walkMidSub > 0
+                              ? `Walk order to Mid ($${formatSubCentsPlain(walkMidSub)})`
+                              : 'No live Mid quote to walk to'
+                          }
+                          confirmLabel={`$${formatSubCentsPlain(walkMidSub)}`}
+                          executingLabel="…"
+                          label="Mid"
+                          className="!h-5 !px-1.5 !text-2xs font-mono-num"
+                        />
+                      )}
+                      {onCancelOrder && (
+                        <button
+                          type="button"
+                          disabled={!isAccountTradable || isWoCancelling}
+                          onClick={() => void onCancelOrder(wo.brokerOrderId)}
+                          aria-label={`Cancel working ${woAction} order`}
+                          title={isWoCancelling ? 'Cancel pending…' : 'Cancel working order'}
+                          className="h-5 w-5 rounded-[3px] bg-[#D1594D]/16 hover:bg-[#D1594D]/30 border border-[#D1594D]/35 text-[#EDA199] inline-flex items-center justify-center transition-colors disabled:opacity-35 disabled:cursor-not-allowed"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+              {contractWorkingOrders.length > 2 && (
+                <div className="font-mono-num text-2xs text-[#9AA1AC]">
+                  +{contractWorkingOrders.length - 2} more working order
+                  {contractWorkingOrders.length - 2 === 1 ? '' : 's'}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* 5. Pinned Bottom Execution Footer: Single Compact Gate Row + Hero Submit Bar */}
           <div className="shrink-0 px-3 py-2.5 border-t border-white/[0.075] bg-[#181A1E] space-y-2">
             {/* Compact Single Inline Gate / Status Row (ONLY when needed!) */}
@@ -2762,6 +3052,7 @@ export const QuickTicket = React.memo(
     return (
       ps.accounts === ns.accounts &&
       ps.activeAccountNumber === ns.activeAccountNumber &&
+      ps.brokerOrders === ns.brokerOrders &&
       ps.dailyOpenNotionalUsedCents === ns.dailyOpenNotionalUsedCents &&
       ps.effectiveCaps === ns.effectiveCaps &&
       ps.isSimServer === ns.isSimServer &&

@@ -33,6 +33,13 @@ function formatSignedDelta(delta: number): string {
   return '0 Δ';
 }
 
+function formatSignedNumber(val: number, decimals = 1): string {
+  const rounded = Number(val.toFixed(decimals));
+  if (rounded > 0) return `+${rounded.toFixed(decimals)}`;
+  if (rounded < 0) return rounded.toFixed(decimals);
+  return (0).toFixed(decimals);
+}
+
 function formatThetaDay(thetaDay: number): string {
   const abs = Math.abs(thetaDay);
   if (abs < 0.05) return '$0/d';
@@ -69,20 +76,29 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
     onFlattenAll,
   }) => {
     const privacyMode = usePrivacyMode();
-    const tradableEquityCount = useMemo(
+    const activeOptionPositions = useMemo(
       () =>
-        equityPositions.filter(
-          (p) =>
-            (!activeAccountNumber || p.accountNumber === activeAccountNumber) &&
-            p.tradable &&
-            p.quantity > 0,
-        ).length,
+        activeAccountNumber
+          ? optionPositions.filter((p) => p.accountNumber === activeAccountNumber)
+          : optionPositions,
+      [optionPositions, activeAccountNumber],
+    );
+    const activeEquityPositions = useMemo(
+      () =>
+        activeAccountNumber
+          ? equityPositions.filter((p) => p.accountNumber === activeAccountNumber)
+          : equityPositions,
       [equityPositions, activeAccountNumber],
+    );
+    const tradableEquityCount = useMemo(
+      () => activeEquityPositions.filter((p) => p.tradable && p.quantity > 0).length,
+      [activeEquityPositions],
     );
     const metrics = useMemo(() => {
       let totalUnrealizedPnlCents = 0;
       let totalCostBasisCents = 0;
-      let netDelta = 0;
+      let optionsDelta = 0;
+      let sharesDelta = 0;
       let netThetaDay = 0;
       let netGamma = 0;
       let longExposureCents = 0;
@@ -91,7 +107,7 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
       let losers = 0;
       let tradableCount = 0;
 
-      for (const pos of optionPositions) {
+      for (const pos of activeOptionPositions) {
         totalUnrealizedPnlCents += pos.unrealizedPnlCents;
         const costBasis = Math.round(
           (pos.averageCostPerShareSubCents * pos.quantity * pos.multiplier) / 100,
@@ -101,7 +117,7 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
         const dir = pos.positionType === 'long' ? 1 : -1;
         const shares = pos.quantity * pos.multiplier;
         if (pos.delta != null && Number.isFinite(pos.delta)) {
-          netDelta += dir * pos.delta * shares;
+          optionsDelta += dir * pos.delta * shares;
         }
         if (pos.theta != null && Number.isFinite(pos.theta)) {
           netThetaDay += dir * pos.theta * shares;
@@ -117,15 +133,18 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
         if (pos.unrealizedPnlCents > 0) winners += 1;
         else if (pos.unrealizedPnlCents < 0) losers += 1;
 
-        if (
-          pos.tradable &&
-          pos.quantity > 0 &&
-          (!activeAccountNumber || pos.accountNumber === activeAccountNumber)
-        ) {
+        if (pos.tradable && pos.quantity > 0) {
           tradableCount += 1;
         }
       }
 
+      for (const eq of activeEquityPositions) {
+        if (Number.isFinite(eq.quantity) && eq.quantity !== 0) {
+          sharesDelta += eq.quantity;
+        }
+      }
+
+      const netDelta = optionsDelta + sharesDelta;
       const totalPnlPct =
         totalCostBasisCents > 0 ? (totalUnrealizedPnlCents / totalCostBasisCents) * 100 : 0;
       const netMarketValueCents = longExposureCents - shortExposureCents;
@@ -135,6 +154,8 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
         totalCostBasisCents,
         netMarketValueCents,
         totalPnlPct,
+        optionsDelta,
+        sharesDelta,
         netDelta,
         netThetaDay,
         netGamma,
@@ -142,12 +163,12 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
         losers,
         tradableCount,
       };
-    }, [optionPositions, activeAccountNumber]);
+    }, [activeOptionPositions, activeEquityPositions]);
 
     const totalTradableCount = metrics.tradableCount + tradableEquityCount;
 
     // Slim h-9 collapsed status bar when BOTH options and stocks books are flat
-    if (optionPositions.length === 0 && tradableEquityCount === 0) {
+    if (activeOptionPositions.length === 0 && tradableEquityCount === 0) {
       return (
         <div className="h-9 shrink-0 border-t border-white/[0.075] bg-[#141517] px-3 flex items-center justify-between gap-2 text-compact font-mono-num text-[#646A75] select-none">
           <div className="flex items-center gap-1.5 min-w-0">
@@ -170,13 +191,21 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
       );
     }
 
-    if (optionPositions.length === 0 && tradableEquityCount > 0) {
+    if (activeOptionPositions.length === 0 && tradableEquityCount > 0) {
       const stockOnlyFlatDisabled =
         !isLiveMode || safetyMode === 'SAFE' || isFrozenQuotes || isFlatteningAll;
       return (
         <div className="h-9 shrink-0 border-t border-white/[0.075] bg-[#141517] px-2.5 flex items-center justify-between gap-2 text-compact font-mono-num text-[#8F95A0] select-none">
-          <span className="truncate font-semibold">
+          <span
+            className="truncate font-semibold"
+            title={
+              privacyMode
+                ? 'Privacy Mode active — share delta exposure hidden'
+                : `Net Share-Equivalent Delta: ${formatSignedNumber(metrics.netDelta, 1)} Δ (Options 0.0 Δ + Shares ${formatSignedNumber(metrics.sharesDelta, 1)} Δ)`
+            }
+          >
             {tradableEquityCount} Stock Position{tradableEquityCount === 1 ? '' : 's'}
+            {!privacyMode && metrics.sharesDelta !== 0 ? ` · ${formatSignedDelta(metrics.sharesDelta)}` : ''}
           </span>
           <HoldConfirmButton
             mode={safetyMode}
@@ -295,7 +324,7 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
               title={
                 privacyMode
                   ? 'Privacy Mode active — portfolio delta exposure hidden'
-                  : `Net Share-Equivalent Delta: ${metrics.netDelta.toFixed(1)} Δ (${deltaBias}) · Net Gamma: ${metrics.netGamma >= 0 ? '+' : ''}${metrics.netGamma.toFixed(2)} Γ`
+                  : `Net Share-Equivalent Delta: ${formatSignedNumber(metrics.netDelta, 1)} Δ (${deltaBias}) · Options ${formatSignedNumber(metrics.optionsDelta, 1)} Δ + Shares ${formatSignedNumber(metrics.sharesDelta, 1)} Δ · Net Gamma: ${metrics.netGamma >= 0 ? '+' : ''}${metrics.netGamma.toFixed(2)} Γ`
               }
             >
               <div className="text-2xs uppercase tracking-wider text-[#646A75] font-semibold whitespace-nowrap">

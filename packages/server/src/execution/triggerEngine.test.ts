@@ -3430,5 +3430,104 @@ describe('TriggerEngine (Underlying Price Exits & OCO Brackets)', () => {
 
       ledger.close();
     });
+
+    it('coalesces simultaneous same-contract EXIT triggers into a single combined exit order (prevents XSP 4x1 lock/workingClose race)', async () => {
+      const clock = new FakeClock(1_797_270_000_000); // Mon 2026-12-14 12:40 ET
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+
+      const xspPos = makePosition({
+        optionId: 'opt-xsp-730p',
+        symbol: 'XSP',
+        optionType: 'put',
+        strikeSubCents: 7_300_000,
+        quantity: 4,
+        availableQty: 4,
+        bidSubCents: 9_400,
+        askSubCents: 9_500,
+        markSubCents: 9_500,
+      });
+      const mock = makeMockExec();
+      let liveMarkSubCents = 11_500;
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: mock.engine,
+        clock,
+        getOptionPositions: () => [{ ...xspPos, markSubCents: liveMarkSubCents }],
+        getQuote: () => ({
+          optionId: xspPos.optionId,
+          chainId: xspPos.chainId,
+          symbol: 'XSP',
+          expirationDate: xspPos.expirationDate,
+          strikeSubCents: xspPos.strikeSubCents,
+          optionType: 'put',
+          multiplier: 100,
+          minTicks: PENNY_MIN_TICKS,
+          bidSubCents: liveMarkSubCents,
+          askSubCents: liveMarkSubCents + 100,
+          markSubCents: liveMarkSubCents,
+          lastTradeSubCents: liveMarkSubCents,
+          priorCloseSubCents: 12_000,
+          bidSize: 20,
+          askSize: 10,
+          volume: 100,
+          openInterest: 500,
+          delta: -0.5,
+          gamma: 0.02,
+          theta: -0.05,
+          vega: 0.1,
+          impliedVolatility: 0.2,
+          quoteAsOfMs: clock.now(),
+        }),
+      });
+
+      // Arm 4 separate 1x stop triggers at Mark <= $0.96 on a 4x position (while Mark is $1.15)
+      const createdIds: string[] = [];
+      for (let i = 0; i < 4; i++) {
+        const [trig] = te.createTriggers(
+          {
+            accountNumber: xspPos.accountNumber,
+            optionId: xspPos.optionId,
+            priceBasis: 'OPTION_MARK',
+            triggerRole: 'EXIT',
+            quantity: 1,
+            exitPercent: 25,
+            exitStyle: 'SMART',
+            confirmTicks: 1,
+            condition: 'LTE',
+            targetUnderlyingSubCents: 9_600,
+            allowImmediateTrigger: false,
+          },
+          [{ ...xspPos, markSubCents: liveMarkSubCents }],
+          11_500,
+        );
+        createdIds.push(trig!.id);
+      }
+
+      // Single tick drops Mark to $0.94 -> all 4 coalesce into ONE STC 4x order
+      liveMarkSubCents = 9_400;
+      await te.evaluateTick(
+        new Map([['XSP', 7_295_900]]),
+        [{ ...xspPos, markSubCents: 9_400 }],
+        livePolicy,
+        xspPos.accountNumber,
+        'xsp-coal-1',
+      );
+
+      expect(mock.submitOrder).toHaveBeenCalledTimes(1);
+      const submitCall = mock.submitOrder.mock.calls[0]?.[0] as {
+        intent: { action: string; quantity: number };
+      };
+      expect(submitCall.intent.action).toBe('STC');
+      expect(submitCall.intent.quantity).toBe(4);
+
+      for (const id of createdIds) {
+        const row = ledger.findPriceTriggerById(id);
+        expect(row?.status).toBe('EXECUTED');
+        expect(row?.firedOrderId).toBe('local-ord-1');
+      }
+
+      ledger.close();
+    });
   });
 });

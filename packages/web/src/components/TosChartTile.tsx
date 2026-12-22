@@ -45,6 +45,11 @@ import {
   sanitizeTickerSymbol,
 } from '../lib/chartUtils';
 import { useIsPaperTheme } from '../hooks/useIsPaperTheme';
+import {
+  makeEquityInstrumentKey,
+  publishChartHover,
+  subscribeLadderHover,
+} from '../lib/ladderChartSync';
 import { TickerLogo } from './TickerLogo';
 import { CockpitSelect } from './CockpitSelect';
 
@@ -209,6 +214,12 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
   const missedHiddenTickRef = useRef<boolean>(false);
   const [visResumeNonce, setVisResumeNonce] = useState<number>(0);
   const isCrosshairActiveRef = useRef<boolean>(false);
+  const suppressLadderCrosshairEmitRef = useRef<boolean>(false);
+  const externalLadderCrosshairActiveRef = useRef<boolean>(false);
+  const ladderHoverLineRef = useRef<IPriceLine | null>(null);
+  const equityInstrumentKey = makeEquityInstrumentKey(symbol);
+  const equityInstrumentKeyRef = useRef<string>(equityInstrumentKey);
+  equityInstrumentKeyRef.current = equityInstrumentKey;
   const fittedContextKeyRef = useRef<string>('');
   const userHasInteractedRef = useRef<boolean>(false);
   const suppressRangeInteractionRef = useRef<boolean>(false);
@@ -568,6 +579,19 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
     const handleCrosshairMove = (param: MouseEventParams<Time>) => {
       const ohlcvEl = ohlcvRef.current;
 
+      // Publish live Y-axis price to paired ToS Stock DOM ladder (60fps, zero React re-renders)
+      if (param.sourceEvent !== undefined && !suppressLadderCrosshairEmitRef.current) {
+        const hoverPx = param.point ? candleSeries.coordinateToPrice(param.point.y) : null;
+        if (hoverPx !== null && Number.isFinite(hoverPx) && hoverPx > 0) {
+          publishChartHover({
+            instrumentKey: equityInstrumentKeyRef.current,
+            priceSubCents: Math.round(hoverPx * SUBCENTS_PER_DOLLAR),
+          });
+        } else {
+          publishChartHover(null);
+        }
+      }
+
       if (param.point && param.time !== undefined) {
         const cData = param.seriesData.get(candleSeries) as CandlestickData<Time> | undefined;
         const vData = param.seriesData.get(volumeSeries) as HistogramData<Time> | undefined;
@@ -696,7 +720,12 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       },
     });
 
+    const handlePointerLeave = () => {
+      publishChartHover(null);
+    };
+
     window.addEventListener('pointerup', handlePointerUp, { passive: true });
+    el.addEventListener('pointerleave', handlePointerLeave, { passive: true });
     el.addEventListener('dblclick', handleDoubleClick);
 
     const initialW = el.clientWidth;
@@ -771,6 +800,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       resizeObs?.disconnect();
       detachWheelInteractions();
       window.removeEventListener('pointerup', handlePointerUp);
+      el.removeEventListener('pointerleave', handlePointerLeave);
       el.removeEventListener('dblclick', handleDoubleClick);
       chart.unsubscribeCrosshairMove(handleCrosshairMove);
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(handleVisibleLogicalRangeChange);
@@ -780,6 +810,9 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
         // ignore if already detached
       }
       watermarkRef.current = null;
+      ladderHoverLineRef.current = null;
+      externalLadderCrosshairActiveRef.current = false;
+      publishChartHover(null);
       chart.remove();
       chartRef.current = null;
       candleSeriesRef.current = null;
@@ -804,6 +837,89 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       userHasInteractedRef.current = false;
     };
   }, [showStudies]);
+
+  // Subscribe to paired ToS DOM Ladder hover -> move horizontal crosshair & dashed price line in real time
+  useEffect(() => {
+    const clearLadderHoverOverlay = () => {
+      const candleSeries = candleSeriesRef.current;
+      if (ladderHoverLineRef.current && candleSeries) {
+        try {
+          candleSeries.removePriceLine(ladderHoverLineRef.current);
+        } catch {
+          // ignore
+        }
+      }
+      ladderHoverLineRef.current = null;
+      if (externalLadderCrosshairActiveRef.current) {
+        externalLadderCrosshairActiveRef.current = false;
+        const chart = chartRef.current;
+        if (chart) {
+          suppressLadderCrosshairEmitRef.current = true;
+          try {
+            chart.clearCrosshairPosition();
+          } catch {
+            // ignore
+          } finally {
+            suppressLadderCrosshairEmitRef.current = false;
+          }
+        }
+      }
+    };
+
+    const unsub = subscribeLadderHover((ev) => {
+      const chart = chartRef.current;
+      const candleSeries = candleSeriesRef.current;
+      if (
+        !ev ||
+        ev.instrumentKey !== equityInstrumentKey ||
+        ev.priceSubCents <= 0 ||
+        !chart ||
+        !candleSeries
+      ) {
+        clearLadderHoverOverlay();
+        return;
+      }
+      const priceDollars = ev.priceSubCents / SUBCENTS_PER_DOLLAR;
+      const lineColor =
+        ev.side === 'buy' ? '#33B8AB' : ev.side === 'sell' ? '#DE6E62' : '#E8C684';
+      const title = ev.side === 'buy' ? 'BUY' : ev.side === 'sell' ? 'SELL' : 'DOM';
+      try {
+        if (!ladderHoverLineRef.current) {
+          ladderHoverLineRef.current = candleSeries.createPriceLine({
+            price: priceDollars,
+            color: lineColor,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            title,
+          });
+        } else {
+          ladderHoverLineRef.current.applyOptions({
+            price: priceDollars,
+            color: lineColor,
+            title,
+          });
+        }
+        const latest = lastBarRef.current;
+        if (latest) {
+          suppressLadderCrosshairEmitRef.current = true;
+          try {
+            chart.setCrosshairPosition(priceDollars, latest.timeSec as UTCTimestamp, candleSeries);
+            externalLadderCrosshairActiveRef.current = true;
+          } finally {
+            suppressLadderCrosshairEmitRef.current = false;
+          }
+        }
+      } catch {
+        // ignore transient chart errors
+      }
+    });
+
+    return () => {
+      unsub();
+      clearLadderHoverOverlay();
+    };
+  }, [equityInstrumentKey, showStudies]);
 
   // Live Dark <-> Warm Paper theme updates via applyOptions (zero chart remount!)
   useEffect(() => {

@@ -32,6 +32,26 @@ export interface WatchdogAlert {
   count: number;
   reason: string;
   gapSec?: number;
+  source?: 'client' | 'server';
+  createdAtMs?: number;
+}
+
+/**
+ * Determines whether any pinned Armed Triggers Watchdog banner can safely auto-clear
+ * once a fresh live snapshot confirms the local BFF is healthy and freshly synced:
+ * - Always clears if no triggers remain ARMED.
+ * - Clears once transportState === 'READY' with a fresh Robinhood poll (<= 15s old) and
+ *   no unresolved serverWatchdogGap.
+ */
+export function shouldAutoClearWatchdogAlert(
+  _alert: WatchdogAlert,
+  snap: CockpitSnapshot,
+): boolean {
+  const armedCount = (snap.priceTriggers ?? []).filter((t) => t.status === 'ARMED').length;
+  if (armedCount === 0) return true;
+  if (snap.transportState !== 'READY') return false;
+  if (snap.serverWatchdogGap) return false;
+  return snap.lastPollSuccessMs > 0 && snap.serverNowMs - snap.lastPollSuccessMs <= 15_000;
 }
 
 export interface UseCockpitWebSocketOptions {
@@ -275,6 +295,12 @@ export function useCockpitWebSocket(
   const lastWatchdogAlertMsRef = useRef<number>(0);
   const pendingHiddenWatchdogAlertRef = useRef<WatchdogAlert | null>(null);
   const lastSeenServerWatchdogMsRef = useRef<number>(0);
+  const autoSyncInFlightRef = useRef<Promise<void> | null>(null);
+  const pendingForceSyncRef = useRef<{
+    reason: string;
+    gapSec?: number;
+    source: 'client' | 'server';
+  } | null>(null);
   const lastFillToastMsByKeyRef = useRef<Map<string, number>>(new Map());
   const lastFillSoundMsByKeyRef = useRef<Map<string, number>>(new Map());
   const recentServerFillToastsRef = useRef<Array<{ tsMs: number; textLower: string }>>([]);
@@ -287,18 +313,40 @@ export function useCockpitWebSocket(
     setWatchdogAlert(null);
   }, []);
 
+  const reconcileWatchdogAlertWithSnapshot = useCallback((snap: CockpitSnapshot) => {
+    setWatchdogAlert((cur) => {
+      if (!cur) return cur;
+      if (shouldAutoClearWatchdogAlert(cur, snap)) {
+        pendingHiddenWatchdogAlertRef.current = null;
+        return null;
+      }
+      const nextArmedCount = (snap.priceTriggers ?? []).filter((t) => t.status === 'ARMED').length;
+      if (nextArmedCount !== cur.count && nextArmedCount > 0) {
+        return { ...cur, count: nextArmedCount };
+      }
+      return cur;
+    });
+  }, []);
+
   const alertArmedTriggersAfterGap = useCallback(
-    (reason: string, gapSec?: number) => {
+    (reason: string, gapSec?: number, source: 'client' | 'server' = 'client') => {
       const armedTriggers = (snapshotRef.current?.priceTriggers ?? []).filter(
         (t) => t.status === 'ARMED',
       );
       if (armedTriggers.length === 0) return;
       const count = armedTriggers.length;
-      const payload: WatchdogAlert = { count, reason, ...(gapSec !== undefined ? { gapSec } : {}) };
-      // Always pin the persistent banner so the warning never expires unseen while the tab is hidden
-      setWatchdogAlert(payload);
+      const payload: WatchdogAlert = {
+        count,
+        reason,
+        source,
+        createdAtMs: Date.now(),
+        ...(gapSec !== undefined ? { gapSec } : {}),
+      };
+      setWatchdogAlert((cur) => (cur?.source === 'server' && source !== 'server' ? cur : payload));
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-        pendingHiddenWatchdogAlertRef.current = payload;
+        if (pendingHiddenWatchdogAlertRef.current?.source !== 'server' || source === 'server') {
+          pendingHiddenWatchdogAlertRef.current = payload;
+        }
         return;
       }
       const now = Date.now();
@@ -308,10 +356,96 @@ export function useCockpitWebSocket(
       pushToast(
         'warning',
         `Armed Triggers Watchdog (${count})`,
-        `${reason}${gapSec !== undefined ? ` (${gapSec}s gap)` : ''} — verify ${count} armed ${count === 1 ? 'trigger' : 'triggers'} against live Robinhood positions.`,
+        `${reason}${gapSec !== undefined ? ` (${gapSec}s gap)` : ''} — auto-sync failed; verify ${count} armed ${count === 1 ? 'trigger' : 'triggers'} against live Robinhood positions.`,
       );
     },
     [pushToast, snapshotRef],
+  );
+
+  /**
+   * Silent bulletproof auto-sync: reconciles live positions, orders, quotes, and armed triggers
+   * without showing a banner unless auto-sync actually fails or Robinhood poll remains stale/degraded.
+   */
+  const autoSyncCockpitSilently = useCallback(
+    (
+      reason: string,
+      opts?: { forceRefresh?: boolean; gapSec?: number; source?: 'client' | 'server' },
+    ): Promise<void> => {
+      if (autoSyncInFlightRef.current) {
+        // Never drop a forceRefresh / server-gap sync behind an earlier lightweight snapshot fetch
+        if (opts?.forceRefresh) {
+          pendingForceSyncRef.current = {
+            reason,
+            gapSec: opts.gapSec,
+            source: opts.source ?? 'client',
+          };
+        }
+        return autoSyncInFlightRef.current;
+      }
+      const startSeq = fullSnapshotSeqRef.current;
+      const forceRefresh = Boolean(opts?.forceRefresh);
+      const task = (async () => {
+        try {
+          let fresh: CockpitSnapshot | null = null;
+          let refreshFailed = false;
+          if (forceRefresh) {
+            fresh = await cockpitApi.refreshNow().catch(() => {
+              refreshFailed = true;
+              return null;
+            });
+          }
+          if (!fresh) {
+            fresh = await cockpitApi.getSnapshot();
+          }
+          applyIncomingSnapshot(
+            fresh,
+            forceRefresh ? { source: 'http' } : { source: 'http', startSeq },
+          );
+          reconcileWatchdogAlertWithSnapshot(fresh);
+          const isHealthyFreshSync =
+            !refreshFailed &&
+            fresh.transportState === 'READY' &&
+            !fresh.serverWatchdogGap &&
+            fresh.lastPollSuccessMs > 0 &&
+            fresh.serverNowMs - fresh.lastPollSuccessMs <= 15_000;
+          if (isHealthyFreshSync) {
+            pendingHiddenWatchdogAlertRef.current = null;
+            setWatchdogAlert(null);
+          } else {
+            alertArmedTriggersAfterGap(reason, opts?.gapSec, opts?.source ?? 'client');
+          }
+          const pinnedIds = focusedOptionIdsRef.current;
+          if (pinnedIds.length > 0) {
+            void cockpitApi.focusQuotes(pinnedIds);
+          } else if (selectedOptionIdRef.current) {
+            void cockpitApi.focusQuote(selectedOptionIdRef.current);
+          }
+        } catch {
+          alertArmedTriggersAfterGap(reason, opts?.gapSec, opts?.source ?? 'client');
+        } finally {
+          autoSyncInFlightRef.current = null;
+          const queued = pendingForceSyncRef.current;
+          if (queued) {
+            pendingForceSyncRef.current = null;
+            void autoSyncCockpitSilently(queued.reason, {
+              forceRefresh: true,
+              gapSec: queued.gapSec,
+              source: queued.source,
+            });
+          }
+        }
+      })();
+      autoSyncInFlightRef.current = task;
+      return task;
+    },
+    [
+      applyIncomingSnapshot,
+      reconcileWatchdogAlertWithSnapshot,
+      alertArmedTriggersAfterGap,
+      fullSnapshotSeqRef,
+      focusedOptionIdsRef,
+      selectedOptionIdRef,
+    ],
   );
 
   // Reset session-scoped watchdog & order-transition tracking on logout / unauthorized state
@@ -346,28 +480,13 @@ export function useCockpitWebSocket(
     if (serverGapDetectedAtMs <= lastSeenServerWatchdogMsRef.current) return;
     lastSeenServerWatchdogMsRef.current = serverGapDetectedAtMs;
 
-    const payload: WatchdogAlert = {
-      count: serverGapArmedCount,
-      reason: 'Server sleep / stall detected',
+    // Auto-sync live Robinhood state immediately on server sleep/stall gap (clears silently on success)
+    void autoSyncCockpitSilently('Server sleep / stall detected', {
+      forceRefresh: true,
       gapSec: serverGapSec,
-    };
-    setWatchdogAlert(payload);
-
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-      pendingHiddenWatchdogAlertRef.current = payload;
-      return;
-    }
-
-    const now = Date.now();
-    if (now - lastWatchdogAlertMsRef.current < ARMED_TRIGGER_WATCHDOG_GAP_MS) return;
-    lastWatchdogAlertMsRef.current = now;
-    pendingHiddenWatchdogAlertRef.current = null;
-    pushToast(
-      'warning',
-      `Armed Triggers Watchdog (${serverGapArmedCount})`,
-      `${payload.reason} (${serverGapSec}s gap) — verify ${serverGapArmedCount} armed ${serverGapArmedCount === 1 ? 'trigger' : 'triggers'} against live Robinhood positions.`,
-    );
-  }, [authState, serverGapDetectedAtMs, serverGapSec, serverGapArmedCount, pushToast]);
+      source: 'server',
+    });
+  }, [authState, serverGapDetectedAtMs, serverGapSec, serverGapArmedCount, autoSyncCockpitSilently]);
 
   // WebSocket live subscription
   useEffect(() => {
@@ -390,12 +509,23 @@ export function useCockpitWebSocket(
       }
     };
 
-    const prunePendingCancels = (orders: ReadonlyArray<{ brokerOrderId: string; state: string; remainingQuantity: number }>) => {
-      const activeIds = new Set(
-        orders
-          .filter((o) => WORKING_STATES.has(o.state.toLowerCase()) && o.remainingQuantity > 0)
-          .map((o) => o.brokerOrderId),
-      );
+    const prunePendingCancels = (
+      brokerOrders: ReadonlyArray<{ brokerOrderId: string; state: string; remainingQuantity: number }>,
+      equityOrders?: ReadonlyArray<{ brokerOrderId: string; state: string; remainingQuantity: number }>,
+    ) => {
+      const activeIds = new Set<string>();
+      for (const o of brokerOrders) {
+        if (WORKING_STATES.has(o.state.toLowerCase()) && o.remainingQuantity > 0) {
+          activeIds.add(o.brokerOrderId);
+        }
+      }
+      if (equityOrders) {
+        for (const o of equityOrders) {
+          if (WORKING_STATES.has(o.state.toLowerCase()) && o.remainingQuantity > 0) {
+            activeIds.add(o.brokerOrderId);
+          }
+        }
+      }
       setPendingCancels((prev) => {
         if (prev.size === 0) return prev;
         let changed = false;
@@ -413,16 +543,18 @@ export function useCockpitWebSocket(
       const wsGapMs = lastWsWallMsRef.current > 0 ? wallNow - lastWsWallMsRef.current : 0;
       lastWsWallMsRef.current = wallNow;
       if (wsGapMs > ARMED_TRIGGER_WATCHDOG_GAP_MS) {
-        alertArmedTriggersAfterGap(
-          'System sleep / live feed gap detected',
-          Math.round(wsGapMs / 1000),
-        );
+        void autoSyncCockpitSilently('Live feed gap recovered', {
+          forceRefresh: true,
+          gapSec: Math.round(wsGapMs / 1000),
+          source: 'client',
+        });
       }
 
       if (msg.type === 'SNAPSHOT') {
         // Clean up any optimistic cancels whose brokerOrderId is no longer working
-        prunePendingCancels(msg.data.brokerOrders);
+        prunePendingCancels(msg.data.brokerOrders, msg.data.equityOrders);
         applyIncomingSnapshot(msg.data, { source: 'ws' });
+        reconcileWatchdogAlertWithSnapshot(msg.data);
         return;
       }
       if (msg.type === 'QUOTE_DELTA') {
@@ -441,7 +573,10 @@ export function useCockpitWebSocket(
         fullSnapshotSeqRef.current += 1;
         const curAcct = snapshotRef.current?.activeAccountNumber ?? null;
         if (delta.activeAccountNumber === curAcct) {
-          prunePendingCancels(delta.brokerOrders);
+          prunePendingCancels(
+            delta.brokerOrders,
+            delta.equityOrders ?? snapshotRef.current?.equityOrders,
+          );
         }
         setSnapshot((cur) => applyOrderStateDeltaToSnapshot(cur, delta));
         return;
@@ -494,11 +629,15 @@ export function useCockpitWebSocket(
                   if (serverMatched || nowMs - prevToastMs < 3_500) return;
                   recordFillToastKey(contractKey, nowMs);
                   const isPrivate = Boolean(privacyModeRef?.current);
+                  const isEquity =
+                    rec.assetClass === 'equity' || rec.optionId.startsWith('eq:');
                   const qtyText = isPrivate ? PRIVACY_MASK_QTY : String(rec.quantity);
                   const safeLabel = isPrivate
                     ? redactSensitiveMessage(rec.contractLabel)
                     : rec.contractLabel;
-                  const fillHeadline = `Filled: ${rec.action} ${qtyText}× ${safeLabel}`;
+                  const fillHeadline = isEquity
+                    ? `Filled: ${rec.side.toUpperCase()} ${safeLabel}`
+                    : `Filled: ${rec.action} ${qtyText}× ${safeLabel}`;
                   pushToast('success', fillHeadline);
                   sendDesktopAlert(fillHeadline, undefined, {
                     privacyMode: isPrivate,
@@ -623,26 +762,17 @@ export function useCockpitWebSocket(
       onMessage: handleWsMessage,
       onStatusChange: setWsStatus,
       onReconnect: () => {
-        const reconnectGapSec =
-          lastWsWallMsRef.current > 0
-            ? Math.max(1, Math.round((Date.now() - lastWsWallMsRef.current) / 1000))
-            : undefined;
-        lastWsWallMsRef.current = Date.now();
-        alertArmedTriggersAfterGap('WebSocket reconnected', reconnectGapSec);
-        // Immediately re-sync live activeChain quotes and server quote focus after WS reconnect
-        const reconnectStartSeq = fullSnapshotSeqRef.current;
-        void cockpitApi
-          .getSnapshot()
-          .then((fresh) =>
-            applyIncomingSnapshot(fresh, { source: 'http', startSeq: reconnectStartSeq }),
-          )
-          .catch(() => null);
-        const pinnedIds = focusedOptionIdsRef.current;
-        if (pinnedIds.length > 0) {
-          void cockpitApi.focusQuotes(pinnedIds);
-        } else if (selectedOptionIdRef.current) {
-          void cockpitApi.focusQuote(selectedOptionIdRef.current);
-        }
+        const now = Date.now();
+        const reconnectGapMs =
+          lastWsWallMsRef.current > 0 ? Math.max(0, now - lastWsWallMsRef.current) : 0;
+        lastWsWallMsRef.current = now;
+        const isLongGap = reconnectGapMs >= ARMED_TRIGGER_WATCHDOG_GAP_MS;
+        // Silently & automatically re-sync live positions, orders, quotes & triggers without nagging
+        void autoSyncCockpitSilently('WebSocket reconnected', {
+          forceRefresh: isLongGap,
+          gapSec: Math.max(1, Math.round(reconnectGapMs / 1000)),
+          source: 'client',
+        });
       },
       onAuthLost,
     });
@@ -654,7 +784,8 @@ export function useCockpitWebSocket(
   }, [
     authState,
     applyIncomingSnapshot,
-    alertArmedTriggersAfterGap,
+    autoSyncCockpitSilently,
+    reconcileWatchdogAlertWithSnapshot,
     pushToast,
     triggerRowFlash,
     onOrderUpdateRefId,
@@ -676,22 +807,14 @@ export function useCockpitWebSocket(
     const checkGapAndResync = (reason: string) => {
       const now = Date.now();
       const wsGapMs = lastWsWallMsRef.current > 0 ? now - lastWsWallMsRef.current : 0;
-      if (wsGapMs > ARMED_TRIGGER_WATCHDOG_GAP_MS) {
-        alertArmedTriggersAfterGap(reason, Math.round(wsGapMs / 1000));
-      }
       const lastSuccess = snapshotRef.current?.lastPollSuccessMs ?? 0;
       const isWatchdogGap = wsGapMs > ARMED_TRIGGER_WATCHDOG_GAP_MS;
       if (now - lastSuccess > 4_000 || isWatchdogGap) {
-        const startSeq = fullSnapshotSeqRef.current;
-        void cockpitApi
-          .getSnapshot()
-          .then((fresh) =>
-            applyIncomingSnapshot(
-              fresh,
-              isWatchdogGap ? { source: 'http' } : { source: 'http', startSeq },
-            ),
-          )
-          .catch(() => null);
+        void autoSyncCockpitSilently(reason, {
+          forceRefresh: isWatchdogGap,
+          gapSec: isWatchdogGap ? Math.round(wsGapMs / 1000) : undefined,
+          source: 'client',
+        });
       }
     };
 
@@ -728,11 +851,9 @@ export function useCockpitWebSocket(
     };
   }, [
     authState,
-    applyIncomingSnapshot,
-    alertArmedTriggersAfterGap,
+    autoSyncCockpitSilently,
     pushToast,
     snapshotRef,
-    fullSnapshotSeqRef,
   ]);
 
   return {

@@ -23,7 +23,9 @@ import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { BetterRobinhoodMark } from './components/BrandMark';
 import { BootSplash } from './components/BootSplash';
 import { ApiError, cockpitApi } from './api/client';
-import { ChainPanel, PINNED_WATCHLIST } from './components/ChainPanel';
+import { ChainPanel } from './components/ChainPanel';
+import { getEffectiveWatchlistSymbols } from './components/WatchlistPane';
+import type { EquityTicketHandle } from './components/EquityTicket';
 import {
   HoldingsPanel,
   type HoldingsTab,
@@ -338,6 +340,8 @@ export const App: React.FC = () => {
 
   // Workspace view mode (3-column Active Desk is default!)
   const [workspaceView, setWorkspaceView] = useState<WorkspaceView>('desk');
+  const workspaceViewRef = useRef<WorkspaceView>(workspaceView);
+  workspaceViewRef.current = workspaceView;
   const [leftPaneView, setLeftPaneView] = useState<'chain' | 'ladder'>(() => {
     try {
       const saved = window.localStorage.getItem(LEFT_PANE_VIEW_STORAGE_KEY);
@@ -455,6 +459,8 @@ export const App: React.FC = () => {
 
   // Refs for hot React.memo callbacks, SWR chain cache, and race guards
   const ticketRef = useRef<QuickTicketHandle | null>(null);
+  const equityTicketRef = useRef<EquityTicketHandle | null>(null);
+  const preferredStrikeOptionTypeRef = useRef<'call' | 'put'>('call');
   const loadChainRef = useRef<((params: HydrateLoadChainParams) => Promise<void>) | null>(null);
   const chainCacheRef = useRef<Map<string, CachedChainEntry>>(new Map());
   const chainAbortRef = useRef<AbortController | null>(null);
@@ -1003,6 +1009,7 @@ export const App: React.FC = () => {
       const best = strikes[bestIdx]!;
       const q = preferType === 'put' ? best.put ?? best.call : best.call ?? best.put;
       if (!q) return;
+      preferredStrikeOptionTypeRef.current = preferType;
       setFocusedStrikeIndex(bestIdx);
       setSelectedOptionId(q.optionId);
       setSelectedQuoteFallback(q);
@@ -1808,9 +1815,17 @@ export const App: React.FC = () => {
     (symbol: string) => {
       const upper = symbol.trim().toUpperCase();
       if (!upper) return;
-      handleSelectSymbol(upper);
+      chartFocusSeqRef.current += 1;
+      setChartFocusRequest({
+        symbol: normalizeIndexSymbol(upper) || upper,
+        seq: chartFocusSeqRef.current,
+      });
+      if (workspaceViewRef.current !== 'desk') {
+        handleChangeWorkspaceView('desk');
+      }
+      setCompactTab('holdings');
     },
-    [handleSelectSymbol],
+    [handleChangeWorkspaceView],
   );
 
   const handleStartDeskSplitDrag = useCallback(
@@ -2120,6 +2135,8 @@ export const App: React.FC = () => {
   const handleSelectContractFromLadder = useCallback((sel: LoadedTicketSelection) => {
     soundEngine.playGlassyTick();
     pendingChainRetargetRef.current = null;
+    preferredStrikeOptionTypeRef.current = sel.quote.optionType;
+    setDeskTicketMode('option');
     setSelectedOptionId(sel.quote.optionId);
     setSelectedQuoteFallback(sel.quote);
     setTicketAction(sel.action);
@@ -2134,6 +2151,8 @@ export const App: React.FC = () => {
     (pos: OptionPosition, mode: 'close' | 'add') => {
       soundEngine.playGlassyTick();
       pendingChainRetargetRef.current = null;
+      preferredStrikeOptionTypeRef.current = pos.optionType;
+      setDeskTicketMode('option');
       const q: OptionContractQuote = {
         optionId: pos.optionId,
         chainId: pos.chainId,
@@ -2218,6 +2237,7 @@ export const App: React.FC = () => {
       if (!leg) return;
       soundEngine.playGlassyTick();
       pendingChainRetargetRef.current = null;
+      setDeskTicketMode('option');
       const curSnap = snapshotRef.current;
       const existingPos = curSnap?.optionPositions.find((p) => p.optionId === leg.optionId);
       if (existingPos) {
@@ -2234,9 +2254,13 @@ export const App: React.FC = () => {
       })();
 
       if (chainMatch) {
+        preferredStrikeOptionTypeRef.current = chainMatch.optionType;
         setSelectedOptionId(chainMatch.optionId);
         setSelectedQuoteFallback(chainMatch);
       } else {
+        if (leg.optionType === 'call' || leg.optionType === 'put') {
+          preferredStrikeOptionTypeRef.current = leg.optionType;
+        }
         setSelectedOptionId(leg.optionId);
         setSelectedQuoteFallback(null);
       }
@@ -2289,6 +2313,8 @@ export const App: React.FC = () => {
     if (!nextQuote || nextQuote.expirationDate !== curQuote.expirationDate) return;
 
     soundEngine.playGlassyTick();
+    preferredStrikeOptionTypeRef.current = target;
+    setDeskTicketMode('option');
     setSelectedOptionId(nextQuote.optionId);
     setSelectedQuoteFallback(nextQuote);
     const heldPos = snapshotRef.current?.optionPositions.find(
@@ -2337,6 +2363,7 @@ export const App: React.FC = () => {
     handleCancelPriceTrigger,
     handleSubmitEquityOrder,
     handleCancelEquityOrder,
+    handleWalkEquityOrder,
     handleFlattenEquityPosition,
   } = useOrderActions({
     isFrozenQuotes,
@@ -2393,6 +2420,8 @@ export const App: React.FC = () => {
   }, [rollTargetKey, rollTargetPosition]);
 
   const [deskTicketMode, setDeskTicketMode] = useState<'option' | 'equity'>('option');
+  const deskTicketModeRef = useRef<'option' | 'equity'>(deskTicketMode);
+  deskTicketModeRef.current = deskTicketMode;
   const [requestedHoldingsTab, setRequestedHoldingsTab] = useState<{
     tab: HoldingsTab;
     nonce: number;
@@ -2443,6 +2472,8 @@ export const App: React.FC = () => {
     (target: OptionContractQuote, sourcePos: OptionPosition) => {
       const nextAction: OptionAction = sourcePos.positionType === 'short' ? 'STO' : 'BTO';
       const isBuySide = nextAction === 'BTO';
+      preferredStrikeOptionTypeRef.current = target.optionType;
+      setDeskTicketMode('option');
       setSelectedOptionId(target.optionId);
       setSelectedQuoteFallback(target);
       setTicketAction(nextAction);
@@ -2509,6 +2540,42 @@ export const App: React.FC = () => {
     [handleChangeLeftPaneView],
   );
 
+  const handleOpenLadderForPosition = useCallback(
+    (pos: OptionPosition) => {
+      loadPositionIntoTicket(pos, 'close');
+      if (workspaceViewRef.current !== 'desk') {
+        handleChangeWorkspaceView('desk');
+      }
+      handleChangeLeftPaneView('ladder');
+      setCompactTab('chain');
+    },
+    [loadPositionIntoTicket, handleChangeWorkspaceView, handleChangeLeftPaneView],
+  );
+
+  const handleToggleLeftPaneView = useCallback(() => {
+    soundEngine.playGlassyTick();
+    if (workspaceViewRef.current !== 'desk') handleChangeWorkspaceView('desk');
+    handleChangeLeftPaneView(leftPaneView === 'chain' ? 'ladder' : 'chain');
+    setCompactTab('chain');
+  }, [handleChangeWorkspaceView, handleChangeLeftPaneView, leftPaneView]);
+
+  const handleToggleTicketAssetClass = useCallback(() => {
+    soundEngine.playGlassyTick();
+    if (workspaceViewRef.current !== 'desk') handleChangeWorkspaceView('desk');
+    setDeskTicketMode((m) => (m === 'option' ? 'equity' : 'option'));
+    setCompactTab('order');
+  }, [handleChangeWorkspaceView]);
+
+  const handleSelectHoldingsTab = useCallback(
+    (tab: HoldingsTab) => {
+      soundEngine.playGlassyTick();
+      if (workspaceViewRef.current !== 'desk') handleChangeWorkspaceView('desk');
+      setRequestedHoldingsTab((prev) => ({ tab, nonce: (prev?.nonce ?? 0) + 1 }));
+      setCompactTab('holdings');
+    },
+    [handleChangeWorkspaceView],
+  );
+
   /* ==================== Global Keyboard Shortcuts ==================== */
 
   const activeChartTriggerPos = useMemo(
@@ -2551,7 +2618,10 @@ export const App: React.FC = () => {
       setCommandPaletteOpen(true);
     },
     onSelectWatchlistIndex: (idx) => {
-      const sym = PINNED_WATCHLIST[idx];
+      const effectiveWatchlist = getEffectiveWatchlistSymbols(
+        snapshotRef.current?.watchlistSymbols,
+      );
+      const sym = effectiveWatchlist[idx];
       if (sym) handleSelectSymbol(sym);
     },
     onSelect0Dte: () => {
@@ -2564,11 +2634,21 @@ export const App: React.FC = () => {
         strikeRadiusRef.current,
       );
       if (visible.length === 0) return;
-      const nextIdx = Math.max(0, Math.min(visible.length - 1, focusedStrikeIndexRef.current + delta));
+      const curOptId = selectedOptionIdRef.current;
+      let curIdx = -1;
+      if (curOptId) {
+        curIdx = visible.findIndex(
+          (r) => r.call?.optionId === curOptId || r.put?.optionId === curOptId,
+        );
+      }
+      if (curIdx < 0) {
+        curIdx = Math.max(0, Math.min(visible.length - 1, focusedStrikeIndexRef.current));
+      }
+      const nextIdx = Math.max(0, Math.min(visible.length - 1, curIdx + delta));
       setFocusedStrikeIndex(nextIdx);
       const row = visible[nextIdx];
-      const preferPut = liveSelectedQuoteRef.current?.optionType === 'put';
-      const q = preferPut ? row?.put ?? row?.call : row?.call ?? row?.put;
+      const preferPut = preferredStrikeOptionTypeRef.current === 'put';
+      const q = preferPut ? (row?.put ?? row?.call) : (row?.call ?? row?.put);
       if (q) {
         setSelectedOptionId(q.optionId);
         setSelectedQuoteFallback(q);
@@ -2616,40 +2696,39 @@ export const App: React.FC = () => {
     onPegAsk: () => ticketRef.current?.pegAsk(),
     onStepTick: (delta) => ticketRef.current?.stepTick(delta),
     onAdjustQty: (delta) => ticketRef.current?.adjustQty(delta),
-    onTicketPrimarySubmit: () => ticketRef.current?.triggerPrimarySubmit(),
+    onTicketPrimarySubmit: () => {
+      if (deskTicketModeRef.current === 'equity') {
+        equityTicketRef.current?.triggerPrimarySubmit();
+      } else {
+        ticketRef.current?.triggerPrimarySubmit();
+      }
+    },
     onCancelAll: () => void handleCancelAll(),
     onRefresh: () => void handleRefresh(),
     onToggleHelpModal: () => setHelpModalOpen((o) => !o),
     onTogglePrivacyMode: handleTogglePrivacyMode,
-    onToggleLeftPaneView: () => {
-      soundEngine.playGlassyTick();
-      if (workspaceView !== 'desk') handleChangeWorkspaceView('desk');
-      handleChangeLeftPaneView(leftPaneView === 'chain' ? 'ladder' : 'chain');
-      setCompactTab('chain');
-    },
-    onToggleTicketAssetClass: () => {
-      soundEngine.playGlassyTick();
-      if (workspaceView !== 'desk') handleChangeWorkspaceView('desk');
-      setDeskTicketMode((m) => (m === 'option' ? 'equity' : 'option'));
-      setCompactTab('order');
-    },
-    onSelectHoldingsTab: (tab) => {
-      soundEngine.playGlassyTick();
-      if (workspaceView !== 'desk') handleChangeWorkspaceView('desk');
-      setRequestedHoldingsTab((prev) => ({ tab, nonce: (prev?.nonce ?? 0) + 1 }));
-      setCompactTab('holdings');
-    },
+    onToggleLeftPaneView: handleToggleLeftPaneView,
+    onToggleTicketAssetClass: handleToggleTicketAssetClass,
+    onSelectHoldingsTab: handleSelectHoldingsTab,
     onToggleAuditDrawer: () => {
       soundEngine.playGlassyTick();
       setAuditDrawerOpen((o) => !o);
     },
     onToggleTheme: handleToggleTheme,
     onEscape: () => {
+      if (ticketRef.current?.cancelPendingConfirm()) {
+        return;
+      }
+      if (equityTicketRef.current?.cancelPendingConfirm()) {
+        return;
+      }
       setCommandPaletteOpen(false);
       setOauthModalOpen(false);
       setAuditDrawerOpen(false);
       setHelpModalOpen(false);
       setSpreadBuilderOpen(false);
+      setFlattenAllModalOpen(false);
+      setRollTargetKey(null);
       setChartTriggerTarget(null);
       // Only blur activeElement when focus is inside an editable input/textarea/select!
       if (isEditableElement(document.activeElement)) {
@@ -2980,6 +3059,7 @@ export const App: React.FC = () => {
         onOpenAuditDrawer={handleOpenAuditDrawer}
         onOpenHelpModal={handleOpenHelpModal}
         onOpenSpreadBuilder={handleOpenSpreadBuilder}
+        onSelectSymbol={handleSelectSymbol}
         activePresetId={activePresetId}
         hotkeyOverrides={hotkeyOverrides}
         getCurrentWorkspaceLayout={getCurrentWorkspaceLayout}
@@ -3300,6 +3380,7 @@ export const App: React.FC = () => {
                     onFlattenPosition={handleFlattenPosition}
                     onFlattenEquityPosition={handleFlattenEquityPosition}
                     onCancelEquityOrder={handleCancelEquityOrder}
+                    onWalkEquityOrder={handleWalkEquityOrder}
                     onTradeShares={handleTradeSharesForSymbol}
                     onFlattenAllPositions={handleRequestFlattenAll}
                     onWalkOrder={handleWalkOrder}
@@ -3309,6 +3390,7 @@ export const App: React.FC = () => {
                     onCancelPriceTrigger={handleCancelPriceTrigger}
                     onToggleTradingMode={handleToggleTradingMode}
                     onOpenChartForSymbol={handleOpenChartForSymbol}
+                    onOpenLadderForPosition={handleOpenLadderForPosition}
                     serverPreferences={serverPreferences}
                     onPersistPreference={persistPreferences}
                   />
@@ -3417,6 +3499,8 @@ export const App: React.FC = () => {
                       onChangeSmartFallbackToMarket={handleChangeSmartFallbackToMarket}
                       onFlipCallPut={handleFlipCallPut}
                       onSubmitOrder={handleSubmitOrder}
+                      onWalkOrder={handleWalkOrder}
+                      onCancelOrder={handleCancelOrder}
                       onToggleTradingMode={handleToggleTradingMode}
                     />
                   ) : (
@@ -3428,6 +3512,7 @@ export const App: React.FC = () => {
                       }
                     >
                       <EquityTicket
+                        ref={equityTicketRef}
                         snapshot={snapshot}
                         symbol={equityTicketSymbol}
                         spotSubCents={equityTicketSpotSubCents}
@@ -3621,12 +3706,22 @@ export const App: React.FC = () => {
             open={commandPaletteOpen}
             snapshot={snapshot}
             workspaceView={workspaceView}
+            leftPaneView={leftPaneView}
+            deskTicketMode={deskTicketMode}
+            themeMode={themeMode}
             safetyMode={safetyMode}
             soundEnabled={soundEnabled}
             privacyMode={privacyMode}
             onClose={() => setCommandPaletteOpen(false)}
             onSelectSymbol={handleSelectSymbol}
+            onSelectOptionPosition={handleSelectContractFromPosition}
+            onTradeShares={handleTradeSharesForSymbol}
             onChangeWorkspaceView={handleChangeWorkspaceView}
+            onToggleLeftPaneView={handleToggleLeftPaneView}
+            onToggleTicketAssetClass={handleToggleTicketAssetClass}
+            onToggleTheme={handleToggleTheme}
+            onSelectHoldingsTab={handleSelectHoldingsTab}
+            onRequestFlattenAll={handleRequestFlattenAll}
             onSetArmed={(mode) => handleSetArmed(mode)}
             onCancelAll={handleCancelAll}
             onRefresh={handleRefreshSync}

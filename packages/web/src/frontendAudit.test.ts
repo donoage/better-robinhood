@@ -13,6 +13,14 @@ import {
 import { describe, expect, it } from 'vitest';
 import { mergeFresherQuotesIntoIncomingSnapshot } from './hooks/useCockpitWebSocket.js';
 import { getFlattenFailureReason } from './hooks/useOrderActions.js';
+import { getEffectiveWatchlistSymbols } from './components/WatchlistPane.js';
+import {
+  makeOptionInstrumentKey,
+  publishChartHover,
+  publishLadderHover,
+  subscribeChartHover,
+  subscribeLadderHover,
+} from './lib/ladderChartSync.js';
 import { formatSubCentsPlain } from './utils/format.js';
 
 const srcDir = dirname(fileURLToPath(import.meta.url));
@@ -340,5 +348,54 @@ describe('UI modal & ticket audit regressions (Findings #24, #25, #29)', () => {
     expect(dialogIdx).toBeGreaterThan(backdropIdx);
     expect(testIdIdx).toBeGreaterThan(backdropIdx);
     expect(cardIdx).toBeGreaterThan(dialogIdx);
+  });
+
+  it('resolves user watchlist order consistently for WatchlistPane, hotkeys 1-6, and CommandPalette', () => {
+    expect(
+      getEffectiveWatchlistSymbols(['PLTR', 'AAPL', 'NVDA'], { sortMode: 'default' }),
+    ).toEqual(['PLTR', 'AAPL', 'NVDA']);
+    expect(
+      getEffectiveWatchlistSymbols(['PLTR', 'AAPL', 'NVDA'], { sortMode: 'asc' }),
+    ).toEqual(['AAPL', 'NVDA', 'PLTR']);
+    expect(
+      getEffectiveWatchlistSymbols(['PLTR', 'AAPL', 'NVDA'], { sortMode: 'desc' }),
+    ).toEqual(['PLTR', 'NVDA', 'AAPL']);
+  });
+
+  it('keeps SpreadBuilderModal and RollPositionModal focus effects free of unstable onClose deps', () => {
+    const spreadSrc = readFileSync(resolve(srcDir, 'components', 'SpreadBuilderModal.tsx'), 'utf8');
+    const rollSrc = readFileSync(resolve(srcDir, 'components', 'RollPositionModal.tsx'), 'utf8');
+    expect(spreadSrc).toContain('onCloseRef');
+    expect(rollSrc).toContain('onCloseRef');
+  });
+
+  it('synchronizes bidirectional ladder <-> chart hover crosshairs with deduplication and clean clear', () => {
+    const ladderEvents: Array<{ instrumentKey: string; priceSubCents: number } | null> = [];
+    const chartEvents: Array<{ instrumentKey: string; priceSubCents: number } | null> = [];
+    const unsubL = subscribeLadderHover((ev) => ladderEvents.push(ev));
+    const unsubC = subscribeChartHover((ev) => chartEvents.push(ev));
+
+    const key = makeOptionInstrumentKey('opt-xsp-730p');
+    publishLadderHover({ instrumentKey: key, priceSubCents: 11_700, side: 'sell' });
+    publishLadderHover({ instrumentKey: key, priceSubCents: 11_700, side: 'sell' }); // deduped
+    publishLadderHover({ instrumentKey: key, priceSubCents: 11_800, side: 'sell' });
+    publishLadderHover(null);
+    publishLadderHover(null); // deduped
+
+    expect(ladderEvents).toHaveLength(3);
+    expect(ladderEvents[0]?.priceSubCents).toBe(11_700);
+    expect(ladderEvents[1]?.priceSubCents).toBe(11_800);
+    expect(ladderEvents[2]).toBeNull();
+
+    publishChartHover({ instrumentKey: key, priceSubCents: 12_000 });
+    publishChartHover({ instrumentKey: key, priceSubCents: 12_000 }); // deduped
+    publishChartHover(null);
+
+    expect(chartEvents).toHaveLength(2);
+    expect(chartEvents[0]?.priceSubCents).toBe(12_000);
+    expect(chartEvents[1]).toBeNull();
+
+    unsubL();
+    unsubC();
   });
 });

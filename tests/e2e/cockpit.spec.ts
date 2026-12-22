@@ -1830,4 +1830,60 @@ test.describe('Better Robinhood E2E Suite', () => {
 
     clean.assertClean();
   });
+
+  test('17. Ladder scrolling never auto-centers on mouseleave or mode switch, shows Recenter pill, and Center button restores mark', async ({
+    page,
+  }) => {
+    const clean = attachCleanlinessListeners(page);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(baseUrl);
+
+    await expect(page.locator('header').getByText('MCP LIVE')).toBeVisible();
+
+    // Switch left pane to DOM Price Ladder
+    await page.getByTestId('left-pane-ladder').click();
+    const ladderSection = page.locator('section[aria-label="Active Trader Price Ladder"]');
+    await expect(ladderSection).toBeVisible();
+    await expect(ladderSection.locator('[data-ladder-price]').first()).toBeVisible();
+
+    // Wait for initial auto-center to settle off scrollTop === 0
+    const scroller = ladderSection.locator('[data-ladder-price]').first().locator('..');
+    await expect
+      .poll(async () => scroller.evaluate((el) => el.scrollTop))
+      .toBeGreaterThan(200);
+
+    const initialTop = await scroller.evaluate((el) => el.scrollTop);
+
+    // User scrolls manually near the top of the ladder (far from live mark)
+    const targetScrolledTop = Math.max(0, initialTop - 900);
+    await scroller.dispatchEvent('wheel', { deltaY: -400 });
+    await scroller.evaluate((el, top) => {
+      el.scrollTop = top;
+      el.dispatchEvent(new Event('scroll'));
+    }, targetScrolledTop);
+
+    // Free-scroll Recenter pill appears and floating below-viewport live mark pill appears
+    await expect(ladderSection.getByTestId('ladder-free-scroll-pill')).toBeVisible();
+    await expect(ladderSection.getByTestId('ladder-recenter-below-pill')).toBeVisible();
+
+    // Move mouse completely away from ladder AND toggle clickMode (LMT -> STP -> AUTO)
+    await page.mouse.move(10, 10);
+    await ladderSection.getByRole('button', { name: 'LMT', exact: true }).click();
+    await ladderSection.getByRole('button', { name: 'STP', exact: true }).click();
+    await ladderSection.getByRole('button', { name: 'AUTO', exact: true }).click();
+
+    // Scroll position must remain where the user scrolled (NOT snapped back to initialTop)
+    const afterModeSwitchTop = await scroller.evaluate((el) => el.scrollTop);
+    expect(Math.abs(afterModeSwitchTop - targetScrolledTop)).toBeLessThanOrEqual(40);
+    await expect(ladderSection.getByTestId('ladder-free-scroll-pill')).toBeVisible();
+
+    // Clicking the floating Live Mark recenter pill snaps cleanly back to center
+    await ladderSection.getByTestId('ladder-recenter-below-pill').click();
+    await expect(ladderSection.getByTestId('ladder-free-scroll-pill')).toHaveCount(0);
+    await expect
+      .poll(async () => Math.abs((await scroller.evaluate((el) => el.scrollTop)) - initialTop))
+      .toBeLessThan(80);
+
+    clean.assertClean();
+  });
 });

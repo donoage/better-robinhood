@@ -89,7 +89,22 @@ export const ChainPanel = React.memo<ChainPanelProps>(
     onSwitchToLadder,
     onPreloadLadder,
   }) => {
-    const [viewMode, setViewMode] = useState<ChainViewMode>('straddle');
+    const [viewMode, setViewMode] = useState<ChainViewMode>(() => {
+      try {
+        const saved = window.localStorage.getItem('rh_chain_view_mode_v1');
+        if (saved === 'straddle' || saved === 'calls' || saved === 'puts') return saved;
+      } catch {
+        // ignore storage errors
+      }
+      return 'straddle';
+    });
+    useEffect(() => {
+      try {
+        window.localStorage.setItem('rh_chain_view_mode_v1', viewMode);
+      } catch {
+        // ignore storage errors
+      }
+    }, [viewMode]);
     const toolbarRef = useRef<HTMLDivElement | null>(null);
     const expScrollRef = useRef<HTMLDivElement | null>(null);
     const [isNarrowToolbar, setIsNarrowToolbar] = useState(false);
@@ -242,11 +257,33 @@ export const ChainPanel = React.memo<ChainPanelProps>(
       const activeBtn = el.querySelector<HTMLButtonElement>(
         `[data-exp="${CSS.escape(displayedExpiration)}"]`,
       );
-      activeBtn?.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
+      if (!activeBtn) return;
+      const btnLeft = activeBtn.offsetLeft;
+      const btnRight = btnLeft + activeBtn.offsetWidth;
+      if (btnLeft < el.scrollLeft) {
+        el.scrollTo({ left: Math.max(0, btnLeft - 12), behavior: 'smooth' });
+      } else if (btnRight > el.scrollLeft + el.clientWidth) {
+        el.scrollTo({ left: btnRight - el.clientWidth + 12, behavior: 'smooth' });
+      }
     }, [displayedExpiration]);
 
     const scrollExpirationsBy = useCallback((deltaPx: number) => {
       expScrollRef.current?.scrollBy({ left: deltaPx, behavior: 'smooth' });
+    }, []);
+
+    // Native non-passive wheel listener so vertical wheel smoothly scrolls expirations without passive console errors
+    useEffect(() => {
+      const el = expScrollRef.current;
+      if (!el) return;
+      const onWheel = (e: WheelEvent) => {
+        if (el.scrollWidth <= el.clientWidth) return;
+        if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+          if (e.cancelable) e.preventDefault();
+          el.scrollLeft += e.deltaY;
+        }
+      };
+      el.addEventListener('wheel', onWheel, { passive: false });
+      return () => el.removeEventListener('wheel', onWheel);
     }, []);
 
     const upUnderlying = (chain?.underlyingChangePct ?? 0) >= 0;

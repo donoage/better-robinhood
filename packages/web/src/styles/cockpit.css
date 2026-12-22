@@ -859,6 +859,21 @@ html[data-theme="paper"] .tl-hover-cell[data-hover-tone="sell"]::before {
   color: #8f2d24;
 }
 
+/* Bidirectional Chart <-> Ladder Crosshair Sync Row Highlight (zero React re-renders) */
+[data-chart-hover="true"] {
+  background-color: rgba(212, 161, 75, 0.14) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(212, 161, 75, 0.55),
+    inset 0 -1px 0 rgba(212, 161, 75, 0.55);
+}
+
+html[data-theme="paper"] [data-chart-hover="true"] {
+  background-color: rgba(180, 126, 26, 0.14) !important;
+  box-shadow:
+    inset 0 1px 0 rgba(180, 126, 26, 0.5),
+    inset 0 -1px 0 rgba(180, 126, 26, 0.5);
+}
+
 /* StrikeLadder CSS-only hover hints (zero :has() selectors, zero hidden spans per row) */
 .sl-hover-hint::before {
   content: attr(data-mid-hint);

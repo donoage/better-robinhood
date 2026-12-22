@@ -57,8 +57,8 @@ export interface TradeLadderRowProps {
   onStartDragItem: (e: React.DragEvent<HTMLDivElement>, item: MovingLadderItem) => void;
   onEndDragItem: () => void;
   onToggleMoveItem: (e: React.MouseEvent<HTMLDivElement>, item: MovingLadderItem) => void;
-  onCancelSingleOrder: (e: React.MouseEvent<HTMLButtonElement>, brokerOrderId: string) => void;
-  onCancelSingleTrigger: (e: React.MouseEvent<HTMLButtonElement>, triggerId: string) => void;
+  onCancelSingleOrder: (e: React.MouseEvent<HTMLElement>, brokerOrderId: string) => void;
+  onCancelSingleTrigger: (e: React.MouseEvent<HTMLElement>, triggerId: string) => void;
 }
 
 export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
@@ -162,7 +162,11 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
                 onDragStart={(e) => onStartDragItem(e, item)}
                 onDragEnd={onEndDragItem}
                 onClick={(e) => onToggleMoveItem(e, item)}
-                title={`Buy ${label} @ $${priceText} — Drag or click to move`}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  onCancelSingleOrder(e, order.brokerOrderId);
+                }}
+                title={`Buy ${label} @ $${priceText} — Drag or click to move · Right-click to cancel`}
                 className={`w-full h-[18px] px-1 rounded-[4px] font-mono-num text-2xs font-bold inline-flex items-center justify-between gap-0.5 cursor-grab active:cursor-grabbing border transition-colors ${
                   isSelectedToMove
                     ? 'bg-[#26A69A] text-[#141517] border-[#E8EAEE]'
@@ -204,7 +208,11 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
                 onDragStart={(e) => onStartDragItem(e, item)}
                 onDragEnd={onEndDragItem}
                 onClick={(e) => onToggleMoveItem(e, item)}
-                title={getTriggerTooltip(trigger, 'Buy', label, rowPrice)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  onCancelSingleTrigger(e, trigger.id);
+                }}
+                title={`${getTriggerTooltip(trigger, 'Buy', label, rowPrice)} · Right-click to cancel`}
                 className={`w-full h-[18px] px-1 rounded-[4px] font-mono-num text-2xs font-bold inline-flex items-center justify-between gap-0.5 cursor-grab active:cursor-grabbing border transition-colors ${
                   isSelectedToMove
                     ? 'bg-[#D4A14B] text-[#141517] border-[#E8EAEE]'
@@ -238,7 +246,7 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
           data-hover-side={bidHoverPreview ? 'buy' : undefined}
           data-hover-tone={bidHoverPreview ? bidHoverTone : undefined}
           aria-label={`Buy at $${priceText}`}
-          className={`tl-hover-cell relative flex items-center justify-end pr-2 overflow-hidden border-r border-white/[0.06] focus:outline-none ${
+          className={`tl-hover-cell relative flex items-center justify-end pr-2 overflow-hidden border-r border-white/[0.06] focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[#E8EAEE]/70 ${
             pendingConfirmSide === 'buy'
               ? 'bg-[#26A69A]/25 ring-1 ring-inset ring-[#26A69A]/70'
               : isBidRow
@@ -337,7 +345,7 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
           data-hover-side={askHoverPreview ? 'sell' : undefined}
           data-hover-tone={askHoverPreview ? askHoverTone : undefined}
           aria-label={`Sell at $${priceText}`}
-          className={`tl-hover-cell relative flex items-center justify-start pl-2 overflow-hidden border-r border-white/[0.05] focus:outline-none ${
+          className={`tl-hover-cell relative flex items-center justify-start pl-2 overflow-hidden border-r border-white/[0.05] focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-[#E8EAEE]/70 ${
             pendingConfirmSide === 'sell'
               ? 'bg-[#D1594D]/25 ring-1 ring-inset ring-[#D1594D]/70'
               : isAskRow
@@ -390,7 +398,11 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
                 onDragStart={(e) => onStartDragItem(e, item)}
                 onDragEnd={onEndDragItem}
                 onClick={(e) => onToggleMoveItem(e, item)}
-                title={`Sell ${label} @ $${priceText} — Drag or click to move`}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  onCancelSingleOrder(e, order.brokerOrderId);
+                }}
+                title={`Sell ${label} @ $${priceText} — Drag or click to move · Right-click to cancel`}
                 className={`w-full h-[18px] px-1 rounded-[4px] font-mono-num text-2xs font-bold inline-flex items-center justify-between gap-0.5 cursor-grab active:cursor-grabbing border transition-colors ${
                   isSelectedToMove
                     ? 'bg-[#D1594D] text-[#141517] border-[#E8EAEE]'
@@ -432,7 +444,11 @@ export const TradeLadderRow: React.FC<TradeLadderRowProps> = React.memo(
                 onDragStart={(e) => onStartDragItem(e, item)}
                 onDragEnd={onEndDragItem}
                 onClick={(e) => onToggleMoveItem(e, item)}
-                title={getTriggerTooltip(trigger, 'Sell', label, rowPrice)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  onCancelSingleTrigger(e, trigger.id);
+                }}
+                title={`${getTriggerTooltip(trigger, 'Sell', label, rowPrice)} · Right-click to cancel`}
                 className={`w-full h-[18px] px-1 rounded-[4px] font-mono-num text-2xs font-bold inline-flex items-center justify-between gap-0.5 cursor-grab active:cursor-grabbing border transition-colors ${
                   isSelectedToMove
                     ? 'bg-[#D4A14B] text-[#141517] border-[#E8EAEE]'

@@ -7,9 +7,43 @@ import { TickerLogo } from './TickerLogo';
 
 export type WatchlistSortMode = 'default' | 'asc' | 'desc';
 
-const DEFAULT_WATCHLIST_SYMBOLS = ['SPY', 'QQQ', 'NVDA', 'TSLA', 'AAPL', 'IWM'] as const;
+export const DEFAULT_WATCHLIST_SYMBOLS = ['SPY', 'QQQ', 'NVDA', 'TSLA', 'AAPL', 'IWM'] as const;
 const WATCHLIST_SORT_STORAGE_KEY = 'rh_cockpit_watchlist_sort_v1';
 const EMPTY_SPARKLINE: readonly number[] = [];
+
+export function readSavedWatchlistSort(): WatchlistSortMode {
+  try {
+    const saved = window.localStorage.getItem(WATCHLIST_SORT_STORAGE_KEY);
+    if (saved === 'asc' || saved === 'desc' || saved === 'default') return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return 'default';
+}
+
+export function getEffectiveWatchlistSymbols(
+  watchlistSymbols: readonly string[] | undefined,
+  opts?: {
+    sortMode?: WatchlistSortMode;
+    removedSymbols?: ReadonlySet<string>;
+  },
+): string[] {
+  const base: readonly string[] = Array.isArray(watchlistSymbols)
+    ? watchlistSymbols
+    : DEFAULT_WATCHLIST_SYMBOLS;
+  const removed = opts?.removedSymbols;
+  const filtered =
+    !removed || removed.size === 0
+      ? [...base]
+      : base.filter((rawSym) => !removed.has(rawSym.trim().toUpperCase()));
+  const sortMode = opts?.sortMode ?? readSavedWatchlistSort();
+  if (sortMode === 'asc') {
+    filtered.sort((a, b) => a.trim().toUpperCase().localeCompare(b.trim().toUpperCase()));
+  } else if (sortMode === 'desc') {
+    filtered.sort((a, b) => b.trim().toUpperCase().localeCompare(a.trim().toUpperCase()));
+  }
+  return filtered;
+}
 
 export function resolveUnderlyingSpotSubCents(
   symbol: string,
@@ -99,6 +133,7 @@ WatchlistSparkline.displayName = 'WatchlistSparkline';
 
 interface WatchlistRowProps {
   sym: string;
+  hotkeyIndex?: number;
   isActiveSym: boolean;
   spotSubCents: number;
   heldCount: number;
@@ -112,6 +147,7 @@ interface WatchlistRowProps {
 const WatchlistRow = React.memo<WatchlistRowProps>(
   ({
     sym,
+    hotkeyIndex,
     isActiveSym,
     spotSubCents,
     heldCount,
@@ -144,9 +180,22 @@ const WatchlistRow = React.memo<WatchlistRowProps>(
           type="button"
           title={`Switch chart & option chain to ${sym}`}
           onClick={() => onSelectSymbol?.(sym)}
-          className="flex-1 min-w-0 h-full pl-2.5 pr-1 flex items-center justify-between gap-1.5 text-left"
+          className="flex-1 min-w-0 h-full pl-2 pr-1 flex items-center justify-between gap-1.5 text-left"
         >
           <div className="flex items-center gap-1.5 shrink-0">
+            {hotkeyIndex !== undefined && (
+              <kbd
+                aria-hidden="true"
+                data-testid={`watchlist-hotkey-${hotkeyIndex}`}
+                className={`w-3.5 h-3.5 rounded-[3px] font-mono-num text-[9px] leading-none inline-flex items-center justify-center shrink-0 border ${
+                  isActiveSym
+                    ? 'bg-[#26A69A]/18 border-[#26A69A]/35 text-[#4DC4B8] font-bold'
+                    : 'bg-white/[0.03] border-white/[0.08] text-[#646A75]'
+                }`}
+              >
+                {hotkeyIndex}
+              </kbd>
+            )}
             <TickerLogo symbol={sym} size={16} />
             <span
               className={`font-display text-data tracking-tight whitespace-nowrap transition-colors ${
@@ -254,23 +303,36 @@ export const WatchlistPane = React.memo<WatchlistPaneProps>(
     onPersistPreference,
   }) => {
     const [watchlistExpanded, setWatchlistExpanded] = useState(true);
-    const [watchlistSort, setWatchlistSort] = useState<WatchlistSortMode>(() => {
-      try {
-        const saved = window.localStorage.getItem(WATCHLIST_SORT_STORAGE_KEY);
-        if (saved === 'asc' || saved === 'desc' || saved === 'default') return saved;
-      } catch {
-        // ignore storage errors
-      }
-      return 'default';
-    });
+    const [watchlistSort, setWatchlistSort] = useState<WatchlistSortMode>(readSavedWatchlistSort);
     const [watchlistTicks, setWatchlistTicks] = useState<Record<string, number[]>>({});
     const [watchlistAdding, setWatchlistAdding] = useState(false);
     const [watchlistDraft, setWatchlistDraft] = useState('');
     const [watchlistAddMutating, setWatchlistAddMutating] = useState(false);
+    const [watchlistNotice, setWatchlistNotice] = useState<string | null>(null);
+    const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const mutatingSymbolsRef = useRef<Set<string>>(new Set());
     const [mutatingSymbols, setMutatingSymbols] = useState<ReadonlySet<string>>(() => new Set());
     const [removedSymbols, setRemovedSymbols] = useState<ReadonlySet<string>>(() => new Set());
     const watchlistInputRef = useRef<HTMLInputElement | null>(null);
+
+    const showWatchlistNotice = useCallback((msg: string) => {
+      if (noticeTimerRef.current !== null) {
+        clearTimeout(noticeTimerRef.current);
+      }
+      setWatchlistNotice(msg);
+      noticeTimerRef.current = setTimeout(() => {
+        noticeTimerRef.current = null;
+        setWatchlistNotice(null);
+      }, 3_000);
+    }, []);
+
+    useEffect(() => {
+      return () => {
+        if (noticeTimerRef.current !== null) {
+          clearTimeout(noticeTimerRef.current);
+        }
+      };
+    }, []);
 
     const watchlistSortRef = useRef(watchlistSort);
     watchlistSortRef.current = watchlistSort;
@@ -365,11 +427,30 @@ export const WatchlistPane = React.memo<WatchlistPaneProps>(
       });
     }, [watchlistSymbols]);
 
+    const effectiveWatchlistSymbols = useMemo(
+      () =>
+        getEffectiveWatchlistSymbols(watchlistSymbols, {
+          sortMode: watchlistSort,
+          removedSymbols,
+        }),
+      [watchlistSymbols, removedSymbols, watchlistSort],
+    );
+
     const handleSubmitWatchlistAdd = useCallback(
       async (e: React.FormEvent) => {
         e.preventDefault();
         const cleaned = watchlistDraft.trim().toUpperCase().replace(/[^A-Z0-9.\-^]/g, '');
         if (!cleaned || watchlistAddMutating) return;
+        const alreadyPresent = effectiveWatchlistSymbols.some(
+          (s) => s.trim().toUpperCase() === cleaned,
+        );
+        if (alreadyPresent) {
+          setWatchlistDraft('');
+          setWatchlistAdding(false);
+          onSelectSymbol?.(cleaned);
+          showWatchlistNotice(`${cleaned} is already in watchlist — selected`);
+          return;
+        }
         setWatchlistAddMutating(true);
         setRemovedSymbols((prev) => {
           if (!prev.has(cleaned)) return prev;
@@ -395,7 +476,14 @@ export const WatchlistPane = React.memo<WatchlistPaneProps>(
           setWatchlistAddMutating(false);
         }
       },
-      [watchlistDraft, watchlistAddMutating, onAddWatchlistSymbol],
+      [
+        watchlistDraft,
+        watchlistAddMutating,
+        effectiveWatchlistSymbols,
+        onAddWatchlistSymbol,
+        onSelectSymbol,
+        showWatchlistNotice,
+      ],
     );
 
     const handleRemoveWatchlist = useCallback(
@@ -440,22 +528,6 @@ export const WatchlistPane = React.memo<WatchlistPaneProps>(
       },
       [onRemoveWatchlistSymbol],
     );
-
-    const effectiveWatchlistSymbols = useMemo(() => {
-      const base: readonly string[] = Array.isArray(watchlistSymbols)
-        ? watchlistSymbols
-        : DEFAULT_WATCHLIST_SYMBOLS;
-      const filtered =
-        removedSymbols.size === 0
-          ? [...base]
-          : base.filter((rawSym) => !removedSymbols.has(rawSym.trim().toUpperCase()));
-      if (watchlistSort === 'asc') {
-        filtered.sort((a, b) => a.trim().toUpperCase().localeCompare(b.trim().toUpperCase()));
-      } else if (watchlistSort === 'desc') {
-        filtered.sort((a, b) => b.trim().toUpperCase().localeCompare(a.trim().toUpperCase()));
-      }
-      return filtered;
-    }, [watchlistSymbols, removedSymbols, watchlistSort]);
 
     // Accumulate real live quote ticks per watchlist symbol for live mini-sparklines
     useEffect(() => {
@@ -630,6 +702,16 @@ export const WatchlistPane = React.memo<WatchlistPaneProps>(
           </form>
         )}
 
+        {watchlistExpanded && watchlistNotice && (
+          <div
+            role="status"
+            data-testid="watchlist-notice"
+            className="shrink-0 px-2.5 py-1 border-t border-white/[0.06] bg-[#181A1E] font-mono-num text-2xs text-[#4DC4B8] truncate"
+          >
+            {watchlistNotice}
+          </div>
+        )}
+
         {watchlistExpanded && (
           <div className="divide-y divide-white/[0.05] max-h-[144px] @[470px]/holdings:max-h-none @[470px]/holdings:flex-1 min-h-0 overflow-y-auto cockpit-scroll border-t border-white/[0.06]">
             {effectiveWatchlistSymbols.length === 0 ? (
@@ -644,7 +726,7 @@ export const WatchlistPane = React.memo<WatchlistPaneProps>(
                 </button>
               </div>
             ) : (
-              effectiveWatchlistSymbols.map((rawSym) => {
+              effectiveWatchlistSymbols.map((rawSym, idx) => {
                 const sym = rawSym.trim().toUpperCase();
                 if (!sym) return null;
                 const normSym = resolveIndexQuoteSymbol(sym);
@@ -687,6 +769,7 @@ export const WatchlistPane = React.memo<WatchlistPaneProps>(
                   <WatchlistRow
                     key={sym}
                     sym={sym}
+                    hotkeyIndex={idx < 6 ? idx + 1 : undefined}
                     isActiveSym={isActiveSym}
                     spotSubCents={spotSubCents}
                     heldCount={heldCount}

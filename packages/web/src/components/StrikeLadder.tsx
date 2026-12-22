@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   computeDte,
   computeMidSubCents,
@@ -9,6 +9,7 @@ import {
   type OrderExecutionType,
   type StrikeRow,
 } from '@better-robinhood/shared';
+import { ArrowDown, ArrowUp } from 'lucide-react';
 import { cockpitApi } from '../api/client';
 import { PRIVACY_MASK_QTY, usePrivacyMode } from '../state/privacyMode';
 import { type ExecutionSafetyMode, useHoldAction } from '../hooks/useHoldAction';
@@ -1244,6 +1245,9 @@ export const StrikeLadder = React.memo<StrikeLadderProps>(
     const scrollContainerRef = useRef<HTMLDivElement>(null);
     const atmLaserRef = useRef<HTMLDivElement>(null);
     const lastCenteredKeyRef = useRef<string>('');
+    const prevFocusedStrikeIndexRef = useRef<number>(focusedStrikeIndex);
+    const atmScrollRafRef = useRef<number | null>(null);
+    const [atmOffscreenDir, setAtmOffscreenDir] = useState<'above' | 'below' | null>(null);
 
     // Filter strikes to ±strikeRadius around ATM (shared with App keyboard navigation)
     const {
@@ -1346,13 +1350,28 @@ export const StrikeLadder = React.memo<StrikeLadderProps>(
     const hasVisibleStrikes = visibleStrikes.length > 0;
     const centerKey = `${chain?.symbol ?? ''}|${chain?.selectedExpiration ?? ''}|${viewMode}|${strikeRadius}|${hasVisibleStrikes ? '1' : '0'}`;
 
-    // Container-scoped scroll math — centers ATM laser bar without ever scrolling outer containers!
-    useEffect(() => {
-      if (!hasVisibleStrikes) return;
+    const syncAtmOffscreen = useCallback(() => {
+      const container = scrollContainerRef.current;
+      const laser = atmLaserRef.current;
+      if (!container || !laser) {
+        setAtmOffscreenDir(null);
+        return;
+      }
+      const cRect = container.getBoundingClientRect();
+      const lRect = laser.getBoundingClientRect();
+      if (lRect.bottom < cRect.top + 4) {
+        setAtmOffscreenDir((prev) => (prev === 'above' ? prev : 'above'));
+      } else if (lRect.top > cRect.bottom - 4) {
+        setAtmOffscreenDir((prev) => (prev === 'below' ? prev : 'below'));
+      } else {
+        setAtmOffscreenDir((prev) => (prev === null ? prev : null));
+      }
+    }, []);
+
+    const scrollToAtm = useCallback((behavior: ScrollBehavior = 'auto') => {
       const container = scrollContainerRef.current;
       const laser = atmLaserRef.current;
       if (!container || !laser) return;
-      lastCenteredKeyRef.current = centerKey;
       const cRect = container.getBoundingClientRect();
       const lRect = laser.getBoundingClientRect();
       const targetScrollTop =
@@ -1360,12 +1379,32 @@ export const StrikeLadder = React.memo<StrikeLadderProps>(
         (lRect.top - cRect.top) -
         container.clientHeight / 2 +
         lRect.height / 2;
-      container.scrollTop = Math.max(0, targetScrollTop);
-    }, [centerKey, hasVisibleStrikes]);
+      container.scrollTo({ top: Math.max(0, targetScrollTop), behavior });
+      setAtmOffscreenDir(null);
+    }, []);
 
-    // Keep keyboard-focused strike visible inside container without ever scrolling outer containers
+    useEffect(() => {
+      return () => {
+        if (atmScrollRafRef.current !== null) {
+          window.cancelAnimationFrame(atmScrollRafRef.current);
+        }
+      };
+    }, []);
+
+    // Container-scoped scroll math — centers ATM laser bar on symbol/exp/view/radius switch without ever scrolling outer containers!
     useEffect(() => {
       if (!hasVisibleStrikes) return;
+      lastCenteredKeyRef.current = centerKey;
+      prevFocusedStrikeIndexRef.current = focusedStrikeIndex;
+      scrollToAtm('auto');
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [centerKey, hasVisibleStrikes, scrollToAtm]);
+
+    // Keep keyboard-focused strike visible ONLY when focusedStrikeIndex actually changes (never clobbering initial ATM centering)
+    useEffect(() => {
+      if (!hasVisibleStrikes) return;
+      if (prevFocusedStrikeIndexRef.current === focusedStrikeIndex) return;
+      prevFocusedStrikeIndexRef.current = focusedStrikeIndex;
       if (lastCenteredKeyRef.current !== centerKey) return;
       const container = scrollContainerRef.current;
       if (!container) return;
@@ -1380,7 +1419,16 @@ export const StrikeLadder = React.memo<StrikeLadderProps>(
       } else if (rRect.bottom > cRect.bottom) {
         container.scrollTop = Math.max(0, container.scrollTop + (rRect.bottom - cRect.bottom));
       }
-    }, [focusedStrikeIndex, hasVisibleStrikes, centerKey]);
+      syncAtmOffscreen();
+    }, [focusedStrikeIndex, hasVisibleStrikes, centerKey, syncAtmOffscreen]);
+
+    const handleStrikeScroll = useCallback(() => {
+      if (atmScrollRafRef.current !== null) return;
+      atmScrollRafRef.current = window.requestAnimationFrame(() => {
+        atmScrollRafRef.current = null;
+        syncAtmOffscreen();
+      });
+    }, [syncAtmOffscreen]);
 
     const handleClickSide = useCallback(
       (
@@ -1566,11 +1614,26 @@ export const StrikeLadder = React.memo<StrikeLadderProps>(
           )}
         </div>
 
-        {/* Scrollable Strike Rows */}
-        <div
-          ref={scrollContainerRef}
-          className="relative flex-1 overflow-y-auto overflow-x-hidden cockpit-scroll [contain:layout_style_paint] bg-[#141517]"
-        >
+        {/* Scrollable Strike Rows with zero-shift floating Jump-to-ATM pill when scrolled off-screen */}
+        <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden bg-[#141517]">
+          {atmOffscreenDir === 'above' && underlyingPriceSubCents > 0 && (
+            <button
+              type="button"
+              data-testid="strike-ladder-jump-atm-above"
+              onClick={() => scrollToAtm('smooth')}
+              className="absolute top-0 inset-x-0 z-20 py-0.5 px-2 bg-[#162726]/95 border-b border-[#26A69A]/45 text-compact font-mono-num text-[#A7E6DF] hover:bg-[#1D3533] flex items-center justify-center gap-1"
+            >
+              <ArrowUp className="w-2.5 h-2.5" />
+              <span>
+                ATM {chain.symbol} ${(underlyingPriceSubCents / SUBCENTS_PER_DOLLAR).toFixed(2)} · Jump
+              </span>
+            </button>
+          )}
+          <div
+            ref={scrollContainerRef}
+            onScroll={handleStrikeScroll}
+            className="relative flex-1 overflow-y-auto overflow-x-hidden cockpit-scroll [contain:layout_style_paint] bg-[#141517]"
+          >
           {atmSplitAfterIndex === -1 && renderAtmLaser()}
 
           {visibleStrikes.map((row, idx) => {
@@ -1687,6 +1750,20 @@ export const StrikeLadder = React.memo<StrikeLadderProps>(
               </React.Fragment>
             );
           })}
+          </div>
+          {atmOffscreenDir === 'below' && underlyingPriceSubCents > 0 && (
+            <button
+              type="button"
+              data-testid="strike-ladder-jump-atm-below"
+              onClick={() => scrollToAtm('smooth')}
+              className="absolute bottom-0 inset-x-0 z-20 py-0.5 px-2 bg-[#162726]/95 border-t border-[#26A69A]/45 text-compact font-mono-num text-[#A7E6DF] hover:bg-[#1D3533] flex items-center justify-center gap-1"
+            >
+              <ArrowDown className="w-2.5 h-2.5" />
+              <span>
+                ATM {chain.symbol} ${(underlyingPriceSubCents / SUBCENTS_PER_DOLLAR).toFixed(2)} · Jump
+              </span>
+            </button>
+          )}
         </div>
       </div>
     );

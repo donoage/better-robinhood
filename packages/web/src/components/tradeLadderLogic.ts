@@ -354,3 +354,76 @@ export function computeTickOpenPnlDollars(
     SUBCENTS_PER_DOLLAR
   );
 }
+
+export interface ViewportOffscreenSummary {
+  aboveCount: number;
+  belowCount: number;
+  nearestAbovePrice: number;
+  nearestBelowPrice: number;
+}
+
+/**
+ * Counts active orders/triggers that lie outside the currently visible ladder viewport
+ * (either beyond the rendered price array OR scrolled above/below visible [startIdx..endIdx]).
+ */
+export function computeViewportOffscreenActive(
+  activeSnappedPrices: readonly number[],
+  priceRows: readonly number[],
+  visibleStartIdx: number,
+  visibleEndIdx: number,
+): ViewportOffscreenSummary {
+  if (activeSnappedPrices.length === 0 || priceRows.length === 0) {
+    return {
+      aboveCount: 0,
+      belowCount: 0,
+      nearestAbovePrice: 0,
+      nearestBelowPrice: 0,
+    };
+  }
+  const clampedStart = Math.max(0, Math.min(priceRows.length - 1, visibleStartIdx));
+  const clampedEnd = Math.max(clampedStart, Math.min(priceRows.length - 1, visibleEndIdx));
+  // priceRows is strictly descending: higher index = lower price
+  const topVisiblePrice = priceRows[clampedStart]!;
+  const bottomVisiblePrice = priceRows[clampedEnd]!;
+
+  let aboveCount = 0;
+  let belowCount = 0;
+  let nearestAbovePrice = 0;
+  let nearestBelowPrice = 0;
+
+  for (const snapped of activeSnappedPrices) {
+    if (snapped > topVisiblePrice) {
+      aboveCount += 1;
+      if (nearestAbovePrice === 0 || snapped < nearestAbovePrice) {
+        nearestAbovePrice = snapped;
+      }
+    } else if (snapped < bottomVisiblePrice) {
+      belowCount += 1;
+      if (nearestBelowPrice === 0 || snapped > nearestBelowPrice) {
+        nearestBelowPrice = snapped;
+      }
+    }
+  }
+
+  return { aboveCount, belowCount, nearestAbovePrice, nearestBelowPrice };
+}
+
+/**
+ * Determines whether a target price row (e.g. live mark) is currently scrolled above or below
+ * the visible viewport indices [visibleStartIdx..visibleEndIdx].
+ */
+export function getPriceOffscreenDirection(
+  targetPriceSubCents: number,
+  priceRows: readonly number[],
+  visibleStartIdx: number,
+  visibleEndIdx: number,
+): 'above' | 'below' | null {
+  if (targetPriceSubCents <= 0 || priceRows.length === 0) return null;
+  const clampedStart = Math.max(0, Math.min(priceRows.length - 1, visibleStartIdx));
+  const clampedEnd = Math.max(clampedStart, Math.min(priceRows.length - 1, visibleEndIdx));
+  const topVisiblePrice = priceRows[clampedStart]!;
+  const bottomVisiblePrice = priceRows[clampedEnd]!;
+  if (targetPriceSubCents > topVisiblePrice) return 'above';
+  if (targetPriceSubCents < bottomVisiblePrice) return 'below';
+  return null;
+}

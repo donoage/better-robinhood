@@ -1,4 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   EQUITY_MIN_TICKS,
   computeNotionalCents,
@@ -22,6 +29,7 @@ import {
 } from '@better-robinhood/shared';
 import {
   AlertTriangle,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock,
@@ -55,6 +63,11 @@ const EQUITY_TIF_OPTIONS: readonly CockpitSelectOption<EquityTimeInForce>[] = [
   { value: 'gtc', label: 'Good Til Cancel (GTC)' },
 ];
 
+export interface EquityTicketHandle {
+  triggerPrimarySubmit: () => void;
+  cancelPendingConfirm: () => boolean;
+}
+
 export interface EquityTicketProps {
   snapshot: CockpitSnapshot | null;
   symbol: string;
@@ -69,19 +82,29 @@ export interface EquityTicketProps {
 
 const SHARE_PRESETS = [1, 5, 10, 25, 100] as const;
 const DOLLAR_PRESETS = [100, 500, 1000, 2500] as const;
+const SELL_PCT_PRESETS = [
+  { label: '25%', pct: 0.25 },
+  { label: '50%', pct: 0.5 },
+  { label: '75%', pct: 0.75 },
+  { label: 'All', pct: 1 },
+] as const;
 
-export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
-  ({
-    snapshot,
-    symbol,
-    spotSubCents,
-    position,
-    safetyMode,
-    isFrozenQuotes,
-    isLiveMode,
-    onSubmitEquityOrder,
-    onToggleTradingMode,
-  }) => {
+export const EquityTicket = React.memo(
+  React.forwardRef<EquityTicketHandle, EquityTicketProps>(
+    (
+      {
+        snapshot,
+        symbol,
+        spotSubCents,
+        position,
+        safetyMode,
+        isFrozenQuotes,
+        isLiveMode,
+        onSubmitEquityOrder,
+        onToggleTradingMode,
+      },
+      ref,
+    ) => {
   const privacyMode = usePrivacyMode();
   const sym = symbol.trim().toUpperCase();
   const [side, setSide] = useState<OptionSide>('buy');
@@ -125,6 +148,39 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
   const [previewEval, setPreviewEval] = useState<GuardEvaluation | null>(null);
   const [showL2, setShowL2] = useState(false);
   const [l2Book, setL2Book] = useState<EquityPriceBookSnapshot | null>(null);
+  const userEditedMarketHoursRef = useRef<boolean>(false);
+  const lastSessionSymRef = useRef<string | null>(null);
+  const qtyBeforeEditRef = useRef<string>('10');
+  const dollarBeforeEditRef = useRef<string>('500');
+  const limitBeforeEditRef = useRef<number>(0);
+  const stopBeforeEditRef = useRef<number>(0);
+  const cancelLimitOnBlurRef = useRef<boolean>(false);
+  const cancelStopOnBlurRef = useRef<boolean>(false);
+  const [kbdConfirmWaiting, setKbdConfirmWaiting] = useState(false);
+  const kbdConfirmWaitingRef = useRef(false);
+  const kbdConfirmTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearKbdConfirm = useCallback(() => {
+    if (kbdConfirmTimerRef.current !== null) {
+      clearTimeout(kbdConfirmTimerRef.current);
+      kbdConfirmTimerRef.current = null;
+    }
+    kbdConfirmWaitingRef.current = false;
+    setKbdConfirmWaiting(false);
+  }, []);
+
+  const armKbdConfirm = useCallback(() => {
+    clearKbdConfirm();
+    kbdConfirmWaitingRef.current = true;
+    setKbdConfirmWaiting(true);
+    kbdConfirmTimerRef.current = setTimeout(() => {
+      kbdConfirmTimerRef.current = null;
+      kbdConfirmWaitingRef.current = false;
+      setKbdConfirmWaiting(false);
+    }, 8_000);
+  }, [clearKbdConfirm]);
+
+  useEffect(() => () => clearKbdConfirm(), [clearKbdConfirm]);
 
   const isSim = Boolean(snapshot?.isSimServer);
 
@@ -155,15 +211,34 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
     [serverNowMinuteMs],
   );
 
-  // Sync default marketHours with current session when symbol changes
+  // Sync default marketHours with current session when symbol changes (respecting manual selection)
   useEffect(() => {
+    if (lastSessionSymRef.current !== sym) {
+      lastSessionSymRef.current = sym;
+      userEditedMarketHoursRef.current = false;
+    }
+    if (userEditedMarketHoursRef.current) return;
     if (session.is24HourSession) setMarketHours('all_day_hours');
     else if (session.isExtendedHours) setMarketHours('extended_hours');
     else setMarketHours('regular_hours');
   }, [sym, session.is24HourSession, session.isExtendedHours]);
 
-  const bidSub = position?.bidSubCents && position.bidSubCents > 0 ? position.bidSubCents : spotSubCents;
-  const askSub = position?.askSubCents && position.askSubCents > 0 ? position.askSubCents : spotSubCents;
+  const activeL2Book =
+    l2Book && l2Book.symbol.trim().toUpperCase() === sym ? l2Book : null;
+  const l2BidSub = activeL2Book?.bids?.[0]?.priceSubCents ?? 0;
+  const l2AskSub = activeL2Book?.asks?.[0]?.priceSubCents ?? 0;
+  const bidSub =
+    l2BidSub > 0
+      ? l2BidSub
+      : position?.bidSubCents && position.bidSubCents > 0
+        ? position.bidSubCents
+        : spotSubCents;
+  const askSub =
+    l2AskSub > 0
+      ? l2AskSub
+      : position?.askSubCents && position.askSubCents > 0
+        ? position.askSubCents
+        : spotSubCents;
   const midSub = useMemo(
     () => computeSideFavorableMidSubCents(side, bidSub, askSub, EQUITY_MIN_TICKS, spotSubCents),
     [side, bidSub, askSub, spotSubCents],
@@ -398,7 +473,7 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
   const sizingInputKey = sizingMode === 'dollars' ? dollarText : qtyText;
   const equitySubmitKey = `${activeAccountNumber}:${sym}:${side}:${effectiveOrderType}:${sizingMode}:${sizingInputKey}:${requiresLimitPrice ? displayLimitSubCents : 0}:${requiresStopPrice ? displayStopSubCents : 0}:${marketHours}:${timeInForce}:${ackCollarOverride ? 1 : 0}`;
 
-  const handleSubmit = async () => {
+  const handleSubmit = useCallback(async () => {
     const intent = buildIntent();
     if (!intent || submittingRef.current) return;
     if (
@@ -426,32 +501,139 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
       if (ok) {
         refIdRef.current = null;
         setAckCollarOverride(false);
+        clearKbdConfirm();
       }
     } finally {
       submittingRef.current = false;
       setSubmitting(false);
     }
-  };
+  }, [
+    buildIntent,
+    requiresLimitPrice,
+    requiresStopPrice,
+    limitPriceSubCents,
+    stopPriceSubCents,
+    updateLimitPrice,
+    updateStopPrice,
+    equitySubmitKey,
+    onSubmitEquityOrder,
+    clearKbdConfirm,
+  ]);
+
+  const submitDisabled =
+    !isLiveMode ||
+    !isAccountTradable ||
+    !hasPlaceEquityCap ||
+    isFrozenQuotes ||
+    submitting ||
+    estShares <= 0 ||
+    missingRequiredPrice ||
+    blockingChecks.length > 0;
+
+  // Clear pending keyboard confirm whenever order key or safety mode shifts
+  useEffect(() => {
+    clearKbdConfirm();
+  }, [equitySubmitKey, safetyMode, isLiveMode, clearKbdConfirm]);
+
+  const triggerPrimarySubmit = useCallback(() => {
+    if (submitDisabled || submittingRef.current) return;
+    const requireTwoStepKbd =
+      safetyMode !== 'ARMED_ONE_CLICK' ||
+      (side === 'buy' && (orderType === 'market' || sizingMode === 'dollars'));
+    if (requireTwoStepKbd) {
+      if (kbdConfirmWaitingRef.current) {
+        clearKbdConfirm();
+        void handleSubmit();
+      } else {
+        armKbdConfirm();
+      }
+    } else {
+      void handleSubmit();
+    }
+  }, [
+    submitDisabled,
+    safetyMode,
+    side,
+    orderType,
+    sizingMode,
+    clearKbdConfirm,
+    armKbdConfirm,
+    handleSubmit,
+  ]);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      triggerPrimarySubmit,
+      cancelPendingConfirm: () => {
+        if (!kbdConfirmWaitingRef.current) return false;
+        clearKbdConfirm();
+        return true;
+      },
+    }),
+    [triggerPrimarySubmit, clearKbdConfirm],
+  );
 
   const handleMax = () => {
+    if (sizingMode === 'dollars') {
+      if (side === 'sell') {
+        if (availableShares <= 0 || effectiveRefPriceSub <= 0) {
+          setDollarText('0');
+          return;
+        }
+        const maxCents = computeNotionalCents(effectiveRefPriceSub, availableShares, 1);
+        setDollarText(maxCents > 0 ? (maxCents / 100).toFixed(2) : '0');
+      } else {
+        if (eqBpCents <= 0) {
+          setDollarText('0');
+          return;
+        }
+        setDollarText((eqBpCents / 100).toFixed(2));
+      }
+      return;
+    }
     if (side === 'sell') {
-      setSizingMode('shares');
+      if (availableShares <= 0) {
+        setQtyText('0');
+        return;
+      }
       setQtyText(String(Number(availableShares.toFixed(4))));
     } else if (effectiveRefPriceSub > 0 && eqBpCents > 0) {
       const maxSh = Math.floor((eqBpCents * 100) / effectiveRefPriceSub);
-      setSizingMode('shares');
-      setQtyText(String(Math.max(1, maxSh)));
+      setQtyText(String(Math.max(0, maxSh)));
+    } else {
+      setQtyText('0');
     }
   };
+
+  const sellRealizedPnl = useMemo(() => {
+    if (
+      side !== 'sell' ||
+      !position ||
+      position.averageCostSubCents <= 0 ||
+      estShares <= 0 ||
+      effectiveRefPriceSub <= 0
+    ) {
+      return null;
+    }
+    const sellQty = Math.min(estShares, position.quantity > 0 ? position.quantity : estShares);
+    const perShareSub = effectiveRefPriceSub - position.averageCostSubCents;
+    const pnlCents = Math.round((perShareSub * sellQty) / 100);
+    const pnlPct = (perShareSub / position.averageCostSubCents) * 100;
+    return {
+      sellQty,
+      avgSub: position.averageCostSubCents,
+      exitSub: effectiveRefPriceSub,
+      pnlCents,
+      pnlPct,
+    };
+  }, [side, position, estShares, effectiveRefPriceSub]);
 
   const sessionPillTone = session.isRegularHours
     ? 'bg-[#26A69A]/15 text-[#33B8AB] border-[#26A69A]/30'
     : session.isExtendedHours || session.is24HourSession
       ? 'bg-[#D4A14B]/15 text-[#E5B869] border-[#D4A14B]/30'
       : 'bg-white/[0.06] text-[#8F95A0] border-white/[0.1]';
-
-  const activeL2Book =
-    l2Book && l2Book.symbol.trim().toUpperCase() === sym ? l2Book : null;
 
   const submitLabel =
     sizingMode === 'dollars'
@@ -465,7 +647,10 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
         }`;
 
   return (
-    <div className="flex flex-col gap-2.5 px-3 py-2.5 text-xs select-none" data-equity-ticket="true">
+    <div
+      className="flex flex-col gap-2.5 px-3 py-2.5 text-xs select-none"
+      data-equity-ticket="true"
+    >
       {/* Header: Symbol, Live Spot & Equity Session Badge */}
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
@@ -630,7 +815,17 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
                 step="any"
                 aria-label="Share quantity"
                 value={qtyText}
+                onFocus={() => {
+                  qtyBeforeEditRef.current = qtyText;
+                }}
                 onChange={(e) => setQtyText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setQtyText(qtyBeforeEditRef.current);
+                    e.currentTarget.blur();
+                  }
+                }}
                 className="flex-1 min-w-0 px-2 py-1.5 rounded bg-[#111214] border border-white/[0.1] font-mono-num text-xs text-center text-[#E8EAEE] focus:outline-none focus:border-[#26A69A]"
               />
               <button
@@ -658,7 +853,17 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
                 step="any"
                 aria-label="Dollar amount"
                 value={dollarText}
+                onFocus={() => {
+                  dollarBeforeEditRef.current = dollarText;
+                }}
                 onChange={(e) => setDollarText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setDollarText(dollarBeforeEditRef.current);
+                    e.currentTarget.blur();
+                  }
+                }}
                 className="flex-1 min-w-0 bg-transparent font-mono-num text-xs text-[#E8EAEE] focus:outline-none"
               />
               <span className="font-mono-num text-2xs text-[#8F95A0]">
@@ -668,48 +873,121 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
           )}
         </div>
 
-        {/* Quick Presets */}
-        <div className="grid grid-cols-5 gap-1">
-          {sizingMode === 'shares'
-            ? SHARE_PRESETS.map((n) => (
+        {/* Quick Presets (Sell % close presets when holding shares) */}
+        {side === 'sell' && availableShares > 0 ? (
+          <div className="grid grid-cols-4 gap-1" data-testid="equity-sell-pct-presets">
+            {SELL_PCT_PRESETS.map(({ label, pct }) => {
+              if (sizingMode === 'dollars' && effectiveRefPriceSub > 0) {
+                const maxSellCents = computeNotionalCents(effectiveRefPriceSub, availableShares, 1);
+                const targetCents = Math.round(maxSellCents * pct);
+                const isSelected = Math.abs(parsedNotionalCents - targetCents) <= 1;
+                return (
+                  <button
+                    key={label}
+                    type="button"
+                    onClick={() => setDollarText((targetCents / 100).toFixed(2))}
+                    className={`py-1 rounded font-mono-num text-2xs border transition-colors ${
+                      isSelected
+                        ? 'bg-[#D1594D]/20 border-[#D1594D]/50 text-[#EDA199] font-semibold'
+                        : 'bg-[#181A1E] border-white/[0.07] text-[#8F95A0] hover:text-[#E8EAEE]'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              }
+              const targetShares = Number((availableShares * pct).toFixed(4));
+              const isSelected = Math.abs(parsedShares - targetShares) < 1e-4;
+              return (
                 <button
-                  key={n}
+                  key={label}
                   type="button"
-                  onClick={() => setQtyText(String(n))}
+                  onClick={() => {
+                    setSizingMode('shares');
+                    setQtyText(String(targetShares));
+                  }}
                   className={`py-1 rounded font-mono-num text-2xs border transition-colors ${
-                    parsedShares === n
-                      ? 'bg-[#26A69A]/20 border-[#26A69A]/50 text-[#33B8AB]'
+                    isSelected
+                      ? 'bg-[#D1594D]/20 border-[#D1594D]/50 text-[#EDA199] font-semibold'
                       : 'bg-[#181A1E] border-white/[0.07] text-[#8F95A0] hover:text-[#E8EAEE]'
                   }`}
                 >
-                  {n}
+                  {label}
                 </button>
-              ))
-            : [
-                ...DOLLAR_PRESETS.map((d) => (
+              );
+            })}
+          </div>
+        ) : (
+          <div className="grid grid-cols-5 gap-1">
+            {sizingMode === 'shares'
+              ? SHARE_PRESETS.map((n) => (
                   <button
-                    key={d}
+                    key={n}
                     type="button"
-                    onClick={() => setDollarText(String(d))}
+                    onClick={() => setQtyText(String(n))}
                     className={`py-1 rounded font-mono-num text-2xs border transition-colors ${
-                      parsedNotionalCents === d * 100
+                      parsedShares === n
                         ? 'bg-[#26A69A]/20 border-[#26A69A]/50 text-[#33B8AB]'
                         : 'bg-[#181A1E] border-white/[0.07] text-[#8F95A0] hover:text-[#E8EAEE]'
                     }`}
                   >
-                    ${d}
+                    {n}
                   </button>
-                )),
-                <button
-                  key="all"
-                  type="button"
-                  onClick={handleMax}
-                  className="py-1 rounded font-mono-num text-2xs border bg-[#181A1E] border-white/[0.07] text-[#8F95A0] hover:text-[#E8EAEE]"
-                >
-                  Max
-                </button>,
-              ]}
-        </div>
+                ))
+              : [
+                  ...DOLLAR_PRESETS.map((d) => (
+                    <button
+                      key={d}
+                      type="button"
+                      onClick={() => setDollarText(String(d))}
+                      className={`py-1 rounded font-mono-num text-2xs border transition-colors ${
+                        parsedNotionalCents === d * 100
+                          ? 'bg-[#26A69A]/20 border-[#26A69A]/50 text-[#33B8AB]'
+                          : 'bg-[#181A1E] border-white/[0.07] text-[#8F95A0] hover:text-[#E8EAEE]'
+                      }`}
+                    >
+                      ${d}
+                    </button>
+                  )),
+                  <button
+                    key="all"
+                    type="button"
+                    onClick={handleMax}
+                    className="py-1 rounded font-mono-num text-2xs border bg-[#181A1E] border-white/[0.07] text-[#8F95A0] hover:text-[#E8EAEE]"
+                  >
+                    Max
+                  </button>,
+                ]}
+          </div>
+        )}
+
+        {/* Est. Realized P&L Strip when Selling Held Shares */}
+        {sellRealizedPnl && (
+          <div
+            data-testid="equity-close-pnl-preview"
+            className="px-2 py-1 rounded bg-[#181A1E] border border-white/[0.07] flex items-center justify-between gap-2 font-mono-num text-2xs"
+          >
+            <span className="text-[#8F95A0] truncate">
+              Est. Realized P&amp;L · Avg {formatSubCentsDisplay(sellRealizedPnl.avgSub)} →{' '}
+              {formatSubCentsDisplay(sellRealizedPnl.exitSub)}
+            </span>
+            <span
+              className={`font-bold shrink-0 ${
+                sellRealizedPnl.pnlCents > 0
+                  ? 'text-[#33B8AB]'
+                  : sellRealizedPnl.pnlCents < 0
+                    ? 'text-[#E06D61]'
+                    : 'text-[#C6CCD5]'
+              }`}
+            >
+              {privacyMode
+                ? PRIVACY_MASK_AMOUNT
+                : formatCentsDisplay(sellRealizedPnl.pnlCents, true)}{' '}
+              ({sellRealizedPnl.pnlPct >= 0 ? '+' : ''}
+              {sellRealizedPnl.pnlPct.toFixed(1)}%)
+            </span>
+          </div>
+        )}
       </div>
 
       {/* Limit Price Controls (Limit / Stop-Limit) */}
@@ -754,6 +1032,10 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
               step="any"
               aria-label="Equity limit price"
               value={limitPriceDraft}
+              onFocus={() => {
+                cancelLimitOnBlurRef.current = false;
+                limitBeforeEditRef.current = limitPriceSubCents;
+              }}
               onChange={(e) => {
                 const raw = e.target.value;
                 setLimitPriceDraft(raw);
@@ -768,8 +1050,21 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
                 }
               }}
               onBlur={() => {
+                if (cancelLimitOnBlurRef.current) {
+                  cancelLimitOnBlurRef.current = false;
+                  updateLimitPrice(limitBeforeEditRef.current);
+                  return;
+                }
                 if (limitPriceSubCents > 0) {
                   updateLimitPrice(roundToTick(limitPriceSubCents, EQUITY_MIN_TICKS, 'nearest'));
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  cancelLimitOnBlurRef.current = true;
+                  updateLimitPrice(limitBeforeEditRef.current);
+                  e.currentTarget.blur();
                 }
               }}
               className="flex-1 min-w-0 px-2 py-1.5 rounded bg-[#111214] border border-white/[0.1] font-mono-num text-xs text-center text-[#E8EAEE] focus:outline-none focus:border-[#26A69A]"
@@ -802,6 +1097,10 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
               step="any"
               aria-label="Equity stop price"
               value={stopPriceDraft}
+              onFocus={() => {
+                cancelStopOnBlurRef.current = false;
+                stopBeforeEditRef.current = stopPriceSubCents;
+              }}
               onChange={(e) => {
                 const raw = e.target.value;
                 setStopPriceDraft(raw);
@@ -816,8 +1115,21 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
                 }
               }}
               onBlur={() => {
+                if (cancelStopOnBlurRef.current) {
+                  cancelStopOnBlurRef.current = false;
+                  updateStopPrice(stopBeforeEditRef.current);
+                  return;
+                }
                 if (stopPriceSubCents > 0) {
                   updateStopPrice(roundToTick(stopPriceSubCents, EQUITY_MIN_TICKS, 'nearest'));
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  cancelStopOnBlurRef.current = true;
+                  updateStopPrice(stopBeforeEditRef.current);
+                  e.currentTarget.blur();
                 }
               }}
               className="flex-1 min-w-0 px-2 py-1.5 rounded bg-[#111214] border border-white/[0.1] font-mono-num text-xs text-center text-[#E8EAEE] focus:outline-none focus:border-[#D4A14B]"
@@ -848,7 +1160,10 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
             aria-labelledby="equity-ticket-session-label"
             value={marketHours}
             options={EQUITY_SESSION_OPTIONS}
-            onChange={setMarketHours}
+            onChange={(next) => {
+              userEditedMarketHoursRef.current = true;
+              setMarketHours(next);
+            }}
             size="sm"
             mono
             triggerClassName="w-full !h-[26px] !text-2xs"
@@ -990,7 +1305,16 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
       {/* Primary Submit */}
       <HoldConfirmButton
         key={equitySubmitKey}
-        label={submitLabel}
+        label={
+          kbdConfirmWaiting ? (
+            <span className="inline-flex items-center gap-1">
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              <span>⌘↵ Confirm {submitLabel}</span>
+            </span>
+          ) : (
+            submitLabel
+          )
+        }
         tone={side === 'buy' ? 'emerald' : 'crimson'}
         mode={safetyMode}
         requireHoldEvenWhenOneClick={
@@ -999,16 +1323,7 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
         holdDurationMs={
           side === 'buy' && (orderType === 'market' || sizingMode === 'dollars') ? 220 : 160
         }
-        disabled={
-          !isLiveMode ||
-          !isAccountTradable ||
-          !hasPlaceEquityCap ||
-          isFrozenQuotes ||
-          submitting ||
-          estShares <= 0 ||
-          missingRequiredPrice ||
-          blockingChecks.length > 0
-        }
+        disabled={submitDisabled}
         disabledTitle={
           !isAccountTradable
             ? 'Switch to an Agentic account to route equity orders'
@@ -1028,7 +1343,8 @@ export const EquityTicket: React.FC<EquityTicketProps> = React.memo(
       />
     </div>
   );
-  },
+    },
+  ),
   (prev, next) => {
     for (const k of Object.keys(prev) as Array<keyof EquityTicketProps>) {
       if (k === 'snapshot') continue;

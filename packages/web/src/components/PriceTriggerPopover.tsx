@@ -12,6 +12,7 @@ import {
   type PriceTrigger,
   type TriggerCondition,
   type TriggerExitStyle,
+  type TriggerPriceBasis,
 } from '@better-robinhood/shared';
 import { AlertTriangle, Crosshair, Minus, Plus, ShieldAlert, Trash2, X, Zap } from 'lucide-react';
 import { formatContractLabel, formatSubCentsPlain } from '../utils/format';
@@ -41,6 +42,21 @@ type TriggerMode = 'oco' | 'trail' | 'single';
 const PCT_PRESETS = [0.5, 1, 2] as const;
 const OPTION_TP_PCT_PRESETS_LONG = [25, 50, 100] as const;
 const OPTION_TP_PCT_PRESETS_SHORT = [25, 50, 75] as const;
+const OPTION_SL_PCT_PRESETS = [20, 30, 50] as const;
+const OPTION_OCO_PAIRS_LONG = [
+  { label: '+50% / -25%', tpPct: 50, slPct: 25 },
+  { label: '+100% / -30%', tpPct: 100, slPct: 30 },
+] as const;
+const OPTION_OCO_PAIRS_SHORT = [
+  { label: '-50% / +25%', tpPct: 50, slPct: 25 },
+  { label: '-75% / +30%', tpPct: 75, slPct: 30 },
+] as const;
+const EXIT_PERCENT_OPTIONS = [25, 50, 75, 100] as const;
+const CONFIRM_TICKS_OPTIONS = [
+  { value: 1 as const, label: '1st', title: 'Fire immediately on 1st touch' },
+  { value: 2 as const, label: '2 Ticks', title: 'Require 2 consecutive ticks past level' },
+  { value: 3 as const, label: '3 Ticks', title: 'Require 3 consecutive ticks past level' },
+] as const;
 const INDEX_OPTION_SYMBOLS = new Set<string>([
   'SPX',
   'SPXW',
@@ -91,14 +107,25 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
   onClose,
 }) => {
   const privacyMode = usePrivacyMode();
+  const isShort = position.positionType === 'short';
   // Long Call or Short Put profits when underlying rises (bullish);
   // Long Put or Short Call profits when underlying falls (bearish).
   const bullishExposure =
     (position.positionType === 'long' && position.optionType === 'call') ||
     (position.positionType === 'short' && position.optionType === 'put');
 
-  const tpCondition: TriggerCondition = bullishExposure ? 'GTE' : 'LTE';
-  const slCondition: TriggerCondition = bullishExposure ? 'LTE' : 'GTE';
+  const optionMarkSubCents =
+    position.markSubCents > 0
+      ? position.markSubCents
+      : position.bidSubCents > 0 && position.askSubCents > 0
+        ? Math.round((position.bidSubCents + position.askSubCents) / 2)
+        : 0;
+  const optionTickSubCents = getTickForPrice(
+    Math.max(100, optionMarkSubCents),
+    position.minTicks,
+  );
+  const avgCostSubCents =
+    position.averageCostPerShareSubCents > 0 ? position.averageCostPerShareSubCents : null;
 
   const spotDollars =
     underlyingPriceSubCents && underlyingPriceSubCents > 0
@@ -106,12 +133,51 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
       : null;
 
   const hasPickedTarget = Boolean(initialTargetSubCents && initialTargetSubCents > 0);
+  const initialBasis: TriggerPriceBasis = 'UNDERLYING';
+
+  const computeBasisDefaults = (basis: TriggerPriceBasis) => {
+    if (basis === 'OPTION_MARK') {
+      if (optionMarkSubCents <= 0) {
+        return { tp: '', sl: '', single: '' };
+      }
+      const tpSc = isShort
+        ? Math.max(100, Math.round(optionMarkSubCents * 0.5))
+        : Math.round(optionMarkSubCents * 1.5);
+      const slSc = isShort
+        ? Math.round(optionMarkSubCents * 1.3)
+        : Math.max(100, Math.round(optionMarkSubCents * 0.7));
+      const singleSc = isShort
+        ? Math.max(100, Math.round(optionMarkSubCents * 0.75))
+        : Math.round(optionMarkSubCents * 1.25);
+      return {
+        tp: subCentsToInput(tpSc),
+        sl: subCentsToInput(slSc),
+        single: subCentsToInput(singleSc),
+      };
+    }
+    if (!spotDollars) {
+      return { tp: '', sl: '', single: '' };
+    }
+    return {
+      tp: (spotDollars * (bullishExposure ? 1.01 : 0.99)).toFixed(2),
+      sl: (spotDollars * (bullishExposure ? 0.99 : 1.01)).toFixed(2),
+      single: (spotDollars * (bullishExposure ? 1.01 : 0.99)).toFixed(2),
+    };
+  };
+
+  const [priceBasis, setPriceBasis] = useState<TriggerPriceBasis>(initialBasis);
+  const activeProfitsOnRise = priceBasis === 'OPTION_MARK' ? !isShort : bullishExposure;
+  const tpCondition: TriggerCondition = activeProfitsOnRise ? 'GTE' : 'LTE';
+  const slCondition: TriggerCondition = activeProfitsOnRise ? 'LTE' : 'GTE';
+
   const pickedCondition: TriggerCondition =
     hasPickedTarget && underlyingPriceSubCents && underlyingPriceSubCents > 0
       ? initialTargetSubCents! >= underlyingPriceSubCents
         ? 'GTE'
         : 'LTE'
-      : tpCondition;
+      : bullishExposure
+        ? 'GTE'
+        : 'LTE';
 
   const [triggerMode, setTriggerMode] = useState<TriggerMode>(hasPickedTarget ? 'single' : 'oco');
   const [singleCondition, setSingleCondition] = useState<TriggerCondition>(pickedCondition);
@@ -119,23 +185,18 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
     if (hasPickedTarget) {
       return subCentsToInput(initialTargetSubCents!);
     }
-    if (!spotDollars) return '';
-    const mult = tpCondition === 'GTE' ? 1.01 : 0.99;
-    return (spotDollars * mult).toFixed(2);
+    return computeBasisDefaults(initialBasis).single;
   });
-  const [tpStr, setTpStr] = useState<string>(() => {
-    if (!spotDollars) return '';
-    const mult = bullishExposure ? 1.01 : 0.99;
-    return (spotDollars * mult).toFixed(2);
+  const [tpStr, setTpStr] = useState<string>(() => computeBasisDefaults(initialBasis).tp);
+  const [slStr, setSlStr] = useState<string>(() => computeBasisDefaults(initialBasis).sl);
+  const touchedRef = useRef<{ tp: boolean; sl: boolean; single: boolean }>({
+    tp: false,
+    sl: false,
+    single: hasPickedTarget,
   });
-  const [slStr, setSlStr] = useState<string>(() => {
-    if (!spotDollars) return '';
-    const mult = bullishExposure ? 0.99 : 1.01;
-    return (spotDollars * mult).toFixed(2);
-  });
-  const [exitPercent, setExitPercent] = useState<50 | 100>(100);
+  const [exitPercent, setExitPercent] = useState<25 | 50 | 75 | 100>(100);
   const [exitStyle, setExitStyle] = useState<TriggerExitStyle>('SMART');
-  const [confirmTicks, setConfirmTicks] = useState<1 | 2>(1);
+  const [confirmTicks, setConfirmTicks] = useState<1 | 2 | 3>(1);
   const [trailUnit, setTrailUnit] = useState<TrailUnit>('percent');
   const [trailPercentInput, setTrailPercentInput] = useState<string>('10');
   const [trailDollarInput, setTrailDollarInput] = useState<string>('0.15');
@@ -143,9 +204,21 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef<boolean>(false);
   const [cancellingId, setCancellingId] = useState<string | null>(null);
+  const [cancellingGroupId, setCancellingGroupId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const primaryInputRef = useRef<HTMLInputElement | null>(null);
 
   const underlyingQuoteSymbol = resolveIndexQuoteSymbol(position.symbol);
+  const activeRefSubCents =
+    priceBasis === 'OPTION_MARK'
+      ? optionMarkSubCents > 0
+        ? optionMarkSubCents
+        : null
+      : underlyingPriceSubCents && underlyingPriceSubCents > 0
+        ? underlyingPriceSubCents
+        : null;
+  const activeBasisLabel = priceBasis === 'OPTION_MARK' ? 'Option Mark' : underlyingQuoteSymbol;
   const isIndexOption = INDEX_OPTION_SYMBOLS.has(position.symbol.trim().toUpperCase());
   const marketHoursInfo = useMemo(() => {
     const nowMs = Date.now();
@@ -169,6 +242,9 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
   useEffect(() => {
     const prevFocus =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const frame = requestAnimationFrame(() => {
+      (primaryInputRef.current ?? dialogRef.current)?.focus();
+    });
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -178,12 +254,48 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => {
+      cancelAnimationFrame(frame);
       window.removeEventListener('keydown', onKey);
       if (prevFocus && document.contains(prevFocus)) {
         prevFocus.focus();
       }
     };
   }, []);
+
+  // Hydrate untouched empty inputs when spotDollars or optionMarkSubCents first arrives
+  useEffect(() => {
+    const defaults = computeBasisDefaults(priceBasis);
+    if (!touchedRef.current.tp && tpStr === '' && defaults.tp) {
+      setTpStr(defaults.tp);
+    }
+    if (!touchedRef.current.sl && slStr === '' && defaults.sl) {
+      setSlStr(defaults.sl);
+    }
+    if (!touchedRef.current.single && singleTargetStr === '' && defaults.single) {
+      setSingleTargetStr(defaults.single);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [priceBasis, spotDollars, optionMarkSubCents]);
+
+  const handleSelectPriceBasis = (nextBasis: TriggerPriceBasis) => {
+    if (nextBasis === priceBasis) return;
+    setPriceBasis(nextBasis);
+    touchedRef.current = { tp: false, sl: false, single: false };
+    const defaults = computeBasisDefaults(nextBasis);
+    setTpStr(defaults.tp);
+    setSlStr(defaults.sl);
+    setSingleTargetStr(defaults.single);
+    setSingleCondition(
+      nextBasis === 'OPTION_MARK'
+        ? isShort
+          ? 'LTE'
+          : 'GTE'
+        : bullishExposure
+          ? 'GTE'
+          : 'LTE',
+    );
+    setErrorMsg(null);
+  };
 
   const contractLabel = formatContractLabel({
     symbol: position.symbol,
@@ -206,18 +318,6 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
   const tpSubCents = safeParsePrice(tpStr);
   const slSubCents = safeParsePrice(slStr);
   const singleSubCents = safeParsePrice(singleTargetStr);
-
-  const isShort = position.positionType === 'short';
-  const optionMarkSubCents =
-    position.markSubCents > 0
-      ? position.markSubCents
-      : position.bidSubCents > 0 && position.askSubCents > 0
-        ? Math.round((position.bidSubCents + position.askSubCents) / 2)
-        : 0;
-  const optionTickSubCents = getTickForPrice(
-    Math.max(100, optionMarkSubCents),
-    position.minTicks,
-  );
 
   const parsedTrailPercentBps = useMemo(() => {
     const trimmed = trailPercentInput.trim().replace(/%$/, '');
@@ -298,48 +398,48 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
 
     if (triggerMode === 'single') {
       if (singleTargetStr.trim().length > 0 && singleSubCents === null) {
-        return `Enter a valid positive ${underlyingQuoteSymbol} target price.`;
+        return `Enter a valid positive ${activeBasisLabel} target price.`;
       }
-      if (!singleSubCents || !underlyingPriceSubCents || underlyingPriceSubCents <= 0) return null;
+      if (!singleSubCents || !activeRefSubCents || activeRefSubCents <= 0) return null;
       const breached =
-        (singleCondition === 'GTE' && underlyingPriceSubCents >= singleSubCents) ||
-        (singleCondition === 'LTE' && underlyingPriceSubCents <= singleSubCents);
+        (singleCondition === 'GTE' && activeRefSubCents >= singleSubCents) ||
+        (singleCondition === 'LTE' && activeRefSubCents <= singleSubCents);
       return breached
-        ? `Target (${underlyingQuoteSymbol} ${singleCondition === 'GTE' ? '≥' : '≤'} $${subCentsToInput(singleSubCents)}) is already crossed at spot $${subCentsToInput(underlyingPriceSubCents)}.`
+        ? `Target (${activeBasisLabel} ${singleCondition === 'GTE' ? '≥' : '≤'} $${subCentsToInput(singleSubCents)}) is already crossed at ${priceBasis === 'OPTION_MARK' ? 'mark' : 'spot'} $${subCentsToInput(activeRefSubCents)}.`
         : null;
     }
 
     if (tpStr.trim().length > 0 && tpSubCents === null) {
-      return `Enter a valid positive ${underlyingQuoteSymbol} Take Profit price (or leave blank).`;
+      return `Enter a valid positive ${activeBasisLabel} Take Profit price (or leave blank).`;
     }
     if (slStr.trim().length > 0 && slSubCents === null) {
-      return `Enter a valid positive ${underlyingQuoteSymbol} Stop Loss price (or leave blank).`;
+      return `Enter a valid positive ${activeBasisLabel} Stop Loss price (or leave blank).`;
     }
 
     if (tpSubCents !== null && slSubCents !== null) {
-      if (bullishExposure && tpSubCents <= slSubCents) {
-        return `Invalid bullish OCO bracket: Take Profit ($${subCentsToInput(tpSubCents)}) must be above Stop Loss ($${subCentsToInput(slSubCents)}).`;
+      if (activeProfitsOnRise && tpSubCents <= slSubCents) {
+        return `Invalid OCO bracket: Take Profit ($${subCentsToInput(tpSubCents)}) must be above Stop Loss ($${subCentsToInput(slSubCents)}).`;
       }
-      if (!bullishExposure && tpSubCents >= slSubCents) {
-        return `Invalid bearish OCO bracket: Take Profit ($${subCentsToInput(tpSubCents)}) must be below Stop Loss ($${subCentsToInput(slSubCents)}).`;
+      if (!activeProfitsOnRise && tpSubCents >= slSubCents) {
+        return `Invalid OCO bracket: Take Profit ($${subCentsToInput(tpSubCents)}) must be below Stop Loss ($${subCentsToInput(slSubCents)}).`;
       }
     }
 
-    if (!underlyingPriceSubCents || underlyingPriceSubCents <= 0) return null;
+    if (!activeRefSubCents || activeRefSubCents <= 0) return null;
     if (tpSubCents) {
       const breached =
-        (tpCondition === 'GTE' && underlyingPriceSubCents >= tpSubCents) ||
-        (tpCondition === 'LTE' && underlyingPriceSubCents <= tpSubCents);
+        (tpCondition === 'GTE' && activeRefSubCents >= tpSubCents) ||
+        (tpCondition === 'LTE' && activeRefSubCents <= tpSubCents);
       if (breached) {
-        return `Take Profit (${underlyingQuoteSymbol} ${tpCondition === 'GTE' ? '≥' : '≤'} $${subCentsToInput(tpSubCents)}) is already met at spot $${subCentsToInput(underlyingPriceSubCents)}.`;
+        return `Take Profit (${activeBasisLabel} ${tpCondition === 'GTE' ? '≥' : '≤'} $${subCentsToInput(tpSubCents)}) is already met at ${priceBasis === 'OPTION_MARK' ? 'mark' : 'spot'} $${subCentsToInput(activeRefSubCents)}.`;
       }
     }
     if (slSubCents) {
       const breached =
-        (slCondition === 'GTE' && underlyingPriceSubCents >= slSubCents) ||
-        (slCondition === 'LTE' && underlyingPriceSubCents <= slSubCents);
+        (slCondition === 'GTE' && activeRefSubCents >= slSubCents) ||
+        (slCondition === 'LTE' && activeRefSubCents <= slSubCents);
       if (breached) {
-        return `Stop Loss (${underlyingQuoteSymbol} ${slCondition === 'GTE' ? '≥' : '≤'} $${subCentsToInput(slSubCents)}) is already met at spot $${subCentsToInput(underlyingPriceSubCents)}.`;
+        return `Stop Loss (${activeBasisLabel} ${slCondition === 'GTE' ? '≥' : '≤'} $${subCentsToInput(slSubCents)}) is already met at ${priceBasis === 'OPTION_MARK' ? 'mark' : 'spot'} $${subCentsToInput(activeRefSubCents)}.`;
       }
     }
     return null;
@@ -353,8 +453,10 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
     trailTpStr,
     parsedTrailTpSubCents,
     isShort,
-    underlyingPriceSubCents,
-    underlyingQuoteSymbol,
+    priceBasis,
+    activeRefSubCents,
+    activeBasisLabel,
+    activeProfitsOnRise,
     triggerMode,
     singleTargetStr,
     singleSubCents,
@@ -365,20 +467,64 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
     slSubCents,
     tpCondition,
     slCondition,
-    bullishExposure,
   ]);
 
   const applyPreset = (target: 'tp' | 'sl' | 'single', pctMagnitude: number) => {
+    if (priceBasis === 'OPTION_MARK') {
+      if (optionMarkSubCents <= 0) return;
+      if (target === 'tp') {
+        const mult = isShort ? 1 - pctMagnitude / 100 : 1 + pctMagnitude / 100;
+        touchedRef.current.tp = true;
+        setTpStr(subCentsToInput(Math.max(100, Math.round(optionMarkSubCents * mult))));
+      } else if (target === 'sl') {
+        const mult = isShort ? 1 + pctMagnitude / 100 : 1 - pctMagnitude / 100;
+        touchedRef.current.sl = true;
+        setSlStr(subCentsToInput(Math.max(100, Math.round(optionMarkSubCents * mult))));
+      } else {
+        const mult = singleCondition === 'GTE' ? 1 + pctMagnitude / 100 : 1 - pctMagnitude / 100;
+        touchedRef.current.single = true;
+        setSingleTargetStr(subCentsToInput(Math.max(100, Math.round(optionMarkSubCents * mult))));
+      }
+      setErrorMsg(null);
+      return;
+    }
     if (!spotDollars) return;
     if (target === 'tp') {
       const signed = bullishExposure ? pctMagnitude : -pctMagnitude;
+      touchedRef.current.tp = true;
       setTpStr((spotDollars * (1 + signed / 100)).toFixed(2));
     } else if (target === 'sl') {
       const signed = bullishExposure ? -pctMagnitude : pctMagnitude;
+      touchedRef.current.sl = true;
       setSlStr((spotDollars * (1 + signed / 100)).toFixed(2));
     } else {
       const signed = singleCondition === 'GTE' ? pctMagnitude : -pctMagnitude;
+      touchedRef.current.single = true;
       setSingleTargetStr((spotDollars * (1 + signed / 100)).toFixed(2));
+    }
+    setErrorMsg(null);
+  };
+
+  const applyOptionOcoPair = (tpPct: number, slPct: number) => {
+    if (optionMarkSubCents <= 0) return;
+    const tpMult = isShort ? 1 - tpPct / 100 : 1 + tpPct / 100;
+    const slMult = isShort ? 1 + slPct / 100 : 1 - slPct / 100;
+    touchedRef.current.tp = true;
+    touchedRef.current.sl = true;
+    setTpStr(subCentsToInput(Math.max(100, Math.round(optionMarkSubCents * tpMult))));
+    setSlStr(subCentsToInput(Math.max(100, Math.round(optionMarkSubCents * slMult))));
+    setErrorMsg(null);
+  };
+
+  const applyBreakevenPreset = (target: 'sl' | 'single') => {
+    if (!avgCostSubCents) return;
+    const val = subCentsToInput(avgCostSubCents);
+    if (target === 'sl') {
+      touchedRef.current.sl = true;
+      setSlStr(val);
+    } else {
+      touchedRef.current.single = true;
+      setSingleTargetStr(val);
     }
     setErrorMsg(null);
   };
@@ -432,6 +578,7 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
           ? {
               accountNumber: position.accountNumber,
               optionId: position.optionId,
+              priceBasis,
               exitPercent,
               exitStyle,
               confirmTicks,
@@ -442,6 +589,7 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
           : {
               accountNumber: position.accountNumber,
               optionId: position.optionId,
+              priceBasis,
               exitPercent,
               exitStyle,
               confirmTicks,
@@ -465,15 +613,23 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
     }
   };
 
-  const handleCancel = async (triggerId: string, cancelGroup = false) => {
+  const handleCancel = async (
+    triggerId: string,
+    cancelGroup = false,
+    ocoGroupId: string | null = null,
+  ) => {
     setErrorMsg(null);
     setCancellingId(triggerId);
+    if (cancelGroup && ocoGroupId) {
+      setCancellingGroupId(ocoGroupId);
+    }
     try {
       await onCancelTrigger(triggerId, cancelGroup);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to disarm trigger');
     } finally {
       setCancellingId(null);
+      setCancellingGroupId(null);
     }
   };
 
@@ -485,11 +641,17 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
       onClick={onClose}
     >
       <div
-        className="animate-mode-pop w-full max-w-[444px] rounded-[6px] bg-[#141517] border border-white/[0.09] shadow-2xl overflow-hidden text-xs"
+        ref={dialogRef}
+        tabIndex={-1}
+        className="animate-mode-pop w-full max-w-[444px] rounded-[6px] bg-[#141517] border border-white/[0.09] shadow-2xl overflow-hidden text-xs focus:outline-none"
         onClick={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
-        aria-label={`Underlying price triggers for ${contractLabel}`}
+        aria-label={
+          priceBasis === 'OPTION_MARK'
+            ? `Option mark price triggers for ${contractLabel}`
+            : `Underlying price triggers for ${contractLabel}`
+        }
       >
         {/* Header */}
         <div className="px-4 py-3.5 border-b border-white/[0.075] bg-[#181A1E] flex items-center justify-between gap-2">
@@ -592,6 +754,13 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
           )}
 
           {/* Mode Toggle: OCO Bracket vs Trailing Stop (% / $) vs Single Price Trigger */}
+          <form
+            className="space-y-3.5"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (canSubmit) void handleArm();
+            }}
+          >
           <div className="grid grid-cols-3 gap-1 p-1 rounded-[4px] bg-[#181A1E] border border-white/[0.075]">
             <button
               type="button"
@@ -639,6 +808,47 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
               Single Price
             </button>
           </div>
+
+          {/* Price Basis Toggle for OCO Bracket and Single Price modes */}
+          {triggerMode !== 'trail' && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-compact uppercase tracking-wider text-[#858C98] font-semibold">
+                Price Basis
+              </span>
+              <div
+                role="group"
+                aria-label="Trigger price basis"
+                className="inline-flex items-center gap-1 p-0.5 rounded-[4px] bg-[#181A1E] border border-white/[0.075]"
+              >
+                <button
+                  type="button"
+                  data-testid="trigger-basis-option-mark-btn"
+                  aria-pressed={priceBasis === 'OPTION_MARK'}
+                  onClick={() => handleSelectPriceBasis('OPTION_MARK')}
+                  className={`px-2 py-0.5 rounded-[3px] font-mono-num text-compact font-semibold transition-colors ${
+                    priceBasis === 'OPTION_MARK'
+                      ? 'bg-[#E8EAEE] text-[#141517]'
+                      : 'text-[#9AA1AC] hover:text-[#E8EAEE]'
+                  }`}
+                >
+                  Option Mark $
+                </button>
+                <button
+                  type="button"
+                  data-testid="trigger-basis-underlying-btn"
+                  aria-pressed={priceBasis === 'UNDERLYING'}
+                  onClick={() => handleSelectPriceBasis('UNDERLYING')}
+                  className={`px-2 py-0.5 rounded-[3px] font-mono-num text-compact font-semibold transition-colors ${
+                    priceBasis === 'UNDERLYING'
+                      ? 'bg-[#E8EAEE] text-[#141517]'
+                      : 'text-[#9AA1AC] hover:text-[#E8EAEE]'
+                  }`}
+                >
+                  Underlying $
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Price Inputs & Directional Quick Presets */}
           {triggerMode === 'trail' ? (
@@ -762,6 +972,7 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
                       </span>
                     )}
                     <input
+                      ref={primaryInputRef}
                       type="text"
                       inputMode="decimal"
                       aria-label={
@@ -795,7 +1006,11 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
                         const nextBps = Math.min(9000, (parsedTrailPercentBps ?? 1000) + 100);
                         setTrailPercentInput(String(nextBps / 100));
                       } else {
-                        const nextSc = (parsedTrailDollarSubCents ?? 1500) + optionTickSubCents;
+                        const rawNext = (parsedTrailDollarSubCents ?? 1500) + optionTickSubCents;
+                        const nextSc =
+                          !isShort && optionMarkSubCents > 0
+                            ? Math.min(rawNext, Math.max(100, optionMarkSubCents - optionTickSubCents))
+                            : rawNext;
                         setTrailDollarInput(subCentsToInput(nextSc));
                       }
                       setErrorMsg(null);
@@ -879,24 +1094,60 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
             </div>
           ) : triggerMode === 'oco' ? (
             <div className="space-y-3">
+              {/* Quick OCO Pair Presets in Option Mark mode */}
+              {priceBasis === 'OPTION_MARK' && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-2xs uppercase tracking-wider text-[#858C98] font-semibold">
+                    Quick Bracket
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {(isShort ? OPTION_OCO_PAIRS_SHORT : OPTION_OCO_PAIRS_LONG).map((pair) => (
+                      <button
+                        key={pair.label}
+                        type="button"
+                        disabled={optionMarkSubCents <= 0}
+                        onClick={() => applyOptionOcoPair(pair.tpPct, pair.slPct)}
+                        className="px-2 py-0.5 rounded-[4px] bg-[#1E2025] border border-white/[0.10] text-[#E8EAEE] hover:bg-[#262930] hover:border-[#D4A14B]/45 font-mono-num text-compact font-semibold transition-colors disabled:opacity-40"
+                      >
+                        {pair.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
               {/* Take Profit Input */}
               <div className="rounded-[4px] bg-[#181A1E] border border-[#26A69A]/30 p-2.5 space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-data font-semibold text-[#33B8AB]">
-                    Take Profit ({underlyingQuoteSymbol} {tpCondition === 'GTE' ? '≥' : '≤'})
+                    Take Profit ({activeBasisLabel} {tpCondition === 'GTE' ? '≥' : '≤'})
                   </span>
                   <div className="flex items-center gap-1">
-                    {PCT_PRESETS.map((pct) => (
-                      <button
-                        key={`tp-${pct}`}
-                        type="button"
-                        disabled={!spotDollars}
-                        onClick={() => applyPreset('tp', pct)}
-                        className="px-1.5 py-0.5 rounded-[4px] bg-[#163834] border border-[#26A69A]/35 text-[#A7E6DF] hover:bg-[#1D4943] font-mono-num text-compact transition-colors disabled:opacity-40"
-                      >
-                        {bullishExposure ? `+${pct}%` : `-${pct}%`}
-                      </button>
-                    ))}
+                    {priceBasis === 'OPTION_MARK'
+                      ? (isShort ? OPTION_TP_PCT_PRESETS_SHORT : OPTION_TP_PCT_PRESETS_LONG).map(
+                          (pct) => (
+                            <button
+                              key={`tp-mark-${pct}`}
+                              type="button"
+                              disabled={optionMarkSubCents <= 0}
+                              onClick={() => applyPreset('tp', pct)}
+                              className="px-1.5 py-0.5 rounded-[4px] bg-[#163834] border border-[#26A69A]/35 text-[#A7E6DF] hover:bg-[#1D4943] font-mono-num text-compact transition-colors disabled:opacity-40"
+                            >
+                              {isShort ? `-${pct}%` : `+${pct}%`}
+                            </button>
+                          ),
+                        )
+                      : PCT_PRESETS.map((pct) => (
+                          <button
+                            key={`tp-${pct}`}
+                            type="button"
+                            disabled={!spotDollars}
+                            onClick={() => applyPreset('tp', pct)}
+                            className="px-1.5 py-0.5 rounded-[4px] bg-[#163834] border border-[#26A69A]/35 text-[#A7E6DF] hover:bg-[#1D4943] font-mono-num text-compact transition-colors disabled:opacity-40"
+                          >
+                            {bullishExposure ? `+${pct}%` : `-${pct}%`}
+                          </button>
+                        ))}
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
@@ -905,19 +1156,26 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
                       $
                     </span>
                     <input
+                      ref={primaryInputRef}
                       type="text"
                       inputMode="decimal"
+                      aria-label="Take profit price"
                       value={tpStr}
                       onChange={(e) => {
+                        touchedRef.current.tp = true;
                         setTpStr(e.target.value);
                         setErrorMsg(null);
                       }}
-                      placeholder="Optional TP underlying $"
+                      placeholder={
+                        priceBasis === 'OPTION_MARK'
+                          ? 'Optional TP option mark $'
+                          : 'Optional TP underlying $'
+                      }
                       className="w-full h-8 pl-6 pr-2.5 rounded-[4px] bg-[#141517] border border-white/[0.09] font-mono-num text-[#E8EAEE] placeholder:text-[#686F7B] focus:border-[#26A69A]/55 focus:outline-none"
                     />
                   </div>
                   <span className="font-mono-num text-data min-w-[60px] text-right text-[#33B8AB]">
-                    {formatPctAway(tpSubCents, underlyingPriceSubCents) ?? '—'}
+                    {formatPctAway(tpSubCents, activeRefSubCents) ?? '—'}
                   </span>
                 </div>
               </div>
@@ -926,20 +1184,46 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
               <div className="rounded-[4px] bg-[#181A1E] border border-[#D1594D]/30 p-2.5 space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-data font-semibold text-[#DE6E62]">
-                    Stop Loss ({underlyingQuoteSymbol} {slCondition === 'GTE' ? '≥' : '≤'})
+                    Stop Loss ({activeBasisLabel} {slCondition === 'GTE' ? '≥' : '≤'})
                   </span>
                   <div className="flex items-center gap-1">
-                    {PCT_PRESETS.map((pct) => (
-                      <button
-                        key={`sl-${pct}`}
-                        type="button"
-                        disabled={!spotDollars}
-                        onClick={() => applyPreset('sl', pct)}
-                        className="px-1.5 py-0.5 rounded-[4px] bg-[#3B1E1C] border border-[#D1594D]/35 text-[#F2BCB6] hover:bg-[#4C2623] font-mono-num text-compact transition-colors disabled:opacity-40"
-                      >
-                        {bullishExposure ? `-${pct}%` : `+${pct}%`}
-                      </button>
-                    ))}
+                    {priceBasis === 'OPTION_MARK' ? (
+                      <>
+                        {avgCostSubCents !== null && (
+                          <button
+                            type="button"
+                            onClick={() => applyBreakevenPreset('sl')}
+                            title={`Set Stop Loss to Breakeven ($${subCentsToInput(avgCostSubCents)} avg cost)`}
+                            className="px-1.5 py-0.5 rounded-[4px] bg-[#352814] border border-[#D4A14B]/40 text-[#E8C684] hover:bg-[#46341A] font-mono-num text-compact font-semibold transition-colors"
+                          >
+                            BE
+                          </button>
+                        )}
+                        {OPTION_SL_PCT_PRESETS.map((pct) => (
+                          <button
+                            key={`sl-mark-${pct}`}
+                            type="button"
+                            disabled={optionMarkSubCents <= 0}
+                            onClick={() => applyPreset('sl', pct)}
+                            className="px-1.5 py-0.5 rounded-[4px] bg-[#3B1E1C] border border-[#D1594D]/35 text-[#F2BCB6] hover:bg-[#4C2623] font-mono-num text-compact transition-colors disabled:opacity-40"
+                          >
+                            {isShort ? `+${pct}%` : `-${pct}%`}
+                          </button>
+                        ))}
+                      </>
+                    ) : (
+                      PCT_PRESETS.map((pct) => (
+                        <button
+                          key={`sl-${pct}`}
+                          type="button"
+                          disabled={!spotDollars}
+                          onClick={() => applyPreset('sl', pct)}
+                          className="px-1.5 py-0.5 rounded-[4px] bg-[#3B1E1C] border border-[#D1594D]/35 text-[#F2BCB6] hover:bg-[#4C2623] font-mono-num text-compact transition-colors disabled:opacity-40"
+                        >
+                          {bullishExposure ? `-${pct}%` : `+${pct}%`}
+                        </button>
+                      ))
+                    )}
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
@@ -950,17 +1234,23 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
                     <input
                       type="text"
                       inputMode="decimal"
+                      aria-label="Stop loss price"
                       value={slStr}
                       onChange={(e) => {
+                        touchedRef.current.sl = true;
                         setSlStr(e.target.value);
                         setErrorMsg(null);
                       }}
-                      placeholder="Optional SL underlying $"
+                      placeholder={
+                        priceBasis === 'OPTION_MARK'
+                          ? 'Optional SL option mark $'
+                          : 'Optional SL underlying $'
+                      }
                       className="w-full h-8 pl-6 pr-2.5 rounded-[4px] bg-[#141517] border border-white/[0.09] font-mono-num text-[#E8EAEE] placeholder:text-[#686F7B] focus:border-[#D1594D]/55 focus:outline-none"
                     />
                   </div>
                   <span className="font-mono-num text-data min-w-[60px] text-right text-[#DE6E62]">
-                    {formatPctAway(slSubCents, underlyingPriceSubCents) ?? '—'}
+                    {formatPctAway(slSubCents, activeRefSubCents) ?? '—'}
                   </span>
                 </div>
               </div>
@@ -993,17 +1283,46 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
                   </button>
                 </div>
                 <div className="flex items-center gap-1">
-                  {PCT_PRESETS.map((pct) => (
-                    <button
-                      key={`single-${pct}`}
-                      type="button"
-                      disabled={!spotDollars}
-                      onClick={() => applyPreset('single', pct)}
-                      className="px-1.5 py-0.5 rounded-[4px] bg-[#1E2025] border border-white/[0.09] text-[#E8EAEE] hover:bg-[#262930] font-mono-num text-compact transition-colors disabled:opacity-40"
-                    >
-                      {singleCondition === 'GTE' ? `+${pct}%` : `-${pct}%`}
-                    </button>
-                  ))}
+                  {priceBasis === 'OPTION_MARK' ? (
+                    <>
+                      {avgCostSubCents !== null && (
+                        <button
+                          type="button"
+                          onClick={() => applyBreakevenPreset('single')}
+                          title={`Set target to Breakeven ($${subCentsToInput(avgCostSubCents)} avg cost)`}
+                          className="px-1.5 py-0.5 rounded-[4px] bg-[#352814] border border-[#D4A14B]/40 text-[#E8C684] hover:bg-[#46341A] font-mono-num text-compact font-semibold transition-colors"
+                        >
+                          BE
+                        </button>
+                      )}
+                      {(singleCondition === 'GTE'
+                        ? OPTION_TP_PCT_PRESETS_LONG
+                        : OPTION_SL_PCT_PRESETS
+                      ).map((pct) => (
+                        <button
+                          key={`single-mark-${pct}`}
+                          type="button"
+                          disabled={optionMarkSubCents <= 0}
+                          onClick={() => applyPreset('single', pct)}
+                          className="px-1.5 py-0.5 rounded-[4px] bg-[#1E2025] border border-white/[0.09] text-[#E8EAEE] hover:bg-[#262930] font-mono-num text-compact transition-colors disabled:opacity-40"
+                        >
+                          {singleCondition === 'GTE' ? `+${pct}%` : `-${pct}%`}
+                        </button>
+                      ))}
+                    </>
+                  ) : (
+                    PCT_PRESETS.map((pct) => (
+                      <button
+                        key={`single-${pct}`}
+                        type="button"
+                        disabled={!spotDollars}
+                        onClick={() => applyPreset('single', pct)}
+                        className="px-1.5 py-0.5 rounded-[4px] bg-[#1E2025] border border-white/[0.09] text-[#E8EAEE] hover:bg-[#262930] font-mono-num text-compact transition-colors disabled:opacity-40"
+                      >
+                        {singleCondition === 'GTE' ? `+${pct}%` : `-${pct}%`}
+                      </button>
+                    ))
+                  )}
                 </div>
               </div>
               <div className="flex items-center gap-2">
@@ -1012,19 +1331,22 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
                     $
                   </span>
                   <input
+                    ref={primaryInputRef}
                     type="text"
                     inputMode="decimal"
+                    aria-label="Trigger target price"
                     value={singleTargetStr}
                     onChange={(e) => {
+                      touchedRef.current.single = true;
                       setSingleTargetStr(e.target.value);
                       setErrorMsg(null);
                     }}
-                    placeholder={`Trigger ${underlyingQuoteSymbol} price`}
+                    placeholder={`Trigger ${activeBasisLabel} price`}
                     className="w-full h-8 pl-6 pr-2.5 rounded-[4px] bg-[#141517] border border-white/[0.09] font-mono-num text-[#E8EAEE] placeholder:text-[#686F7B] focus:border-white/[0.25] focus:outline-none"
                   />
                 </div>
                 <span className="font-mono-num text-data min-w-[60px] text-right text-[#E8EAEE]">
-                  {formatPctAway(singleSubCents, underlyingPriceSubCents) ?? '—'}
+                  {formatPctAway(singleSubCents, activeRefSubCents) ?? '—'}
                 </span>
               </div>
             </div>
@@ -1042,13 +1364,13 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
                     : `${exitQtyPreview} of ${position.quantity}×`}
                   )
                 </div>
-                <div className="grid grid-cols-2 gap-1">
-                  {([50, 100] as const).map((pct) => (
+                <div className="grid grid-cols-4 gap-1">
+                  {EXIT_PERCENT_OPTIONS.map((pct) => (
                     <button
                       key={pct}
                       type="button"
                       onClick={() => setExitPercent(pct)}
-                      className={`h-7 rounded-[4px] font-mono-num text-data font-semibold border transition-colors ${
+                      className={`h-7 px-0.5 rounded-[4px] font-mono-num text-compact font-semibold border transition-colors ${
                         exitPercent === pct
                           ? 'bg-[#E8EAEE] border-[#E8EAEE] text-[#141517]'
                           : 'bg-[#1E2025] border-white/[0.075] text-[#9AA1AC] hover:text-[#E8EAEE] hover:bg-[#262930]'
@@ -1065,18 +1387,14 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
                 <div className="text-compact uppercase tracking-wider text-[#858C98] font-semibold mb-1">
                   Anti-Wick Confirm
                 </div>
-                <div className="grid grid-cols-2 gap-1">
-                  {(
-                    [
-                      { value: 1, label: '1st Touch' },
-                      { value: 2, label: '2 Ticks' },
-                    ] as const
-                  ).map((opt) => (
+                <div className="grid grid-cols-3 gap-1">
+                  {CONFIRM_TICKS_OPTIONS.map((opt) => (
                     <button
                       key={opt.value}
                       type="button"
+                      title={opt.title}
                       onClick={() => setConfirmTicks(opt.value)}
-                      className={`h-7 px-1.5 rounded-[4px] text-data font-medium border transition-colors whitespace-nowrap ${
+                      className={`h-7 px-1 rounded-[4px] text-compact font-medium border transition-colors whitespace-nowrap ${
                         confirmTicks === opt.value
                           ? 'bg-[#E8EAEE] border-[#E8EAEE] text-[#141517] font-semibold'
                           : 'bg-[#1E2025] border-white/[0.075] text-[#9AA1AC] hover:text-[#E8EAEE] hover:bg-[#262930]'
@@ -1161,10 +1479,9 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
               Checked locally every ~1.5s while app is running — keep computer awake
             </span>
             <button
-              type="button"
+              type="submit"
               data-testid="arm-trigger-btn"
               disabled={!canSubmit}
-              onClick={() => void handleArm()}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[6px] bg-[#D4A14B] text-[#141517] hover:bg-[#DFB162] font-display font-bold whitespace-nowrap transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
             >
               <Zap className="w-3.5 h-3.5 text-[#141517]" />
@@ -1179,6 +1496,7 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
                     : 'Arm Trigger'}
             </button>
           </div>
+          </form>
 
           {/* Currently Armed Triggers on This Contract */}
           {armedTriggers.length > 0 && (
@@ -1215,7 +1533,10 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
                       ? trig.condition === 'GTE'
                       : trig.condition === 'LTE'
                     : trig.condition === 'GTE';
-                  const isBusy = cancellingId === trig.id || trig.status === 'TRIGGERED';
+                  const isBusy =
+                    cancellingId === trig.id ||
+                    (Boolean(cancellingGroupId) && trig.ocoGroupId === cancellingGroupId) ||
+                    trig.status === 'TRIGGERED';
                   return (
                     <div
                       key={trig.id}
@@ -1277,7 +1598,7 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
                         <button
                           type="button"
                           disabled={isBusy}
-                          onClick={() => void handleCancel(trig.id, false)}
+                          onClick={() => void handleCancel(trig.id, false, trig.ocoGroupId)}
                           className="inline-flex items-center gap-1 px-2 py-1 rounded-[4px] bg-[#3B1E1C] border border-[#D1594D]/40 text-[#F2BCB6] hover:bg-[#4C2623] text-data font-medium transition-colors disabled:opacity-50"
                           title="Disarm this trigger"
                         >
@@ -1288,7 +1609,7 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
                           <button
                             type="button"
                             disabled={isBusy}
-                            onClick={() => void handleCancel(trig.id, true)}
+                            onClick={() => void handleCancel(trig.id, true, trig.ocoGroupId)}
                             className="px-1.5 py-1 rounded-[4px] bg-[#1E2025] border border-white/[0.09] text-[#9AA1AC] hover:text-[#F2BCB6] hover:border-[#D1594D]/40 text-compact font-mono-num transition-colors disabled:opacity-50"
                             title="Disarm both legs of this OCO bracket"
                           >

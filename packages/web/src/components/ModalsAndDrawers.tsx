@@ -7,8 +7,10 @@ import {
   type TransportState,
 } from '@better-robinhood/shared';
 import {
+  Check,
   CheckCircle2,
   ChevronRight,
+  Copy,
   Download,
   ExternalLink,
   Keyboard,
@@ -21,6 +23,7 @@ import {
 } from 'lucide-react';
 import { cockpitApi } from '../api/client';
 import {
+  PRIVACY_MASK_COMPACT,
   PRIVACY_MASK_QTY,
   redactSensitiveMessage,
   usePrivacyMode,
@@ -46,15 +49,21 @@ function useModalDialogBehavior(
     });
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (
+          e.defaultPrevented ||
+          document.querySelector('[data-cockpit-select-menu="true"]') !== null
+        ) {
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
         onCloseRef.current();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
     return () => {
       cancelAnimationFrame(frame);
-      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, true);
       if (prevFocus && document.contains(prevFocus)) {
         prevFocus.focus();
       }
@@ -603,8 +612,8 @@ function buildAuditEventsCsv(events: readonly AuditEvent[], privacyMode: boolean
       symbol,
       action,
       state,
-      ev.orderId ?? '',
-      ev.refId ?? '',
+      privacyMode && ev.orderId ? PRIVACY_MASK_COMPACT : (ev.orderId ?? ''),
+      privacyMode && ev.refId ? PRIVACY_MASK_COMPACT : (ev.refId ?? ''),
       fillPrice,
       qty,
       detail,
@@ -614,6 +623,29 @@ function buildAuditEventsCsv(events: readonly AuditEvent[], privacyMode: boolean
   });
 
   return `${header}\n${rows.join('\n')}\n`;
+}
+
+type AuditCategoryFilter = 'all' | 'fill' | 'cancel' | 'reject';
+
+function classifyAuditCategory(ev: AuditEvent): Exclude<AuditCategoryFilter, 'all'> | 'other' {
+  const upper = ev.eventType.toUpperCase();
+  const stateUpper =
+    typeof ev.payload?.['state'] === 'string' ? ev.payload['state'].toUpperCase() : '';
+  const combined = `${upper} ${stateUpper}`;
+  if (
+    combined.includes('REJECT') ||
+    combined.includes('FAILED') ||
+    combined.includes('ABORT')
+  ) {
+    return 'reject';
+  }
+  if (combined.includes('CANCEL')) {
+    return 'cancel';
+  }
+  if (combined.includes('FILL')) {
+    return 'fill';
+  }
+  return 'other';
 }
 
 export const AuditLogDrawer: React.FC<AuditDrawerProps> = ({
@@ -626,10 +658,58 @@ export const AuditLogDrawer: React.FC<AuditDrawerProps> = ({
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [filter, setFilter] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState<AuditCategoryFilter>('all');
+  const [copiedSeq, setCopiedSeq] = useState<number | null>(null);
   const filterInputRef = useRef<HTMLInputElement | null>(null);
+  const filterRef = useRef(filter);
+  filterRef.current = filter;
+  const categoryFilterRef = useRef(categoryFilter);
+  categoryFilterRef.current = categoryFilter;
+  const copyTimerRef = useRef<number | null>(null);
   const loadSeqRef = useRef(0);
 
-  useModalDialogBehavior(open, onClose, filterInputRef);
+  const handleEscapeOrClose = useCallback(() => {
+    if (filterRef.current.trim().length > 0 || categoryFilterRef.current !== 'all') {
+      setFilter('');
+      setCategoryFilter('all');
+      filterInputRef.current?.focus();
+      return;
+    }
+    onClose();
+  }, [onClose]);
+
+  useModalDialogBehavior(open, handleEscapeOrClose, filterInputRef);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyEventJson = useCallback((ev: AuditEvent) => {
+    if (privacyMode || typeof navigator === 'undefined' || !navigator.clipboard?.writeText) return;
+    let serialized = '';
+    try {
+      serialized = JSON.stringify(ev, null, 2);
+    } catch {
+      return;
+    }
+    void navigator.clipboard
+      .writeText(serialized)
+      .then(() => {
+        setCopiedSeq(ev.seq);
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = window.setTimeout(() => {
+          setCopiedSeq((cur) => (cur === ev.seq ? null : cur));
+          copyTimerRef.current = null;
+        }, 1500);
+      })
+      .catch(() => {});
+  }, [privacyMode]);
 
   const loadEvents = useCallback(async () => {
     const seq = ++loadSeqRef.current;
@@ -664,10 +744,11 @@ export const AuditLogDrawer: React.FC<AuditDrawerProps> = ({
           ? '[Payload hidden while Privacy Mode is active — press Shift+P to reveal]'
           : safeStringifyPayload(ev.payload);
         const searchIndex = privacyMode
-          ? `${ev.eventType} ${ev.orderId ?? ''} ${ev.refId ?? ''} ${ev.correlationId}`.toLowerCase()
+          ? ev.eventType.toLowerCase()
           : `${ev.eventType} ${ev.orderId ?? ''} ${ev.refId ?? ''} ${ev.correlationId} ${payloadText}`.toLowerCase();
         return {
           ev,
+          category: classifyAuditCategory(ev),
           payloadText,
           searchIndex,
           stateBadge: getAuditStateBadge(ev),
@@ -679,9 +760,16 @@ export const AuditLogDrawer: React.FC<AuditDrawerProps> = ({
 
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    if (!q) return formattedEntries;
-    return formattedEntries.filter((entry) => entry.searchIndex.includes(q));
-  }, [formattedEntries, filter]);
+    return formattedEntries.filter((entry) => {
+      if (categoryFilter !== 'all' && entry.category !== categoryFilter) {
+        return false;
+      }
+      if (q && !entry.searchIndex.includes(q)) {
+        return false;
+      }
+      return true;
+    });
+  }, [formattedEntries, filter, categoryFilter]);
 
   const effectiveScorecard = useMemo(() => {
     if (executionScorecard !== undefined) {
@@ -697,14 +785,11 @@ export const AuditLogDrawer: React.FC<AuditDrawerProps> = ({
     let triggers = 0;
     const symbols = new Set<string>();
     for (const ev of events) {
-      const upper = ev.eventType.toUpperCase();
-      const stateUpper =
-        typeof ev.payload?.['state'] === 'string' ? ev.payload['state'].toUpperCase() : '';
-      const combined = `${upper} ${stateUpper}`;
-      if (combined.includes('FILL')) fills += 1;
-      else if (combined.includes('REJECT') || combined.includes('FAILED')) rejects += 1;
-      else if (combined.includes('CANCEL')) cancels += 1;
-      if (upper.includes('TRIGGER')) triggers += 1;
+      const cat = classifyAuditCategory(ev);
+      if (cat === 'reject') rejects += 1;
+      else if (cat === 'cancel') cancels += 1;
+      else if (cat === 'fill') fills += 1;
+      if (ev.eventType.toUpperCase().includes('TRIGGER')) triggers += 1;
       const sym =
         typeof ev.payload?.['symbol'] === 'string'
           ? ev.payload['symbol']
@@ -799,22 +884,49 @@ export const AuditLogDrawer: React.FC<AuditDrawerProps> = ({
 
         <div className="px-4 py-2.5 border-b border-white/[0.075] space-y-2">
           {events.length > 0 && (
-            <div className="grid grid-cols-4 gap-1.5 rounded-[6px] bg-[#181A1E]/75 border border-white/[0.06] px-2.5 py-1.5 font-mono-num text-compact">
-              <div>
-                <span className="text-[#646A75]">Fills </span>
+            <div className="grid grid-cols-4 gap-1.5 rounded-[6px] bg-[#181A1E]/75 border border-white/[0.06] px-1.5 py-1 font-mono-num text-compact">
+              <button
+                type="button"
+                aria-pressed={categoryFilter === 'fill'}
+                onClick={() => setCategoryFilter((cur) => (cur === 'fill' ? 'all' : 'fill'))}
+                className={`px-1.5 py-0.5 rounded-[4px] text-left transition-colors ${
+                  categoryFilter === 'fill'
+                    ? 'bg-[#26A69A]/20 border border-[#26A69A]/45 text-[#E8EAEE]'
+                    : 'border border-transparent hover:bg-white/[0.05]'
+                }`}
+              >
+                <span className="text-[#858C98]">Fills </span>
                 <strong className="text-[#33B8AB]">{sessionActivity.fills}</strong>
-              </div>
-              <div>
-                <span className="text-[#646A75]">Cancels </span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={categoryFilter === 'cancel'}
+                onClick={() => setCategoryFilter((cur) => (cur === 'cancel' ? 'all' : 'cancel'))}
+                className={`px-1.5 py-0.5 rounded-[4px] text-left transition-colors ${
+                  categoryFilter === 'cancel'
+                    ? 'bg-white/[0.12] border border-white/[0.25] text-[#E8EAEE]'
+                    : 'border border-transparent hover:bg-white/[0.05]'
+                }`}
+              >
+                <span className="text-[#858C98]">Cancels </span>
                 <strong className="text-[#C4C9D4]">{sessionActivity.cancels}</strong>
-              </div>
-              <div>
-                <span className="text-[#646A75]">Rejects </span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={categoryFilter === 'reject'}
+                onClick={() => setCategoryFilter((cur) => (cur === 'reject' ? 'all' : 'reject'))}
+                className={`px-1.5 py-0.5 rounded-[4px] text-left transition-colors ${
+                  categoryFilter === 'reject'
+                    ? 'bg-[#D1594D]/22 border border-[#D1594D]/45 text-[#E8EAEE]'
+                    : 'border border-transparent hover:bg-white/[0.05]'
+                }`}
+              >
+                <span className="text-[#858C98]">Rejects </span>
                 <strong className={sessionActivity.rejects > 0 ? 'text-[#DE6E62]' : 'text-[#8F95A0]'}>
                   {sessionActivity.rejects}
                 </strong>
-              </div>
-              <div className="text-right">
+              </button>
+              <div className="px-1.5 py-0.5 text-right">
                 <span className="text-[#646A75]">Tickers </span>
                 <strong className="text-[#E8EAEE]">{sessionActivity.symbolCount}</strong>
               </div>
@@ -871,15 +983,30 @@ export const AuditLogDrawer: React.FC<AuditDrawerProps> = ({
               </div>
             </div>
           )}
-          <input
-            ref={filterInputRef}
-            type="text"
-            value={filter}
-            onChange={(e) => setFilter(e.target.value)}
-            placeholder="Filter by event type, symbol, orderId, refId…"
-            aria-label="Filter audit events"
-            className="w-full h-8 px-2.5 rounded-[4px] bg-[#202328] border border-white/[0.11] text-xs text-[#E8EAEE] placeholder:text-[#646A75] focus:border-white/[0.24]"
-          />
+          <div className="relative">
+            <input
+              ref={filterInputRef}
+              type="text"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              placeholder="Filter by event type, symbol, orderId, refId…"
+              aria-label="Filter audit events"
+              className="w-full h-8 pl-2.5 pr-8 rounded-[4px] bg-[#202328] border border-white/[0.11] text-xs text-[#E8EAEE] placeholder:text-[#646A75] focus:border-white/[0.24]"
+            />
+            {filter.length > 0 && (
+              <button
+                type="button"
+                aria-label="Clear audit filter"
+                onClick={() => {
+                  setFilter('');
+                  filterInputRef.current?.focus();
+                }}
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1 rounded-[3px] text-[#8F95A0] hover:text-[#E8EAEE] hover:bg-white/[0.08] transition-colors"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
         </div>
 
         {errorMsg && (
@@ -905,8 +1032,8 @@ export const AuditLogDrawer: React.FC<AuditDrawerProps> = ({
             <div className="p-8 text-center text-xs text-[#646A75]">
               {loading
                 ? 'Loading audit events…'
-                : filter.trim()
-                  ? `No audit events match "${filter.trim()}".`
+                : filter.trim() || categoryFilter !== 'all'
+                  ? `No audit events match current filter${filter.trim() ? ` "${filter.trim()}"` : ''}.`
                   : 'No audit events recorded yet.'}
             </div>
           ) : (
@@ -932,14 +1059,44 @@ export const AuditLogDrawer: React.FC<AuditDrawerProps> = ({
                       </span>
                     )}
                   </div>
-                  <span className="font-mono-num text-compact text-[#646A75] shrink-0">
-                    {safeFormatAuditTime(ev.tsMs)}
-                  </span>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={privacyMode}
+                      onClick={() => handleCopyEventJson(ev)}
+                      title={
+                        privacyMode
+                          ? 'Copy JSON disabled while Privacy Mode is active'
+                          : 'Copy audit event JSON'
+                      }
+                      aria-label={`Copy JSON for audit event #${ev.seq}`}
+                      className="px-1.5 py-0.5 rounded-[3px] border border-white/[0.08] bg-[#181A1E] hover:bg-white/[0.07] text-[#8F95A0] hover:text-[#E8EAEE] font-mono-num text-2xs inline-flex items-center gap-1 transition-colors disabled:opacity-35 disabled:cursor-not-allowed"
+                    >
+                      {copiedSeq === ev.seq ? (
+                        <>
+                          <Check className="w-2.5 h-2.5 text-[#33B8AB]" />
+                          <span className="text-[#33B8AB]">Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-2.5 h-2.5" />
+                          <span>JSON</span>
+                        </>
+                      )}
+                    </button>
+                    <span className="font-mono-num text-compact text-[#646A75]">
+                      {safeFormatAuditTime(ev.tsMs)}
+                    </span>
+                  </div>
                 </div>
                 {(ev.orderId || ev.refId) && (
                   <div className="flex items-center gap-2 text-compact font-mono-num text-[#646A75] flex-wrap">
-                    {ev.orderId && <span>ord:{ev.orderId}</span>}
-                    {ev.refId && <span>ref:{ev.refId.slice(0, 12)}</span>}
+                    {ev.orderId && (
+                      <span>ord:{privacyMode ? PRIVACY_MASK_COMPACT : ev.orderId}</span>
+                    )}
+                    {ev.refId && (
+                      <span>ref:{privacyMode ? PRIVACY_MASK_COMPACT : ev.refId.slice(0, 12)}</span>
+                    )}
                   </div>
                 )}
                 <pre className="text-data font-mono-num text-[#8F95A0] bg-[#181A1E] rounded-[4px] p-2.5 overflow-x-auto border border-white/[0.075]">

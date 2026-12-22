@@ -103,7 +103,7 @@ export const RiskSettingsPopover: React.FC<RiskSettingsPopoverProps> = ({
     const spreadWarnBps = parsePositiveIntInRange(spreadWarnBpsStr, 50, 5000);
 
     let maxContracts: number | null = null;
-    if (maxContractsStr.trim().length > 0) {
+    if (draft.capSizingMode === 'FIXED' && maxContractsStr.trim().length > 0) {
       const parsedContracts = parsePositiveIntInRange(maxContractsStr, 1, 10_000);
       if (parsedContracts === null) {
         errors.push('Max Contracts must be a whole number between 1 and 10,000 (or blank).');
@@ -131,19 +131,20 @@ export const RiskSettingsPopover: React.FC<RiskSettingsPopoverProps> = ({
       ...draft,
       maxNotionalPctOfNetLiq: netLiqPct ?? draft.maxNotionalPctOfNetLiq,
       maxPctOfOptionsBp: optBpPct ?? draft.maxPctOfOptionsBp,
-      // Explicitly clear maxNotionalPerOrderCents in ACCOUNT_PCT mode so toggling FIXED -> ACCOUNT_PCT
-      // never leaves a hidden fixed ceiling clamping auto-scaled account caps!
+      // Explicitly clear maxNotionalPerOrderCents & maxContractsPerOrder in ACCOUNT_PCT mode so
+      // toggling FIXED -> ACCOUNT_PCT never leaves hidden fixed ceilings clamping auto-scaled caps!
       maxNotionalPerOrderCents:
         draft.capSizingMode === 'FIXED'
           ? Math.round((fixedDollars ?? 2500) * 100)
           : null,
-      maxContractsPerOrder: maxContracts,
+      maxContractsPerOrder: draft.capSizingMode === 'FIXED' ? maxContracts : null,
       spreadWarningBps: spreadWarnBps ?? draft.spreadWarningBps,
     };
 
     return {
       isValid: errors.length === 0,
       firstError: errors[0] ?? null,
+      spreadWarnBps,
       effectivePolicy,
     };
   }, [
@@ -154,6 +155,22 @@ export const RiskSettingsPopover: React.FC<RiskSettingsPopoverProps> = ({
     maxContractsStr,
     spreadWarnBpsStr,
   ]);
+
+  const autoDisarmOptions = useMemo<readonly CockpitSelectOption[]>(() => {
+    const curVal = String(draft.armedAutoDisarmSec);
+    if (AUTO_DISARM_OPTIONS.some((opt) => opt.value === curVal)) {
+      return AUTO_DISARM_OPTIONS;
+    }
+    const sec = draft.armedAutoDisarmSec;
+    const customLabel =
+      sec >= 60 && sec % 60 === 0 ? `${Math.trunc(sec / 60)} min` : `${sec}s`;
+    const merged: CockpitSelectOption[] = [
+      ...AUTO_DISARM_OPTIONS,
+      { value: curVal, label: `${customLabel} (Server)`, hint: `${sec}s` },
+    ];
+    merged.sort((a, b) => Number(a.value) - Number(b.value));
+    return merged;
+  }, [draft.armedAutoDisarmSec]);
 
   const previewCaps = useMemo(
     () => resolveEffectiveRiskCaps(parsedValidation.effectivePolicy, portfolio),
@@ -226,6 +243,12 @@ export const RiskSettingsPopover: React.FC<RiskSettingsPopoverProps> = ({
       </div>
 
       {/* Live Effective Cap Banner */}
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          void handleSave();
+        }}
+      >
       <div className="rounded-[6px] bg-[#141517] border border-white/[0.075] px-3 py-2.5 mb-3 flex items-center justify-between">
         <div>
           <div className="text-compact uppercase tracking-wider text-[#646A75] font-semibold">
@@ -362,7 +385,14 @@ export const RiskSettingsPopover: React.FC<RiskSettingsPopoverProps> = ({
       {/* Spread Warning */}
       <div className="mb-3">
         <label className="block">
-          <span className="text-data text-[#8F95A0] block mb-1">Wide Spread Warn</span>
+          <span className="flex items-center justify-between gap-2 text-data text-[#8F95A0] mb-1">
+            <span>Wide Spread Warn</span>
+            <span className="font-mono-num text-compact text-[#9BA1AE]">
+              {parsedValidation.spreadWarnBps !== null
+                ? `${parsedValidation.spreadWarnBps} bps = ${(parsedValidation.spreadWarnBps / 100).toFixed(1)}%`
+                : '50–5000 bps'}
+            </span>
+          </span>
           <div className="relative">
             <input
               type="text"
@@ -418,7 +448,7 @@ export const RiskSettingsPopover: React.FC<RiskSettingsPopoverProps> = ({
             id="risk-auto-disarm"
             aria-labelledby="risk-auto-disarm-label"
             value={String(draft.armedAutoDisarmSec)}
-            options={AUTO_DISARM_OPTIONS}
+            options={autoDisarmOptions}
             onChange={(next) => {
               const sec = Number(next);
               setDraft((d) => ({
@@ -482,15 +512,15 @@ export const RiskSettingsPopover: React.FC<RiskSettingsPopoverProps> = ({
           Cancel
         </button>
         <button
-          type="button"
+          type="submit"
           disabled={saving || !parsedValidation.isValid}
-          onClick={() => void handleSave()}
           className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-[4px] bg-[#26A69A] text-[#111214] hover:bg-[#33B8AB] font-display font-bold transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
         >
           <Check className="w-3.5 h-3.5" />
           {saving ? 'Saving…' : 'Save Policy'}
         </button>
       </div>
+      </form>
     </div>
   );
 };

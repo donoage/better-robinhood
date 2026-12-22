@@ -110,7 +110,11 @@ function canonicalStringify(value: unknown): string {
 }
 
 function hashEquityIntent(intent: EquityOrderIntent): string {
-  return createHash('sha256').update(canonicalStringify(intent)).digest('hex');
+  const normalizedIntent: EquityOrderIntent =
+    intent.orderType === 'market' || intent.orderType === 'smart_chase'
+      ? { ...intent, limitPriceSubCents: 0 }
+      : intent;
+  return createHash('sha256').update(canonicalStringify(normalizedIntent)).digest('hex');
 }
 
 export class EquityExecutionEngine {
@@ -1533,6 +1537,34 @@ export class EquityExecutionEngine {
       ).order ?? newOrder;
       this.onOrderUpdate?.(failed);
       this.clearOrderSubmitEpochIfTerminal(failed);
+      if (!isDet && !this.isClosed) {
+        const reconciled = await this.reconcileEquityOrder(failed.id, { maxAttempts: 1 }).catch(
+          () => failed,
+        );
+        if (reconciled?.state === 'REJECTED' || reconciled?.state === 'GUARD_REJECTED') {
+          this.onStateMutated?.();
+          throw new ExecutionError(reconciled.rejectReason ?? errMsg, 'BROKER_REJECTED', 422);
+        }
+        if (
+          reconciled &&
+          reconciled.state !== 'RECONCILING' &&
+          reconciled.state !== 'NEEDS_MANUAL_INTERVENTION' &&
+          reconciled.state !== 'NOT_FOUND_EXPIRED'
+        ) {
+          const latencyMs = Math.max(1, Math.round(performance.now() - submitPerfStartMs));
+          const reconciledBrokerOrder = reconciled.brokerOrderId
+            ? (this.getEquityOrders().find((o) => o.brokerOrderId === reconciled.brokerOrderId) ??
+              null)
+            : null;
+          return {
+            order: reconciled,
+            brokerOrder: reconciledBrokerOrder,
+            evaluation,
+            idempotentReplay: false,
+            latencyMs,
+          };
+        }
+      }
       this.onStateMutated?.();
       throw new ExecutionError(errMsg, isDet ? 'BROKER_REJECTED' : 'BROKER_RECONCILING', isDet ? 422 : 502);
     }
@@ -2280,6 +2312,9 @@ export class EquityExecutionEngine {
               if (failedRep) {
                 this.clearOrderSubmitEpochIfTerminal(failedRep);
                 this.onOrderUpdate?.(failedRep);
+                if (!isDet && !this.isClosed) {
+                  void this.reconcileEquityOrder(failedRep.id, { maxAttempts: 1 }).catch(() => {});
+                }
               }
               hopSagaFinalState = 'FAILED';
               return;
@@ -3054,6 +3089,9 @@ export class EquityExecutionEngine {
         if (failedRep) {
           this.onOrderUpdate?.(failedRep);
           this.clearOrderSubmitEpochIfTerminal(failedRep);
+          if (!isDet && !this.isClosed) {
+            void this.reconcileEquityOrder(failedRep.id, { maxAttempts: 1 }).catch(() => {});
+          }
         }
         sagaFinalState = 'FAILED';
         this.onStateMutated?.();
@@ -3722,6 +3760,19 @@ export class EquityExecutionEngine {
           409,
         );
       }
+      if (
+        res.order.state === 'REJECTED' ||
+        res.order.state === 'GUARD_REJECTED' ||
+        res.order.state === 'NOT_FOUND_EXPIRED'
+      ) {
+        sagaFinalState = 'ABORTED';
+        return {
+          order: res.order,
+          brokerOrder: res.brokerOrder,
+          cancelledWorkingCount,
+          ...(cancelledTriggersCount > 0 ? { cancelledTriggersCount } : {}),
+        };
+      }
       sagaFinalState = 'COMPLETED';
       this.emitToast(
         'info',
@@ -3756,34 +3807,74 @@ export class EquityExecutionEngine {
   }
 
   unlockSymbol(symbol: string, accountNumber: string): number {
-    const key = equityInstrumentKey(symbol);
-    const locks = this.ledger.findLockingOrdersByOptionId(key, undefined, accountNumber);
-    let count = 0;
-    for (const lo of locks) {
-      if (!CONTRACT_LOCKING_STATES.has(lo.state)) continue;
-      const updated = this.ledger.updateOrderWithAudit(
-        lo.id,
-        {
+    const symUpper = symbol.trim().toUpperCase();
+    const key = equityInstrumentKey(symUpper);
+    const now = this.clock.now();
+    const correlationId = randomUUID();
+    const unlockedOrders: LocalOrderRecord[] = [];
+    let abortedSagasCount = 0;
+
+    this.ledger.runInTransaction(() => {
+      const locks = this.ledger.findLockingOrdersByOptionId(key, undefined, accountNumber);
+      for (const lo of locks) {
+        if (!CONTRACT_LOCKING_STATES.has(lo.state)) continue;
+        const updated = this.ledger.updateOrder(lo.id, {
           state: 'NOT_FOUND_EXPIRED',
           rejectReason: 'Manually unlocked by trader',
-          updatedAtMs: this.clock.now(),
-        },
-        {
-          tsMs: this.clock.now(),
-          eventType: 'EQUITY_CONTRACT_UNLOCKED',
-          correlationId: lo.refId,
-          refId: lo.refId,
-          orderId: lo.id,
-          payload: { symbol: symbol.toUpperCase() },
-        },
-      ).order;
-      if (updated) {
-        this.onOrderUpdate?.(updated);
-        this.clearOrderSubmitEpochIfTerminal(updated);
-        count++;
+          updatedAtMs: now,
+        });
+        if (updated) {
+          this.ledger.appendAuditEvent({
+            tsMs: now,
+            eventType: 'EQUITY_CONTRACT_UNLOCKED',
+            correlationId: lo.refId,
+            refId: lo.refId,
+            orderId: lo.id,
+            payload: {
+              symbol: symUpper,
+              accountNumber: lo.accountNumber,
+              previousState: lo.state,
+            },
+          });
+          unlockedOrders.push(updated);
+        }
       }
+
+      const stuckSagas = this.ledger.listActiveSagasForOption(key, accountNumber);
+      for (const saga of stuckSagas) {
+        this.ledger.updateSaga(saga.id, {
+          state: 'ABORTED',
+          context: { ...saga.context, manualUnlockReason: 'Manually unlocked by trader' },
+          updatedAtMs: now,
+        });
+        this.ledger.appendAuditEvent({
+          tsMs: now,
+          eventType: 'EQUITY_SAGA_FORCE_UNLOCKED',
+          correlationId,
+          refId: null,
+          orderId: null,
+          payload: {
+            symbol: symUpper,
+            optionId: key,
+            accountNumber,
+            sagaId: saga.id,
+            sagaType: saga.sagaType,
+            reason: 'Manually unlocked by trader',
+          },
+        });
+        abortedSagasCount += 1;
+      }
+    });
+
+    for (const updated of unlockedOrders) {
+      this.onOrderUpdate?.(updated);
+      this.clearOrderSubmitEpochIfTerminal(updated);
     }
-    if (count > 0) this.onStateMutated?.();
-    return count;
+
+    const totalUnlocked = unlockedOrders.length + abortedSagasCount;
+    if (totalUnlocked > 0) {
+      this.onStateMutated?.();
+    }
+    return totalUnlocked;
   }
 }

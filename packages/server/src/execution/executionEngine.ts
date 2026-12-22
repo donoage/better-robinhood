@@ -1196,6 +1196,7 @@ export class ExecutionEngine {
     optionId: string;
     positionEffect: 'open' | 'close';
     requiredAvailableQty: number;
+    replacingBrokerOrderId?: string;
     controller: AbortController;
     startEpoch: number;
     abortMessage: string;
@@ -1230,6 +1231,55 @@ export class ExecutionEngine {
         (p) => p.optionId.trim().toLowerCase() === targetOptLower,
       );
       if (!pos || pos.availableQty >= params.requiredAvailableQty) {
+        // Reconcile stale brokerOrders AND local SQLite rows when a sibling closing order filled
+        // at the broker (reducing pos.quantity while cached brokerOrders or SQLite local orders
+        // still list the sibling as workingClose). Fetch recent orders WITHOUT stateGroup:'open'
+        // so filled siblings arrive as terminal `filled` and syncBrokerOrdersToLedger closes their
+        // SQLite rows (avoiding sumUnmatchedLocalCloseQty double-counting).
+        if (pos) {
+          const closeSide = pos.positionType === 'short' ? 'buy' : 'sell';
+          const cachedBrokerOrders = this.stateProvider.getBrokerOrders(params.accountNumber);
+          const brokerIdsInCache = new Set(cachedBrokerOrders.map((o) => o.brokerOrderId));
+          const cachedOpenCloseQty = cachedBrokerOrders.reduce((sum, o) => {
+            if (!isBrokerOrderOpen(o) || o.remainingQuantity <= 0) return sum;
+            if (params.replacingBrokerOrderId && o.brokerOrderId === params.replacingBrokerOrderId) {
+              return sum;
+            }
+            const matchesContract = o.legs.some(
+              (l) =>
+                l.optionId.trim().toLowerCase() === targetOptLower &&
+                l.side === closeSide &&
+                l.positionEffect === 'close',
+            );
+            return matchesContract ? sum + o.remainingQuantity : sum;
+          }, 0);
+          const unmatchedLocalCloseQty = this.ledger
+            .findNonTerminalClosingOrdersByOptionId(params.optionId, params.accountNumber)
+            .reduce((sum, lo) => {
+              if (lo.side !== closeSide || lo.positionEffect !== 'close') return sum;
+              if (
+                params.replacingBrokerOrderId &&
+                lo.brokerOrderId === params.replacingBrokerOrderId
+              ) {
+                return sum;
+              }
+              if (lo.brokerOrderId && brokerIdsInCache.has(lo.brokerOrderId)) return sum;
+              return sum + Math.max(0, lo.quantity - lo.filledQuantity);
+            }, 0);
+          if (pos.quantity - (cachedOpenCloseQty + unmatchedLocalCloseQty) < params.requiredAvailableQty) {
+            const recentOrders = await this.mcpClient
+              .getOptionOrders(
+                params.accountNumber,
+                RequestLane.URGENT_TRADING,
+                { maxPages: 2 },
+              )
+              .catch(() => null);
+            if (recentOrders) {
+              this.stateProvider.updateBrokerOrders(recentOrders, params.accountNumber);
+              this.syncBrokerOrdersToLedger(recentOrders);
+            }
+          }
+        }
         return;
       }
       if (attempt < maxAttempts - 1) {
@@ -1756,6 +1806,8 @@ export class ExecutionEngine {
       preFetchedQuote?: OptionContractQuote | null;
       telemetryCtx?: OrderTelemetryContext;
       skipFastFillWatch?: boolean;
+      replacingBrokerOrderId?: string;
+      replacingCloseQty?: number;
     },
   ): Promise<SubmitOrderResult> {
     if (this.startupReconciling) {
@@ -1856,6 +1908,8 @@ export class ExecutionEngine {
 
       const evaluation = this.buildGuardEvaluation(intent, quote, internalOpts?.excludeLockOrderIds, {
         nowMs: txNow,
+        replacingBrokerOrderId: internalOpts?.replacingBrokerOrderId,
+        replacingCloseQty: internalOpts?.replacingCloseQty,
       });
       if (!evaluation.allowed) {
         this.ledger.appendAuditEvent({
@@ -4037,6 +4091,9 @@ export class ExecutionEngine {
         return { sagaId, aborted: true, reason: `Original order already ${terminalOld.state}` };
       }
 
+      this.upsertBrokerOrderInCache(terminalOld, brokerOrder.accountNumber);
+      this.syncBrokerOrdersToLedger([terminalOld]);
+
       // Refresh broker option positions after cancel confirmation (skipped on open legs; option_ids filtered on close legs)
       // When close-leg position convergence runs and preQuote age exceeds 50% of urgentQuoteMaxAgeMs,
       // refresh the live quote in parallel to eliminate a sequential post-cancel quote RTT.
@@ -4050,6 +4107,7 @@ export class ExecutionEngine {
           optionId,
           positionEffect: leg.positionEffect,
           requiredAvailableQty: remainingQty,
+          replacingBrokerOrderId: req.brokerOrderId,
           controller,
           startEpoch,
           abortMessage: 'ReplaceSaga aborted by CancelEpoch during position convergence',
@@ -4172,6 +4230,7 @@ export class ExecutionEngine {
           suppressStateMutated: internalOpts?.suppressStateMutated,
           preFetchedQuote: freshQuote,
           telemetryCtx: nextTelemetryCtx,
+          replacingBrokerOrderId: req.brokerOrderId,
         },
       );
 
@@ -6428,6 +6487,7 @@ export class ExecutionEngine {
             if (OrderFSM.mapBrokerOrderState(terminalOld) === 'CANCELLED') {
               fallbackCancelConfirmed = true;
             }
+            this.upsertBrokerOrderInCache(terminalOld, params.accountNumber);
             this.syncBrokerOrdersToLedger([terminalOld]);
             this.notifyOptimisticStateChanged();
             if (!this.ledger.getRiskPolicy().allowMarketOrders) {
@@ -6449,6 +6509,7 @@ export class ExecutionEngine {
               optionId: params.optionId,
               positionEffect: params.positionEffect,
               requiredAvailableQty: remainingQty,
+              replacingBrokerOrderId: currentBrokerOrderId,
               controller,
               startEpoch,
               abortMessage: 'SMART market fallback aborted by CancelEpoch during position convergence',
@@ -6527,6 +6588,7 @@ export class ExecutionEngine {
                 suppressStateMutated: true,
                 preFetchedQuote: postCancelQuote,
                 telemetryCtx: fallbackTelemetryCtx,
+                replacingBrokerOrderId: currentBrokerOrderId,
               },
             );
             const fallbackOrder = fallbackRes.order;

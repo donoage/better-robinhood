@@ -1,24 +1,34 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  formatCentsDisplay,
+  formatSubCentsDisplay,
   resolveIndexQuoteSymbol,
   SUBCENTS_PER_DOLLAR,
   WORKING_ORDER_STATE_SET,
   type CockpitSnapshot,
+  type OptionPosition,
 } from '@better-robinhood/shared';
 import {
+  ArrowLeftRight,
   ArrowRight,
   BookOpen,
+  Briefcase,
   CornerDownLeft,
   Eye,
   EyeOff,
+  Flame,
   Keyboard,
   Layers,
   LayoutDashboard,
   LayoutGrid,
+  ListOrdered,
+  Moon,
+  PanelLeft,
   RefreshCw,
   ScrollText,
   Search,
   ShieldCheck,
+  Sun,
   Volume2,
   VolumeX,
   X,
@@ -26,19 +36,39 @@ import {
   Zap,
 } from 'lucide-react';
 import type { ExecutionSafetyMode } from '../hooks/useHoldAction';
+import { PRIVACY_MASK_AMOUNT, PRIVACY_MASK_QTY } from '../state/privacyMode';
+import {
+  formatExpNumeric,
+  formatMax4EnUs,
+  formatPct,
+  formatStrikeCompact,
+  formatSubCentsPlain,
+} from '../utils/format';
+import type { HoldingsTab } from './HoldingsPanel';
 import { TickerLogo } from './TickerLogo';
-import type { WorkspaceView } from './TopBar';
+import type { ThemeMode, WorkspaceView } from './TopBar';
+import { getEffectiveWatchlistSymbols } from './WatchlistPane';
 
 export interface CommandPaletteProps {
   open: boolean;
   snapshot: CockpitSnapshot | null;
   workspaceView: WorkspaceView;
+  leftPaneView?: 'chain' | 'ladder';
+  deskTicketMode?: 'option' | 'equity';
+  themeMode?: ThemeMode;
   safetyMode: ExecutionSafetyMode;
   soundEnabled: boolean;
   privacyMode?: boolean;
   onClose: () => void;
   onSelectSymbol: (symbol: string) => void;
+  onSelectOptionPosition?: (pos: OptionPosition) => void;
+  onTradeShares?: (symbol: string) => void;
   onChangeWorkspaceView: (view: WorkspaceView) => void;
+  onToggleLeftPaneView?: () => void;
+  onToggleTicketAssetClass?: () => void;
+  onToggleTheme?: () => void;
+  onSelectHoldingsTab?: (tab: HoldingsTab) => void;
+  onRequestFlattenAll?: () => Promise<void> | void;
   onSetArmed: (mode: ExecutionSafetyMode) => void;
   onCancelAll: () => Promise<void>;
   onRefresh: () => void;
@@ -49,8 +79,6 @@ export interface CommandPaletteProps {
   onOpenHelpModal: () => void;
   onOpenSpreadBuilder?: () => void;
 }
-
-const WATCHLIST_SYMBOLS = ['SPY', 'QQQ', 'NVDA', 'TSLA', 'AAPL', 'IWM'] as const;
 
 const COMMAND_WORDS = new Set([
   'DESK',
@@ -75,11 +103,23 @@ const COMMAND_WORDS = new Set([
   'OAUTH',
   'MASK',
   'STREAMER',
+  'THEME',
+  'LIGHT',
+  'DARK',
+  'LADDER',
+  'DOM',
+  'CHAIN',
+  'SHARES',
+  'EQUITY',
+  'OPTIONS',
+  'FLATTEN',
+  'WORKING',
+  'ACTIVITY',
 ]);
 
 const WORKING_ORDER_STATES = WORKING_ORDER_STATE_SET;
 
-type PaletteSection = 'Tickers' | 'Workspaces' | 'Actions';
+type PaletteSection = 'Open Positions' | 'Tickers' | 'Workspaces' | 'Actions';
 
 interface PaletteItem {
   id: string;
@@ -132,12 +172,22 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   open,
   snapshot,
   workspaceView,
+  leftPaneView = 'chain',
+  deskTicketMode = 'option',
+  themeMode = 'dark',
   safetyMode,
   soundEnabled,
   privacyMode = false,
   onClose,
   onSelectSymbol,
+  onSelectOptionPosition,
+  onTradeShares,
   onChangeWorkspaceView,
+  onToggleLeftPaneView,
+  onToggleTicketAssetClass,
+  onToggleTheme,
+  onSelectHoldingsTab,
+  onRequestFlattenAll,
   onSetArmed,
   onCancelAll,
   onRefresh,
@@ -224,32 +274,102 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     const isTickerQuery = /^[A-Za-z]{1,5}(?:\.[A-Za-z])?$/.test(trimmed);
 
     // Aggregate held counts per normalized underlying symbol (e.g. SPXW -> SPX)
+    const activeAcct = snapshot?.activeAccountNumber;
+    const activeOptionPositions = (snapshot?.optionPositions ?? []).filter(
+      (p) => (!activeAcct || p.accountNumber === activeAcct) && p.quantity > 0,
+    );
+    const activeEquityPositions = (snapshot?.equityPositions ?? []).filter(
+      (p) => (!activeAcct || p.accountNumber === activeAcct) && p.quantity > 0,
+    );
+    const tradableOpenCount =
+      activeOptionPositions.filter((p) => p.tradable).length +
+      activeEquityPositions.filter((p) => p.tradable).length;
+
     const heldCountBySymbol = new Map<string, number>();
-    for (const pos of snapshot?.optionPositions ?? []) {
+    for (const pos of activeOptionPositions) {
       const sym = resolveIndexQuoteSymbol(pos.symbol);
       if (sym) {
         heldCountBySymbol.set(sym, (heldCountBySymbol.get(sym) ?? 0) + 1);
       }
     }
-    for (const eq of snapshot?.equityPositions ?? []) {
+    for (const eq of activeEquityPositions) {
       const sym = resolveIndexQuoteSymbol(eq.symbol);
       if (sym) {
         heldCountBySymbol.set(sym, (heldCountBySymbol.get(sym) ?? 0) + 1);
       }
     }
 
-    // Build deduplicated ticker list: pinned watchlist + held symbols + synced Robinhood watchlist
-    const tickerSymbols: string[] = [...WATCHLIST_SYMBOLS];
-    const knownSet = new Set<string>(WATCHLIST_SYMBOLS);
-    for (const sym of heldCountBySymbol.keys()) {
-      if (!knownSet.has(sym)) {
+    // Build Open Positions jump list (options + equities)
+    const positionItems: PaletteItem[] = [];
+    for (const pos of activeOptionPositions) {
+      const cp = pos.optionType === 'call' ? 'C' : 'P';
+      const strikeTxt = formatStrikeCompact(pos.strikeSubCents);
+      const expTxt = formatExpNumeric(pos.expirationDate);
+      const isShort = pos.positionType === 'short';
+      const pnlPos = pos.unrealizedPnlCents >= 0;
+      positionItems.push({
+        id: `pos-opt-${pos.optionId}`,
+        section: 'Open Positions',
+        label: `${pos.symbol} ${strikeTxt}${cp} ${expTxt}`,
+        sublabel: `${isShort ? 'SHORT' : 'LONG'} ${
+          privacyMode ? PRIVACY_MASK_QTY : `${pos.quantity}×`
+        } · Avg $${formatSubCentsPlain(pos.averageCostPerShareSubCents)} · P&L ${
+          privacyMode ? PRIVACY_MASK_AMOUNT : formatCentsDisplay(pos.unrealizedPnlCents, true)
+        }`,
+        badge: {
+          text: formatPct(pos.unrealizedPnlPct, true, 1),
+          tone: pnlPos ? 'green' : 'coral',
+        },
+        priceText: `$${formatSubCentsPlain(pos.markSubCents)}`,
+        icon: <TickerLogo symbol={pos.symbol} size={15} />,
+        keywords: `position holding option ${pos.symbol} ${resolveIndexQuoteSymbol(pos.symbol)} ${strikeTxt} ${strikeTxt}${cp} ${pos.optionType} ${pos.expirationDate} ${expTxt} ${pos.positionType}`,
+        run: () => {
+          if (onSelectOptionPosition) onSelectOptionPosition(pos);
+          else onSelectSymbol(pos.symbol);
+          onClose();
+        },
+      });
+    }
+    for (const eq of activeEquityPositions) {
+      const pnlPos = eq.totalPnlCents >= 0;
+      positionItems.push({
+        id: `pos-eq-${eq.accountNumber}-${eq.symbol}`,
+        section: 'Open Positions',
+        label: `${eq.symbol} Shares`,
+        sublabel: `${
+          privacyMode ? PRIVACY_MASK_QTY : `${formatMax4EnUs(eq.quantity)} sh`
+        } · Avg ${formatSubCentsDisplay(eq.averageCostSubCents)} · P&L ${
+          privacyMode ? PRIVACY_MASK_AMOUNT : formatCentsDisplay(eq.totalPnlCents, true)
+        }`,
+        badge: {
+          text: formatPct(eq.totalPnlPct, true, 1),
+          tone: pnlPos ? 'green' : 'coral',
+        },
+        priceText: formatSpotPrice(eq.lastPriceSubCents),
+        icon: <TickerLogo symbol={eq.symbol} size={15} />,
+        keywords: `position holding equity stock shares ${eq.symbol}`,
+        run: () => {
+          if (onTradeShares) onTradeShares(eq.symbol);
+          else onSelectSymbol(eq.symbol);
+          onClose();
+        },
+      });
+    }
+
+    // Build deduplicated ticker list from user-ordered effective watchlist + held symbols
+    const effectiveWatchlist = getEffectiveWatchlistSymbols(snapshot?.watchlistSymbols);
+    const effectiveWatchlistCanon = effectiveWatchlist.map((s) => resolveIndexQuoteSymbol(s));
+    const tickerSymbols: string[] = [];
+    const knownSet = new Set<string>();
+    for (const rawSym of effectiveWatchlist) {
+      const sym = resolveIndexQuoteSymbol(rawSym);
+      if (sym && !knownSet.has(sym)) {
         knownSet.add(sym);
         tickerSymbols.push(sym);
       }
     }
-    for (const rawSym of snapshot?.watchlistSymbols ?? []) {
-      const sym = resolveIndexQuoteSymbol(rawSym);
-      if (sym && !knownSet.has(sym)) {
+    for (const sym of heldCountBySymbol.keys()) {
+      if (!knownSet.has(sym)) {
         knownSet.add(sym);
         tickerSymbols.push(sym);
       }
@@ -282,7 +402,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       const heldCount = heldCountBySymbol.get(sym) ?? 0;
       const isCurrent = activeSymbol === sym;
       const spotText = formatSpotPrice(getSpotSubCents(snapshot, sym));
-      const watchlistIdx = WATCHLIST_SYMBOLS.indexOf(sym as (typeof WATCHLIST_SYMBOLS)[number]);
+      const watchlistIdx = effectiveWatchlistCanon.indexOf(sym);
 
       const badge = isCurrent
         ? { text: 'ACTIVE', tone: 'white' as const }
@@ -302,7 +422,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         sublabel,
         badge,
         priceText: spotText,
-        shortcut: watchlistIdx >= 0 ? [String(watchlistIdx + 1)] : undefined,
+        shortcut: watchlistIdx >= 0 && watchlistIdx < 6 ? [String(watchlistIdx + 1)] : undefined,
         icon: <TickerLogo symbol={sym} size={15} />,
         keywords: `${sym} ticker option chain chart ${heldCount > 0 ? 'held position' : 'watchlist'}`,
         exactSymbol: sym,
@@ -342,6 +462,114 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           onClose();
         },
       },
+      ...(onToggleLeftPaneView
+        ? [
+            {
+              id: 'ws-toggle-left-pane',
+              section: 'Workspaces' as const,
+              label:
+                leftPaneView === 'chain'
+                  ? 'Switch Left Pane to DOM Price Ladder'
+                  : 'Switch Left Pane to Option Chain',
+              sublabel: 'Toggle between full-height Option Chain and Active Trader Price Ladder',
+              badge: {
+                text: leftPaneView === 'ladder' ? 'LADDER' : 'CHAIN',
+                tone: 'neutral' as const,
+              },
+              shortcut: ['V'],
+              icon: <PanelLeft className="w-4 h-4 text-[#26A69A]" />,
+              keywords: 'toggle left pane chain ladder dom active trader depth view',
+              run: () => {
+                onToggleLeftPaneView();
+                onClose();
+              },
+            },
+          ]
+        : []),
+      ...(onToggleTicketAssetClass
+        ? [
+            {
+              id: 'ws-toggle-ticket-asset',
+              section: 'Workspaces' as const,
+              label:
+                deskTicketMode === 'option'
+                  ? 'Switch Order Ticket to Shares (Equity)'
+                  : 'Switch Order Ticket to Options',
+              sublabel: 'Toggle Order Blade between Options QuickTicket and Shares EquityTicket',
+              badge: {
+                text: deskTicketMode === 'equity' ? 'SHARES' : 'OPTIONS',
+                tone: 'neutral' as const,
+              },
+              shortcut: ['E'],
+              icon: <ArrowLeftRight className="w-4 h-4 text-[#26A69A]" />,
+              keywords: 'toggle ticket options shares equity stock asset class order blade',
+              run: () => {
+                onToggleTicketAssetClass();
+                onClose();
+              },
+            },
+          ]
+        : []),
+      ...(onSelectHoldingsTab
+        ? [
+            {
+              id: 'ws-tab-options',
+              section: 'Workspaces' as const,
+              label: 'Holdings: Options Tab',
+              sublabel: 'Jump to open option positions & instant exit ladder',
+              shortcut: ['O'],
+              icon: <Briefcase className="w-4 h-4 text-[#9BA1AE]" />,
+              keywords: 'holdings tab options positions',
+              run: () => {
+                onSelectHoldingsTab('options');
+                onClose();
+              },
+            },
+            {
+              id: 'ws-tab-working',
+              section: 'Workspaces' as const,
+              label: 'Holdings: Working Orders Tab',
+              sublabel: 'Jump to active working option & share orders',
+              badge:
+                workingOrderCount > 0
+                  ? { text: `${workingOrderCount}`, tone: 'gold' as const }
+                  : undefined,
+              shortcut: ['W'],
+              icon: <ListOrdered className="w-4 h-4 text-[#D4A14B]" />,
+              keywords: 'holdings tab working open orders walk cancel',
+              run: () => {
+                onSelectHoldingsTab('working');
+                onClose();
+              },
+            },
+            {
+              id: 'ws-tab-equities',
+              section: 'Workspaces' as const,
+              label: 'Holdings: Equities Tab',
+              sublabel: 'Jump to stock & ETF share holdings',
+              shortcut: ['Q'],
+              icon: <Briefcase className="w-4 h-4 text-[#9BA1AE]" />,
+              keywords: 'holdings tab equities stocks shares',
+              run: () => {
+                onSelectHoldingsTab('equities');
+                onClose();
+              },
+            },
+            {
+              id: 'ws-tab-activity',
+              section: 'Workspaces' as const,
+              label: 'Holdings: Activity Log Tab',
+              sublabel: 'Jump to session order activity & realized P&L summary',
+              shortcut: ['H'],
+              icon: <ScrollText className="w-4 h-4 text-[#9BA1AE]" />,
+              keywords: 'holdings tab activity log history realized pnl',
+              run: () => {
+                onSelectHoldingsTab('activity');
+                onClose();
+              },
+            },
+          ]
+        : []),
     ];
 
     const actionItems: PaletteItem[] = [
@@ -455,6 +683,55 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           void onCancelAll().catch(() => {});
         },
       },
+      ...(onRequestFlattenAll && canTradeActiveAccount
+        ? [
+            {
+              id: 'act-flatten-all',
+              section: 'Actions' as const,
+              label: 'Flatten All Open Positions',
+              sublabel:
+                tradableOpenCount > 0
+                  ? `Review & close all ${tradableOpenCount} tradable open position${tradableOpenCount === 1 ? '' : 's'}`
+                  : 'No tradable open positions in active account',
+              badge:
+                tradableOpenCount > 0
+                  ? { text: `${tradableOpenCount} OPEN`, tone: 'coral' as const }
+                  : undefined,
+              icon: <Flame className="w-4 h-4 text-[#E06D61]" />,
+              keywords: 'flatten close all positions exit panic liquidate',
+              run: () => {
+                onClose();
+                void onRequestFlattenAll();
+              },
+            },
+          ]
+        : []),
+      ...(onToggleTheme
+        ? [
+            {
+              id: 'act-theme',
+              section: 'Actions' as const,
+              label: themeMode === 'dark' ? 'Switch to Light Theme' : 'Switch to Dark Theme',
+              sublabel:
+                themeMode === 'dark'
+                  ? 'Currently Dark Charcoal — switch to Paper Light theme'
+                  : 'Currently Paper Light — switch to Dark Charcoal theme',
+              badge: { text: themeMode === 'dark' ? 'DARK' : 'LIGHT', tone: 'neutral' as const },
+              shortcut: ['T'],
+              icon:
+                themeMode === 'dark' ? (
+                  <Sun className="w-4 h-4 text-[#D4A14B]" />
+                ) : (
+                  <Moon className="w-4 h-4 text-[#9BA1AE]" />
+                ),
+              keywords: 'theme dark light paper appearance color mode toggle',
+              run: () => {
+                onToggleTheme();
+                onClose();
+              },
+            },
+          ]
+        : []),
       {
         id: 'act-sound',
         section: 'Actions',
@@ -533,13 +810,15 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       },
     );
 
+    const tokens = lower.split(/\s+/).filter(Boolean);
     const matchesQuery = (item: PaletteItem): boolean => {
-      if (!lower) return true;
+      if (tokens.length === 0) return true;
       if (item.id.startsWith('ticker-custom-')) return true;
       const haystack = `${item.label} ${item.sublabel ?? ''} ${item.keywords}`.toLowerCase();
-      return haystack.includes(lower);
+      return tokens.every((tok) => haystack.includes(tok));
     };
 
+    const filteredPositions = positionItems.filter(matchesQuery);
     const filteredTickers = tickerItems.filter(matchesQuery).sort((a, b) => {
       if (!lower) return 0;
       const aRank = a.exactSymbol === canonUpper ? 2 : a.exactSymbol?.startsWith(canonUpper) ? 1 : 0;
@@ -565,13 +844,22 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       ? [
           { section: 'Workspaces', list: filteredWorkspaces },
           { section: 'Actions', list: filteredActions },
+          { section: 'Open Positions', list: filteredPositions },
           { section: 'Tickers', list: filteredTickers },
         ]
-      : [
-          { section: 'Tickers', list: filteredTickers },
-          { section: 'Workspaces', list: filteredWorkspaces },
-          { section: 'Actions', list: filteredActions },
-        ];
+      : tokens.length >= 2 && filteredPositions.length > 0
+        ? [
+            { section: 'Open Positions', list: filteredPositions },
+            { section: 'Tickers', list: filteredTickers },
+            { section: 'Workspaces', list: filteredWorkspaces },
+            { section: 'Actions', list: filteredActions },
+          ]
+        : [
+            { section: 'Tickers', list: filteredTickers },
+            { section: 'Open Positions', list: filteredPositions },
+            { section: 'Workspaces', list: filteredWorkspaces },
+            { section: 'Actions', list: filteredActions },
+          ];
 
     const sections: Array<{
       section: PaletteSection;
@@ -595,13 +883,23 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     snapshot,
     activeSymbol,
     workspaceView,
+    leftPaneView,
+    deskTicketMode,
+    themeMode,
     canTradeActiveAccount,
     isArmed,
     workingOrderCount,
     soundEnabled,
     privacyMode,
     onSelectSymbol,
+    onSelectOptionPosition,
+    onTradeShares,
     onChangeWorkspaceView,
+    onToggleLeftPaneView,
+    onToggleTicketAssetClass,
+    onToggleTheme,
+    onSelectHoldingsTab,
+    onRequestFlattenAll,
     onSetArmed,
     onCancelAll,
     onRefresh,

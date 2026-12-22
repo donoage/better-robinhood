@@ -233,8 +233,8 @@ function invokeHotkeyAction(a: CockpitHotkeyActions, id: HotkeyActionId): void {
  * - `Escape` always fires (closes modals/popovers or cancels inline confirmation).
  * - `command_palette` (default `Cmd/Ctrl + K`) opens/toggles Command Palette (works inside inputs unless a different modal is open).
  * - When `modalOpen` is true or any `[aria-modal="true"]` / `[role="dialog"]` is mounted, all other hotkeys are suppressed.
- * - Disabled inside text inputs / selects, EXCEPT `Escape`, `command_palette`, and `submit_ticket` (strictly inside `[data-quick-ticket="true"]`).
- * - `submit_ticket` (default `Cmd/Ctrl + Enter`) is strictly bound to Quick Order Ticket with 250ms anti-bounce + distinct keyup.
+ * - Disabled inside text inputs / selects, EXCEPT `Escape`, `command_palette`, and `submit_ticket` (strictly inside `[data-quick-ticket="true"]` or `[data-equity-ticket="true"]`).
+ * - `submit_ticket` (default `Cmd/Ctrl + Enter`) is strictly bound to Quick Order Ticket / Equity Ticket with 250ms anti-bounce + distinct keyup.
  */
 export function useHotkeys(actions: CockpitHotkeyActions): void {
   const actionsRef = useRef(actions);
@@ -280,6 +280,8 @@ export function useHotkeys(actions: CockpitHotkeyActions): void {
       const bindings = bindingsRef.current;
 
       if (e.key === 'Escape') {
+        if (e.defaultPrevented) return;
+        if (document.querySelector('[data-cockpit-select-menu="true"]') !== null) return;
         a.onEscape();
         return;
       }
@@ -316,15 +318,17 @@ export function useHotkeys(actions: CockpitHotkeyActions): void {
         return;
       }
 
-      // Submit Quick Ticket (default Cmd/Ctrl + Enter) strictly bound to Quick Order Ticket
-      // (when focused in an editable control, ONLY allow if inside [data-quick-ticket="true"]
+      // Submit Ticket (default Cmd/Ctrl + Enter) strictly bound to Quick Order Ticket or Equity Ticket
+      // (when focused in an editable control, ONLY allow if inside [data-quick-ticket="true"] or [data-equity-ticket="true"]
       // AND the binding includes Mod/Alt; gated by 250ms anti-bounce + distinct keyup!)
       if (matchesCombo(e, bindings.submit_ticket)) {
         if (isEditableTarget(e.target)) {
           const parsedSubmit = parseCombo(bindings.submit_ticket);
           if (
             (!parsedSubmit?.mod && !parsedSubmit?.alt) ||
-            (e.target as HTMLElement).closest('[data-quick-ticket="true"]') === null
+            (e.target as HTMLElement).closest(
+              '[data-quick-ticket="true"], [data-equity-ticket="true"]',
+            ) === null
           ) {
             return;
           }

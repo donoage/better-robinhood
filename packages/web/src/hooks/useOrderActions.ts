@@ -1092,13 +1092,17 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
           };
         });
         setPendingCancels(new Set());
-        pushToast(
-          'warning',
-          'CANCEL ALL Dispatched',
-          res.cancelledCount !== undefined
-            ? `Cancelled ${res.cancelledCount} working order(s).`
-            : 'All working orders cancel requested.',
-        );
+        if (res.cancelledCount === 0) {
+          pushToast('info', 'No Working Orders', 'Kill-switch synced — 0 active working orders.');
+        } else {
+          pushToast(
+            'warning',
+            'CANCEL ALL Dispatched',
+            res.cancelledCount !== undefined
+              ? `Cancelled ${res.cancelledCount} working order(s).`
+              : 'All working orders cancel requested.',
+          );
+        }
       }
     } catch (err) {
       soundEngine.playReject();
@@ -1259,20 +1263,55 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
 
   const handleCancelEquityOrder = useCallback(
     async (brokerOrderId: string) => {
+      if (pendingCancelInFlightRef.current.has(brokerOrderId)) return;
+      pendingCancelInFlightRef.current.add(brokerOrderId);
+      setPendingCancels((prev) => {
+        const next = new Set(prev);
+        next.add(brokerOrderId);
+        return next;
+      });
       try {
-        await cockpitApi.cancelEquityOrder(brokerOrderId);
         soundEngine.playCancel();
-        pushToast('info', 'Equity Order Cancelled');
+        await cockpitApi.cancelEquityOrder(brokerOrderId);
+        setSnapshot((cur) => {
+          if (!cur) return cur;
+          return {
+            ...cur,
+            equityOrders: (cur.equityOrders ?? []).map((o) => {
+              if (o.brokerOrderId !== brokerOrderId) return o;
+              if (!WORKING_STATES.has(o.state.toLowerCase()) || o.remainingQuantity <= 0) {
+                return o;
+              }
+              return { ...o, state: 'pending_cancel' };
+            }),
+          };
+        });
+        pushToast('info', 'Equity Order Cancelled', `Order ${brokerOrderId.slice(0, 8)}… settling`);
       } catch (err) {
         soundEngine.playReject();
         pushToast('error', 'Cancel Equity Order Failed', formatErrorDetail(err));
+      } finally {
+        pendingCancelInFlightRef.current.delete(brokerOrderId);
+        setPendingCancels((prev) => {
+          if (!prev.has(brokerOrderId)) return prev;
+          const next = new Set(prev);
+          next.delete(brokerOrderId);
+          return next;
+        });
       }
     },
-    [pushToast],
+    [formatErrorDetail, pushToast, setPendingCancels, setSnapshot],
   );
 
   const handleWalkEquityOrder = useCallback(
     async (brokerOrderId: string, newLimitPriceSubCents: number, ackCollarOverride = false) => {
+      if (pendingWalkInFlightRef.current.has(brokerOrderId)) return;
+      pendingWalkInFlightRef.current.add(brokerOrderId);
+      setPendingWalks((prev) => {
+        const next = new Map(prev);
+        next.set(brokerOrderId, newLimitPriceSubCents);
+        return next;
+      });
       try {
         soundEngine.playGlassyTick();
         await cockpitApi.walkEquityOrder({
@@ -1285,9 +1324,17 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
       } catch (err) {
         soundEngine.playReject();
         pushToast('error', 'Walk Equity Order Failed', formatErrorDetail(err));
+      } finally {
+        pendingWalkInFlightRef.current.delete(brokerOrderId);
+        setPendingWalks((prev) => {
+          if (!prev.has(brokerOrderId)) return prev;
+          const next = new Map(prev);
+          next.delete(brokerOrderId);
+          return next;
+        });
       }
     },
-    [pushToast],
+    [formatErrorDetail, pushToast, setPendingWalks],
   );
 
   const handleFlattenEquityPosition = useCallback(

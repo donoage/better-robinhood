@@ -4,7 +4,9 @@ import {
   buildLadderPriceRows,
   computeLadderHoverBadges,
   computeTickOpenPnlDollars,
+  computeViewportOffscreenActive,
   countRemainingTicksBelow,
+  getPriceOffscreenDirection,
   getTriggerChipKind,
   getTriggerColumnSide,
   isPassiveLadderPrice,
@@ -171,5 +173,33 @@ describe('tradeLadderLogic', () => {
     expect(countRemainingTicksBelow(100, pennyCutoffTicks, 50)).toBe(0); // already at $0.01 floor
     const nickelTicks = { belowTickSubCents: 500, aboveTickSubCents: 1_000, cutoffPriceSubCents: 30_000 };
     expect(countRemainingTicksBelow(2_500, nickelTicks, 50)).toBe(4); // $0.25 -> $0.20, $0.15, $0.10, $0.05
+  });
+
+  it('tracks viewport-relative offscreen working orders/triggers and live mark direction when scrolled', () => {
+    // Descending rows: index 0 = $2.00 down to index 10 = $1.90
+    const pennyTicks = { belowTickSubCents: 100, aboveTickSubCents: 100, cutoffPriceSubCents: 0 };
+    const rows = buildLadderPriceRows(19_500, pennyTicks, 5); // [20000, 19900, ..., 19000]
+    expect(rows).toHaveLength(11);
+
+    // Suppose visible viewport shows indices 3..6 ($1.97 down to $1.94)
+    const activePrices = [
+      22_000, // beyond rendered array above
+      19_900, // inside array, scrolled above viewport
+      19_500, // inside visible viewport
+      19_200, // inside array, scrolled below viewport
+      15_000, // beyond rendered array below
+    ];
+    expect(computeViewportOffscreenActive(activePrices, rows, 3, 6)).toEqual({
+      aboveCount: 2,
+      belowCount: 2,
+      nearestAbovePrice: 19_900,
+      nearestBelowPrice: 19_200,
+    });
+
+    // Live mark direction relative to scrolled viewport [3..6] ($1.97..$1.94)
+    expect(getPriceOffscreenDirection(19_900, rows, 3, 6)).toBe('above');
+    expect(getPriceOffscreenDirection(19_500, rows, 3, 6)).toBeNull();
+    expect(getPriceOffscreenDirection(19_100, rows, 3, 6)).toBe('below');
+    expect(getPriceOffscreenDirection(0, rows, 3, 6)).toBeNull();
   });
 });

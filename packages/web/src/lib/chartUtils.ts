@@ -417,6 +417,7 @@ export function attachChartWheelInteractions(
             if (Number.isFinite(nextHalf) && nextHalf <= 1e12) {
               rps.setVisibleRange({ from: mid - nextHalf, to: mid + nextHalf });
             }
+            onPinchOrScrollStart?.();
             return;
           }
         }

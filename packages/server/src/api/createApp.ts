@@ -4131,12 +4131,17 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
 
   app.post('/api/v1/refresh', async (_req, reply) => {
     try {
-      serverWatchdogGap = null;
+      const prevPollSuccessMs = lastPollSuccessMs;
       const state = mcpClient.getTransportState();
       if (state === 'DEGRADED' || state === 'DISCONNECTED') {
         await initializeConnection();
       }
       const snap = await refreshAll(RequestLane.INTERACTIVE);
+      // Clear serverWatchdogGap ONLY when refreshAll genuinely advanced lastPollSuccessMs
+      if (lastPollSuccessMs > prevPollSuccessMs && mcpClient.getTransportState() === 'READY') {
+        serverWatchdogGap = null;
+        return reply.code(200).send(buildSnapshot());
+      }
       return reply.code(200).send(snap);
     } catch (err) {
       return sendDomainError(reply, err);
@@ -4425,6 +4430,19 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
             armedCount,
           };
           broadcastSnapshot();
+        }
+        // Automatically reconcile broker positions, orders & triggers right on wake/stall recovery.
+        // Only clear serverWatchdogGap when refreshAll genuinely succeeded (lastPollSuccessMs advanced).
+        if (mcpClient.getTransportState() === 'READY') {
+          const beforePollMs = lastPollSuccessMs;
+          void refreshAll(RequestLane.URGENT_TRADING)
+            .then(() => {
+              if (lastPollSuccessMs > beforePollMs && mcpClient.getTransportState() === 'READY') {
+                serverWatchdogGap = null;
+                broadcastSnapshot();
+              }
+            })
+            .catch(() => null);
         }
       }
       const state = mcpClient.getTransportState();

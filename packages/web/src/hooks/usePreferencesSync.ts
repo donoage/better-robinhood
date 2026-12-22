@@ -23,6 +23,7 @@ const CHILD_PREFERENCE_KEYS: ReadonlySet<string> = new Set([
   'watchlistSort',
   'watchlistExpanded',
   'holdingsSort',
+  'holdingsSortDir',
   'exitPeg',
   'deskLayout',
   'deskSlots',
@@ -171,6 +172,7 @@ export function usePreferencesSync(options: UsePreferencesSyncOptions): UsePrefe
   const pendingHydratedSymbolRef = useRef<{ symbol: string; strikeRadius?: StrikeRadius } | null>(
     null,
   );
+  const pendingHydratedRadiusRef = useRef<StrikeRadius | null>(null);
 
   const flushPendingPreferences = useCallback(() => {
     if (prefFlushTimerRef.current !== null) {
@@ -186,7 +188,15 @@ export function usePreferencesSync(options: UsePreferencesSyncOptions): UsePrefe
     const merged = pendingPrefPatchRef.current;
     pendingPrefPatchRef.current = {};
     void cockpitApi.patchPreferences(merged).catch(() => {
-      // Non-fatal: UI stays responsive even if preference persistence transiently fails
+      // Re-merge any keys not overwritten by newer edits so transient errors don't silently lose edits
+      if (authStateRef.current !== 'authenticated' || !preferencesHydratedRef.current) {
+        return;
+      }
+      for (const [key, value] of Object.entries(merged)) {
+        if (!Object.hasOwn(pendingPrefPatchRef.current, key)) {
+          pendingPrefPatchRef.current[key] = value;
+        }
+      }
     });
   }, []);
 
@@ -268,9 +278,9 @@ export function usePreferencesSync(options: UsePreferencesSyncOptions): UsePrefe
     pendingHydratedSymbolRef.current = null;
   }, []);
 
-  // Unmount cleanup: clear debounce timer and best-effort flush any pending preference patch
+  // Unload & unmount cleanup: flush any pending debounced preference patch via keepalive PATCH
   useEffect(() => {
-    return () => {
+    const flushKeepalive = () => {
       if (prefFlushTimerRef.current !== null) {
         clearTimeout(prefFlushTimerRef.current);
         prefFlushTimerRef.current = null;
@@ -282,10 +292,21 @@ export function usePreferencesSync(options: UsePreferencesSyncOptions): UsePrefe
       ) {
         const merged = pendingPrefPatchRef.current;
         pendingPrefPatchRef.current = {};
-        void cockpitApi.patchPreferences(merged, { keepalive: true }).catch(() => {
-          // Non-fatal: unmount flush is best-effort
-        });
+        cockpitApi.patchPreferencesKeepalive(merged);
       }
+    };
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', flushKeepalive);
+      window.addEventListener('beforeunload', flushKeepalive);
+    }
+
+    return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('pagehide', flushKeepalive);
+        window.removeEventListener('beforeunload', flushKeepalive);
+      }
+      flushKeepalive();
     };
   }, []);
 
@@ -297,6 +318,7 @@ export function usePreferencesSync(options: UsePreferencesSyncOptions): UsePrefe
       dirtyPrefKeysRef.current.clear();
       pendingPrefPatchRef.current = {};
       pendingHydratedSymbolRef.current = null;
+      pendingHydratedRadiusRef.current = null;
       if (prefFlushTimerRef.current !== null) {
         clearTimeout(prefFlushTimerRef.current);
         prefFlushTimerRef.current = null;
@@ -522,17 +544,18 @@ export function usePreferencesSync(options: UsePreferencesSyncOptions): UsePrefe
 
         if (!triggeredChainLoad && hydratedRadius !== undefined) {
           const curChain = opts.snapshotRef.current?.activeChain ?? null;
-          if (
-            curChain &&
-            (hydratedRadius === 50 || curChain.strikes.length < hydratedRadius * 2 + 1)
-          ) {
-            void opts.loadChainRef.current?.({
-              symbol: curChain.symbol,
-              expiration: curChain.selectedExpiration,
-              strikeRadius: hydratedRadius,
-              autoRetarget: false,
-              persistSymbol: false,
-            });
+          if (curChain) {
+            if (hydratedRadius === 50 || curChain.strikes.length < hydratedRadius * 2 + 1) {
+              void opts.loadChainRef.current?.({
+                symbol: curChain.symbol,
+                expiration: curChain.selectedExpiration,
+                strikeRadius: hydratedRadius,
+                autoRetarget: false,
+                persistSymbol: false,
+              });
+            }
+          } else {
+            pendingHydratedRadiusRef.current = hydratedRadius;
           }
         }
       })
@@ -554,19 +577,43 @@ export function usePreferencesSync(options: UsePreferencesSyncOptions): UsePrefe
     };
   }, [authState, flushSafetyDisarm, schedulePreferenceFlush]);
 
-  // If saved activeSymbol hydrated before initial snapshot.activeChain arrived, apply once when chain arrives
+  // If saved activeSymbol or strikeRadius hydrated before initial snapshot.activeChain arrived, apply once when chain arrives
   useEffect(() => {
     const opts = optionsRef.current;
     const curChain = opts.snapshotRef.current?.activeChain;
-    const pending = pendingHydratedSymbolRef.current;
-    if (!curChain || !pending) return;
+    const pendingSymbol = pendingHydratedSymbolRef.current;
+    const pendingRadius = pendingHydratedRadiusRef.current;
+    if (!curChain || (!pendingSymbol && pendingRadius === null)) return;
     pendingHydratedSymbolRef.current = null;
-    if (dirtyPrefKeysRef.current.has('activeSymbol') || opts.userSelectedSymbolRef.current) return;
-    if (opts.normalizeSymbol(curChain.symbol) !== opts.normalizeSymbol(pending.symbol)) {
+    pendingHydratedRadiusRef.current = null;
+
+    let triggeredSymbolLoad = false;
+    if (
+      pendingSymbol &&
+      !dirtyPrefKeysRef.current.has('activeSymbol') &&
+      !opts.userSelectedSymbolRef.current &&
+      opts.normalizeSymbol(curChain.symbol) !== opts.normalizeSymbol(pendingSymbol.symbol)
+    ) {
+      triggeredSymbolLoad = true;
       void opts.loadChainRef.current?.({
-        symbol: pending.symbol,
-        strikeRadius: pending.strikeRadius ?? opts.strikeRadiusRef.current,
+        symbol: pendingSymbol.symbol,
+        strikeRadius: pendingSymbol.strikeRadius ?? opts.strikeRadiusRef.current,
         autoRetarget: true,
+        persistSymbol: false,
+      });
+    }
+
+    if (
+      !triggeredSymbolLoad &&
+      pendingRadius !== null &&
+      !dirtyPrefKeysRef.current.has('strikeRadius') &&
+      (pendingRadius === 50 || curChain.strikes.length < pendingRadius * 2 + 1)
+    ) {
+      void opts.loadChainRef.current?.({
+        symbol: curChain.symbol,
+        expiration: curChain.selectedExpiration,
+        strikeRadius: pendingRadius,
+        autoRetarget: false,
         persistSymbol: false,
       });
     }

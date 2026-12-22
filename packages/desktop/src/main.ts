@@ -196,6 +196,7 @@ function spawnLocalBff(): Promise<ReadyIpcMessage> {
     }, 20_000);
 
     child.stdout?.on('data', (chunk: Buffer) => {
+      if (settled) return;
       stdoutBuf += chunk.toString('utf8');
       const lines = stdoutBuf.split(/\r?\n/);
       stdoutBuf = lines.pop() ?? '';
@@ -204,8 +205,10 @@ function spawnLocalBff(): Promise<ReadyIpcMessage> {
         if (msg && !settled) {
           settled = true;
           readyResolved = true;
+          stdoutBuf = '';
           clearTimeout(timeout);
           resolveReady(msg);
+          break;
         }
       }
     });
@@ -231,6 +234,13 @@ function spawnLocalBff(): Promise<ReadyIpcMessage> {
           ),
         );
       } else if (readyResolved && !isQuitting) {
+        isQuitting = true;
+        const tail = stderrLines.slice(-4).join(' | ');
+        const detailSuffix = tail ? `\n\nDetails: ${tail}` : '';
+        dialog.showErrorBox(
+          'Better Robinhood — Local Engine Stopped',
+          `The local trading engine stopped unexpectedly (code=${code ?? 'null'}, signal=${signal ?? 'null'}). Any armed local price triggers are now inactive. Please check your live positions on Robinhood and relaunch Better Robinhood.${detailSuffix}`,
+        );
         app.quit();
       }
     });

@@ -1465,7 +1465,13 @@ export class TriggerEngine {
 
       await Promise.allSettled(
         [...byOptionId.values()].map(async (group) => {
-          for (const item of group) {
+          // Coalesce simultaneous same-contract, same-account, same-style option EXIT triggers
+          // (e.g., 4x 1-contract stops at the same price on a 4x position) into ONE exit order so
+          // sibling SMART-chase/market-fallback sagas never race over contract locks or stale workingClose!
+          const consumedIdx = new Set<number>();
+          for (let i = 0; i < group.length; i++) {
+            if (consumedIdx.has(i)) continue;
+            const item = group[i]!;
             if (item.trigger.assetClass === 'equity') {
               await this.executeEquityTrigger(item.trigger, item.observedPx, policy);
               continue;
@@ -1482,7 +1488,33 @@ export class TriggerEngine {
                 policy,
               );
             } else if (item.pos) {
-              await this.executeTriggeredExit(item.trigger, item.pos, item.observedPx, policy);
+              const coalescedCandidates: Array<{ idx: number; trigger: PriceTrigger }> = [];
+              for (let j = i + 1; j < group.length; j++) {
+                if (consumedIdx.has(j)) continue;
+                const cand = group[j]!;
+                if (
+                  cand.trigger.assetClass !== 'equity' &&
+                  cand.trigger.triggerRole === 'EXIT' &&
+                  cand.trigger.accountNumber === item.trigger.accountNumber &&
+                  cand.trigger.exitStyle === item.trigger.exitStyle &&
+                  cand.trigger.positionType === item.trigger.positionType &&
+                  cand.pos !== null
+                ) {
+                  coalescedCandidates.push({ idx: j, trigger: cand.trigger });
+                }
+              }
+              const claimedExtraIds = await this.executeTriggeredExit(
+                item.trigger,
+                item.pos,
+                item.observedPx,
+                policy,
+                coalescedCandidates.map((c) => c.trigger),
+              );
+              for (const cand of coalescedCandidates) {
+                if (claimedExtraIds.has(cand.trigger.id)) {
+                  consumedIdx.add(cand.idx);
+                }
+              }
             }
           }
         }),
@@ -2077,13 +2109,50 @@ export class TriggerEngine {
     fallbackPos: OptionPosition,
     observedPx: number,
     evalPolicy: RiskPolicy,
-  ): Promise<void> {
-    if (this.executingTriggerIds.has(trigger.id)) return;
+    extraCoalescedTriggers: readonly PriceTrigger[] = [],
+  ): Promise<ReadonlySet<string>> {
+    const claimedExtraIdSet = new Set<string>();
+    if (this.executingTriggerIds.has(trigger.id)) return claimedExtraIdSet;
+    const lockedExtraIds: string[] = [];
     this.executingTriggerIds.add(trigger.id);
+    for (const extra of extraCoalescedTriggers) {
+      if (!this.executingTriggerIds.has(extra.id)) {
+        this.executingTriggerIds.add(extra.id);
+        lockedExtraIds.push(extra.id);
+      }
+    }
 
     const refId = deriveDeterministicUuidV4(`price-trigger:${trigger.id}`);
     let armedSiblingIds: string[] = [];
+    const claimedExtraTriggers: PriceTrigger[] = [];
     let claimedTrigger = false;
+
+    const finalizeAllClaimedTriggers = (
+      updates: {
+        status?: PriceTrigger['status'];
+        consecutiveHits?: number;
+        firedOrderId?: string | null;
+        statusReason?: string | null;
+        updatedAtMs: number;
+      },
+      clearEvalState = false,
+    ) => {
+      for (const t of [trigger, ...claimedExtraTriggers]) {
+        const latest = this.ledger.findPriceTriggerById(t.id);
+        if (latest?.status === 'CANCELLED') {
+          if (clearEvalState) {
+            this.lastEvalPriceMap.delete(t.id);
+            this.warnedMarketDisabledIds.delete(t.id);
+          }
+          continue;
+        }
+        this.ledger.updatePriceTrigger(t.id, updates);
+        if (clearEvalState) {
+          this.lastEvalPriceMap.delete(t.id);
+          this.warnedMarketDisabledIds.delete(t.id);
+        }
+      }
+    };
 
     try {
       const now = this.clock.now();
@@ -2094,17 +2163,17 @@ export class TriggerEngine {
       if (freshTrigger?.status !== 'ARMED') {
         this.lastEvalPriceMap.delete(trigger.id);
         this.warnedMarketDisabledIds.delete(trigger.id);
-        return;
+        return claimedExtraIdSet;
       }
       if (freshTrigger.targetUnderlyingSubCents !== trigger.targetUnderlyingSubCents) {
-        return;
+        return claimedExtraIdSet;
       }
 
       // Re-read fresh account-scoped position BEFORE calling tryFirePriceTrigger!
       // If positions for trigger.accountNumber are not loaded (null), skip without firing or cancelling flat.
       const resolved = this.resolveFreshPosition(trigger, fallbackPos);
       if (resolved.state === 'unloaded') {
-        return;
+        return claimedExtraIdSet;
       }
       const pos = resolved.position;
       if (!pos || pos.quantity <= 0 || pos.positionType !== trigger.positionType) {
@@ -2119,7 +2188,7 @@ export class TriggerEngine {
         });
         this.lastEvalPriceMap.delete(trigger.id);
         this.warnedMarketDisabledIds.delete(trigger.id);
-        return;
+        return claimedExtraIdSet;
       }
 
       // Guard against expired contract right before claiming trigger
@@ -2136,7 +2205,7 @@ export class TriggerEngine {
         });
         this.lastEvalPriceMap.delete(trigger.id);
         this.warnedMarketDisabledIds.delete(trigger.id);
-        return;
+        return claimedExtraIdSet;
       }
 
       // Re-check policy & tradability right before claiming trigger so we never burn OCO if policy changed
@@ -2148,7 +2217,7 @@ export class TriggerEngine {
         !pos.tradable ||
         (accountObj !== null && !accountObj.agenticAllowed)
       ) {
-        return;
+        return claimedExtraIdSet;
       }
       if (trigger.exitStyle === 'MKT' && (!evalPolicy.allowMarketOrders || !storedPolicy.allowMarketOrders)) {
         if (!this.warnedMarketDisabledIds.has(trigger.id)) {
@@ -2159,7 +2228,7 @@ export class TriggerEngine {
             'MKT exit skipped because Market Orders are disabled in Risk Policy.',
           );
         }
-        return;
+        return claimedExtraIdSet;
       }
 
       // Atomic single-fire SQLite lock + OCO sibling cancellation in one BEGIN IMMEDIATE transaction!
@@ -2170,15 +2239,49 @@ export class TriggerEngine {
         now,
       );
       if (!claimRes) {
-        return; // Already fired or cancelled by OCO sibling
+        return claimedExtraIdSet; // Already fired or cancelled by OCO sibling
       }
-      armedSiblingIds = claimRes.cancelledSiblingIds;
+      armedSiblingIds = [...claimRes.cancelledSiblingIds];
       claimedTrigger = true;
+
+      // Atomically claim any simultaneous same-contract coalesced exit triggers (only those locked by this batch)
+      const lockedExtraIdSet = new Set(lockedExtraIds);
+      for (const extra of extraCoalescedTriggers) {
+        if (!lockedExtraIdSet.has(extra.id)) continue;
+        const freshExtra = this.ledger.findPriceTriggerById(extra.id);
+        if (
+          freshExtra?.status !== 'ARMED' ||
+          freshExtra.targetUnderlyingSubCents !== extra.targetUnderlyingSubCents
+        ) {
+          continue;
+        }
+        const extraClaim = this.ledger.tryFirePriceTriggerWithSiblings(
+          extra.id,
+          extra.ocoGroupId,
+          observedPx,
+          now,
+        );
+        if (extraClaim) {
+          claimedExtraTriggers.push(extra);
+          claimedExtraIdSet.add(extra.id);
+          armedSiblingIds.push(...extraClaim.cancelledSiblingIds);
+        }
+      }
 
       const symOp = trigger.condition === 'GTE' ? '≥' : '≤';
       const triggerTargetLabel =
         trigger.priceBasis === 'OPTION_MARK' ? trigger.contractLabel : trigger.underlyingSymbol;
       const correlationId = randomUUID();
+      const singleTriggerQty = (t: PriceTrigger) =>
+        t.quantity != null && t.quantity > 0
+          ? Math.min(t.quantity, pos.quantity)
+          : Math.max(1, Math.round((pos.quantity * t.exitPercent) / 100));
+      const combinedRequestedQty = [trigger, ...claimedExtraTriggers].reduce(
+        (sum, t) => sum + singleTriggerQty(t),
+        0,
+      );
+      const desiredQty = Math.min(combinedRequestedQty, pos.quantity);
+
       this.ledger.appendAuditEvent({
         tsMs: now,
         eventType: 'TRIGGER_FIRED',
@@ -2187,11 +2290,14 @@ export class TriggerEngine {
         orderId: null,
         payload: {
           triggerId: trigger.id,
+          ...(claimedExtraTriggers.length > 0
+            ? { coalescedTriggerIds: claimedExtraTriggers.map((t) => t.id) }
+            : {}),
           ocoGroupId: trigger.ocoGroupId,
           underlyingSymbol: trigger.underlyingSymbol,
           priceBasis: trigger.priceBasis,
           triggerRole: trigger.triggerRole,
-          quantity: trigger.quantity,
+          quantity: desiredQty,
           observedUnderlyingSubCents: observedPx,
           targetUnderlyingSubCents: trigger.targetUnderlyingSubCents,
           condition: trigger.condition,
@@ -2203,16 +2309,19 @@ export class TriggerEngine {
       this.emitToast(
         'warning',
         `⚡ TRIGGER FIRED: ${triggerTargetLabel} ${symOp} ${fmtDollars(trigger.targetUnderlyingSubCents)}`,
-        `Observed ${fmtDollars(observedPx)} — executing ${trigger.quantity ? `${trigger.quantity}x` : `${trigger.exitPercent}%`} ${trigger.exitStyle} exit on ${trigger.contractLabel}`,
+        `Observed ${fmtDollars(observedPx)} — executing ${
+          claimedExtraTriggers.length > 0
+            ? `${desiredQty}x (${1 + claimedExtraTriggers.length} coalesced triggers)`
+            : trigger.quantity
+              ? `${trigger.quantity}x`
+              : `${trigger.exitPercent}%`
+        } ${trigger.exitStyle} exit on ${trigger.contractLabel}`,
       );
 
       const liveOptQuote = this.getQuote?.(pos.optionId) ?? null;
-      const desiredQty =
-        trigger.quantity != null && trigger.quantity > 0
-          ? Math.min(trigger.quantity, pos.quantity)
-          : Math.max(1, Math.round((pos.quantity * trigger.exitPercent) / 100));
       const wantsFullExit =
-        trigger.quantity != null ? trigger.quantity >= pos.quantity : trigger.exitPercent === 100;
+        desiredQty >= pos.quantity ||
+        [trigger, ...claimedExtraTriggers].some((t) => t.quantity == null && t.exitPercent === 100);
       // On enriched GTH overnightMarkOnly quotes (bid=0, ask=0, mark>0), smart_chase is blocked by
       // SMART_CHASE_NO_VALID_QUOTE — route via flattenPosition's mark-anchored regular_curb_hours limit
       // so overnight stop-loss/take-profit exits execute cleanly instead of spinning in a re-arm loop.
@@ -2236,12 +2345,6 @@ export class TriggerEngine {
           maxQuantity: wantsFullExit ? undefined : desiredQty,
           refId,
         });
-        const latestFlatRow = this.ledger.findPriceTriggerById(trigger.id);
-        if (latestFlatRow?.status === 'CANCELLED') {
-          this.lastEvalPriceMap.delete(trigger.id);
-          this.warnedMarketDisabledIds.delete(trigger.id);
-          return;
-        }
         const flatOrderState = flatRes.order?.state;
         const flatPendingResolution =
           flatOrderState !== undefined && CONTRACT_LOCKING_STATES.has(flatOrderState);
@@ -2254,7 +2357,7 @@ export class TriggerEngine {
         const flatFailed = flatRes.haltedForManual || flatRejected;
         const doneNow = this.clock.now();
         if (flatPendingResolution && !flatRes.haltedForManual) {
-          this.ledger.updatePriceTrigger(trigger.id, {
+          finalizeAllClaimedTriggers({
             firedOrderId: flatRes.order?.id ?? null,
             statusReason: `Flatten exit order ${flatOrderState} — awaiting broker reconciliation`,
             updatedAtMs: doneNow,
@@ -2264,22 +2367,23 @@ export class TriggerEngine {
             `Trigger Exit ${flatOrderState === 'NEEDS_MANUAL_INTERVENTION' ? 'Needs Manual Review' : 'Reconciling'} · ${trigger.contractLabel}`,
             `Flatten order is ${flatOrderState}; trigger will finalize once broker reconciliation resolves.`,
           );
-          return;
+          return claimedExtraIdSet;
         }
-        this.ledger.updatePriceTrigger(trigger.id, {
-          status: flatFailed ? 'FAILED' : 'EXECUTED',
-          firedOrderId: flatRes.order?.id ?? null,
-          statusReason: flatRejected
-            ? (flatRes.order?.rejectReason ?? flatRes.reason ?? `Flatten order ${flatOrderState}`)
-            : flatRes.haltedForManual
-              ? (flatRes.reason ?? 'Flatten halted for manual verification')
-              : flatRes.alreadyFlat
-                ? 'Already flat on trigger'
-                : `Flattened ${flatRes.qtyClosed}x at ${trigger.underlyingSymbol} ${fmtDollars(observedPx)}`,
-          updatedAtMs: doneNow,
-        });
-        this.lastEvalPriceMap.delete(trigger.id);
-        this.warnedMarketDisabledIds.delete(trigger.id);
+        finalizeAllClaimedTriggers(
+          {
+            status: flatFailed ? 'FAILED' : 'EXECUTED',
+            firedOrderId: flatRes.order?.id ?? null,
+            statusReason: flatRejected
+              ? (flatRes.order?.rejectReason ?? flatRes.reason ?? `Flatten order ${flatOrderState}`)
+              : flatRes.haltedForManual
+                ? (flatRes.reason ?? 'Flatten halted for manual verification')
+                : flatRes.alreadyFlat
+                  ? 'Already flat on trigger'
+                  : `Flattened ${flatRes.qtyClosed}x at ${trigger.underlyingSymbol} ${fmtDollars(observedPx)}`,
+            updatedAtMs: doneNow,
+          },
+          true,
+        );
         if (flatFailed) {
           this.restoreCancelledOcoSiblings(armedSiblingIds, doneNow);
           if (flatRejected) {
@@ -2290,23 +2394,24 @@ export class TriggerEngine {
             );
           }
         }
-        return;
+        return claimedExtraIdSet;
       }
 
       const qty = Math.min(desiredQty, pos.availableQty);
       if (qty <= 0) {
         const failNow = this.clock.now();
         const reason = 'No available contracts to exit (all contracts locked in working orders)';
-        this.ledger.updatePriceTrigger(trigger.id, {
-          status: 'FAILED',
-          statusReason: reason,
-          updatedAtMs: failNow,
-        });
-        this.lastEvalPriceMap.delete(trigger.id);
-        this.warnedMarketDisabledIds.delete(trigger.id);
+        finalizeAllClaimedTriggers(
+          {
+            status: 'FAILED',
+            statusReason: reason,
+            updatedAtMs: failNow,
+          },
+          true,
+        );
         this.restoreCancelledOcoSiblings(armedSiblingIds, failNow);
         this.emitToast('error', `Trigger Exit Failed · ${trigger.contractLabel}`, reason);
-        return;
+        return claimedExtraIdSet;
       }
 
       const action: OptionAction = pos.positionType === 'short' ? 'BTC' : 'STC';
@@ -2314,12 +2419,13 @@ export class TriggerEngine {
       const bullishExposure =
         (pos.positionType === 'long' && pos.optionType === 'call') ||
         (pos.positionType === 'short' && pos.optionType === 'put');
-      const isStopLoss =
-        trigger.priceBasis === 'OPTION_MARK'
-          ? (pos.positionType === 'long' && trigger.condition === 'LTE') ||
-            (pos.positionType === 'short' && trigger.condition === 'GTE')
-          : (bullishExposure && trigger.condition === 'LTE') ||
-            (!bullishExposure && trigger.condition === 'GTE');
+      const isTriggerStopLoss = (t: PriceTrigger): boolean =>
+        t.priceBasis === 'OPTION_MARK'
+          ? (pos.positionType === 'long' && t.condition === 'LTE') ||
+            (pos.positionType === 'short' && t.condition === 'GTE')
+          : (bullishExposure && t.condition === 'LTE') ||
+            (!bullishExposure && t.condition === 'GTE');
+      const isStopLoss = [trigger, ...claimedExtraTriggers].some(isTriggerStopLoss);
 
       const limitPriceSubCents =
         liveOptQuote?.markSubCents ||
@@ -2330,10 +2436,12 @@ export class TriggerEngine {
         pos.askSubCents ||
         100;
 
-      // Re-verify trigger wasn't cancelled concurrently (e.g., by a post-flatten disarm) before submitting
-      const preSubmitRow = this.ledger.findPriceTriggerById(trigger.id);
-      if (preSubmitRow?.status !== 'TRIGGERED') {
-        return;
+      // Re-verify at least one claimed trigger wasn't cancelled concurrently before submitting
+      const anyStillTriggered = [trigger, ...claimedExtraTriggers].some(
+        (t) => this.ledger.findPriceTriggerById(t.id)?.status === 'TRIGGERED',
+      );
+      if (!anyStillTriggered) {
+        return claimedExtraIdSet;
       }
 
       const res = await this.executionEngine.submitOrder({
@@ -2364,13 +2472,6 @@ export class TriggerEngine {
         },
       });
 
-      const latestExitRow = this.ledger.findPriceTriggerById(trigger.id);
-      if (latestExitRow?.status === 'CANCELLED') {
-        this.lastEvalPriceMap.delete(trigger.id);
-        this.warnedMarketDisabledIds.delete(trigger.id);
-        return;
-      }
-
       const orderPendingResolution =
         res.order.state !== undefined && CONTRACT_LOCKING_STATES.has(res.order.state);
       const orderCancelledUnfilled =
@@ -2381,7 +2482,7 @@ export class TriggerEngine {
         orderCancelledUnfilled;
       const doneNow = this.clock.now();
       if (orderPendingResolution) {
-        this.ledger.updatePriceTrigger(trigger.id, {
+        finalizeAllClaimedTriggers({
           firedOrderId: res.order.id,
           statusReason: `Exit order ${res.order.state} — awaiting broker reconciliation`,
           updatedAtMs: doneNow,
@@ -2391,39 +2492,38 @@ export class TriggerEngine {
           `Trigger Exit ${res.order.state === 'NEEDS_MANUAL_INTERVENTION' ? 'Needs Manual Review' : 'Reconciling'} · ${trigger.contractLabel}`,
           `Exit order is ${res.order.state}; trigger will finalize once broker reconciliation resolves.`,
         );
-        return;
+        return claimedExtraIdSet;
       }
       if (orderRejected) {
         const reason = res.order.rejectReason ?? `Exit order ${res.order.state}`;
-        this.ledger.updatePriceTrigger(trigger.id, {
-          status: 'FAILED',
-          firedOrderId: res.order.id,
-          statusReason: reason,
-          updatedAtMs: doneNow,
-        });
-        this.lastEvalPriceMap.delete(trigger.id);
-        this.warnedMarketDisabledIds.delete(trigger.id);
+        finalizeAllClaimedTriggers(
+          {
+            status: 'FAILED',
+            firedOrderId: res.order.id,
+            statusReason: reason,
+            updatedAtMs: doneNow,
+          },
+          true,
+        );
         this.restoreCancelledOcoSiblings(armedSiblingIds, doneNow);
         this.emitToast('error', `Trigger Exit Rejected · ${trigger.contractLabel}`, reason);
-        return;
+        return claimedExtraIdSet;
       }
 
-      this.ledger.updatePriceTrigger(trigger.id, {
-        status: 'EXECUTED',
-        firedOrderId: res.order.id,
-        statusReason: `Fired ${trigger.exitStyle} ${action} ${qty}x at ${triggerTargetLabel} ${fmtDollars(observedPx)} (${res.latencyMs}ms)`,
-        updatedAtMs: doneNow,
-      });
-      this.lastEvalPriceMap.delete(trigger.id);
-      this.warnedMarketDisabledIds.delete(trigger.id);
+      finalizeAllClaimedTriggers(
+        {
+          status: 'EXECUTED',
+          firedOrderId: res.order.id,
+          statusReason: `Fired ${trigger.exitStyle} ${action} ${qty}x at ${triggerTargetLabel} ${fmtDollars(observedPx)} (${res.latencyMs}ms)`,
+          updatedAtMs: doneNow,
+        },
+        true,
+      );
+      return claimedExtraIdSet;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const errNow = this.clock.now();
       if (claimedTrigger) {
-        const latestRow = this.ledger.findPriceTriggerById(trigger.id);
-        if (latestRow?.status === 'CANCELLED') {
-          return;
-        }
         const existingOrder = this.ledger.findOrderByRefId(refId);
         const existingDeterministicallyFailed =
           !existingOrder ||
@@ -2433,7 +2533,7 @@ export class TriggerEngine {
           (existingOrder.state === 'CANCELLED' && existingOrder.filledQuantity === 0);
 
         if (existingOrder && !existingDeterministicallyFailed) {
-          this.ledger.updatePriceTrigger(trigger.id, {
+          finalizeAllClaimedTriggers({
             firedOrderId: existingOrder.id,
             statusReason: `Exit order ${existingOrder.state} — awaiting reconciliation (${msg})`,
             updatedAtMs: errNow,
@@ -2443,7 +2543,7 @@ export class TriggerEngine {
             `Trigger Exit ${existingOrder.state === 'NEEDS_MANUAL_INTERVENTION' ? 'Needs Manual Review' : 'Reconciling'} · ${trigger.contractLabel}`,
             `Order ${existingOrder.state}; OCO siblings stay cancelled while reconciling.`,
           );
-          return;
+          return claimedExtraIdSet;
         }
 
         const permanentExecCode =
@@ -2471,7 +2571,7 @@ export class TriggerEngine {
           (err instanceof ExecutionError || err instanceof GuardRejectedError);
 
         if (isTransientPreSubmitError) {
-          this.ledger.updatePriceTrigger(trigger.id, {
+          finalizeAllClaimedTriggers({
             status: 'ARMED',
             consecutiveHits: 0,
             statusReason: `Re-armed after pre-submit error: ${msg}`,
@@ -2484,20 +2584,25 @@ export class TriggerEngine {
             `${msg} — trigger and OCO bracket remain armed.`,
           );
         } else {
-          this.ledger.updatePriceTrigger(trigger.id, {
-            status: 'FAILED',
-            firedOrderId: existingOrder?.id ?? null,
-            statusReason: msg,
-            updatedAtMs: errNow,
-          });
-          this.lastEvalPriceMap.delete(trigger.id);
-          this.warnedMarketDisabledIds.delete(trigger.id);
+          finalizeAllClaimedTriggers(
+            {
+              status: 'FAILED',
+              firedOrderId: existingOrder?.id ?? null,
+              statusReason: msg,
+              updatedAtMs: errNow,
+            },
+            true,
+          );
           this.restoreCancelledOcoSiblings(armedSiblingIds, errNow);
           this.emitToast('error', `Trigger Execution Failed · ${trigger.contractLabel}`, msg);
         }
       }
+      return claimedExtraIdSet;
     } finally {
       this.executingTriggerIds.delete(trigger.id);
+      for (const extraId of lockedExtraIds) {
+        this.executingTriggerIds.delete(extraId);
+      }
     }
   }
 

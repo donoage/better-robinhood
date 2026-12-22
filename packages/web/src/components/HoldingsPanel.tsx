@@ -2,11 +2,13 @@ import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } fr
 import {
   computeSpreadBps,
   CONTRACT_LOCKING_STATES,
+  EQUITY_MIN_TICKS,
   formatCentsDisplay,
   formatSubCentsDisplay,
   PENNY_MIN_TICKS,
   resolveIndexQuoteSymbol,
   resolveOptionSessionRouting,
+  roundToTick,
   type BrokerOrder,
   type CockpitSnapshot,
   type CreatePriceTriggerRequest,
@@ -18,6 +20,8 @@ import {
 } from '@better-robinhood/shared';
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   ArrowUpDown,
   Lock,
   Pin,
@@ -118,6 +122,11 @@ export interface HoldingsPanelProps {
   onFlattenPosition: (pos: OptionPosition) => Promise<boolean | void>;
   onFlattenEquityPosition?: (pos: EquityPosition, maxQuantity?: number) => Promise<boolean | void>;
   onCancelEquityOrder?: (brokerOrderId: string) => Promise<void>;
+  onWalkEquityOrder?: (
+    brokerOrderId: string,
+    newLimitSubCents: number,
+    ackCollarOverride?: boolean,
+  ) => Promise<void>;
   onTradeShares?: (symbol: string) => void;
   onFlattenAllPositions: () => Promise<void>;
   onWalkOrder: (
@@ -131,6 +140,7 @@ export interface HoldingsPanelProps {
   onCancelPriceTrigger: (triggerId: string, cancelGroup?: boolean) => Promise<void>;
   onToggleTradingMode: (nextMode: 'READ_ONLY' | 'LIVE') => Promise<void>;
   onOpenChartForSymbol?: (symbol: string) => void;
+  onOpenLadderForPosition?: (pos: OptionPosition) => void;
   activeSymbol?: string;
   onSelectSymbol?: (symbol: string) => void;
   onAddWatchlistSymbol?: (symbol: string) => Promise<boolean | void>;
@@ -210,6 +220,11 @@ interface HoldingsContentPaneProps {
   onFlattenPosition: (pos: OptionPosition) => Promise<boolean | void>;
   onFlattenEquityPosition?: (pos: EquityPosition, maxQuantity?: number) => Promise<boolean | void>;
   onCancelEquityOrder?: (brokerOrderId: string) => Promise<void>;
+  onWalkEquityOrder?: (
+    brokerOrderId: string,
+    newLimitSubCents: number,
+    ackCollarOverride?: boolean,
+  ) => Promise<void>;
   onTradeShares?: (symbol: string) => void;
   onWalkOrder: (
     order: BrokerOrder,
@@ -220,6 +235,7 @@ interface HoldingsContentPaneProps {
   onUnlockReconciling: (optionId: string, orderId?: string) => Promise<void>;
   onCancelPriceTrigger: (triggerId: string, cancelGroup?: boolean) => Promise<void>;
   onOpenChartForSymbol?: (symbol: string) => void;
+  onOpenLadderForPosition?: (pos: OptionPosition) => void;
   onSelectSymbol?: (symbol: string) => void;
   onInteractionActiveChange: (active: boolean) => void;
   onToggleTriggerPopover: (optionId: string) => void;
@@ -271,12 +287,14 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
     onFlattenPosition,
     onFlattenEquityPosition,
     onCancelEquityOrder,
+    onWalkEquityOrder,
     onTradeShares,
     onWalkOrder,
     onCancelOrder,
     onUnlockReconciling,
     onCancelPriceTrigger,
     onOpenChartForSymbol,
+    onOpenLadderForPosition,
     onSelectSymbol,
     onInteractionActiveChange,
     onToggleTriggerPopover,
@@ -1010,6 +1028,19 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                             </>
                           )}
 
+                          {onOpenLadderForPosition && (
+                            <button
+                              type="button"
+                              data-testid={`holdings-row-dom-${pos.optionId}`}
+                              onClick={() => onOpenLadderForPosition(pos)}
+                              title={`Open ${pos.symbol} ${formatStrikeCompact(pos.strikeSubCents)}${pos.optionType === 'call' ? 'C' : 'P'} in DOM Price Ladder`}
+                              aria-label={`Open DOM ladder for ${pos.symbol}`}
+                              className="h-[20px] px-1.5 rounded bg-white/[0.04] hover:bg-[#26A69A]/16 text-[#9BA1AE] hover:text-[#64CFC4] font-mono-num text-compact font-semibold inline-flex items-center justify-center whitespace-nowrap transition-colors shrink-0"
+                            >
+                              DOM
+                            </button>
+                          )}
+
                           {onOpenChartForSymbol && (
                             <button
                               type="button"
@@ -1148,50 +1179,118 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                     />
                   );
                 })}
-                {workingEquityOrders.map((eo) => (
-                  <div
-                    key={eo.brokerOrderId}
-                    className="px-2.5 py-2 border-b border-white/[0.055] bg-[#141517] hover:bg-[#1B1D22] flex items-center justify-between gap-2 text-compact font-mono-num"
-                  >
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="px-1 py-0.5 rounded bg-white/[0.08] text-2xs font-bold text-[#9BA1AE]">
-                        EQ
-                      </span>
-                      <span
-                        className={`font-bold ${
-                          eo.side === 'buy' ? 'text-[#33B8AB]' : 'text-[#E06D61]'
-                        }`}
+                {workingEquityOrders.map((eo) => {
+                  const eoStateLower = eo.state.toLowerCase();
+                  const isCancellingEq =
+                    pendingCancels.has(eo.brokerOrderId) ||
+                    eoStateLower === 'pending_cancel' ||
+                    eoStateLower === 'pending_cancelled' ||
+                    eoStateLower === 'pending_canceled' ||
+                    eoStateLower === 'cancelling' ||
+                    eoStateLower === 'canceling';
+                  const pendingEqWalkSub = pendingWalks.get(eo.brokerOrderId);
+                  const currentEqLimitSub = pendingEqWalkSub ?? eo.limitPriceSubCents ?? 0;
+                  const canWalkEq =
+                    Boolean(onWalkEquityOrder) &&
+                    currentEqLimitSub > 0 &&
+                    isLiveMode &&
+                    isAccountTradable &&
+                    !isFrozenQuotes &&
+                    !isCancellingEq &&
+                    pendingEqWalkSub === undefined;
+                  return (
+                    <div
+                      key={eo.brokerOrderId}
+                      data-testid={`working-equity-row-${eo.brokerOrderId}`}
+                      onClick={() => onTradeShares?.(eo.symbol)}
+                      className={`px-2.5 py-2 border-b border-white/[0.055] bg-[#141517] hover:bg-[#1B1D22] flex flex-wrap items-center justify-between gap-2 text-compact font-mono-num ${
+                        onTradeShares ? 'cursor-pointer' : ''
+                      }`}
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="px-1 py-0.5 rounded bg-white/[0.08] text-2xs font-bold text-[#9BA1AE]">
+                          EQ
+                        </span>
+                        <span
+                          className={`font-bold ${
+                            eo.side === 'buy' ? 'text-[#33B8AB]' : 'text-[#E06D61]'
+                          }`}
+                        >
+                          {eo.side.toUpperCase()}
+                        </span>
+                        <span className="font-display font-bold text-[#E8EAEE]">{eo.symbol}</span>
+                        <span className="text-[#9BA1AE]">
+                          {privacyMode ? PRIVACY_MASK_QTY : eo.remainingQuantity} sh
+                        </span>
+                        <span className="text-[#7D8492] uppercase">{eo.orderType}</span>
+                        {currentEqLimitSub > 0 ? (
+                          <span
+                            className={
+                              pendingEqWalkSub !== undefined ? 'text-[#D4A14B]' : 'text-[#E8EAEE]'
+                            }
+                          >
+                            @{formatSubCentsDisplay(currentEqLimitSub)}
+                          </span>
+                        ) : null}
+                        {eo.stopPriceSubCents ? (
+                          <span className="text-[#E5B869]">
+                            STP {formatSubCentsDisplay(eo.stopPriceSubCents)}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div
+                        className="flex items-center gap-1 shrink-0"
+                        onClick={(e) => e.stopPropagation()}
                       >
-                        {eo.side.toUpperCase()}
-                      </span>
-                      <span className="font-display font-bold text-[#E8EAEE]">{eo.symbol}</span>
-                      <span className="text-[#9BA1AE]">
-                        {privacyMode ? PRIVACY_MASK_QTY : eo.remainingQuantity} sh
-                      </span>
-                      <span className="text-[#7D8492] uppercase">{eo.orderType}</span>
-                      {eo.limitPriceSubCents ? (
-                        <span className="text-[#E8EAEE]">
-                          @{formatSubCentsDisplay(eo.limitPriceSubCents)}
-                        </span>
-                      ) : null}
-                      {eo.stopPriceSubCents ? (
-                        <span className="text-[#E5B869]">
-                          STP {formatSubCentsDisplay(eo.stopPriceSubCents)}
-                        </span>
-                      ) : null}
+                        {onWalkEquityOrder && currentEqLimitSub > 0 && (
+                          <div className="inline-flex items-center gap-0.5">
+                            {(
+                              [
+                                { label: '-5¢', delta: -500 },
+                                { label: '-1¢', delta: -100 },
+                                { label: '+1¢', delta: 100 },
+                                { label: '+5¢', delta: 500 },
+                              ] as const
+                            ).map((step) => {
+                              const nextPrice = roundToTick(
+                                Math.max(100, currentEqLimitSub + step.delta),
+                                EQUITY_MIN_TICKS,
+                                'nearest',
+                              );
+                              return (
+                                <HoldConfirmButton
+                                  key={step.label}
+                                  mode={safetyMode}
+                                  tone="slate"
+                                  size="xs"
+                                  holdDurationMs={160}
+                                  requireHoldEvenWhenOneClick={false}
+                                  disabled={!canWalkEq || nextPrice === currentEqLimitSub}
+                                  onExecute={() => onWalkEquityOrder(eo.brokerOrderId, nextPrice)}
+                                  idleTitle={`Walk ${eo.symbol} limit to ${formatSubCentsDisplay(nextPrice)}`}
+                                  confirmLabel={formatSubCentsDisplay(nextPrice)}
+                                  executingLabel="…"
+                                  label={step.label}
+                                  className="!h-5 !px-1.5 !text-2xs font-mono-num"
+                                />
+                              );
+                            })}
+                          </div>
+                        )}
+                        {onCancelEquityOrder && (
+                          <button
+                            type="button"
+                            disabled={!isAccountTradable || isCancellingEq}
+                            onClick={() => void onCancelEquityOrder(eo.brokerOrderId)}
+                            className="px-2 py-0.5 rounded bg-[#D1594D]/15 hover:bg-[#D1594D]/30 border border-[#D1594D]/40 text-[#F2B8B3] text-2xs font-semibold shrink-0 disabled:opacity-40"
+                          >
+                            {isCancellingEq ? 'Cancelling…' : 'Cancel'}
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    {onCancelEquityOrder && (
-                      <button
-                        type="button"
-                        disabled={!isAccountTradable}
-                        onClick={() => void onCancelEquityOrder(eo.brokerOrderId)}
-                        className="px-2 py-0.5 rounded bg-[#D1594D]/15 hover:bg-[#D1594D]/30 border border-[#D1594D]/40 text-[#F2B8B3] text-2xs font-semibold shrink-0 disabled:opacity-40"
-                      >
-                        Cancel
-                      </button>
-                    )}
-                  </div>
-                ))}
+                  );
+                })}
               </>
             )}
           </div>
@@ -1214,6 +1313,19 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                     : Math.max(0, eq.quantity - (eq.workingCloseQty ?? 0) - collateralHeld);
                 const halfShares = Number((availShares / 2).toFixed(4));
                 const canSell = isLiveMode && isAccountTradable && eq.tradable && !isFrozenQuotes && availShares > 0;
+                const eqSellDisabledReason = !eq.tradable
+                  ? 'Position held in read-only Primary account'
+                  : !isAccountTradable
+                    ? 'Switch to Agentic account to sell shares'
+                    : !isLiveMode
+                      ? 'Switch to LIVE mode to sell shares'
+                      : isFrozenQuotes
+                        ? 'Quotes FROZEN — refresh before selling'
+                        : availShares <= 0
+                          ? collateralHeld > 0
+                            ? 'All shares locked as covered-call collateral — close short calls first'
+                            : 'No unencumbered shares available to sell'
+                          : undefined;
                 return (
                   <div
                     key={`${eq.accountNumber}-${eq.symbol}`}
@@ -1297,6 +1409,7 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                           mode={safetyMode}
                           size="xs"
                           disabled={!canSell}
+                          disabledTitle={eqSellDisabledReason}
                           onExecute={async () => {
                             await onFlattenEquityPosition(eq, halfShares);
                           }}
@@ -1314,6 +1427,7 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                           holdDurationMs={220}
                           requireHoldEvenWhenOneClick={true}
                           disabled={!canSell}
+                          disabledTitle={eqSellDisabledReason}
                           onExecute={async () => {
                             await onFlattenEquityPosition(eq);
                           }}
@@ -1473,6 +1587,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
     onFlattenPosition,
     onFlattenEquityPosition,
     onCancelEquityOrder,
+    onWalkEquityOrder,
     onTradeShares,
     onFlattenAllPositions,
     onWalkOrder,
@@ -1482,6 +1597,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
     onCancelPriceTrigger,
     onToggleTradingMode,
     onOpenChartForSymbol,
+    onOpenLadderForPosition,
     activeSymbol,
     onSelectSymbol,
     onAddWatchlistSymbol,
@@ -1497,6 +1613,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
     }, [requestedTab]);
     const [exitPeg, setExitPeg] = useState<ExitPeg>('SMART');
     const [sortBy, setSortBy] = useState<HoldingsSort>('expiry');
+    const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
     const [isHoveringZone, setIsHoveringZone] = useState(false);
     const [activeInteractionCount, setActiveInteractionCount] = useState(0);
     const [triggerPopoverOptionId, setTriggerPopoverOptionId] = useState<string | null>(null);
@@ -1606,6 +1723,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
       const dirty = dirtyPrefKeysRef.current;
 
       const rawHoldingsSort = serverPreferences.holdingsSort;
+      const rawHoldingsSortDir = serverPreferences.holdingsSortDir;
       if (
         !dirty.has('holdingsSort') &&
         (rawHoldingsSort === 'expiry' ||
@@ -1615,6 +1733,21 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
       ) {
         pinnedOrderRef.current = [];
         setSortBy(rawHoldingsSort);
+        if (!dirty.has('holdingsSortDir')) {
+          setSortDir(
+            rawHoldingsSortDir === 'asc' || rawHoldingsSortDir === 'desc'
+              ? rawHoldingsSortDir
+              : rawHoldingsSort === 'pnl_dollar' || rawHoldingsSort === 'pnl_pct'
+                ? 'desc'
+                : 'asc',
+          );
+        }
+      } else if (
+        !dirty.has('holdingsSortDir') &&
+        (rawHoldingsSortDir === 'asc' || rawHoldingsSortDir === 'desc')
+      ) {
+        pinnedOrderRef.current = [];
+        setSortDir(rawHoldingsSortDir);
       }
 
       const rawExitPeg = serverPreferences.exitPeg;
@@ -1882,24 +2015,31 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
 
     // Sorted positions with Hover-Freeze Guard
     const sortedPositions = useMemo(() => {
+      const dirMul = sortDir === 'asc' ? 1 : -1;
       const comparator = (a: OptionPosition, b: OptionPosition) => {
         switch (sortBy) {
           case 'expiry':
             return (
-              a.expirationDate.localeCompare(b.expirationDate) ||
+              dirMul * a.expirationDate.localeCompare(b.expirationDate) ||
               a.symbol.localeCompare(b.symbol) ||
               a.strikeSubCents - b.strikeSubCents
             );
           case 'ticker':
             return (
-              a.symbol.localeCompare(b.symbol) ||
+              dirMul * a.symbol.localeCompare(b.symbol) ||
               a.expirationDate.localeCompare(b.expirationDate) ||
               a.strikeSubCents - b.strikeSubCents
             );
           case 'pnl_dollar':
-            return b.unrealizedPnlCents - a.unrealizedPnlCents || a.optionId.localeCompare(b.optionId);
+            return (
+              dirMul * (a.unrealizedPnlCents - b.unrealizedPnlCents) ||
+              a.optionId.localeCompare(b.optionId)
+            );
           case 'pnl_pct':
-            return b.unrealizedPnlPct - a.unrealizedPnlPct || a.optionId.localeCompare(b.optionId);
+            return (
+              dirMul * (a.unrealizedPnlPct - b.unrealizedPnlPct) ||
+              a.optionId.localeCompare(b.optionId)
+            );
         }
       };
 
@@ -1918,7 +2058,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
       const sorted = [...optionPositions].sort(comparator);
       pinnedOrderRef.current = sorted.map((p) => p.optionId);
       return sorted;
-    }, [optionPositions, sortBy, isOrderFrozen]);
+    }, [optionPositions, sortBy, sortDir, isOrderFrozen]);
 
     const activityItems = useMemo(() => {
       const merged = [...localOrders].sort((a, b) => b.updatedAtMs - a.updatedAtMs);
@@ -2233,10 +2373,14 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
                 value={sortBy}
                 options={HOLDINGS_SORT_OPTIONS}
                 onChange={(next) => {
+                  const defaultDir: 'asc' | 'desc' =
+                    next === 'pnl_dollar' || next === 'pnl_pct' ? 'desc' : 'asc';
                   pinnedOrderRef.current = [];
                   dirtyPrefKeysRef.current.add('holdingsSort');
+                  dirtyPrefKeysRef.current.add('holdingsSortDir');
                   setSortBy(next);
-                  onPersistPreference?.({ holdingsSort: next });
+                  setSortDir(defaultDir);
+                  onPersistPreference?.({ holdingsSort: next, holdingsSortDir: defaultDir });
                 }}
                 aria-label="Sort positions"
                 size="xs"
@@ -2245,6 +2389,34 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
                 leadingIcon={<ArrowUpDown className="w-2.5 h-2.5 text-[#646A75]" />}
                 triggerClassName="!h-[22px] font-medium max-w-[92px] @[360px]:max-w-none"
               />
+              <button
+                type="button"
+                data-testid="holdings-sort-dir-btn"
+                onClick={() => {
+                  const nextDir: 'asc' | 'desc' = sortDir === 'asc' ? 'desc' : 'asc';
+                  pinnedOrderRef.current = [];
+                  dirtyPrefKeysRef.current.add('holdingsSortDir');
+                  setSortDir(nextDir);
+                  onPersistPreference?.({ holdingsSortDir: nextDir });
+                }}
+                aria-label={sortDir === 'asc' ? 'Sort descending' : 'Sort ascending'}
+                title={
+                  sortBy === 'pnl_dollar' || sortBy === 'pnl_pct'
+                    ? sortDir === 'desc'
+                      ? 'Sorted highest P&L first (click for biggest losers first)'
+                      : 'Sorted biggest losers first (click for highest P&L first)'
+                    : sortDir === 'asc'
+                      ? 'Sorted ascending (click for descending)'
+                      : 'Sorted descending (click for ascending)'
+                }
+                className="h-[22px] w-[22px] rounded bg-[#181A1E] border border-white/[0.08] hover:border-white/[0.16] text-[#9BA1AE] hover:text-[#F4F5F7] inline-flex items-center justify-center shrink-0 transition-colors"
+              >
+                {sortDir === 'asc' ? (
+                  <ArrowUp className="w-3 h-3" />
+                ) : (
+                  <ArrowDown className="w-3 h-3" />
+                )}
+              </button>
             </div>
           </div>
         )}
@@ -2298,12 +2470,14 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
             onFlattenPosition={onFlattenPosition}
             onFlattenEquityPosition={onFlattenEquityPosition}
             onCancelEquityOrder={onCancelEquityOrder}
+            onWalkEquityOrder={onWalkEquityOrder}
             onTradeShares={onTradeShares}
             onWalkOrder={onWalkOrder}
             onCancelOrder={onCancelOrder}
             onUnlockReconciling={onUnlockReconciling}
             onCancelPriceTrigger={onCancelPriceTrigger}
             onOpenChartForSymbol={onOpenChartForSymbol}
+            onOpenLadderForPosition={onOpenLadderForPosition}
             onSelectSymbol={onSelectSymbol}
             onInteractionActiveChange={handleInteractionActiveChange}
             onToggleTriggerPopover={handleToggleTriggerPopover}

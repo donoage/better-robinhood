@@ -740,6 +740,25 @@ class CockpitApiClient {
     };
   }
 
+  public patchPreferencesKeepalive(patch: Record<string, unknown>): void {
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+    };
+    if (this.csrfToken) {
+      headers['X-CSRF-Token'] = this.csrfToken;
+    }
+    void fetch('/api/v1/preferences', {
+      method: 'PATCH',
+      credentials: 'include',
+      headers,
+      body: JSON.stringify(patch),
+      keepalive: true,
+    }).catch(() => {
+      // Best-effort unload flush
+    });
+  }
+
   public async previewOrder(
     intent: SingleLegOrderIntent,
     signal?: AbortSignal,
@@ -970,6 +989,7 @@ class CockpitApiClient {
 
     let ws: WebSocket | null = null;
     let disposed = false;
+    let connectGen = 0;
     let hasOpenedOnce = false;
     let reconnectAttempt = 0;
     let lastFrameMs = Date.now();
@@ -1020,6 +1040,7 @@ class CockpitApiClient {
     const handleAuthLost = (reason?: string) => {
       if (disposed) return;
       disposed = true;
+      connectGen += 1;
       clearWatchdog();
       if (reconnectTimer) {
         clearTimeout(reconnectTimer);
@@ -1035,10 +1056,25 @@ class CockpitApiClient {
 
     const connect = () => {
       if (disposed) return;
+      const gen = ++connectGen;
       handlers.onStatusChange(reconnectAttempt === 0 && !hasOpenedOnce ? 'connecting' : 'reconnecting');
 
       const openSocket = () => {
-        if (disposed) return;
+        if (disposed || gen !== connectGen) return;
+        if (ws) {
+          const prev = ws;
+          ws = null;
+          clearWatchdog();
+          prev.onopen = null;
+          prev.onmessage = null;
+          prev.onerror = null;
+          prev.onclose = null;
+          try {
+            prev.close();
+          } catch {
+            // ignore
+          }
+        }
         const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const url = `${proto}//${window.location.host}/ws`;
         let socket: WebSocket;
@@ -1112,7 +1148,7 @@ class CockpitApiClient {
       if (reconnectAttempt > 0 || hasOpenedOnce) {
         void this.refreshSession()
           .then((session) => {
-            if (disposed) return;
+            if (disposed || gen !== connectGen) return;
             if (!session.authenticated) {
               handleAuthLost('Session expired or invalidated');
               return;
@@ -1120,7 +1156,7 @@ class CockpitApiClient {
             openSocket();
           })
           .catch((err) => {
-            if (disposed) return;
+            if (disposed || gen !== connectGen) return;
             if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
               handleAuthLost(err.message);
               return;
@@ -1168,6 +1204,7 @@ class CockpitApiClient {
 
     return () => {
       disposed = true;
+      connectGen += 1;
       clearWatchdog();
       if (typeof window !== 'undefined') {
         window.removeEventListener('online', onNetworkOnline);

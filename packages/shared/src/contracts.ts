@@ -84,6 +84,7 @@ export const PriceTriggerSchema = z.object({
   lastObservedUnderlyingSubCents: z.number().int().nonnegative().nullable().default(null),
   status: TriggerStatusSchema,
   firedOrderId: z.string().nullable().default(null),
+  firedRefId: z.string().nullable().optional(),
   statusReason: z.string().nullable().default(null),
   createdAtMs: z.number().int(),
   updatedAtMs: z.number().int(),
@@ -287,6 +288,7 @@ export const ChainSnapshotSchema = z.object({
   expirations: z.array(z.string()),
   selectedExpiration: z.string(),
   strikes: z.array(StrikeRowSchema),
+  strikeRadius: z.number().int().positive().optional(),
   truncated: z.boolean().optional(),
   asOfMs: z.number().int(),
 });
@@ -1157,6 +1159,7 @@ export const ChartsCandlesResponseSchema = z.object({
   interval: ChartIntervalSchema,
   bounds: ChartBoundsSchema,
   charts: z.record(z.string(), SymbolCandlesSchema),
+  transportReady: z.boolean().optional(),
 });
 export type ChartsCandlesResponse = z.infer<typeof ChartsCandlesResponseSchema>;
 

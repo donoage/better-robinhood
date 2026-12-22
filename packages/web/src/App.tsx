@@ -23,6 +23,10 @@ import { AlertTriangle, RefreshCw } from 'lucide-react';
 import { BetterRobinhoodMark } from './components/BrandMark';
 import { BootSplash } from './components/BootSplash';
 import { ApiError, cockpitApi } from './api/client';
+import {
+  decideChainLoadFailureAction,
+  isIncomingChainRadiusSatisfied,
+} from './lib/chainSyncHelpers';
 import { ChainPanel } from './components/ChainPanel';
 import { getEffectiveWatchlistSymbols } from './components/WatchlistPane';
 import type { EquityTicketHandle } from './components/EquityTicket';
@@ -465,6 +469,17 @@ export const App: React.FC = () => {
   const chainCacheRef = useRef<Map<string, CachedChainEntry>>(new Map());
   const chainAbortRef = useRef<AbortController | null>(null);
   const chainReqSeqRef = useRef<number>(0);
+  const chainRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingTransportChainLoadRef = useRef<{
+    symbol: string;
+    expiration?: string;
+    strikeRadius?: StrikeRadius;
+    autoRetarget?: boolean;
+    preferType?: 'call' | 'put';
+    persistSymbol?: boolean;
+  } | null>(null);
+  const bootGenRef = useRef<number>(0);
+  const bootRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fullSnapshotSeqRef = useRef<number>(0);
   const pendingAccountOverrideRef = useRef<{ accountNumber: string; untilMs: number } | null>(null);
   const pendingModeOverrideRef = useRef<{ mode: 'READ_ONLY' | 'LIVE'; untilMs: number } | null>(null);
@@ -910,15 +925,13 @@ export const App: React.FC = () => {
           normalizeIndexSymbol(incChain!.symbol) === normalizeIndexSymbol(inFlight.symbol);
         const expMatches =
           !inFlight.expiration || incChain?.selectedExpiration === inFlight.expiration;
-        const radiusSatisfied =
-          inFlight.radius < 50
-            ? (incChain?.strikes.length ?? 0) >= inFlight.radius * 2 + 1 ||
-              (activeChainRadiusRef.current?.symbol === normalizeIndexSymbol(inFlight.symbol) &&
-                activeChainRadiusRef.current?.expiration === incChain?.selectedExpiration &&
-                activeChainRadiusRef.current.radius >= inFlight.radius)
-            : activeChainRadiusRef.current?.symbol === normalizeIndexSymbol(inFlight.symbol) &&
-              activeChainRadiusRef.current?.expiration === incChain?.selectedExpiration &&
-              activeChainRadiusRef.current.radius === 50;
+        const radiusSatisfied = isIncomingChainRadiusSatisfied({
+          incChain,
+          inFlightSymbol: inFlight.symbol,
+          inFlightRadius: inFlight.radius,
+          activeChainRadius: activeChainRadiusRef.current,
+          normalizeSymbol: normalizeIndexSymbol,
+        });
 
         if (incChain && symMatches && expMatches && radiusSatisfied) {
           // Target chain arrived via WS! Accept live quotes & update cache under target radius
@@ -1028,48 +1041,87 @@ export const App: React.FC = () => {
     [],
   );
 
-  // Bootstrap session + WebSocket live telemetry
-  const bootstrapSession = useCallback(async () => {
-    setAuthState('loading');
-    setAuthError(null);
-    const startSeq = fullSnapshotSeqRef.current;
-    try {
-      const res = await cockpitApi.initSession();
-      if (!res.authenticated) {
-        chainCacheRef.current.clear();
-        setAuthState('unauthorized');
-        return;
+  // Bootstrap session + WebSocket live telemetry (StrictMode-safe with bounded transient boot retries)
+  const bootstrapSession = useCallback(
+    async (isCancelled?: () => boolean) => {
+      if (bootRetryTimerRef.current !== null) {
+        clearTimeout(bootRetryTimerRef.current);
+        bootRetryTimerRef.current = null;
       }
-      setAuthState('authenticated');
-      if (res.snapshot) {
-        applyIncomingSnapshot(res.snapshot, { source: 'http', startSeq });
-      } else {
-        try {
-          const snapStartSeq = fullSnapshotSeqRef.current;
-          const snap = await cockpitApi.getSnapshot();
-          applyIncomingSnapshot(snap, { source: 'http', startSeq: snapStartSeq });
-        } catch {
-          // WS snapshot will hydrate immediately
+      const myGen = ++bootGenRef.current;
+      const aborted = () => Boolean(isCancelled?.()) || myGen !== bootGenRef.current;
+
+      const runAttempt = async (attemptIdx: number): Promise<void> => {
+        if (aborted()) return;
+        if (attemptIdx === 0) {
+          setAuthState('loading');
+          setAuthError(null);
         }
-      }
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        chainCacheRef.current.clear();
-        setAuthState('unauthorized');
-        setAuthError(err.message);
-      } else {
-        setAuthState('authenticated');
-        pushToast(
-          'warning',
-          'Connecting to Local BFF…',
-          err instanceof Error ? err.message : 'Waiting for local server.',
-        );
-      }
-    }
-  }, [applyIncomingSnapshot, pushToast]);
+        const startSeq = fullSnapshotSeqRef.current;
+        try {
+          const res = await cockpitApi.initSession();
+          if (aborted()) return;
+          if (!res.authenticated) {
+            chainCacheRef.current.clear();
+            setAuthState('unauthorized');
+            return;
+          }
+          setAuthState('authenticated');
+          if (res.snapshot) {
+            applyIncomingSnapshot(res.snapshot, { source: 'http', startSeq });
+          } else {
+            try {
+              const snapStartSeq = fullSnapshotSeqRef.current;
+              const snap = await cockpitApi.getSnapshot();
+              if (!aborted()) {
+                applyIncomingSnapshot(snap, { source: 'http', startSeq: snapStartSeq });
+              }
+            } catch {
+              // WS snapshot will hydrate immediately
+            }
+          }
+        } catch (err) {
+          if (aborted()) return;
+          if (err instanceof ApiError && err.status === 401) {
+            chainCacheRef.current.clear();
+            setAuthState('unauthorized');
+            setAuthError(err.message);
+            return;
+          }
+          const retryDelaysMs = [500, 1_000, 2_000] as const;
+          if (attemptIdx < retryDelaysMs.length) {
+            const delayMs = retryDelaysMs[attemptIdx]!;
+            bootRetryTimerRef.current = setTimeout(() => {
+              bootRetryTimerRef.current = null;
+              void runAttempt(attemptIdx + 1);
+            }, delayMs);
+            return;
+          }
+          setAuthState('authenticated');
+          pushToast(
+            'warning',
+            'Connecting to Local BFF…',
+            err instanceof Error ? err.message : 'Waiting for local server.',
+          );
+        }
+      };
+
+      await runAttempt(0);
+    },
+    [applyIncomingSnapshot, pushToast],
+  );
 
   useEffect(() => {
-    void bootstrapSession();
+    let cancelled = false;
+    void bootstrapSession(() => cancelled);
+    return () => {
+      cancelled = true;
+      bootGenRef.current += 1;
+      if (bootRetryTimerRef.current !== null) {
+        clearTimeout(bootRetryTimerRef.current);
+        bootRetryTimerRef.current = null;
+      }
+    };
   }, [bootstrapSession]);
 
   const handleWsAuthLost = useCallback((reason?: string) => {
@@ -1371,6 +1423,7 @@ export const App: React.FC = () => {
       autoRetarget?: boolean;
       preferType?: 'call' | 'put';
       persistSymbol?: boolean;
+      retryCount?: number;
     }) => {
       const upper = params.symbol.trim().toUpperCase();
       const normUpper = normalizeIndexSymbol(upper);
@@ -1379,8 +1432,14 @@ export const App: React.FC = () => {
       }
       const radius = params.strikeRadius ?? strikeRadiusRef.current;
       const preferType = params.preferType ?? liveSelectedQuoteRef.current?.optionType ?? 'call';
+      const retryCount = params.retryCount ?? 0;
 
       // Cancel any in-flight chain switch and bump monotonic sequence guard
+      if (chainRetryTimerRef.current !== null) {
+        clearTimeout(chainRetryTimerRef.current);
+        chainRetryTimerRef.current = null;
+      }
+      pendingTransportChainLoadRef.current = null;
       chainAbortRef.current?.abort();
       const controller = new AbortController();
       chainAbortRef.current = controller;
@@ -1428,6 +1487,7 @@ export const App: React.FC = () => {
       }
 
       setIsChainLoading(true);
+      let keepPendingForRetry = false;
       try {
         const fresh = await cockpitApi.selectChain(
           { symbol: upper, expiration: params.expiration, strikeRadius: radius },
@@ -1492,6 +1552,49 @@ export const App: React.FC = () => {
           return;
         }
         if (seq === chainReqSeqRef.current) {
+          const action = decideChainLoadFailureAction({
+            status: err instanceof ApiError ? err.status : undefined,
+            code: err instanceof ApiError ? err.code : undefined,
+            transportState: snapshotRef.current?.transportState,
+            retryCount,
+          });
+          if (action.kind === 'wait_for_transport_ready') {
+            keepPendingForRetry = true;
+            pendingTransportChainLoadRef.current = {
+              symbol: upper,
+              expiration: params.expiration,
+              strikeRadius: radius,
+              autoRetarget: params.autoRetarget,
+              preferType,
+              persistSymbol: params.persistSymbol,
+            };
+            return;
+          }
+          if (action.kind === 'retry_after_delay') {
+            keepPendingForRetry = true;
+            if (action.queueForTransportReady) {
+              pendingTransportChainLoadRef.current = {
+                symbol: upper,
+                expiration: params.expiration,
+                strikeRadius: radius,
+                autoRetarget: params.autoRetarget,
+                preferType,
+                persistSymbol: params.persistSymbol,
+              };
+            }
+            const nextParams = { ...params, strikeRadius: radius, preferType, retryCount: retryCount + 1 };
+            chainRetryTimerRef.current = setTimeout(() => {
+              chainRetryTimerRef.current = null;
+              if (seq === chainReqSeqRef.current) {
+                void loadChainRef.current?.(nextParams);
+              }
+            }, action.delayMs);
+            return;
+          }
+          if (action.kind === 'exhausted_silent_clear') {
+            pendingChainRetargetRef.current = null;
+            return;
+          }
           pendingChainRetargetRef.current = null;
           setPendingSymbol(null);
           setPendingExpiration(null);
@@ -1502,19 +1605,40 @@ export const App: React.FC = () => {
           );
         }
       } finally {
-        if (inFlightChainTargetRef.current?.seq === seq) {
-          inFlightChainTargetRef.current = null;
-        }
-        if (seq === chainReqSeqRef.current) {
+        if (!keepPendingForRetry) {
+          if (inFlightChainTargetRef.current?.seq === seq) {
+            inFlightChainTargetRef.current = null;
+          }
+          if (seq === chainReqSeqRef.current) {
+            setIsChainLoading(false);
+            setPendingSymbol(null);
+            setPendingExpiration(null);
+          }
+        } else if (seq === chainReqSeqRef.current && pendingTransportChainLoadRef.current && !chainRetryTimerRef.current) {
           setIsChainLoading(false);
-          setPendingSymbol(null);
-          setPendingExpiration(null);
         }
       }
     },
     [cacheChainSnapshot, getCachedChainSnapshot, persistPreferences, pushToast, selectAtmForChain],
   );
   loadChainRef.current = loadChain;
+
+  useEffect(() => {
+    if (snapshot?.transportState !== 'READY') return;
+    const pending = pendingTransportChainLoadRef.current;
+    if (!pending) return;
+    pendingTransportChainLoadRef.current = null;
+    void loadChainRef.current?.(pending);
+  }, [snapshot?.transportState]);
+
+  useEffect(() => {
+    return () => {
+      if (chainRetryTimerRef.current !== null) {
+        clearTimeout(chainRetryTimerRef.current);
+        chainRetryTimerRef.current = null;
+      }
+    };
+  }, []);
 
   /* ==================== Stabilized Handlers ==================== */
 
@@ -3009,7 +3133,11 @@ export const App: React.FC = () => {
   return (
     <PrivacyModeProvider value={privacyMode}>
     <BootSplash
-      ready={authState === 'authenticated' && snapshot !== null}
+      ready={
+        authState === 'authenticated' &&
+        snapshot !== null &&
+        (snapshot.transportState === 'READY' || snapshot.transportState === 'AUTH_REQUIRED')
+      }
       transportState={snapshot?.transportState ?? null}
     />
     <div className="relative h-full w-full flex flex-col overflow-hidden bg-[#111214]">
@@ -3316,6 +3444,8 @@ export const App: React.FC = () => {
                         key={workspacePresetNonce}
                         embeddedDeskMode
                         isAuthenticated={authState === 'authenticated'}
+                        transportState={snapshot?.transportState}
+                        rateLimitedUntilMs={snapshot?.rateLimitedUntilMs}
                         activeChainSymbol={snapshot?.activeChain?.symbol ?? 'SPY'}
                         underlyingQuotes={snapshot?.underlyingQuotes}
                         marketPulse={snapshot?.marketPulse}

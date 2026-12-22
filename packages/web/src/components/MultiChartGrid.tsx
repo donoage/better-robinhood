@@ -9,9 +9,11 @@ import {
   type OptionContractQuote,
   type OptionPosition,
   type PriceTrigger,
+  type TransportState,
 } from '@better-robinhood/shared';
 import { Briefcase, Link2, PanelRight, RefreshCw, Unlink2 } from 'lucide-react';
 import { cockpitApi } from '../api/client';
+import { decideRateLimitRecoveryAction } from '../lib/chainSyncHelpers';
 import { PRIVACY_MASK_QTY, usePrivacyMode } from '../state/privacyMode';
 import type {
   CandleBar,
@@ -60,6 +62,8 @@ export interface MultiChartGridProps {
   tradeBladeOpen?: boolean;
   onToggleTradeBlade?: () => void;
   isAuthenticated?: boolean;
+  transportState?: TransportState | null;
+  rateLimitedUntilMs?: number | null;
   serverPreferences?: Record<string, unknown> | null;
   onPersistPreference?: (patch: Record<string, unknown>) => void;
 }
@@ -341,6 +345,8 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
     tradeBladeOpen = false,
     onToggleTradeBlade,
     isAuthenticated = true,
+    transportState = null,
+    rateLimitedUntilMs = null,
     serverPreferences,
     onPersistPreference,
   }) => {
@@ -382,6 +388,13 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
       const base = parseSlotsPref(serverPreferences?.deskSlots) ?? loadDeskSlots() ?? initialPrefs.slots;
       if (!embeddedDeskMode) return base;
       const visibleCount = deskLayout;
+      const savedActiveSym =
+        typeof serverPreferences?.activeSymbol === 'string'
+          ? resolveIndexQuoteSymbol(serverPreferences.activeSymbol)
+          : '';
+      if (savedActiveSym && base.slice(0, visibleCount).includes(savedActiveSym)) {
+        return base;
+      }
       if (base.slice(0, visibleCount).includes(activeUpper)) {
         return base;
       }
@@ -495,7 +508,14 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
 
       if (embeddedDeskMode) {
         const visibleCount = layoutRef.current;
-        const curActive = activeUpperRef.current;
+        const savedActiveSym =
+          typeof serverPreferences.activeSymbol === 'string'
+            ? resolveIndexQuoteSymbol(serverPreferences.activeSymbol)
+            : '';
+        const savedMatchesDesk =
+          Boolean(savedActiveSym) &&
+          deskSlotsRef.current.slice(0, visibleCount).includes(savedActiveSym);
+        const curActive = savedMatchesDesk ? savedActiveSym : activeUpperRef.current;
         const existingVisibleIdx = deskSlotsRef.current.slice(0, visibleCount).indexOf(curActive);
         if (existingVisibleIdx >= 0) {
           activeSlotIdxRef.current = existingVisibleIdx;
@@ -806,6 +826,7 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
         const nextDesk = placeSymbolInSlot(deskSlotsRef.current, target, targetSlot);
         if (nextDesk !== deskSlotsRef.current) {
           dirtyPrefKeysRef.current.add('deskSlots');
+          deskSlotsRef.current = nextDesk;
           setDeskSlots(nextDesk);
           onPersistPreference?.({ deskSlots: nextDesk });
         }
@@ -829,6 +850,7 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
       const nextWall = placeSymbolInSlot(wallSlotsRef.current, target, targetSlot);
       if (nextWall !== wallSlotsRef.current) {
         dirtyPrefKeysRef.current.add('wallSlots');
+        wallSlotsRef.current = nextWall;
         setWallSlots(nextWall);
         onPersistPreference?.({ wallSlots: nextWall });
       }
@@ -1044,6 +1066,102 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
         contractAbortRef.current?.abort();
       };
     }, [isAuthenticated, isContractPaneActive, fetchContractCandles, interval]);
+
+    // Track latest candle/error state in refs so transport READY & rate-limit recovery re-fetches immediately
+    const candlesByKeyRef = useRef(candlesByKey);
+    candlesByKeyRef.current = candlesByKey;
+    const fetchErrorRef = useRef(fetchError);
+    fetchErrorRef.current = fetchError;
+    const optionCandlesByKeyRef = useRef(optionCandlesByKey);
+    optionCandlesByKeyRef.current = optionCandlesByKey;
+    const contractFetchErrorRef = useRef(contractFetchError);
+    contractFetchErrorRef.current = contractFetchError;
+    const prevTransportStateRef = useRef<TransportState | null | undefined>(transportState);
+    const prevRateLimitedUntilMsRef = useRef<number>(0);
+    const rateLimitRetryTimerRef = useRef<number | null>(null);
+
+    const hasMissingOrErroredVisibleCandles = useCallback(() => {
+      if (fetchErrorRef.current !== null) return true;
+      const syms = visibleSymbolsKey.split(',').filter(Boolean);
+      return syms.some((sym) => {
+        const key = `${sym}:${interval}:${bounds}`;
+        return (candlesByKeyRef.current[key]?.bars.length ?? 0) === 0;
+      });
+    }, [visibleSymbolsKey, interval, bounds]);
+
+    const hasMissingOrErroredContractCandles = useCallback(() => {
+      if (!isContractPaneActive || !selectedOptionId) return false;
+      if (contractFetchErrorRef.current !== null) return true;
+      const key = `${selectedOptionId}:${interval}:${bounds}`;
+      return (optionCandlesByKeyRef.current[key]?.length ?? 0) === 0;
+    }, [isContractPaneActive, selectedOptionId, interval, bounds]);
+
+    // Immediately re-fetch empty/errored charts when MCP transport transitions to READY on cold boot / reconnect
+    useEffect(() => {
+      const prev = prevTransportStateRef.current;
+      prevTransportStateRef.current = transportState;
+      if (!isAuthenticated || transportState !== 'READY' || prev === 'READY') return;
+      if (hasMissingOrErroredVisibleCandles()) {
+        void fetchCandles();
+      }
+      if (hasMissingOrErroredContractCandles()) {
+        void fetchContractCandles();
+      }
+    }, [
+      isAuthenticated,
+      transportState,
+      hasMissingOrErroredVisibleCandles,
+      hasMissingOrErroredContractCandles,
+      fetchCandles,
+      fetchContractCandles,
+    ]);
+
+    // Immediately re-fetch empty/errored charts once rateLimitedUntilMs cooldown elapses (or clears to null/0)
+    useEffect(() => {
+      if (rateLimitRetryTimerRef.current !== null) {
+        window.clearTimeout(rateLimitRetryTimerRef.current);
+        rateLimitRetryTimerRef.current = null;
+      }
+      const untilMs = rateLimitedUntilMs ?? 0;
+      const prevUntil = prevRateLimitedUntilMsRef.current;
+      prevRateLimitedUntilMsRef.current = untilMs;
+      if (!isAuthenticated) return;
+      const triggerIfNeeded = () => {
+        if (hasMissingOrErroredVisibleCandles()) {
+          void fetchCandles();
+        }
+        if (hasMissingOrErroredContractCandles()) {
+          void fetchContractCandles();
+        }
+      };
+      const decision = decideRateLimitRecoveryAction({
+        prevUntilMs: prevUntil,
+        nextUntilMs: untilMs,
+        nowMs: Date.now(),
+      });
+      if (decision.kind === 'noop') return;
+      if (decision.kind === 'trigger_now') {
+        triggerIfNeeded();
+        return;
+      }
+      rateLimitRetryTimerRef.current = window.setTimeout(() => {
+        rateLimitRetryTimerRef.current = null;
+        triggerIfNeeded();
+      }, decision.delayMs);
+      return () => {
+        if (rateLimitRetryTimerRef.current !== null) {
+          window.clearTimeout(rateLimitRetryTimerRef.current);
+          rateLimitRetryTimerRef.current = null;
+        }
+      };
+    }, [
+      isAuthenticated,
+      rateLimitedUntilMs,
+      hasMissingOrErroredVisibleCandles,
+      hasMissingOrErroredContractCandles,
+      fetchCandles,
+      fetchContractCandles,
+    ]);
 
     // Build live price lines for the selected option contract chart (AVG Cost, OPTION_MARK triggers, working limits)
     const contractOverlay = useMemo(() => {

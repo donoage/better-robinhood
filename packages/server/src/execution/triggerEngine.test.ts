@@ -4047,5 +4047,301 @@ describe('TriggerEngine (Underlying Price Exits & OCO Brackets)', () => {
 
       ledger.close();
     });
+
+    it('persists shared coalesced refId atomically before submitOrder so startup crash recovery resolves T2..Tn to EXECUTED/TRIGGERED without re-arming OCO siblings', async () => {
+      const clock = new FakeClock(1_797_270_000_000); // Mon 2026-12-14 12:40 ET
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+
+      const pos = makePosition({
+        optionId: 'opt-coal-crash',
+        symbol: 'SPY',
+        quantity: 2,
+        availableQty: 2,
+        markSubCents: 12_000,
+      });
+
+      // Simulate a crash mid-submitOrder right after the order row is inserted into SQLite
+      let capturedRefId = '';
+      let crashOnSubmit = true;
+      const crashingExec = {
+        submitOrder: vi.fn(async (req: { refId: string }) => {
+          capturedRefId = req.refId;
+          ledger.insertOrder({
+            id: 'ord-coalesced-crash-1',
+            refId: req.refId,
+            payloadHash: 'hash-coal-1',
+            brokerOrderId: 'brk-coal-1',
+            parentOrderId: null,
+            sagaId: null,
+            accountNumber: pos.accountNumber,
+            assetClass: 'option',
+            symbol: pos.symbol,
+            optionId: pos.optionId,
+            contractLabel: 'SPY $580C',
+            action: 'STC',
+            orderType: 'smart_chase',
+            side: 'sell',
+            positionEffect: 'close',
+            quantity: 2,
+            filledQuantity: 2,
+            limitPriceSubCents: 12_000,
+            multiplier: 100,
+            state: 'FILLED',
+            rejectReason: null,
+            createdAtMs: clock.now(),
+            updatedAtMs: clock.now(),
+          });
+          if (crashOnSubmit) {
+            // Never resolves — simulates hard process crash before finalizeAllClaimedTriggers runs
+            await new Promise<never>(() => {});
+          }
+          return { order: ledger.findOrderById('ord-coalesced-crash-1')!, latencyMs: 12 };
+        }),
+        flattenPosition: vi.fn(),
+        getOptionPositions: () => [pos],
+      } as unknown as ExecutionEngine;
+
+      const te1 = new TriggerEngine({
+        ledger,
+        executionEngine: crashingExec,
+        clock,
+        ignoreMarketClosed: true,
+        getPositions: () => [pos],
+      });
+
+      // Arm two OCO brackets (T1 SL+TP, T2 SL+TP) on the same contract with identical SL target
+      const [t1Tp, t1Sl] = te1.createTriggers(
+        {
+          accountNumber: pos.accountNumber,
+          optionId: pos.optionId,
+          exitStyle: 'SMART',
+          quantity: 1,
+          exitPercent: 50,
+          confirmTicks: 1,
+          takeProfitUnderlyingSubCents: 6_200_000,
+          stopLossUnderlyingSubCents: 5_700_000,
+        },
+        [pos],
+        5_900_000,
+      );
+      const [t2Tp, t2Sl] = te1.createTriggers(
+        {
+          accountNumber: pos.accountNumber,
+          optionId: pos.optionId,
+          exitStyle: 'SMART',
+          quantity: 1,
+          exitPercent: 50,
+          confirmTicks: 1,
+          takeProfitUnderlyingSubCents: 6_250_000,
+          stopLossUnderlyingSubCents: 5_700_000,
+        },
+        [pos],
+        5_900_000,
+      );
+
+      // Fire both stops simultaneously -> coalesced into 1 order; hangs inside submitOrder (simulated crash)
+      void te1.evaluateTick(new Map([['SPY', 5_650_000]]), [pos], livePolicy, pos.accountNumber, 'crash-1');
+      // Wait one microtask flush for synchronous claim transaction + submitOrder insertion
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(capturedRefId).toBeTruthy();
+      expect(ledger.findPriceTriggerById(t1Sl!.id)?.status).toBe('TRIGGERED');
+      expect(ledger.findPriceTriggerById(t2Sl!.id)?.status).toBe('TRIGGERED');
+      expect(ledger.findPriceTriggerById(t1Sl!.id)?.firedRefId).toBe(capturedRefId);
+      expect(ledger.findPriceTriggerById(t2Sl!.id)?.firedRefId).toBe(capturedRefId);
+      expect(ledger.findPriceTriggerById(t1Tp!.id)?.status).toBe('CANCELLED_OCO');
+      expect(ledger.findPriceTriggerById(t2Tp!.id)?.status).toBe('CANCELLED_OCO');
+
+      // Simulate fresh server restart with a new TriggerEngine instance
+      crashOnSubmit = false;
+      const teRestarted = new TriggerEngine({
+        ledger,
+        executionEngine: makeMockExec().engine,
+        clock,
+        ignoreMarketClosed: true,
+        getPositions: () => [],
+      });
+
+      const recovered = teRestarted.reconcileOnStartup();
+      expect(recovered.map((r) => r.id).sort()).toEqual([t1Sl!.id, t2Sl!.id].sort());
+      // BOTH primary T1 and coalesced T2 recover as EXECUTED with linked orderId!
+      expect(ledger.findPriceTriggerById(t1Sl!.id)?.status).toBe('EXECUTED');
+      expect(ledger.findPriceTriggerById(t1Sl!.id)?.firedOrderId).toBe('ord-coalesced-crash-1');
+      expect(ledger.findPriceTriggerById(t2Sl!.id)?.status).toBe('EXECUTED');
+      expect(ledger.findPriceTriggerById(t2Sl!.id)?.firedOrderId).toBe('ord-coalesced-crash-1');
+      // Neither OCO take-profit sibling was re-armed!
+      expect(ledger.findPriceTriggerById(t1Tp!.id)?.status).toBe('CANCELLED_OCO');
+      expect(ledger.findPriceTriggerById(t2Tp!.id)?.status).toBe('CANCELLED_OCO');
+
+      // Also verify CONTRACT_LOCKING_STATES (RECONCILING): keeps coalesced T2 TRIGGERED (never FAILED / re-armed OCO)
+      const [t3Tp, t3Sl] = teRestarted.createTriggers(
+        {
+          accountNumber: pos.accountNumber,
+          optionId: pos.optionId,
+          exitStyle: 'SMART',
+          quantity: 1,
+          exitPercent: 50,
+          confirmTicks: 1,
+          takeProfitUnderlyingSubCents: 6_300_000,
+          stopLossUnderlyingSubCents: 5_600_000,
+        },
+        [pos],
+        5_900_000,
+      );
+      const sharedRecRef = deriveDeterministicUuidV4('price-trigger:primary-rec-case');
+      ledger.insertOrder({
+        id: 'ord-coalesced-rec-2',
+        refId: sharedRecRef,
+        payloadHash: 'hash-coal-rec-2',
+        brokerOrderId: null,
+        parentOrderId: null,
+        sagaId: null,
+        accountNumber: pos.accountNumber,
+        assetClass: 'option',
+        symbol: pos.symbol,
+        optionId: pos.optionId,
+        contractLabel: 'SPY $580C',
+        action: 'STC',
+        orderType: 'smart_chase',
+        side: 'sell',
+        positionEffect: 'close',
+        quantity: 2,
+        filledQuantity: 0,
+        limitPriceSubCents: 12_000,
+        multiplier: 100,
+        state: 'RECONCILING',
+        rejectReason: null,
+        createdAtMs: clock.now(),
+        updatedAtMs: clock.now(),
+      });
+      ledger.tryFirePriceTriggerWithSiblings(
+        t3Sl!.id,
+        t3Sl!.ocoGroupId,
+        5_550_000,
+        clock.now(),
+        sharedRecRef,
+      );
+      const recRes = teRestarted.reconcileOnStartup();
+      expect(recRes).toHaveLength(0);
+      expect(ledger.findPriceTriggerById(t3Sl!.id)?.status).toBe('TRIGGERED');
+      expect(ledger.findPriceTriggerById(t3Tp!.id)?.status).toBe('CANCELLED_OCO');
+
+      ledger.close();
+    });
+
+    it('auto-trims oversized individual fixed-qty option & equity EXIT triggers on cold start even when prevQty is undefined', () => {
+      const clock = new FakeClock(1_797_270_000_000);
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+
+      const optPosBefore = makePosition({
+        optionId: 'opt-cold-trim',
+        symbol: 'NVDA',
+        quantity: 5,
+        availableQty: 5,
+      });
+      const eqPosBefore = {
+        accountNumber: optPosBefore.accountNumber,
+        symbol: 'NVDA',
+        quantity: 100,
+        availableQty: 100,
+        workingCloseQty: 0,
+        collateralHeldQty: 0,
+        pendingOptionsEventsQty: 0,
+        averageCostSubCents: 1_200_000,
+        lastPriceSubCents: 1_250_000,
+        bidSubCents: 1_249_500,
+        askSubCents: 1_250_500,
+        dayPnlCents: 0,
+        totalPnlCents: 500_000,
+        totalPnlPct: 4.17,
+        marketValueCents: 1_250_000,
+        tradable: true,
+      };
+
+      const teBeforeRestart = new TriggerEngine({
+        ledger,
+        executionEngine: makeMockExec().engine,
+        clock,
+        getPositions: () => [optPosBefore],
+        getEquityPositions: () => [eqPosBefore],
+      });
+
+      const [optSlOversized] = teBeforeRestart.createTriggers(
+        {
+          accountNumber: optPosBefore.accountNumber,
+          optionId: optPosBefore.optionId,
+          exitStyle: 'SMART',
+          quantity: 5,
+          exitPercent: 100,
+          confirmTicks: 1,
+          condition: 'LTE',
+          targetUnderlyingSubCents: 1_150_000,
+        },
+        [optPosBefore],
+        1_250_000,
+      );
+      const [optSlValid] = teBeforeRestart.createTriggers(
+        {
+          accountNumber: optPosBefore.accountNumber,
+          optionId: optPosBefore.optionId,
+          exitStyle: 'SMART',
+          quantity: 2,
+          exitPercent: 40,
+          confirmTicks: 1,
+          condition: 'LTE',
+          targetUnderlyingSubCents: 1_120_000,
+        },
+        [optPosBefore],
+        1_250_000,
+      );
+      const [eqSlOversized] = teBeforeRestart.createTriggers(
+        {
+          accountNumber: eqPosBefore.accountNumber,
+          assetClass: 'equity',
+          symbol: 'NVDA',
+          exitStyle: 'SMART',
+          quantity: 100,
+          exitPercent: 100,
+          confirmTicks: 1,
+          condition: 'LTE',
+          targetUnderlyingSubCents: 1_180_000,
+        },
+        [],
+        1_250_000,
+      );
+
+      // Fresh TriggerEngine instance simulates server restart where prevQty maps are empty (prevQty === undefined)
+      // while external partial sells reduced option pos 5 -> 2 and equity pos 100 -> 40!
+      const teColdStart = new TriggerEngine({
+        ledger,
+        executionEngine: makeMockExec().engine,
+        clock,
+      });
+
+      const optRes = teColdStart.reconcileOptionExitTriggers(optPosBefore.accountNumber, [
+        { ...optPosBefore, quantity: 2, availableQty: 2 },
+      ]);
+      expect(optRes.trimmed).toEqual([
+        { id: optSlOversized!.id, previousQty: 5, nextQty: 2 },
+      ]);
+      expect(ledger.findPriceTriggerById(optSlOversized!.id)?.quantity).toBe(2);
+      expect(ledger.findPriceTriggerById(optSlOversized!.id)?.exitPercent).toBe(100);
+      // Individual trigger with quantity <= pos.quantity remains untouched
+      expect(ledger.findPriceTriggerById(optSlValid!.id)?.quantity).toBe(2);
+
+      const eqRes = teColdStart.reconcileEquityExitTriggers(eqPosBefore.accountNumber, [
+        { ...eqPosBefore, quantity: 40, availableQty: 40 },
+      ]);
+      expect(eqRes.trimmed).toEqual([
+        { id: eqSlOversized!.id, previousQty: 100, nextQty: 40 },
+      ]);
+      expect(ledger.findPriceTriggerById(eqSlOversized!.id)?.quantity).toBe(40);
+      expect(ledger.findPriceTriggerById(eqSlOversized!.id)?.exitPercent).toBe(100);
+
+      ledger.close();
+    });
   });
 });

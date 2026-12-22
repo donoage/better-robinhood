@@ -23,16 +23,26 @@ import {
 import { SUBCENTS_PER_DOLLAR } from '@better-robinhood/shared';
 import { Maximize2, Minimize2 } from 'lucide-react';
 import {
-  computeEma,
-  computeIntradayVwap,
-  computeMacd,
-  computeRsi,
-  computeSma,
+  computeEmaWithTailState,
+  computeIntradayVwapWithTailState,
+  computeMacdWithTailState,
+  computeRsiWithTailState,
+  computeSmaWithTailState,
   sanitizeCandleBars,
+  stepEmaTail,
+  stepMacdTail,
+  stepRsiTail,
+  stepSmaTail,
+  stepVwapTail,
   type CandleBar,
   type ChartBounds,
   type ChartInterval,
+  type EmaTailState,
   type MacdPoint,
+  type MacdTailState,
+  type RsiTailState,
+  type SmaTailState,
+  type VwapTailState,
 } from '../lib/chartsAndAnalytics';
 import {
   attachChartWheelInteractions,
@@ -197,6 +207,12 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
   showStudiesRef.current = showStudies;
   const showMovingAveragesRef = useRef<boolean>(showMovingAverages);
   showMovingAveragesRef.current = showMovingAverages;
+  const ema9TailStateRef = useRef<EmaTailState | null>(null);
+  const ema20TailStateRef = useRef<EmaTailState | null>(null);
+  const sma50TailStateRef = useRef<SmaTailState | null>(null);
+  const vwapTailStateRef = useRef<VwapTailState | null>(null);
+  const rsiTailStateRef = useRef<RsiTailState | null>(null);
+  const macdTailStateRef = useRef<MacdTailState | null>(null);
   const missedHiddenTickRef = useRef<boolean>(false);
   const [visResumeNonce, setVisResumeNonce] = useState<number>(0);
   const isCrosshairActiveRef = useRef<boolean>(false);
@@ -818,6 +834,12 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       macdPointsRef.current = [];
       latestRsiRef.current = null;
       latestMacdRef.current = null;
+      ema9TailStateRef.current = null;
+      ema20TailStateRef.current = null;
+      sma50TailStateRef.current = null;
+      vwapTailStateRef.current = null;
+      rsiTailStateRef.current = null;
+      macdTailStateRef.current = null;
       barsCountRef.current = 0;
       fittedContextKeyRef.current = '';
       userHasInteractedRef.current = false;
@@ -1083,6 +1105,8 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       macdPointsRef.current = [];
       latestRsiRef.current = null;
       latestMacdRef.current = null;
+      rsiTailStateRef.current = null;
+      macdTailStateRef.current = null;
       barsCountRef.current = 0;
       fittedContextKeyRef.current = '';
       userHasInteractedRef.current = false;
@@ -1165,7 +1189,9 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
 
     // Hydrate Pane 1 (RSI 14) & Pane 2 (MACD 12, 26, 9) when studies are enabled
     if (showStudies && rsiSeries && macdHistSeries && macdLineSeries && macdSignalSeries) {
-      const rsiPoints = computeRsi(workingBars, 14);
+      const rsiRes = computeRsiWithTailState(workingBars, 14);
+      rsiTailStateRef.current = rsiRes.penultimateState;
+      const rsiPoints = rsiRes.points;
       const rsiData: LineData<UTCTimestamp>[] = [];
       for (const p of rsiPoints) {
         if (Number.isFinite(p.value)) {
@@ -1184,7 +1210,9 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
         rsiValueRef.current.textContent = formatRsiValue(lastRsi);
       }
 
-      const macdPoints = computeMacd(workingBars, 12, 26, 9);
+      const macdRes = computeMacdWithTailState(workingBars, 12, 26, 9);
+      macdTailStateRef.current = macdRes.penultimateState;
+      const macdPoints = macdRes.points;
       macdPointsRef.current = macdPoints;
       const macdLineData: LineData<UTCTimestamp>[] = [];
       const macdSignalData: LineData<UTCTimestamp>[] = [];
@@ -1230,6 +1258,8 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       macdPointsRef.current = [];
       latestRsiRef.current = null;
       latestMacdRef.current = null;
+      rsiTailStateRef.current = null;
+      macdTailStateRef.current = null;
     }
 
     // Fit visible range on first hydration for a given context
@@ -1265,6 +1295,10 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
     if (!chart) return;
 
     if (!showMovingAverages || sanitizedBars.length === 0) {
+      ema9TailStateRef.current = null;
+      ema20TailStateRef.current = null;
+      sma50TailStateRef.current = null;
+      vwapTailStateRef.current = null;
       suppressRangeInteractionRef.current = true;
       try {
         if (ema9SeriesRef.current) {
@@ -1354,15 +1388,22 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
     const vwapSeries = vwapSeriesRef.current;
     const sourceBars = barsRef.current.length > 0 ? barsRef.current : sanitizedBars;
 
-    const e9: LineData<UTCTimestamp>[] = computeEma(sourceBars, 9)
+    const e9Res = computeEmaWithTailState(sourceBars, 9);
+    const e20Res = computeEmaWithTailState(sourceBars, 20);
+    const s50Res = computeSmaWithTailState(sourceBars, 50);
+    ema9TailStateRef.current = e9Res.penultimateState;
+    ema20TailStateRef.current = e20Res.penultimateState;
+    sma50TailStateRef.current = s50Res.penultimateState;
+
+    const e9: LineData<UTCTimestamp>[] = e9Res.points
       .filter((p) => Number.isFinite(p.value))
       .map((p) => ({ time: p.timeSec as UTCTimestamp, value: p.value }));
 
-    const e20: LineData<UTCTimestamp>[] = computeEma(sourceBars, 20)
+    const e20: LineData<UTCTimestamp>[] = e20Res.points
       .filter((p) => Number.isFinite(p.value))
       .map((p) => ({ time: p.timeSec as UTCTimestamp, value: p.value }));
 
-    const s50: LineData<UTCTimestamp>[] = computeSma(sourceBars, 50)
+    const s50: LineData<UTCTimestamp>[] = s50Res.points
       .filter((p) => Number.isFinite(p.value))
       .map((p) => ({ time: p.timeSec as UTCTimestamp, value: p.value }));
 
@@ -1376,12 +1417,15 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       sma50Series.applyOptions({ visible: s50.length > 0 });
 
       if (!isHigherTimeframe(timeframeId, interval)) {
-        const vwapData: LineData<UTCTimestamp>[] = computeIntradayVwap(sourceBars, interval)
+        const vwapRes = computeIntradayVwapWithTailState(sourceBars, interval);
+        vwapTailStateRef.current = vwapRes.penultimateState;
+        const vwapData: LineData<UTCTimestamp>[] = vwapRes.points
           .filter((p) => Number.isFinite(p.value))
           .map((p) => ({ time: p.timeSec as UTCTimestamp, value: p.value }));
         vwapSeries.setData(vwapData);
         vwapSeries.applyOptions({ visible: vwapData.length > 0 });
       } else {
+        vwapTailStateRef.current = null;
         vwapSeries.setData([]);
         vwapSeries.applyOptions({ visible: false });
       }
@@ -1514,80 +1558,115 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
         });
       }
 
-      // Keep overlay indicators & lower studies synced with live close / rolled-over candle
+      // Keep overlay indicators & lower studies synced in O(1) from penultimate-bar state
       const curBars = barsRef.current;
       if (curBars.length > 0) {
+        const t = updated.timeSec as UTCTimestamp;
         if (showMovingAveragesRef.current) {
           if (ema9SeriesRef.current) {
-            const e9 = computeEma(curBars, 9);
-            const tail = e9[e9.length - 1];
-            if (tail && Number.isFinite(tail.value)) {
-              ema9SeriesRef.current.update({
-                time: tail.timeSec as UTCTimestamp,
-                value: tail.value,
-              });
+            if (isRollover && ema9TailStateRef.current) {
+              ema9TailStateRef.current = stepEmaTail(ema9TailStateRef.current, lastBarCur.close).nextState;
+            } else if (!ema9TailStateRef.current) {
+              ema9TailStateRef.current = computeEmaWithTailState(curBars, 9).penultimateState;
+            }
+            const e9Val = stepEmaTail(ema9TailStateRef.current, updated.close).value;
+            if (Number.isFinite(e9Val)) {
+              ema9SeriesRef.current.update({ time: t, value: e9Val });
             }
           }
           if (ema20SeriesRef.current) {
-            const e20 = computeEma(curBars, 20);
-            const tail = e20[e20.length - 1];
-            if (tail && Number.isFinite(tail.value)) {
-              ema20SeriesRef.current.update({
-                time: tail.timeSec as UTCTimestamp,
-                value: tail.value,
-              });
+            if (isRollover && ema20TailStateRef.current) {
+              ema20TailStateRef.current = stepEmaTail(ema20TailStateRef.current, lastBarCur.close).nextState;
+            } else if (!ema20TailStateRef.current) {
+              ema20TailStateRef.current = computeEmaWithTailState(curBars, 20).penultimateState;
+            }
+            const e20Val = stepEmaTail(ema20TailStateRef.current, updated.close).value;
+            if (Number.isFinite(e20Val)) {
+              ema20SeriesRef.current.update({ time: t, value: e20Val });
             }
           }
           if (sma50SeriesRef.current && curBars.length >= 50) {
-            const s50 = computeSma(curBars, 50);
-            const tail = s50[s50.length - 1];
-            if (tail && Number.isFinite(tail.value)) {
-              sma50SeriesRef.current.update({
-                time: tail.timeSec as UTCTimestamp,
-                value: tail.value,
-              });
+            if (isRollover || !sma50TailStateRef.current || sma50TailStateRef.current.prevWindowSum === null) {
+              let prevSum = 0;
+              for (let i = curBars.length - 50; i < curBars.length - 1; i++) {
+                prevSum += curBars[i]!.close;
+              }
+              sma50TailStateRef.current = { period: 50, prevWindowSum: prevSum };
+            }
+            const s50Val = stepSmaTail(sma50TailStateRef.current, updated.close);
+            if (s50Val !== null && Number.isFinite(s50Val)) {
+              sma50SeriesRef.current.update({ time: t, value: s50Val });
               if (curBars.length === 50) {
                 sma50SeriesRef.current.applyOptions({ visible: true });
               }
             }
           }
           if (vwapSeriesRef.current && !isHigherTimeframe(curTf, curInterval)) {
-            const vwap = computeIntradayVwap(curBars, curInterval);
-            const tail = vwap[vwap.length - 1];
-            if (tail && Number.isFinite(tail.value)) {
-              vwapSeriesRef.current.update({
-                time: tail.timeSec as UTCTimestamp,
-                value: tail.value,
-              });
+            if (isRollover && vwapTailStateRef.current) {
+              vwapTailStateRef.current = stepVwapTail(vwapTailStateRef.current, lastBarCur).nextState;
+            } else if (!vwapTailStateRef.current) {
+              vwapTailStateRef.current = computeIntradayVwapWithTailState(
+                curBars,
+                curInterval,
+              ).penultimateState;
+            }
+            const vwapVal = stepVwapTail(vwapTailStateRef.current, updated).value;
+            if (Number.isFinite(vwapVal)) {
+              vwapSeriesRef.current.update({ time: t, value: vwapVal });
             }
           }
         }
         if (showStudiesRef.current) {
-          if (rsiSeriesRef.current) {
-            const rsiPts = computeRsi(curBars, 14);
-            const tail = rsiPts[rsiPts.length - 1];
-            if (tail && Number.isFinite(tail.value)) {
-              rsiSeriesRef.current.update({
-                time: tail.timeSec as UTCTimestamp,
-                value: tail.value,
-              });
-              latestRsiRef.current = tail.value;
-              if (!isCrosshairActiveRef.current && rsiValueRef.current) {
-                rsiValueRef.current.textContent = formatRsiValue(tail.value);
+          if (rsiSeriesRef.current && curBars.length > 14) {
+            if (isRollover && rsiTailStateRef.current) {
+              rsiTailStateRef.current = stepRsiTail(rsiTailStateRef.current, lastBarCur.close).nextState;
+            } else if (!rsiTailStateRef.current) {
+              rsiTailStateRef.current = computeRsiWithTailState(curBars, 14).penultimateState;
+            }
+            if (rsiTailStateRef.current) {
+              const rsiVal = stepRsiTail(rsiTailStateRef.current, updated.close).value;
+              if (Number.isFinite(rsiVal)) {
+                rsiSeriesRef.current.update({ time: t, value: rsiVal });
+                latestRsiRef.current = rsiVal;
+                if (!isCrosshairActiveRef.current && rsiValueRef.current) {
+                  rsiValueRef.current.textContent = formatRsiValue(rsiVal);
+                }
               }
             }
           }
-          if (macdHistSeriesRef.current && macdLineSeriesRef.current && macdSignalSeriesRef.current) {
-            const macdPts = computeMacd(curBars, 12, 26, 9);
-            macdPointsRef.current = macdPts;
-            const tail = macdPts[macdPts.length - 1];
+          if (
+            macdHistSeriesRef.current &&
+            macdLineSeriesRef.current &&
+            macdSignalSeriesRef.current &&
+            curBars.length >= 34
+          ) {
+            let tail: MacdPoint | undefined;
+            let recomputedMacd = false;
+            if (isRollover && macdTailStateRef.current) {
+              macdTailStateRef.current = stepMacdTail(macdTailStateRef.current, lastBarCur).nextState;
+              tail = stepMacdTail(macdTailStateRef.current, updated).point;
+            } else if (macdTailStateRef.current) {
+              tail = stepMacdTail(macdTailStateRef.current, updated).point;
+            } else {
+              const macdRes = computeMacdWithTailState(curBars, 12, 26, 9);
+              macdTailStateRef.current = macdRes.penultimateState;
+              macdPointsRef.current = macdRes.points;
+              tail = macdRes.points[macdRes.points.length - 1];
+              recomputedMacd = true;
+            }
             if (
               tail &&
               Number.isFinite(tail.macd) &&
               Number.isFinite(tail.signal) &&
               Number.isFinite(tail.histogram)
             ) {
-              const t = tail.timeSec as UTCTimestamp;
+              if (!recomputedMacd) {
+                if (isRollover) {
+                  macdPointsRef.current = [...macdPointsRef.current, tail];
+                } else if (macdPointsRef.current.length > 0) {
+                  macdPointsRef.current[macdPointsRef.current.length - 1] = tail;
+                }
+              }
               macdHistSeriesRef.current.update({
                 time: t,
                 value: tail.histogram,

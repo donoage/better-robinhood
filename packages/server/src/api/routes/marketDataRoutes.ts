@@ -111,7 +111,7 @@ function aggregateRthSessionBar(
   };
 }
 
-function isTodayRthEntryFresh(
+export function isTodayRthEntryFresh(
   fetchedAtMs: number,
   hasBar: boolean,
   nowMs: number,
@@ -125,7 +125,7 @@ function isTodayRthEntryFresh(
   if (nowMs < settledAtMs) {
     return nowMs - fetchedAtMs <= rthTtlMs;
   }
-  return fetchedAtMs >= settledAtMs && nowMs - fetchedAtMs <= 300_000;
+  return fetchedAtMs >= settledAtMs;
 }
 
 export function isMarketOpenForChartBounds(
@@ -1488,9 +1488,10 @@ export function registerMarketDataRoutes(
                   };
                 }
               } else if (todayBar) {
+                const shouldUpdateClose = isInRthNow || todayAsOfMs >= series.asOfMs - 15_000;
                 const nextHigh = Math.max(lastBar.high, todayBar.high);
                 const nextLow = Math.min(lastBar.low, todayBar.low);
-                const nextClose = todayBar.close;
+                const nextClose = shouldUpdateClose ? todayBar.close : lastBar.close;
                 const nextVol = Math.max(lastBar.volume, todayBar.volume);
                 if (
                   nextHigh !== lastBar.high ||
@@ -1522,6 +1523,7 @@ export function registerMarketDataRoutes(
         interval,
         bounds,
         charts,
+        ...(!pgReady && mcpClient.getTransportState() !== 'READY' ? { transportReady: false } : {}),
       };
       return reply.code(200).send(response);
     } catch (err) {

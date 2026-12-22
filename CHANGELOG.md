@@ -2,6 +2,13 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.13] — 2026-12-22
+
+- Fix blank charts and missing initial data after page loads or refreshes by automatically recovering Desk and ToS Grid charts when the transport becomes ready or exits rate-limit cooldown, and by deduplicating CSRF session initialization across reconnects.
+- Fix ticker switching across Desk, ToS Grid, and option chains: restore the persisted active symbol on startup, prevent default `SPY` overwrites during refresh, validate incoming WebSocket strike radius against the active request, prevent stale ticker reversions, and silently recover from transient `409`/`503` chain switches.
+- Speed up live chart updates with O(1) incremental tail indicator calculations (`VWAP`, `EMA`, `SMA`, `RSI`, `MACD`) and cached session boundary math, eliminating UI stalls on active tick streams.
+- Harden exit-trigger execution safety with atomic coalesced-exit crash recovery and cold-start auto-trimming of oversized fixed-quantity exit triggers, and prevent extended-hours quotes from overwriting settled weekly/monthly candle closes.
+
 ## [0.2.12] — 2026-12-22
 
 - Fix daily (`1D` / `D`), weekly, and monthly charts stopping on yesterday's candle by synthesizing today's live RTH candle from intraday bars and live quotes.

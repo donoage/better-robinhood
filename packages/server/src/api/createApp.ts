@@ -636,11 +636,28 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
   let selectedChainExpiration: string | null = null;
   let selectedChainSettlement: 'pm' | 'am' | null = null;
   let selectedStrikeRadius = 12;
+  let userSelectedChainExplicitly = false;
   let chainRequestSeq = 0;
   let activeChainLoadAbort: AbortController | null = null;
   let chainPrefetchAbort: AbortController | null = null;
   const shutdownAbortController = new AbortController();
   let activeChain: ChainSnapshot | null = null;
+
+  function hydrateChainSelectionFromPrefs(prefs: Record<string, unknown>): void {
+    if (userSelectedChainExplicitly || activeChain !== null) return;
+    const rawSym = prefs['activeSymbol'];
+    if (typeof rawSym === 'string') {
+      const upper = rawSym.trim().toUpperCase();
+      if (upper && VALID_SYMBOL_RE.test(upper)) {
+        selectedChainSymbol = upper;
+      }
+    }
+    const rawRad = prefs['strikeRadius'];
+    if (typeof rawRad === 'number' && Number.isInteger(rawRad) && rawRad >= 3 && rawRad <= 60) {
+      selectedStrikeRadius = rawRad;
+    }
+  }
+  hydrateChainSelectionFromPrefs(ledger.getUiPreferences());
   let chainQuoteCursor = 0;
   let heldQuoteCursor = 0;
   let focusedOptionIds: string[] = [];
@@ -2260,16 +2277,27 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     settlement?: 'pm' | 'am' | null,
     options?: { previewOnly?: boolean; minExpirationAfter?: string | null },
   ): Promise<ChainSnapshot | null> {
-    if (mcpClient.getTransportState() !== 'READY') {
-      return options?.previewOnly ? null : activeChain;
-    }
-    if (callerSignal?.aborted) {
-      throw new AbortError('Chain load aborted');
-    }
     const previewOnly = Boolean(options?.previewOnly);
     const minExpirationAfter = options?.minExpirationAfter ?? null;
     const upper = symbol.trim().toUpperCase();
     const clampedRadius = Math.max(3, Math.min(60, strikeRadius));
+    if (mcpClient.getTransportState() !== 'READY') {
+      if (previewOnly) {
+        return null;
+      }
+      userSelectedChainExplicitly = true;
+      selectedChainSymbol = upper;
+      selectedChainExpiration = expiration ?? null;
+      selectedStrikeRadius = clampedRadius;
+      selectedChainSettlement = settlement ?? null;
+      throw new ExecutionError('MCP transport not ready', 'TRANSPORT_NOT_READY', 503);
+    }
+    if (callerSignal?.aborted) {
+      throw new AbortError('Chain load aborted');
+    }
+    if (!previewOnly && lane === RequestLane.INTERACTIVE) {
+      userSelectedChainExplicitly = true;
+    }
     const reqSeq = previewOnly ? chainRequestSeq : ++chainRequestSeq;
     const startEpoch = authSessionEpoch;
 
@@ -2453,6 +2481,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         expirations: chainMeta.expirations,
         selectedExpiration: chosenExp,
         strikes,
+        strikeRadius: clampedRadius,
         truncated: !instrumentsComplete,
         asOfMs: clock.now(),
       };
@@ -3643,6 +3672,9 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         if (schemaRes.valid) {
           degradedReconnectAttempts = 0;
           nextDegradedReconnectMs = 0;
+          if (pgEnabled) {
+            await initPersistence();
+          }
           await executionEngine.reconcileOnStartup();
           await equityExecutionEngine.reconcileOnStartup();
           triggerEngine.reconcileOnStartup();
@@ -3825,6 +3857,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
             );
           }
         }
+        hydrateChainSelectionFromPrefs(ledger.getUiPreferences());
       } catch (err) {
         app.log.warn(
           { err: err instanceof Error ? err.message : String(err) },

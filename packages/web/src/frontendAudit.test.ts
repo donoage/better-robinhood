@@ -10,7 +10,13 @@ import {
   type OptionContractQuote,
   type OptionPosition,
 } from '@better-robinhood/shared';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { CockpitApiClient } from './api/client.js';
+import {
+  decideChainLoadFailureAction,
+  decideRateLimitRecoveryAction,
+  isIncomingChainRadiusSatisfied,
+} from './lib/chainSyncHelpers.js';
 import { mergeFresherQuotesIntoIncomingSnapshot } from './hooks/useCockpitWebSocket.js';
 import { getFlattenFailureReason } from './hooks/useOrderActions.js';
 import { getEffectiveWatchlistSymbols } from './components/WatchlistPane.js';
@@ -397,5 +403,287 @@ describe('UI modal & ticket audit regressions (Findings #24, #25, #29)', () => {
 
     unsubL();
     unsubC();
+  });
+
+  it('coalesces concurrent initSession() calls into a single-flight POST /api/v1/bootstrap on #code= (StrictMode double-mount)', async () => {
+    const origWindow = (globalThis as Record<string, unknown>).window;
+    const origFetch = globalThis.fetch;
+    let currentHash = '#code=one-time-boot-code';
+    const replaceState = vi.fn((_data: unknown, _unused: string, url?: string | URL | null) => {
+      if (typeof url === 'string' && !url.includes('#')) {
+        currentHash = '';
+      }
+    });
+    Object.defineProperty(globalThis, 'window', {
+      configurable: true,
+      writable: true,
+      value: {
+        location: {
+          get hash() {
+            return currentHash;
+          },
+          pathname: '/',
+          search: '',
+        },
+        history: { replaceState },
+      },
+    });
+
+    let resolveFetch!: (res: Response) => void;
+    const fetchMock = vi.fn(
+      (_input: RequestInfo | URL, _init?: RequestInit) =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    try {
+      const client = new CockpitApiClient();
+      const p1 = client.initSession();
+      const p2 = client.initSession();
+
+      // StrictMode double-mount triggers only ONE network call (POST /api/v1/bootstrap), zero GET /api/v1/session race!
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/v1/bootstrap');
+      expect(replaceState).toHaveBeenCalledTimes(1);
+
+      resolveFetch(
+        new Response(JSON.stringify({ ok: true, csrfToken: 'csrf-single-flight-123' }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect(r1).toEqual(r2);
+      expect(r1.authenticated).toBe(true);
+      expect(r1.bootstrappedFromHash).toBe(true);
+      expect(r1.csrfToken).toBe('csrf-single-flight-123');
+      expect(client.getCsrfToken()).toBe('csrf-single-flight-123');
+    } finally {
+      globalThis.fetch = origFetch;
+      if (origWindow === undefined) {
+        delete (globalThis as Record<string, unknown>).window;
+      } else {
+        Object.defineProperty(globalThis, 'window', {
+          configurable: true,
+          writable: true,
+          value: origWindow,
+        });
+      }
+    }
+  });
+
+  it('guards WS radiusSatisfied via server strikeRadius so smaller-radius snapshots never poison expanded SWR caches while small-strike All chains succeed', () => {
+    const norm = (s: string | null | undefined) => (s ?? '').trim().toUpperCase();
+    const makeStrikes = (n: number) =>
+      Array.from({ length: n }, (_, i) => ({
+        strikeSubCents: (500 + i) * 10_000,
+        call: null,
+        put: null,
+        heldCallQty: 0,
+        heldPutQty: 0,
+      }));
+
+    // 1. Expanding SPY from radius=6 -> radius=24 or 50: older WS snapshot with strikeRadius=6 MUST be rejected
+    expect(
+      isIncomingChainRadiusSatisfied({
+        incChain: {
+          symbol: 'SPY',
+          selectedExpiration: '2026-12-18',
+          strikes: makeStrikes(13),
+          strikeRadius: 6,
+        },
+        inFlightSymbol: 'SPY',
+        inFlightRadius: 24,
+        activeChainRadius: { symbol: 'SPY', expiration: '2026-12-18', radius: 6 },
+        normalizeSymbol: norm,
+      }),
+    ).toBe(false);
+    expect(
+      isIncomingChainRadiusSatisfied({
+        incChain: {
+          symbol: 'SPY',
+          selectedExpiration: '2026-12-18',
+          strikes: makeStrikes(13),
+          strikeRadius: 6,
+        },
+        inFlightSymbol: 'SPY',
+        inFlightRadius: 50,
+        activeChainRadius: { symbol: 'SPY', expiration: '2026-12-18', radius: 6 },
+        normalizeSymbol: norm,
+      }),
+    ).toBe(false);
+
+    // 2. Small-strike ticker (only 8 strikes total) requested at radius=50 (All): server returns strikeRadius=50 -> ACCEPTED!
+    expect(
+      isIncomingChainRadiusSatisfied({
+        incChain: {
+          symbol: 'TINY',
+          selectedExpiration: '2026-12-18',
+          strikes: makeStrikes(8),
+          strikeRadius: 50,
+        },
+        inFlightSymbol: 'TINY',
+        inFlightRadius: 50,
+        activeChainRadius: null,
+        normalizeSymbol: norm,
+      }),
+    ).toBe(true);
+
+    // 3. Legacy payload without strikeRadius: rejects smaller strike count & rejects radius=50 unless already tracked at 50
+    expect(
+      isIncomingChainRadiusSatisfied({
+        incChain: {
+          symbol: 'SPY',
+          selectedExpiration: '2026-12-18',
+          strikes: makeStrikes(13),
+        },
+        inFlightSymbol: 'SPY',
+        inFlightRadius: 24,
+        activeChainRadius: { symbol: 'SPY', expiration: '2026-12-18', radius: 6 },
+        normalizeSymbol: norm,
+      }),
+    ).toBe(false);
+    expect(
+      isIncomingChainRadiusSatisfied({
+        incChain: {
+          symbol: 'SPY',
+          selectedExpiration: '2026-12-18',
+          strikes: makeStrikes(49),
+        },
+        inFlightSymbol: 'SPY',
+        inFlightRadius: 24,
+        activeChainRadius: null,
+        normalizeSymbol: norm,
+      }),
+    ).toBe(true);
+    expect(
+      isIncomingChainRadiusSatisfied({
+        incChain: {
+          symbol: 'SPY',
+          selectedExpiration: '2026-12-18',
+          strikes: makeStrikes(13),
+        },
+        inFlightSymbol: 'SPY',
+        inFlightRadius: 50,
+        activeChainRadius: { symbol: 'SPY', expiration: '2026-12-18', radius: 6 },
+        normalizeSymbol: norm,
+      }),
+    ).toBe(false);
+  });
+
+  it('clears chain loading/inFlight state when 409 or READY-state 503 retries are exhausted', () => {
+    // 409 REQUEST_ABORTED: retries once, then clears cleanly
+    expect(
+      decideChainLoadFailureAction({
+        status: 409,
+        code: 'REQUEST_ABORTED',
+        transportState: 'READY',
+        retryCount: 0,
+      }),
+    ).toEqual({ kind: 'retry_after_delay', delayMs: 150, queueForTransportReady: false });
+    expect(
+      decideChainLoadFailureAction({
+        status: 409,
+        code: 'REQUEST_ABORTED',
+        transportState: 'READY',
+        retryCount: 1,
+      }),
+    ).toEqual({ kind: 'exhausted_silent_clear' });
+
+    // 503 TRANSPORT_NOT_READY while not READY -> waits for transport READY transition
+    expect(
+      decideChainLoadFailureAction({
+        status: 503,
+        code: 'TRANSPORT_NOT_READY',
+        transportState: 'CONNECTING',
+        retryCount: 0,
+      }),
+    ).toEqual({ kind: 'wait_for_transport_ready' });
+
+    // 503 while transportState is already READY -> retries once, then clears cleanly instead of freezing
+    expect(
+      decideChainLoadFailureAction({
+        status: 503,
+        code: 'TRANSPORT_NOT_READY',
+        transportState: 'READY',
+        retryCount: 0,
+      }),
+    ).toEqual({ kind: 'retry_after_delay', delayMs: 250, queueForTransportReady: true });
+    expect(
+      decideChainLoadFailureAction({
+        status: 503,
+        code: 'TRANSPORT_NOT_READY',
+        transportState: 'READY',
+        retryCount: 1,
+      }),
+    ).toEqual({ kind: 'exhausted_silent_clear' });
+
+    // Non-409/503 error -> fatal_error
+    expect(
+      decideChainLoadFailureAction({
+        status: 500,
+        code: 'INTERNAL',
+        transportState: 'READY',
+        retryCount: 0,
+      }),
+    ).toEqual({ kind: 'fatal_error' });
+  });
+
+  it('triggers immediate chart recovery when server clears rateLimitedUntilMs from >0 to null/0', () => {
+    expect(
+      decideRateLimitRecoveryAction({
+        prevUntilMs: 0,
+        nextUntilMs: 0,
+        nowMs: 10_000,
+      }),
+    ).toEqual({ kind: 'noop' });
+
+    expect(
+      decideRateLimitRecoveryAction({
+        prevUntilMs: 0,
+        nextUntilMs: 12_000,
+        nowMs: 10_000,
+      }),
+    ).toEqual({ kind: 'schedule', delayMs: 2_150 });
+
+    // Server cleared rateLimitedUntilMs to null (0) right at T while client timer was at T+150ms -> trigger_now!
+    expect(
+      decideRateLimitRecoveryAction({
+        prevUntilMs: 12_000,
+        nextUntilMs: 0,
+        nowMs: 12_000,
+      }),
+    ).toEqual({ kind: 'trigger_now' });
+
+    expect(
+      decideRateLimitRecoveryAction({
+        prevUntilMs: 0,
+        nextUntilMs: 9_900,
+        nowMs: 10_000,
+      }),
+    ).toEqual({ kind: 'trigger_now' });
+  });
+
+  it('keeps TosWorkspace prevChainSymRef unmutated during pendingLocalSymbolRef ignore and reconciles via cleanup-managed timeout', () => {
+    const tosSrc = readFileSync(resolve(srcDir, 'components', 'TosWorkspace.tsx'), 'utf8');
+    const ignoreIdx = tosSrc.indexOf('Date.now() < pending.expiresAtMs');
+    const pendingIdx = tosSrc.lastIndexOf('const pending = pendingLocalSymbolRef.current;', ignoreIdx);
+    const activeRefIdx = tosSrc.indexOf('activeChainNormRef');
+    const timerIdx = tosSrc.indexOf('pendingLocalTimerRef');
+    expect(activeRefIdx).toBeGreaterThan(-1);
+    expect(timerIdx).toBeGreaterThan(-1);
+    expect(ignoreIdx).toBeGreaterThan(-1);
+    expect(pendingIdx).toBeGreaterThan(-1);
+    // Ensure prevChainSymRef.current = activeChainNorm is NOT mutated before checking pendingLocalSymbolRef
+    const effectStart = tosSrc.lastIndexOf('useEffect(() => {', pendingIdx);
+    const beforePendingCheck = tosSrc.slice(effectStart, pendingIdx);
+    expect(beforePendingCheck).not.toContain('prevChainSymRef.current = activeChainNorm');
+    // Ensure timer expiry reconciles linkedSymbol + prevChainSymRef from activeChainNormRef
+    expect(tosSrc).toContain('const latestChain = activeChainNormRef.current;');
+    expect(tosSrc).toContain('prevChainSymRef.current = latestChain;');
+    expect(tosSrc).toContain('setLinkedSymbol(latestChain);');
   });
 });

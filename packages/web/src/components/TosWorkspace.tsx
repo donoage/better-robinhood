@@ -21,6 +21,7 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { cockpitApi } from '../api/client';
+import { decideRateLimitRecoveryAction } from '../lib/chainSyncHelpers';
 import type { ExecutionSafetyMode } from '../hooks/useHoldAction';
 import {
   aggregateTo12HourBars,
@@ -454,12 +455,47 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
 
     // Linked symbol tracks active chain and updates optimistically on local switches
     const [linkedSymbol, setLinkedSymbol] = useState<string>(activeChainNorm);
+    const activeChainNormRef = useRef<string>(activeChainNorm);
+    activeChainNormRef.current = activeChainNorm;
     const prevChainSymRef = useRef<string>(activeChainNorm);
+    const pendingLocalSymbolRef = useRef<{ symbol: string; expiresAtMs: number } | null>(null);
+    const pendingLocalTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
     useEffect(() => {
-      if (activeChainNorm && activeChainNorm !== prevChainSymRef.current) {
-        prevChainSymRef.current = activeChainNorm;
-        setLinkedSymbol(activeChainNorm);
+      return () => {
+        if (pendingLocalTimerRef.current !== null) {
+          clearTimeout(pendingLocalTimerRef.current);
+          pendingLocalTimerRef.current = null;
+        }
+      };
+    }, []);
+
+    useEffect(() => {
+      if (!activeChainNorm || activeChainNorm === prevChainSymRef.current) return;
+      const pending = pendingLocalSymbolRef.current;
+      if (pending) {
+        if (activeChainNorm === pending.symbol) {
+          pendingLocalSymbolRef.current = null;
+          if (pendingLocalTimerRef.current !== null) {
+            clearTimeout(pendingLocalTimerRef.current);
+            pendingLocalTimerRef.current = null;
+          }
+          prevChainSymRef.current = activeChainNorm;
+          setLinkedSymbol(activeChainNorm);
+          return;
+        }
+        if (Date.now() < pending.expiresAtMs) {
+          // Out-of-order earlier chain response arrived after a newer local switch — ignore without advancing prevChainSymRef!
+          return;
+        }
+        pendingLocalSymbolRef.current = null;
+        if (pendingLocalTimerRef.current !== null) {
+          clearTimeout(pendingLocalTimerRef.current);
+          pendingLocalTimerRef.current = null;
+        }
       }
+      prevChainSymRef.current = activeChainNorm;
+      setLinkedSymbol(activeChainNorm);
     }, [activeChainNorm]);
 
     // Preferences state with server + localStorage hydration and dirty-key guard
@@ -693,9 +729,14 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
     const [l2RefreshNonce, setL2RefreshNonce] = useState<number>(0);
     const prevL2SymbolRef = useRef<string>(linkedSymbol);
 
-    // Keep latest rate-limit deadline in ref so timers & waves never spam Robinhood MCP during cooldown
+    // Keep latest rate-limit deadline & errors in refs so timers & recovery effects never use stale closures
     const rateLimitedUntilRef = useRef<number>(0);
     rateLimitedUntilRef.current = snapshot?.rateLimitedUntilMs ?? 0;
+    const errorsStateRef = useRef(errorsState);
+    errorsStateRef.current = errorsState;
+    const prevTransportStateRef = useRef(snapshot?.transportState);
+    const prevRateLimitedUntilMsRef = useRef<number>(0);
+    const transportRecoveryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     // LRU cache helpers
     const readCachedBars = useCallback(
@@ -1035,6 +1076,10 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
 
       const shouldRefreshHigherTf = (nowMs: number): boolean => {
         if (higherTfTargets.length === 0) return false;
+        const hasEmptyHigherTf = higherTfTargets.some(
+          (iv) => (readCachedBars(linkedSymbol, iv, bounds, true)?.length ?? 0) === 0,
+        );
+        if (hasEmptyHigherTf) return true;
         if (nowMs - lastHigherTfRefreshMsRef.current < HIGHER_TF_REFRESH_MS - 3_000) return false;
         if (isSimServerRef.current) return true;
         const rthWin = getUsEquityRegularSessionWindowMs(nowMs);
@@ -1131,7 +1176,87 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
         }
         activeAbort?.abort();
       };
-    }, [isAuthenticated, linkedSymbol, bounds, requiredIntervalsKey, writeCachedBars]);
+    }, [isAuthenticated, linkedSymbol, bounds, requiredIntervalsKey, readCachedBars, writeCachedBars]);
+
+    // Re-fetch empty or errored visible timeframes immediately when transport reaches READY on cold boot
+    useEffect(() => {
+      const curState = snapshot?.transportState;
+      const prevState = prevTransportStateRef.current;
+      prevTransportStateRef.current = curState;
+      if (!isAuthenticated || !linkedSymbol || curState !== 'READY' || prevState === 'READY') return;
+      const intervals = requiredIntervalsRef.current;
+      if (intervals.length === 0) return;
+      const targetContextKey = `${linkedSymbol}|${bounds}`;
+      const curErrors = errorsStateRef.current.contextKey === targetContextKey ? errorsStateRef.current.data : {};
+      const needsFetch = intervals.some(
+        (iv) =>
+          (readCachedBars(linkedSymbol, iv, bounds, true)?.length ?? 0) === 0 ||
+          Boolean(curErrors[iv]),
+      );
+      if (needsFetch) {
+        void loadVisibleTimeframes(linkedSymbol, bounds, intervals, false);
+      }
+    }, [
+      snapshot?.transportState,
+      isAuthenticated,
+      linkedSymbol,
+      bounds,
+      readCachedBars,
+      loadVisibleTimeframes,
+    ]);
+
+    // Re-fetch empty or errored visible timeframes as soon as rateLimitedUntilMs cooldown elapses (or clears to null/0)
+    useEffect(() => {
+      if (transportRecoveryTimerRef.current !== null) {
+        clearTimeout(transportRecoveryTimerRef.current);
+        transportRecoveryTimerRef.current = null;
+      }
+      const untilMs = snapshot?.rateLimitedUntilMs ?? 0;
+      const prevUntil = prevRateLimitedUntilMsRef.current;
+      prevRateLimitedUntilMsRef.current = untilMs;
+      if (!isAuthenticated || !linkedSymbol) return;
+      const triggerIfNeeded = () => {
+        const intervals = requiredIntervalsRef.current;
+        if (intervals.length === 0) return;
+        const targetContextKey = `${linkedSymbol}|${bounds}`;
+        const curErrors = errorsStateRef.current.contextKey === targetContextKey ? errorsStateRef.current.data : {};
+        const needsFetch = intervals.some(
+          (iv) =>
+            (readCachedBars(linkedSymbol, iv, bounds, true)?.length ?? 0) === 0 ||
+            Boolean(curErrors[iv]),
+        );
+        if (needsFetch) {
+          void loadVisibleTimeframes(linkedSymbol, bounds, intervals, false);
+        }
+      };
+      const decision = decideRateLimitRecoveryAction({
+        prevUntilMs: prevUntil,
+        nextUntilMs: untilMs,
+        nowMs: Date.now(),
+      });
+      if (decision.kind === 'noop') return;
+      if (decision.kind === 'trigger_now') {
+        triggerIfNeeded();
+        return;
+      }
+      transportRecoveryTimerRef.current = setTimeout(() => {
+        transportRecoveryTimerRef.current = null;
+        triggerIfNeeded();
+      }, decision.delayMs);
+      return () => {
+        if (transportRecoveryTimerRef.current !== null) {
+          clearTimeout(transportRecoveryTimerRef.current);
+          transportRecoveryTimerRef.current = null;
+        }
+      };
+    }, [
+      snapshot?.rateLimitedUntilMs,
+      isAuthenticated,
+      linkedSymbol,
+      bounds,
+      readCachedBars,
+      loadVisibleTimeframes,
+    ]);
 
     // Gate L2 polling off outside US extended trading hours on real servers (sim stays live for testing)
     const isL2MarketClosed = useMemo(() => {
@@ -1752,6 +1877,22 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
       (rawSym: string) => {
         const norm = normalizeSymbol(rawSym);
         if (!norm) return;
+        if (pendingLocalTimerRef.current !== null) {
+          clearTimeout(pendingLocalTimerRef.current);
+          pendingLocalTimerRef.current = null;
+        }
+        const pendingEntry = { symbol: norm, expiresAtMs: Date.now() + 8_000 };
+        pendingLocalSymbolRef.current = pendingEntry;
+        pendingLocalTimerRef.current = setTimeout(() => {
+          pendingLocalTimerRef.current = null;
+          if (pendingLocalSymbolRef.current !== pendingEntry) return;
+          pendingLocalSymbolRef.current = null;
+          const latestChain = activeChainNormRef.current;
+          if (latestChain && latestChain !== pendingEntry.symbol) {
+            prevChainSymRef.current = latestChain;
+            setLinkedSymbol(latestChain);
+          }
+        }, 8_000);
         setLinkedSymbol(norm);
         setEditingSymbol(false);
         setSymbolInput('');

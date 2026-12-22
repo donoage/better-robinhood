@@ -147,7 +147,7 @@ export function parseWsServerMessageFast(raw: unknown): WsServerMessage | null {
   }
 }
 
-class CockpitApiClient {
+export class CockpitApiClient {
   private static readonly WARM_QUOTE_THROTTLE_MS = 500;
   private static readonly WARM_QUOTE_HOVER_COOLDOWN_MS = 150;
   private static readonly WARM_QUOTE_MAX_ENTRIES = 128;
@@ -203,6 +203,7 @@ class CockpitApiClient {
   }
 
   private csrfToken: string | null = null;
+  private initSessionPromise: Promise<SessionInitResult> | null = null;
   private csrfRefreshPromise: Promise<SessionInitResult | null> | null = null;
   private readonly warmQuoteHoverLastMs = new Map<string, number>();
   private readonly warmQuoteIntentLastMs = new Map<string, number>();
@@ -301,12 +302,22 @@ class CockpitApiClient {
   }
 
   /**
-   * Reload-safe bootstrap:
-   * 1. Inspects window.location.hash for `#code=...`
-   * 2. Immediately strips hash via history.replaceState before calling POST /api/v1/bootstrap
-   * 3. Otherwise calls GET /api/v1/session
+   * Reload-safe, single-flight bootstrap:
+   * 1. Coalesces concurrent calls (e.g. React StrictMode double-mount on `#code=...`)
+   * 2. Inspects window.location.hash for `#code=...`
+   * 3. Immediately strips hash via history.replaceState before calling POST /api/v1/bootstrap
+   * 4. Otherwise calls GET /api/v1/session
    */
-  public async initSession(): Promise<SessionInitResult> {
+  public initSession(): Promise<SessionInitResult> {
+    if (!this.initSessionPromise) {
+      this.initSessionPromise = this.initSessionInternal().finally(() => {
+        this.initSessionPromise = null;
+      });
+    }
+    return this.initSessionPromise;
+  }
+
+  private async initSessionInternal(): Promise<SessionInitResult> {
     let hashCode: string | null = null;
     if (typeof window !== 'undefined' && window.location.hash) {
       const rawHash = window.location.hash.startsWith('#')
@@ -1101,6 +1112,21 @@ class CockpitApiClient {
           lastFrameMs = Date.now();
           startWatchdog(socket);
           handlers.onStatusChange('open');
+          if (!this.csrfToken) {
+            void this.refreshSession()
+              .then((session) => {
+                if (disposed || gen !== connectGen) return;
+                if (!session.authenticated) {
+                  handleAuthLost('Session expired or invalidated');
+                }
+              })
+              .catch((err) => {
+                if (disposed || gen !== connectGen) return;
+                if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+                  handleAuthLost(err.message);
+                }
+              });
+          }
           if (isReconnect) {
             handlers.onReconnect?.();
           }

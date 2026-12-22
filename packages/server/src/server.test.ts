@@ -8,6 +8,7 @@ import Fastify from 'fastify';
 import { createApp, SESSION_COOKIE_NAME } from './api/createApp.js';
 import {
   isMarketOpenForChartBounds,
+  isTodayRthEntryFresh,
   registerMarketDataRoutes,
 } from './api/routes/marketDataRoutes.js';
 import { AuthRequiredError, OAuthManager } from './auth/oauthManager.js';
@@ -7656,6 +7657,245 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       expect(session1Res.statusCode).toBe(502);
     } finally {
       await routeApp.close();
+    }
+  });
+
+  it('isTodayRthEntryFresh keeps settled post-close RTH bars fresh all evening and weekly merge never overwrites fresher upstream close after RTH', async () => {
+    const rthCloseMs = Date.parse('2026-12-22T16:00:00-05:00');
+    const settledAtMs = rthCloseMs + 30_000;
+
+    // During RTH: respects rthTtlMs
+    expect(isTodayRthEntryFresh(rthCloseMs - 20_000, true, rthCloseMs - 5_000, rthCloseMs, 30_000)).toBe(true);
+    expect(isTodayRthEntryFresh(rthCloseMs - 45_000, true, rthCloseMs - 5_000, rthCloseMs, 30_000)).toBe(false);
+
+    // After settlement: pre-settlement fetch is stale; post-settlement fetch stays fresh even 4 hours later!
+    expect(isTodayRthEntryFresh(rthCloseMs + 5_000, true, rthCloseMs + 60_000, rthCloseMs, 30_000)).toBe(false);
+    expect(isTodayRthEntryFresh(settledAtMs, true, settledAtMs + 4 * 3_600_000, rthCloseMs, 30_000)).toBe(true);
+
+    // Empty (!hasBar) still expires after 10s
+    expect(isTodayRthEntryFresh(settledAtMs, false, settledAtMs + 9_000, rthCloseMs, 30_000)).toBe(true);
+    expect(isTodayRthEntryFresh(settledAtMs, false, settledAtMs + 11_000, rthCloseMs, 30_000)).toBe(false);
+
+    // Verify post-close weekly merge does NOT overwrite fresher upstream close when todayAsOfMs < series.asOfMs - 15_000,
+    // AND /api/v1/charts/candles returns transportReady: false when !pgReady && transportState !== 'READY'.
+    const routeApp = Fastify({ logger: false });
+    const tue1700Est = Date.parse('2026-12-22T17:00:00-05:00');
+    const tue0930Sec = Math.floor(Date.parse('2026-12-22T09:30:00-05:00') / 1000);
+    const monWeekSec = Math.floor(Date.parse('2026-12-21T00:00:00Z') / 1000);
+    let transportState: 'READY' | 'CONNECTING' = 'READY';
+    const chartCandlesCache = new Map<
+      string,
+      { data: { symbol: string; interval: '5minute' | 'week'; bounds: 'regular'; bars: Array<{ timeSec: number; open: number; high: number; low: number; close: number; volume: number }>; asOfMs: number }; fetchedAtMs: number }
+    >();
+    // Pre-seed warm 5m bar fetched at 16:05 EST (older than weekly series.asOfMs at 17:00 EST by >15s)
+    const fetched5mAt = Date.parse('2026-12-22T16:05:00-05:00');
+    chartCandlesCache.set('SPY:5minute:regular', {
+      fetchedAtMs: fetched5mAt,
+      data: {
+        symbol: 'SPY',
+        interval: '5minute',
+        bounds: 'regular',
+        asOfMs: fetched5mAt,
+        bars: [{ timeSec: tue0930Sec, open: 590, high: 595, low: 589, close: 592.1, volume: 1_000_000 }],
+      },
+    });
+    const fakeMcp = {
+      getTransportState: () => transportState,
+      isKnownIndexSymbol: () => false,
+      getEquityHistoricals: async () =>
+        new Map([
+          [
+            'SPY',
+            {
+              symbol: 'SPY',
+              interval: 'week' as const,
+              bounds: 'regular' as const,
+              asOfMs: tue1700Est,
+              bars: [{ timeSec: monWeekSec, open: 588, high: 594, low: 587, close: 593.75, volume: 2_000_000 }],
+            },
+          ],
+        ]),
+    };
+    registerMarketDataRoutes(routeApp, {
+      mcpClient: fakeMcp as never,
+      clock: { now: () => tue1700Est },
+      isSimServer: false,
+      ignoreMarketClosed: false,
+      validSymbolRe: /^[A-Z0-9.\-^]{1,12}$/,
+      safeOptionIdRe: /^[a-zA-Z0-9_-]{4,128}$/,
+      l2BookTtlMs: 3_000,
+      optionCandlesTtlMs: 10_000,
+      maxConcurrentQuoteWarms: 8,
+      chartCandlesCache: chartCandlesCache as never,
+      chartCandlesInFlight: new Map(),
+      underlyingQuotesCache: new Map(),
+      underlyingQuoteAsOfCache: new Map(),
+      equityQuoteCache: new Map(),
+      priceBookCache: new Map(),
+      priceBookInFlight: new Map(),
+      optionCandlesCache: new Map(),
+      optionCandlesInFlight: new Map(),
+      quoteCache: new Map(),
+      instrumentCache: new Map(),
+      quoteWarmInFlight: new Map(),
+      getSelectedChainSymbol: () => 'SPY',
+      getSelectedStrikeRadius: () => 12,
+      getChartCacheEpoch: () => 1,
+      getEnrichmentEpoch: () => 1,
+      getAuthSessionEpoch: () => 1,
+      getIsClosing: () => false,
+      getFocusedOptionId: () => null,
+      setFocusedOptionId: () => undefined,
+      getFocusedOptionIds: () => [],
+      setFocusedOptionIds: () => undefined,
+      getOptionPositions: () => [],
+      setOptionPositions: () => undefined,
+      getActiveChain: () => null,
+      setActiveChain: () => undefined,
+      loadChain: async () => null,
+      setChartCandlesCacheEntry: (k, d, ts) => chartCandlesCache.set(k, { data: d as never, fetchedAtMs: ts }),
+      setPriceBookCacheEntry: () => undefined,
+      setOptionCandlesCacheEntry: () => undefined,
+      upsertQuoteRaceSafe: (q) => q,
+      mergeQuotesIntoOptionPositions: (p) => p,
+      broadcastSnapshot: () => undefined,
+      broadcastQuoteDelta: () => undefined,
+      sendDomainError: (reply, err) =>
+        reply.code(500).send({ error: err instanceof Error ? err.message : String(err) }),
+    });
+
+    try {
+      const wkRes = await routeApp.inject({
+        method: 'GET',
+        url: '/api/v1/charts/candles?symbols=SPY&interval=week&bounds=regular',
+      });
+      expect(wkRes.statusCode).toBe(200);
+      const wkJson = wkRes.json() as {
+        transportReady?: boolean;
+        charts: { SPY: { bars: Array<{ high: number; close: number }> } };
+      };
+      expect(wkJson.transportReady).toBeUndefined();
+      // High widened from 594 -> 595, but fresher upstream close (593.75) was NOT overwritten by older 5m close (592.1)!
+      expect(wkJson.charts.SPY.bars[0]?.high).toBe(595);
+      expect(wkJson.charts.SPY.bars[0]?.close).toBe(593.75);
+
+      // Cold boot !READY without PG returns transportReady: false
+      chartCandlesCache.clear();
+      transportState = 'CONNECTING';
+      const unreadyRes = await routeApp.inject({
+        method: 'GET',
+        url: '/api/v1/charts/candles?symbols=QQQ&interval=5minute&bounds=regular',
+      });
+      expect(unreadyRes.statusCode).toBe(200);
+      const unreadyJson = ChartsCandlesResponseSchema.parse(unreadyRes.json());
+      expect(unreadyJson.transportReady).toBe(false);
+      expect(unreadyJson.charts).toEqual({});
+    } finally {
+      await routeApp.close();
+    }
+  });
+
+  it('POST /api/v1/chain/select returns 503 TRANSPORT_NOT_READY (recording target symbol/radius) when !READY, and startup hydrates selectedChainSymbol from ui_preferences', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'brh-chain-boot-'));
+    const dbPath1 = join(dir, 'cockpit-pref.db');
+    const dbPath2 = join(dir, 'cockpit-503.db');
+    const nowMs = Date.now();
+    const mcp = new FakeRobinhoodMcpServer({ port: 0, nowMs, devBypassToken: 'boot-tok' });
+    const mcpInfo = await mcp.start();
+    try {
+      const makeTokenStore = () =>
+        new InMemoryTokenStore({
+          accessToken: 'boot-tok',
+          refreshToken: null,
+          expiresAtMs: nowMs + 86_400_000,
+          clientId: 'sim-client',
+          redirectUri: 'http://127.0.0.1:41973/oauth/callback',
+          issuer: mcpInfo.baseUrl,
+        });
+
+      // 1. Pre-seed SQLite ui_preferences with activeSymbol=QQQ -> initializeConnection() loads QQQ, NOT hardcoded SPY!
+      const seedLedger = new SqliteLedger(dbPath1);
+      seedLedger.mergeUiPreferences({ activeSymbol: 'QQQ', strikeRadius: 6 }, nowMs);
+      seedLedger.close();
+
+      const ctx1 = createApp({
+        port: 0,
+        mcpUrl: mcpInfo.mcpUrl,
+        dbPath: dbPath1,
+        isSimServer: true,
+        disablePg: true,
+        disableBackgroundPolling: true,
+        tokenStore: makeTokenStore(),
+      });
+      try {
+        await ctx1.initializeConnection();
+        expect(ctx1.buildSnapshot().activeChain?.symbol).toBe('QQQ');
+        expect(ctx1.buildSnapshot().activeChain?.strikeRadius).toBe(6);
+      } finally {
+        await ctx1.close();
+      }
+
+      // 2. While MCP transport is NOT READY, POST /api/v1/chain/select returns 503 TRANSPORT_NOT_READY
+      //    AND records target symbol/radius so once transport connects, initial refresh loads NVDA!
+      const ctx2 = createApp({
+        port: 0,
+        mcpUrl: mcpInfo.mcpUrl,
+        dbPath: dbPath2,
+        isSimServer: true,
+        disablePg: true,
+        disableBackgroundPolling: true,
+        tokenStore: makeTokenStore(),
+      });
+      try {
+        const bootCode = ctx2.getInitialBootCode();
+        const bootRes = await ctx2.app.inject({
+          method: 'POST',
+          url: '/api/v1/bootstrap',
+          headers: { host: '127.0.0.1:41973' },
+          payload: { code: bootCode },
+        });
+        expect(bootRes.statusCode).toBe(200);
+        const cookie = String(bootRes.headers['set-cookie'] ?? '').split(';')[0] ?? '';
+        const csrfToken = (bootRes.json() as { csrfToken: string }).csrfToken;
+
+        expect(ctx2.mcpClient.getTransportState()).not.toBe('READY');
+        const selectRes = await ctx2.app.inject({
+          method: 'POST',
+          url: '/api/v1/chain/select',
+          headers: {
+            host: '127.0.0.1:41973',
+            origin: 'http://127.0.0.1:41973',
+            cookie,
+            'x-csrf-token': csrfToken,
+          },
+          payload: { symbol: 'NVDA', strikeRadius: 6 },
+        });
+        expect(selectRes.statusCode).toBe(503);
+        expect((selectRes.json() as { code: string }).code).toBe('TRANSPORT_NOT_READY');
+
+        // previewOnly while !READY returns 404 without overwriting recorded NVDA target
+        const previewRes = await ctx2.app.inject({
+          method: 'POST',
+          url: '/api/v1/chain/select',
+          headers: {
+            host: '127.0.0.1:41973',
+            origin: 'http://127.0.0.1:41973',
+            cookie,
+            'x-csrf-token': csrfToken,
+          },
+          payload: { symbol: 'AAPL', previewOnly: true },
+        });
+        expect(previewRes.statusCode).toBe(404);
+
+        // Once transport connects, initial refreshAll loads the recorded NVDA target (not SPY)!
+        await ctx2.initializeConnection();
+        expect(ctx2.buildSnapshot().activeChain?.symbol).toBe('NVDA');
+      } finally {
+        await ctx2.close();
+      }
+    } finally {
+      await mcp.stop();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

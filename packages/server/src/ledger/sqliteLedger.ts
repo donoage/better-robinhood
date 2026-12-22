@@ -411,6 +411,7 @@ export class SqliteLedger {
         last_observed_underlying_sub_cents INTEGER,
         status TEXT NOT NULL,
         fired_order_id TEXT,
+        fired_ref_id TEXT,
         status_reason TEXT,
         created_at_ms INTEGER NOT NULL,
         updated_at_ms INTEGER NOT NULL
@@ -486,6 +487,9 @@ export class SqliteLedger {
     }
     if (!triggerColNames.has('trail_watermark_sub_cents')) {
       this.db.exec('ALTER TABLE price_triggers ADD COLUMN trail_watermark_sub_cents INTEGER');
+    }
+    if (!triggerColNames.has('fired_ref_id')) {
+      this.db.exec('ALTER TABLE price_triggers ADD COLUMN fired_ref_id TEXT');
     }
   }
 
@@ -1284,6 +1288,7 @@ export class SqliteLedger {
           : null,
       status: String(row['status']) as TriggerStatus,
       firedOrderId: row['fired_order_id'] != null ? String(row['fired_order_id']) : null,
+      ...(row['fired_ref_id'] != null ? { firedRefId: String(row['fired_ref_id']) } : {}),
       statusReason: row['status_reason'] != null ? String(row['status_reason']) : null,
       createdAtMs: Number(row['created_at_ms']),
       updatedAtMs: Number(row['updated_at_ms']),
@@ -1299,8 +1304,8 @@ export class SqliteLedger {
           target_underlying_sub_cents, trail_offset_sub_cents, trail_percent_bps,
           trail_watermark_sub_cents, exit_percent, exit_style,
           confirm_ticks, consecutive_hits, last_observed_underlying_sub_cents, status,
-          fired_order_id, status_reason, created_at_ms, updated_at_ms
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          fired_order_id, fired_ref_id, status_reason, created_at_ms, updated_at_ms
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         trigger.id,
@@ -1326,6 +1331,7 @@ export class SqliteLedger {
         trigger.lastObservedUnderlyingSubCents,
         trigger.status,
         trigger.firedOrderId,
+        trigger.firedRefId ?? null,
         trigger.statusReason ? sanitizeSensitiveText(trigger.statusReason) : null,
         trigger.createdAtMs,
         trigger.updatedAtMs,
@@ -1413,6 +1419,7 @@ export class SqliteLedger {
       lastObservedUnderlyingSubCents?: number | null;
       status?: TriggerStatus;
       firedOrderId?: string | null;
+      firedRefId?: string | null;
       statusReason?: string | null;
       updatedAtMs: number;
     },
@@ -1467,6 +1474,10 @@ export class SqliteLedger {
       sets.push('fired_order_id = ?');
       params.push(patch.firedOrderId);
     }
+    if (patch.firedRefId !== undefined) {
+      sets.push('fired_ref_id = ?');
+      params.push(patch.firedRefId);
+    }
     if (patch.statusReason !== undefined) {
       sets.push('status_reason = ?');
       params.push(patch.statusReason ? sanitizeSensitiveText(patch.statusReason) : null);
@@ -1487,6 +1498,7 @@ export class SqliteLedger {
     ocoGroupId: string | null,
     observedSubCents: number,
     nowMs: number,
+    firedRefId?: string,
   ): { trigger: PriceTrigger; cancelledSiblingIds: string[] } | null {
     return this.runImmediateTransaction(() => {
       const existing = this.findPriceTriggerById(id);
@@ -1496,10 +1508,10 @@ export class SqliteLedger {
       this.db
         .prepare(
           `UPDATE price_triggers
-           SET status = 'TRIGGERED', last_observed_underlying_sub_cents = ?, updated_at_ms = ?
+           SET status = 'TRIGGERED', last_observed_underlying_sub_cents = ?, fired_ref_id = COALESCE(?, fired_ref_id), updated_at_ms = ?
            WHERE id = ? AND status = 'ARMED'`,
         )
-        .run(observedSubCents, nowMs, id);
+        .run(observedSubCents, firedRefId ?? null, nowMs, id);
 
       const cancelledSiblingIds: string[] = [];
       if (ocoGroupId) {
@@ -1526,6 +1538,98 @@ export class SqliteLedger {
       this.invalidateTriggerCaches();
       const claimed = this.findPriceTriggerById(id);
       return claimed ? { trigger: claimed, cancelledSiblingIds } : null;
+    });
+  }
+
+  /**
+   * Atomically claims a primary ARMED trigger AND any simultaneous coalesced ARMED triggers
+   * in ONE synchronous BEGIN IMMEDIATE transaction, persisting the shared `sharedRefId` onto
+   * every claimed trigger before order submission so crash recovery never orphans coalesced
+   * triggers or re-arms their cancelled OCO siblings.
+   */
+  tryFirePriceTriggerBatchWithSiblings(
+    primary: { id: string; ocoGroupId: string | null },
+    extras: ReadonlyArray<{ id: string; ocoGroupId: string | null; expectedTargetSubCents: number }>,
+    observedSubCents: number,
+    sharedRefId: string,
+    nowMs: number,
+  ): { primary: PriceTrigger; extras: PriceTrigger[]; cancelledSiblingIds: string[] } | null {
+    return this.runImmediateTransaction(() => {
+      const existingPrimary = this.findPriceTriggerById(primary.id);
+      if (!existingPrimary || existingPrimary.status !== 'ARMED') {
+        return null;
+      }
+
+      const updateClaimStmt = this.db.prepare(
+        `UPDATE price_triggers
+         SET status = 'TRIGGERED', last_observed_underlying_sub_cents = ?, fired_ref_id = ?, updated_at_ms = ?
+         WHERE id = ? AND status = 'ARMED'`,
+      );
+      const selectArmedSiblingsStmt = this.db.prepare(
+        `SELECT id FROM price_triggers
+         WHERE oco_group_id = ? AND id != ? AND status = 'ARMED'`,
+      );
+      const cancelArmedSiblingsStmt = this.db.prepare(
+        `UPDATE price_triggers
+         SET status = 'CANCELLED_OCO', status_reason = 'Cancelled automatically when OCO sibling fired', updated_at_ms = ?
+         WHERE oco_group_id = ? AND id != ? AND status = 'ARMED'`,
+      );
+
+      const cancelledSiblingSet = new Set<string>();
+      const claimOne = (id: string, ocoGroupId: string | null): boolean => {
+        const res = updateClaimStmt.run(observedSubCents, sharedRefId, nowMs, id);
+        if (Number(res.changes) === 0) return false;
+        if (ocoGroupId) {
+          const armedSiblings = selectArmedSiblingsStmt.all(ocoGroupId, id) as Array<
+            Record<string, unknown>
+          >;
+          const ids: string[] = [];
+          for (const s of armedSiblings) {
+            if (s['id']) {
+              const sid = String(s['id']);
+              ids.push(sid);
+              cancelledSiblingSet.add(sid);
+            }
+          }
+          if (ids.length > 0) {
+            cancelArmedSiblingsStmt.run(nowMs, ocoGroupId, id);
+          }
+        }
+        return true;
+      };
+
+      if (!claimOne(primary.id, primary.ocoGroupId)) {
+        return null;
+      }
+
+      const claimedExtraIds: string[] = [];
+      for (const extra of extras) {
+        const curExtra = this.findPriceTriggerById(extra.id);
+        if (
+          !curExtra ||
+          curExtra.status !== 'ARMED' ||
+          curExtra.targetUnderlyingSubCents !== extra.expectedTargetSubCents
+        ) {
+          continue;
+        }
+        if (claimOne(extra.id, extra.ocoGroupId)) {
+          claimedExtraIds.push(extra.id);
+        }
+      }
+
+      this.invalidateTriggerCaches();
+      const claimedPrimary = this.findPriceTriggerById(primary.id);
+      if (!claimedPrimary) return null;
+      const claimedExtras: PriceTrigger[] = [];
+      for (const extraId of claimedExtraIds) {
+        const row = this.findPriceTriggerById(extraId);
+        if (row) claimedExtras.push(row);
+      }
+      return {
+        primary: claimedPrimary,
+        extras: claimedExtras,
+        cancelledSiblingIds: [...cancelledSiblingSet],
+      };
     });
   }
 

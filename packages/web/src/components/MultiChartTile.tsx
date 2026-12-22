@@ -26,12 +26,16 @@ import {
 } from 'lightweight-charts';
 import { isGthCurbEligibleSymbol, SUBCENTS_PER_DOLLAR } from '@better-robinhood/shared';
 import {
-  computeEma,
-  computeIntradayVwap,
+  computeEmaWithTailState,
+  computeIntradayVwapWithTailState,
   sanitizeCandleBars,
+  stepEmaTail,
+  stepVwapTail,
   type CandleBar,
   type ChartBounds,
   type ChartInterval,
+  type EmaTailState,
+  type VwapTailState,
 } from '../lib/chartsAndAnalytics';
 import {
   attachChartWheelInteractions,
@@ -264,6 +268,9 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
   showVwapRef.current = showVwap;
   const showEmaRef = useRef<boolean>(showEma);
   showEmaRef.current = showEma;
+  const vwapTailStateRef = useRef<VwapTailState | null>(null);
+  const ema9TailStateRef = useRef<EmaTailState | null>(null);
+  const ema20TailStateRef = useRef<EmaTailState | null>(null);
 
   // Latest prop/state refs for imperative chart event handlers
   const slotIndexRef = useRef(slotIndex);
@@ -881,6 +888,9 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       lastBarRef.current = null;
       barsRef.current = [];
       prevBarsLenRef.current = 0;
+      vwapTailStateRef.current = null;
+      ema9TailStateRef.current = null;
+      ema20TailStateRef.current = null;
       fittedContextKeyRef.current = '';
     };
   }, []);
@@ -1364,6 +1374,9 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       lastBarRef.current = null;
       barsRef.current = [];
       prevBarsLenRef.current = 0;
+      vwapTailStateRef.current = null;
+      ema9TailStateRef.current = null;
+      ema20TailStateRef.current = null;
       fittedContextKeyRef.current = '';
       userHasInteractedRef.current = false;
       if (isScrolledBackRef.current) {
@@ -1567,6 +1580,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     const vwapSeries = vwapSeriesRef.current;
     if (!vwapSeries) return;
     if (!showVwap || sanitizedBars.length === 0) {
+      vwapTailStateRef.current = null;
       suppressRangeEmitRef.current = true;
       try {
         vwapSeries.applyOptions({ visible: false });
@@ -1577,7 +1591,8 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       return;
     }
     const sourceBars = barsRef.current.length > 0 ? barsRef.current : sanitizedBars;
-    const pts = computeIntradayVwap(sourceBars, interval);
+    const { points: pts, penultimateState } = computeIntradayVwapWithTailState(sourceBars, interval);
+    vwapTailStateRef.current = penultimateState;
     const lineData: LineData<UTCTimestamp>[] = [];
     for (const p of pts) {
       if (Number.isFinite(p.value)) {
@@ -1598,6 +1613,8 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     const chart = chartRef.current;
     if (!chart) return;
     if (!showEma || sanitizedBars.length === 0) {
+      ema9TailStateRef.current = null;
+      ema20TailStateRef.current = null;
       suppressRangeEmitRef.current = true;
       try {
         if (ema9SeriesRef.current) {
@@ -1635,13 +1652,17 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       });
     }
     const sourceBars = barsRef.current.length > 0 ? barsRef.current : sanitizedBars;
-    const e9 = computeEma(sourceBars, 9)
+    const e9Res = computeEmaWithTailState(sourceBars, 9);
+    const e20Res = computeEmaWithTailState(sourceBars, 20);
+    ema9TailStateRef.current = e9Res.penultimateState;
+    ema20TailStateRef.current = e20Res.penultimateState;
+    const e9 = e9Res.points
       .filter((p) => Number.isFinite(p.value))
       .map((p) => ({
         time: p.timeSec as UTCTimestamp,
         value: p.value,
       }));
-    const e20 = computeEma(sourceBars, 20)
+    const e20 = e20Res.points
       .filter((p) => Number.isFinite(p.value))
       .map((p) => ({
         time: p.timeSec as UTCTimestamp,
@@ -1784,38 +1805,45 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
           color: nextUp ? livePalette.upVolume : livePalette.downVolume,
         });
       }
-      // Keep active overlay indicator tails synced with live close & rolled-over synthetic bars
+      // Keep active overlay indicator tails synced in O(1) from penultimate-bar state
       const curBars = barsRef.current;
       if (curBars.length > 0) {
+        const t = updated.timeSec as UTCTimestamp;
         if (showVwapRef.current && vwapSeriesRef.current) {
-          const vwapPts = computeIntradayVwap(curBars, curInterval);
-          const vwapTail = vwapPts[vwapPts.length - 1];
-          if (vwapTail && Number.isFinite(vwapTail.value)) {
-            vwapSeriesRef.current.update({
-              time: vwapTail.timeSec as UTCTimestamp,
-              value: vwapTail.value,
-            });
+          if (isRollover && vwapTailStateRef.current) {
+            vwapTailStateRef.current = stepVwapTail(vwapTailStateRef.current, lastBar).nextState;
+          } else if (!vwapTailStateRef.current) {
+            vwapTailStateRef.current = computeIntradayVwapWithTailState(
+              curBars,
+              curInterval,
+            ).penultimateState;
+          }
+          const vwapVal = stepVwapTail(vwapTailStateRef.current, updated).value;
+          if (Number.isFinite(vwapVal)) {
+            vwapSeriesRef.current.update({ time: t, value: vwapVal });
           }
         }
         if (showEmaRef.current) {
           if (ema9SeriesRef.current) {
-            const e9Pts = computeEma(curBars, 9);
-            const e9Tail = e9Pts[e9Pts.length - 1];
-            if (e9Tail && Number.isFinite(e9Tail.value)) {
-              ema9SeriesRef.current.update({
-                time: e9Tail.timeSec as UTCTimestamp,
-                value: e9Tail.value,
-              });
+            if (isRollover && ema9TailStateRef.current) {
+              ema9TailStateRef.current = stepEmaTail(ema9TailStateRef.current, lastBar.close).nextState;
+            } else if (!ema9TailStateRef.current) {
+              ema9TailStateRef.current = computeEmaWithTailState(curBars, 9).penultimateState;
+            }
+            const e9Val = stepEmaTail(ema9TailStateRef.current, updated.close).value;
+            if (Number.isFinite(e9Val)) {
+              ema9SeriesRef.current.update({ time: t, value: e9Val });
             }
           }
           if (ema20SeriesRef.current) {
-            const e20Pts = computeEma(curBars, 20);
-            const e20Tail = e20Pts[e20Pts.length - 1];
-            if (e20Tail && Number.isFinite(e20Tail.value)) {
-              ema20SeriesRef.current.update({
-                time: e20Tail.timeSec as UTCTimestamp,
-                value: e20Tail.value,
-              });
+            if (isRollover && ema20TailStateRef.current) {
+              ema20TailStateRef.current = stepEmaTail(ema20TailStateRef.current, lastBar.close).nextState;
+            } else if (!ema20TailStateRef.current) {
+              ema20TailStateRef.current = computeEmaWithTailState(curBars, 20).penultimateState;
+            }
+            const e20Val = stepEmaTail(ema20TailStateRef.current, updated.close).value;
+            if (Number.isFinite(e20Val)) {
+              ema20SeriesRef.current.update({ time: t, value: e20Val });
             }
           }
         }

@@ -47,6 +47,7 @@ export interface ChartsCandlesResponse {
   interval: ChartInterval;
   bounds: ChartBounds;
   charts: Record<string, SymbolCandles>;
+  transportReady?: boolean;
 }
 
 /* ==================== Candle Sanitization & Indicators ==================== */
@@ -86,17 +87,178 @@ export interface IndicatorPoint {
 }
 
 /**
- * Resolves the ET trading-session date key for intraday VWAP resets.
- * Robinhood's 24-Hour Market session opens at 20:00 ET (e.g. Sun 20:00 ET belongs to Monday's
- * trading session, Mon 20:00 ET starts Tuesday's session, etc.), while RTH/EXT bars (< 20:00 ET)
- * stay keyed to their ET calendar date.
+ * Returns the exact UTC epoch second for 20:00:00 America/New_York on the calendar date (y, m, d)
+ * (1-indexed month `m`, day `d` may be 0 or overflow and is normalized by Date.UTC).
+ * Handles EST/EDT transitions cleanly since 20:00 ET is always either 00:00 UTC or 01:00 UTC next day.
  */
-function getVwapEtTradingSessionDate(timeSec: number): string {
-  const et = getEasternParts(timeSec * 1000);
-  if (et.minutesFromMidnight >= 20 * 60) {
-    return getEasternParts((timeSec + 4 * 3_600) * 1000).dateStr;
+function getEt2000UtcSecFromYmd(y: number, m: number, d: number): number {
+  const edtCandidateSec = Date.UTC(y, m - 1, d + 1, 0, 0, 0) / 1000;
+  const parts = getEasternParts(edtCandidateSec * 1000);
+  if (parts.minutesFromMidnight === 20 * 60) {
+    return edtCandidateSec;
   }
-  return et.dateStr;
+  return edtCandidateSec + 3_600;
+}
+
+function getVwapEtSessionBounds(timeSec: number): {
+  sessionDate: string;
+  startSec: number;
+  endSec: number;
+} {
+  const et = getEasternParts(timeSec * 1000);
+  const [y, m, d] = et.dateStr.split('-').map(Number);
+  if (!y || !m || !d) {
+    return { sessionDate: et.dateStr, startSec: timeSec, endSec: timeSec + 1 };
+  }
+  if (et.minutesFromMidnight >= 20 * 60) {
+    const startSec = getEt2000UtcSecFromYmd(y, m, d);
+    const endSec = getEt2000UtcSecFromYmd(y, m, d + 1);
+    const nextEt = getEasternParts((timeSec + 4 * 3_600) * 1000);
+    return { sessionDate: nextEt.dateStr, startSec, endSec };
+  }
+  const startSec = getEt2000UtcSecFromYmd(y, m, d - 1);
+  const endSec = getEt2000UtcSecFromYmd(y, m, d);
+  return { sessionDate: et.dateStr, startSec, endSec };
+}
+
+export interface VwapTailState {
+  resetOnSession: boolean;
+  cumPv: number;
+  cumVol: number;
+  prevTimeSec: number;
+  sessionDate: string;
+  sessionStartSec: number;
+  sessionEndSec: number;
+}
+
+export function stepVwapTail(
+  state: VwapTailState,
+  bar: CandleBar,
+): { value: number; nextState: VwapTailState } {
+  let cumPv = state.cumPv;
+  let cumVol = state.cumVol;
+  let sessionDate = state.sessionDate;
+  let sessionStartSec = state.sessionStartSec;
+  let sessionEndSec = state.sessionEndSec;
+
+  if (state.resetOnSession) {
+    let nextSessionDate = sessionDate;
+    if (
+      sessionDate === '' ||
+      bar.timeSec >= sessionEndSec ||
+      bar.timeSec < sessionStartSec
+    ) {
+      const bounds = getVwapEtSessionBounds(bar.timeSec);
+      nextSessionDate = bounds.sessionDate;
+      sessionStartSec = bounds.startSec;
+      sessionEndSec = bounds.endSec;
+    }
+    const sessionRolled = sessionDate !== '' && nextSessionDate !== sessionDate;
+    const gapReset = state.prevTimeSec > 0 && bar.timeSec - state.prevTimeSec > 10_800;
+    if (sessionRolled || gapReset) {
+      cumPv = 0;
+      cumVol = 0;
+    }
+    sessionDate = nextSessionDate;
+  }
+
+  const typical = (bar.high + bar.low + bar.close) / 3;
+  const vol = bar.volume > 0 ? bar.volume : 1;
+  cumPv += typical * vol;
+  cumVol += vol;
+
+  return {
+    value: cumVol > 0 ? cumPv / cumVol : bar.close,
+    nextState: {
+      resetOnSession: state.resetOnSession,
+      cumPv,
+      cumVol,
+      prevTimeSec: bar.timeSec,
+      sessionDate,
+      sessionStartSec,
+      sessionEndSec,
+    },
+  };
+}
+
+/**
+ * Computes intraday VWAP AND returns the penultimate-bar state (before the final bar)
+ * so live ticks can update the tail in O(1) without rescanning full history.
+ */
+export function computeIntradayVwapWithTailState(
+  bars: readonly CandleBar[],
+  interval: ChartInterval,
+): { points: IndicatorPoint[]; penultimateState: VwapTailState } {
+  const resetOnSession =
+    interval !== 'day' &&
+    interval !== 'week' &&
+    interval !== 'month' &&
+    interval !== '4hour';
+  const emptyState: VwapTailState = {
+    resetOnSession,
+    cumPv: 0,
+    cumVol: 0,
+    prevTimeSec: 0,
+    sessionDate: '',
+    sessionStartSec: 0,
+    sessionEndSec: 0,
+  };
+  if (bars.length === 0) return { points: [], penultimateState: emptyState };
+
+  const points: IndicatorPoint[] = new Array(bars.length);
+  let cumPv = 0;
+  let cumVol = 0;
+  let prevTimeSec = 0;
+  let sessionDate = '';
+  let sessionStartSec = 0;
+  let sessionEndSec = 0;
+  let penultimateState: VwapTailState = emptyState;
+  const lastIdx = bars.length - 1;
+
+  for (let i = 0; i < bars.length; i++) {
+    if (i === lastIdx) {
+      penultimateState = {
+        resetOnSession,
+        cumPv,
+        cumVol,
+        prevTimeSec,
+        sessionDate,
+        sessionStartSec,
+        sessionEndSec,
+      };
+    }
+    const bar = bars[i]!;
+    if (resetOnSession) {
+      let nextSessionDate = sessionDate;
+      if (
+        sessionDate === '' ||
+        bar.timeSec >= sessionEndSec ||
+        bar.timeSec < sessionStartSec
+      ) {
+        const bounds = getVwapEtSessionBounds(bar.timeSec);
+        nextSessionDate = bounds.sessionDate;
+        sessionStartSec = bounds.startSec;
+        sessionEndSec = bounds.endSec;
+      }
+      const sessionRolled = sessionDate !== '' && nextSessionDate !== sessionDate;
+      const gapReset = prevTimeSec > 0 && bar.timeSec - prevTimeSec > 10_800;
+      if (sessionRolled || gapReset) {
+        cumPv = 0;
+        cumVol = 0;
+      }
+      sessionDate = nextSessionDate;
+    }
+    prevTimeSec = bar.timeSec;
+    const typical = (bar.high + bar.low + bar.close) / 3;
+    const vol = bar.volume > 0 ? bar.volume : 1;
+    cumPv += typical * vol;
+    cumVol += vol;
+    points[i] = {
+      timeSec: bar.timeSec,
+      value: cumVol > 0 ? cumPv / cumVol : bar.close,
+    };
+  }
+  return { points, penultimateState };
 }
 
 /**
@@ -109,67 +271,69 @@ export function computeIntradayVwap(
   bars: readonly CandleBar[],
   interval: ChartInterval,
 ): IndicatorPoint[] {
-  if (bars.length === 0) return [];
-  const resetOnSession =
-    interval !== 'day' &&
-    interval !== 'week' &&
-    interval !== 'month' &&
-    interval !== '4hour';
-  const result: IndicatorPoint[] = [];
-  let cumPv = 0;
-  let cumVol = 0;
-  let prevTimeSec = 0;
-  let prevSessionDate = '';
+  return computeIntradayVwapWithTailState(bars, interval).points;
+}
 
-  for (const bar of bars) {
-    if (resetOnSession) {
-      const sessionDate = getVwapEtTradingSessionDate(bar.timeSec);
-      const sessionRolled = prevSessionDate !== '' && sessionDate !== prevSessionDate;
-      const gapReset = prevTimeSec > 0 && bar.timeSec - prevTimeSec > 10_800;
-      if (sessionRolled || gapReset) {
-        cumPv = 0;
-        cumVol = 0;
-      }
-      prevSessionDate = sessionDate;
-    }
-    prevTimeSec = bar.timeSec;
-    const typical = (bar.high + bar.low + bar.close) / 3;
-    const vol = bar.volume > 0 ? bar.volume : 1;
-    cumPv += typical * vol;
-    cumVol += vol;
-    result.push({
-      timeSec: bar.timeSec,
-      value: cumVol > 0 ? cumPv / cumVol : bar.close,
-    });
+export interface EmaTailState {
+  period: number;
+  prevEma: number | null;
+}
+
+export function stepEmaTail(
+  state: EmaTailState,
+  close: number,
+): { value: number; nextState: EmaTailState } {
+  const k = 2 / (state.period + 1);
+  const value = state.prevEma === null ? close : close * k + state.prevEma * (1 - k);
+  return { value, nextState: { period: state.period, prevEma: value } };
+}
+
+export function computeEmaWithTailState(
+  bars: readonly CandleBar[],
+  period: number,
+): { points: IndicatorPoint[]; penultimateState: EmaTailState } {
+  if (bars.length === 0 || period <= 0) {
+    return { points: [], penultimateState: { period, prevEma: null } };
   }
-  return result;
+  const k = 2 / (period + 1);
+  const points: IndicatorPoint[] = new Array(bars.length);
+  let ema = bars[0]!.close;
+  let penultimateEma: number | null = null;
+  const lastIdx = bars.length - 1;
+
+  for (let i = 0; i < bars.length; i++) {
+    if (i === lastIdx) {
+      penultimateEma = i === 0 ? null : ema;
+    }
+    const bar = bars[i]!;
+    ema = i === 0 ? bar.close : bar.close * k + ema * (1 - k);
+    points[i] = { timeSec: bar.timeSec, value: ema };
+  }
+  return { points, penultimateState: { period, prevEma: penultimateEma } };
 }
 
 /**
  * Computes exponential moving average (EMA) from sanitized ascending bars.
  */
 export function computeEma(bars: readonly CandleBar[], period: number): IndicatorPoint[] {
-  if (bars.length === 0 || period <= 0) return [];
-  const k = 2 / (period + 1);
-  const result: IndicatorPoint[] = [];
-  let ema = bars[0]!.close;
-
-  for (let i = 0; i < bars.length; i++) {
-    const bar = bars[i]!;
-    ema = i === 0 ? bar.close : bar.close * k + ema * (1 - k);
-    result.push({ timeSec: bar.timeSec, value: ema });
-  }
-  return result;
+  return computeEmaWithTailState(bars, period).points;
 }
 
-/**
- * Computes simple moving average (SMA) from sanitized ascending bars.
- * Skips initial warmup bars (< period - 1).
- */
-export function computeSma(bars: readonly CandleBar[], period: number): IndicatorPoint[] {
+export interface SmaTailState {
+  period: number;
+  /** Sum of the (period - 1) closes immediately preceding the final bar (null when bars.length < period). */
+  prevWindowSum: number | null;
+}
+
+export function computeSmaWithTailState(
+  bars: readonly CandleBar[],
+  period: number,
+): { points: IndicatorPoint[]; penultimateState: SmaTailState } {
   const p = Math.floor(period);
-  if (bars.length === 0 || !Number.isFinite(p) || p <= 0 || bars.length < p) return [];
-  const result: IndicatorPoint[] = [];
+  if (bars.length === 0 || !Number.isFinite(p) || p <= 0 || bars.length < p) {
+    return { points: [], penultimateState: { period: p, prevWindowSum: null } };
+  }
+  const points: IndicatorPoint[] = [];
   let sum = 0;
 
   for (let i = 0; i < bars.length; i++) {
@@ -179,10 +343,27 @@ export function computeSma(bars: readonly CandleBar[], period: number): Indicato
       sum -= bars[i - p]!.close;
     }
     if (i >= p - 1) {
-      result.push({ timeSec: bar.timeSec, value: sum / p });
+      points.push({ timeSec: bar.timeSec, value: sum / p });
     }
   }
-  return result;
+  const lastClose = bars[bars.length - 1]!.close;
+  return { points, penultimateState: { period: p, prevWindowSum: sum - lastClose } };
+}
+
+export function stepSmaTail(
+  state: SmaTailState,
+  close: number,
+): number | null {
+  if (state.prevWindowSum === null || state.period <= 0) return null;
+  return (state.prevWindowSum + close) / state.period;
+}
+
+/**
+ * Computes simple moving average (SMA) from sanitized ascending bars.
+ * Skips initial warmup bars (< period - 1).
+ */
+export function computeSma(bars: readonly CandleBar[], period: number): IndicatorPoint[] {
+  return computeSmaWithTailState(bars, period).points;
 }
 
 function rsiFromAverages(avgGain: number, avgLoss: number): number {
@@ -194,43 +375,110 @@ function rsiFromAverages(avgGain: number, avgLoss: number): number {
   return Math.max(0, Math.min(100, rsi));
 }
 
-/**
- * Computes Wilder's smoothed Relative Strength Index (RSI), clamped to [0, 100],
- * skipping initial warmup bars (< period).
- */
-export function computeRsi(bars: readonly CandleBar[], period = 14): IndicatorPoint[] {
+export interface RsiTailState {
+  period: number;
+  isWarmupSeed: boolean;
+  /** When isWarmupSeed=true: sum of gains over 1..p-1. When false: Wilder avgGain at bar n-2. */
+  gainAcc: number;
+  /** When isWarmupSeed=true: sum of losses over 1..p-1. When false: Wilder avgLoss at bar n-2. */
+  lossAcc: number;
+  prevClose: number;
+}
+
+export function stepRsiTail(
+  state: RsiTailState,
+  close: number,
+): { value: number; nextState: RsiTailState } {
+  const p = state.period;
+  const delta = close - state.prevClose;
+  const gain = delta > 0 ? delta : 0;
+  const loss = delta < 0 ? -delta : 0;
+  const avgGain = state.isWarmupSeed
+    ? (state.gainAcc + gain) / p
+    : (state.gainAcc * (p - 1) + gain) / p;
+  const avgLoss = state.isWarmupSeed
+    ? (state.lossAcc + loss) / p
+    : (state.lossAcc * (p - 1) + loss) / p;
+  return {
+    value: rsiFromAverages(avgGain, avgLoss),
+    nextState: {
+      period: p,
+      isWarmupSeed: false,
+      gainAcc: avgGain,
+      lossAcc: avgLoss,
+      prevClose: close,
+    },
+  };
+}
+
+export function computeRsiWithTailState(
+  bars: readonly CandleBar[],
+  period = 14,
+): { points: IndicatorPoint[]; penultimateState: RsiTailState | null } {
   const p = Math.floor(period);
-  if (!Number.isFinite(p) || p <= 0 || bars.length <= p) return [];
+  if (!Number.isFinite(p) || p <= 0 || bars.length <= p) {
+    return { points: [], penultimateState: null };
+  }
 
   let gainSum = 0;
   let lossSum = 0;
-  for (let i = 1; i <= p; i++) {
+  for (let i = 1; i < p; i++) {
     const delta = bars[i]!.close - bars[i - 1]!.close;
     if (delta > 0) gainSum += delta;
     else if (delta < 0) lossSum += -delta;
   }
 
+  let penultimateState: RsiTailState = {
+    period: p,
+    isWarmupSeed: true,
+    gainAcc: gainSum,
+    lossAcc: lossSum,
+    prevClose: bars[p - 1]!.close,
+  };
+
+  const pDelta = bars[p]!.close - bars[p - 1]!.close;
+  if (pDelta > 0) gainSum += pDelta;
+  else if (pDelta < 0) lossSum += -pDelta;
+
   let avgGain = gainSum / p;
   let avgLoss = lossSum / p;
-  const result: IndicatorPoint[] = [
+  const points: IndicatorPoint[] = [
     {
       timeSec: bars[p]!.timeSec,
       value: rsiFromAverages(avgGain, avgLoss),
     },
   ];
 
+  const lastIdx = bars.length - 1;
   for (let i = p + 1; i < bars.length; i++) {
+    if (i === lastIdx) {
+      penultimateState = {
+        period: p,
+        isWarmupSeed: false,
+        gainAcc: avgGain,
+        lossAcc: avgLoss,
+        prevClose: bars[i - 1]!.close,
+      };
+    }
     const delta = bars[i]!.close - bars[i - 1]!.close;
     const gain = delta > 0 ? delta : 0;
     const loss = delta < 0 ? -delta : 0;
     avgGain = (avgGain * (p - 1) + gain) / p;
     avgLoss = (avgLoss * (p - 1) + loss) / p;
-    result.push({
+    points.push({
       timeSec: bars[i]!.timeSec,
       value: rsiFromAverages(avgGain, avgLoss),
     });
   }
-  return result;
+  return { points, penultimateState };
+}
+
+/**
+ * Computes Wilder's smoothed Relative Strength Index (RSI), clamped to [0, 100],
+ * skipping initial warmup bars (< period).
+ */
+export function computeRsi(bars: readonly CandleBar[], period = 14): IndicatorPoint[] {
+  return computeRsiWithTailState(bars, period).points;
 }
 
 export interface MacdPoint {
@@ -240,16 +488,50 @@ export interface MacdPoint {
   histogram: number;
 }
 
-/**
- * Computes Moving Average Convergence Divergence (MACD) using SMA-seeded EMAs.
- * Emits points once fast, slow, and signal EMAs have warmed up (index >= slow + signalPeriod - 2).
- */
-export function computeMacd(
+export interface MacdTailState {
+  fast: number;
+  slow: number;
+  signalPeriod: number;
+  fastEma: number;
+  slowEma: number;
+  signalEma: number;
+}
+
+export function stepMacdTail(
+  state: MacdTailState,
+  bar: CandleBar,
+): { point: MacdPoint; nextState: MacdTailState } {
+  const kFast = 2 / (state.fast + 1);
+  const kSlow = 2 / (state.slow + 1);
+  const kSig = 2 / (state.signalPeriod + 1);
+  const fastEma = bar.close * kFast + state.fastEma * (1 - kFast);
+  const slowEma = bar.close * kSlow + state.slowEma * (1 - kSlow);
+  const macd = fastEma - slowEma;
+  const signalEma = macd * kSig + state.signalEma * (1 - kSig);
+  return {
+    point: {
+      timeSec: bar.timeSec,
+      macd,
+      signal: signalEma,
+      histogram: macd - signalEma,
+    },
+    nextState: {
+      fast: state.fast,
+      slow: state.slow,
+      signalPeriod: state.signalPeriod,
+      fastEma,
+      slowEma,
+      signalEma,
+    },
+  };
+}
+
+export function computeMacdWithTailState(
   bars: readonly CandleBar[],
   fast = 12,
   slow = 26,
   signalPeriod = 9,
-): MacdPoint[] {
+): { points: MacdPoint[]; penultimateState: MacdTailState | null } {
   const f = Math.floor(fast);
   const s = Math.floor(slow);
   const sig = Math.floor(signalPeriod);
@@ -263,7 +545,7 @@ export function computeMacd(
     f >= s ||
     bars.length < s + sig - 1
   ) {
-    return [];
+    return { points: [], penultimateState: null };
   }
 
   const kFast = 2 / (f + 1);
@@ -288,7 +570,14 @@ export function computeMacd(
   const macdSeries: IndicatorPoint[] = [
     { timeSec: bars[s - 1]!.timeSec, value: fastEma - slowEma },
   ];
+  let penultimateFastEma = fastEma;
+  let penultimateSlowEma = slowEma;
+  const lastBarIdx = bars.length - 1;
   for (let i = s; i < bars.length; i++) {
+    if (i === lastBarIdx) {
+      penultimateFastEma = fastEma;
+      penultimateSlowEma = slowEma;
+    }
     const close = bars[i]!.close;
     fastEma = close * kFast + fastEma * (1 - kFast);
     slowEma = close * kSlow + slowEma * (1 - kSlow);
@@ -301,7 +590,7 @@ export function computeMacd(
   }
   let signalEma = sigSum / sig;
   const firstPoint = macdSeries[sig - 1]!;
-  const result: MacdPoint[] = [
+  const points: MacdPoint[] = [
     {
       timeSec: firstPoint.timeSec,
       macd: firstPoint.value,
@@ -310,17 +599,42 @@ export function computeMacd(
     },
   ];
 
+  let penultimateState: MacdTailState | null = null;
+  const lastMacdIdx = macdSeries.length - 1;
   for (let i = sig; i < macdSeries.length; i++) {
+    if (i === lastMacdIdx) {
+      penultimateState = {
+        fast: f,
+        slow: s,
+        signalPeriod: sig,
+        fastEma: penultimateFastEma,
+        slowEma: penultimateSlowEma,
+        signalEma,
+      };
+    }
     const pt = macdSeries[i]!;
     signalEma = pt.value * kSig + signalEma * (1 - kSig);
-    result.push({
+    points.push({
       timeSec: pt.timeSec,
       macd: pt.value,
       signal: signalEma,
       histogram: pt.value - signalEma,
     });
   }
-  return result;
+  return { points, penultimateState };
+}
+
+/**
+ * Computes Moving Average Convergence Divergence (MACD) using SMA-seeded EMAs.
+ * Emits points once fast, slow, and signal EMAs have warmed up (index >= slow + signalPeriod - 2).
+ */
+export function computeMacd(
+  bars: readonly CandleBar[],
+  fast = 12,
+  slow = 26,
+  signalPeriod = 9,
+): MacdPoint[] {
+  return computeMacdWithTailState(bars, fast, slow, signalPeriod).points;
 }
 
 /**

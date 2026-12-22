@@ -1069,36 +1069,76 @@ export class TriggerEngine {
           }
         }
 
-        if (!pos || pos.quantity <= 0 || !reducedContracts.has(optLower)) continue;
+        if (!pos || pos.quantity <= 0) continue;
 
         const openFixed = group.filter(
           (t) => pos.positionType === t.positionType && t.quantity != null && t.quantity > 0,
         );
         if (openFixed.length === 0) continue;
 
-        const buckets = new Map<string, { side: 'stop' | 'target'; items: PriceTrigger[] }>();
-        for (const t of openFixed) {
-          const side: 'stop' | 'target' = isOptionStopLossTrigger(pos, t) ? 'stop' : 'target';
-          const isTrailing = t.trailOffsetSubCents != null || t.trailPercentBps != null;
-          const bKey = `${side}:${t.priceBasis}:${isTrailing ? 'trail' : 'static'}`;
-          let bucket = buckets.get(bKey);
-          if (!bucket) {
-            bucket = { side, items: [] };
-            buckets.set(bKey, bucket);
+        if (reducedContracts.has(optLower)) {
+          const buckets = new Map<string, { side: 'stop' | 'target'; items: PriceTrigger[] }>();
+          for (const t of openFixed) {
+            const side: 'stop' | 'target' = isOptionStopLossTrigger(pos, t) ? 'stop' : 'target';
+            const isTrailing = t.trailOffsetSubCents != null || t.trailPercentBps != null;
+            const bKey = `${side}:${t.priceBasis}:${isTrailing ? 'trail' : 'static'}`;
+            let bucket = buckets.get(bKey);
+            if (!bucket) {
+              bucket = { side, items: [] };
+              buckets.set(bKey, bucket);
+            }
+            bucket.items.push(t);
           }
-          bucket.items.push(t);
-        }
 
-        for (const bucket of buckets.values()) {
-          this.trimExcessTriggerBucket({
-            items: bucket.items,
-            side: bucket.side,
-            positionQty: pos.quantity,
-            isEquity: false,
-            now,
-            cancelledExcess,
-            trimmed,
-          });
+          for (const bucket of buckets.values()) {
+            this.trimExcessTriggerBucket({
+              items: bucket.items,
+              side: bucket.side,
+              positionQty: pos.quantity,
+              isEquity: false,
+              now,
+              cancelledExcess,
+              trimmed,
+            });
+          }
+        } else {
+          // Even when prevQty was unavailable (e.g. server restart/update during an external partial sell),
+          // ALWAYS cap any individual fixed-qty EXIT trigger whose quantity exceeds held position size.
+          for (const t of openFixed) {
+            const curQty = t.quantity!;
+            if (curQty <= pos.quantity) continue;
+            const side: 'stop' | 'target' = isOptionStopLossTrigger(pos, t) ? 'stop' : 'target';
+            const nextQty = pos.quantity;
+            this.ledger.updatePriceTrigger(t.id, {
+              quantity: nextQty,
+              exitPercent: 100,
+              updatedAtMs: now,
+            });
+            this.ledger.appendAuditEvent({
+              tsMs: now,
+              eventType: 'TRIGGER_TRIMMED',
+              correlationId: randomUUID(),
+              refId: null,
+              orderId: null,
+              payload: {
+                triggerId: t.id,
+                contractLabel: t.contractLabel,
+                side,
+                action: 'REDUCED',
+                previousQty: curQty,
+                nextQty,
+                positionQty: pos.quantity,
+              },
+            });
+            trimmed.push({
+              id: t.id,
+              contractLabel: t.contractLabel,
+              side,
+              previousQty: curQty,
+              nextQty,
+              positionQty: pos.quantity,
+            });
+          }
         }
       }
     });
@@ -1230,34 +1270,72 @@ export class TriggerEngine {
           continue;
         }
 
-        if (!reducedSymbols.has(sym)) continue;
-
         const openFixed = group.filter((t) => t.quantity != null && t.quantity > EPS);
         if (openFixed.length === 0) continue;
 
-        const buckets = new Map<string, { side: 'stop' | 'target'; items: PriceTrigger[] }>();
-        for (const t of openFixed) {
-          const side: 'stop' | 'target' = t.condition === 'LTE' ? 'stop' : 'target';
-          const isTrailing = t.trailOffsetSubCents != null || t.trailPercentBps != null;
-          const bKey = `${side}:${isTrailing ? 'trail' : 'static'}`;
-          let bucket = buckets.get(bKey);
-          if (!bucket) {
-            bucket = { side, items: [] };
-            buckets.set(bKey, bucket);
+        if (reducedSymbols.has(sym)) {
+          const buckets = new Map<string, { side: 'stop' | 'target'; items: PriceTrigger[] }>();
+          for (const t of openFixed) {
+            const side: 'stop' | 'target' = t.condition === 'LTE' ? 'stop' : 'target';
+            const isTrailing = t.trailOffsetSubCents != null || t.trailPercentBps != null;
+            const bKey = `${side}:${isTrailing ? 'trail' : 'static'}`;
+            let bucket = buckets.get(bKey);
+            if (!bucket) {
+              bucket = { side, items: [] };
+              buckets.set(bKey, bucket);
+            }
+            bucket.items.push(t);
           }
-          bucket.items.push(t);
-        }
 
-        for (const bucket of buckets.values()) {
-          this.trimExcessTriggerBucket({
-            items: bucket.items,
-            side: bucket.side,
-            positionQty: held.quantity,
-            isEquity: true,
-            now,
-            cancelledExcess,
-            trimmed,
-          });
+          for (const bucket of buckets.values()) {
+            this.trimExcessTriggerBucket({
+              items: bucket.items,
+              side: bucket.side,
+              positionQty: held.quantity,
+              isEquity: true,
+              now,
+              cancelledExcess,
+              trimmed,
+            });
+          }
+        } else {
+          // Even when prevQty was unavailable (e.g. cold restart during external partial sell),
+          // ALWAYS cap any individual fixed-qty EXIT trigger whose quantity exceeds held shares.
+          for (const t of openFixed) {
+            const curQty = t.quantity!;
+            if (curQty <= held.quantity + EPS) continue;
+            const side: 'stop' | 'target' = t.condition === 'LTE' ? 'stop' : 'target';
+            const nextQty = Math.round(held.quantity * 1_000_000) / 1_000_000;
+            this.ledger.updatePriceTrigger(t.id, {
+              quantity: nextQty,
+              exitPercent: 100,
+              updatedAtMs: now,
+            });
+            this.ledger.appendAuditEvent({
+              tsMs: now,
+              eventType: 'TRIGGER_TRIMMED',
+              correlationId: randomUUID(),
+              refId: null,
+              orderId: null,
+              payload: {
+                triggerId: t.id,
+                contractLabel: t.contractLabel,
+                side,
+                action: 'REDUCED',
+                previousQty: curQty,
+                nextQty,
+                positionQty: held.quantity,
+              },
+            });
+            trimmed.push({
+              id: t.id,
+              contractLabel: t.contractLabel,
+              side,
+              previousQty: curQty,
+              nextQty,
+              positionQty: held.quantity,
+            });
+          }
         }
       }
     });
@@ -1491,7 +1569,7 @@ export class TriggerEngine {
         continue;
       }
 
-      const refId = deriveDeterministicUuidV4(`price-trigger:${trigger.id}`);
+      const fallbackRefId = deriveDeterministicUuidV4(`price-trigger:${trigger.id}`);
 
       const txResult = this.ledger.runImmediateTransaction(() => {
         const freshTrigger = this.ledger.findPriceTriggerById(trigger.id);
@@ -1502,9 +1580,14 @@ export class TriggerEngine {
           return null;
         }
 
+        const effectiveRefId =
+          freshTrigger.firedRefId && freshTrigger.firedRefId.trim().length > 0
+            ? freshTrigger.firedRefId.trim()
+            : fallbackRefId;
+
         const order =
           (freshTrigger.firedOrderId ? this.ledger.findOrderById(freshTrigger.firedOrderId) : null) ??
-          this.ledger.findOrderByRefId(refId);
+          this.ledger.findOrderByRefId(effectiveRefId);
 
         if (order && CONTRACT_LOCKING_STATES.has(order.state)) {
           return null;
@@ -1567,7 +1650,7 @@ export class TriggerEngine {
             tsMs: now,
             eventType: 'TRIGGER_STARTUP_RECOVERED',
             correlationId: randomUUID(),
-            refId: order?.refId ?? refId,
+            refId: order?.refId ?? effectiveRefId,
             orderId: firedOrderId,
             payload: {
               triggerId: freshTrigger.id,
@@ -2707,6 +2790,7 @@ export class TriggerEngine {
         status?: PriceTrigger['status'];
         consecutiveHits?: number;
         firedOrderId?: string | null;
+        firedRefId?: string | null;
         statusReason?: string | null;
         updatedAtMs: number;
       },
@@ -2806,42 +2890,32 @@ export class TriggerEngine {
         return claimedExtraIdSet;
       }
 
-      // Atomic single-fire SQLite lock + OCO sibling cancellation in one BEGIN IMMEDIATE transaction!
-      const claimRes = this.ledger.tryFirePriceTriggerWithSiblings(
-        trigger.id,
-        trigger.ocoGroupId,
+      // Atomic single-fire SQLite lock + coalesced batch claim + OCO sibling cancellation + shared firedRefId
+      // persistence in ONE BEGIN IMMEDIATE transaction BEFORE order submission!
+      const lockedExtraIdSet = new Set(lockedExtraIds);
+      const claimExtras = extraCoalescedTriggers
+        .filter((extra) => lockedExtraIdSet.has(extra.id))
+        .map((extra) => ({
+          id: extra.id,
+          ocoGroupId: extra.ocoGroupId,
+          expectedTargetSubCents: extra.targetUnderlyingSubCents,
+        }));
+      const batchClaim = this.ledger.tryFirePriceTriggerBatchWithSiblings(
+        { id: trigger.id, ocoGroupId: trigger.ocoGroupId },
+        claimExtras,
         observedPx,
+        refId,
         now,
       );
-      if (!claimRes) {
+      if (!batchClaim) {
         return claimedExtraIdSet; // Already fired or cancelled by OCO sibling
       }
-      const activeTrigger = claimRes.trigger;
-      armedSiblingIds = [...claimRes.cancelledSiblingIds];
+      const activeTrigger = batchClaim.primary;
+      armedSiblingIds = [...batchClaim.cancelledSiblingIds];
       claimedTrigger = true;
-
-      // Atomically claim any simultaneous same-contract coalesced exit triggers (only those locked by this batch)
-      const lockedExtraIdSet = new Set(lockedExtraIds);
-      for (const extra of extraCoalescedTriggers) {
-        if (!lockedExtraIdSet.has(extra.id)) continue;
-        const freshExtra = this.ledger.findPriceTriggerById(extra.id);
-        if (
-          freshExtra?.status !== 'ARMED' ||
-          freshExtra.targetUnderlyingSubCents !== extra.targetUnderlyingSubCents
-        ) {
-          continue;
-        }
-        const extraClaim = this.ledger.tryFirePriceTriggerWithSiblings(
-          extra.id,
-          extra.ocoGroupId,
-          observedPx,
-          now,
-        );
-        if (extraClaim) {
-          claimedExtraTriggers.push(extraClaim.trigger);
-          claimedExtraIdSet.add(extra.id);
-          armedSiblingIds.push(...extraClaim.cancelledSiblingIds);
-        }
+      for (const extraRow of batchClaim.extras) {
+        claimedExtraTriggers.push(extraRow);
+        claimedExtraIdSet.add(extraRow.id);
       }
 
       const symOp = activeTrigger.condition === 'GTE' ? '≥' : '≤';
@@ -3145,6 +3219,7 @@ export class TriggerEngine {
           finalizeAllClaimedTriggers({
             status: 'ARMED',
             consecutiveHits: 0,
+            firedRefId: null,
             statusReason: `Re-armed after pre-submit error: ${msg}`,
             updatedAtMs: errNow,
           });

@@ -1,6 +1,23 @@
 import { describe, expect, it } from 'vitest';
 import type { IRange, LogicalRange, Time } from 'lightweight-charts';
-import { computeIntradayVwap, type CandleBar } from './chartsAndAnalytics';
+import {
+  computeEma,
+  computeEmaWithTailState,
+  computeIntradayVwap,
+  computeIntradayVwapWithTailState,
+  computeMacd,
+  computeMacdWithTailState,
+  computeRsi,
+  computeRsiWithTailState,
+  computeSma,
+  computeSmaWithTailState,
+  stepEmaTail,
+  stepMacdTail,
+  stepRsiTail,
+  stepSmaTail,
+  stepVwapTail,
+  type CandleBar,
+} from './chartsAndAnalytics';
 import {
   canMutateLiveCandle,
   computeSyncedLogicalRange,
@@ -213,5 +230,155 @@ describe('isTickInCandleBucket & getLiveRolloverBucketSec — interday UTC-midni
     expect(getLiveRolloverBucketSec(bar1340, '5minute', tue1348Est)).toBe(
       tsSec('2026-12-22T13:45:00-05:00'),
     );
+  });
+});
+
+describe('computeIntradayVwap — DST transitions, 34k-bar throughput & O(1) incremental tail equivalence', () => {
+  it('handles Spring Forward (Mar 8, 2026) and Fall Back (Nov 1, 2026) 20:00 ET session boundaries accurately', () => {
+    // Spring Forward: Sun Mar 8, 2026 02:00 EST -> 03:00 EDT (20:00 EDT = Mon Mar 9 00:00 UTC)
+    const springBars: CandleBar[] = [
+      makeBar(tsSec('2026-03-07T20:00:00-05:00'), 100, 100), // Sun session start (EST)
+      makeBar(tsSec('2026-03-08T19:55:00-04:00'), 110, 100), // Still Sun session (EDT, 5m before 20:00 EDT)
+      makeBar(tsSec('2026-03-08T20:00:00-04:00'), 200, 100), // Mon session start (20:00 EDT -> resets!)
+      makeBar(tsSec('2026-03-08T20:05:00-04:00'), 220, 100),
+    ];
+    // Keep gap <= 3h by inserting intermediate bars every 2h during Sunday so only session boundary resets
+    const denseSpring: CandleBar[] = [];
+    for (let t = tsSec('2026-03-07T20:00:00-05:00'); t <= tsSec('2026-03-08T19:00:00-04:00'); t += 3_600) {
+      denseSpring.push(makeBar(t, 100, 100));
+    }
+    denseSpring.push(springBars[1]!, springBars[2]!, springBars[3]!);
+    const springVwap = computeIntradayVwap(denseSpring, '5minute');
+    const idx2000Spring = denseSpring.length - 2;
+    expect(springVwap[idx2000Spring - 1]!.value).toBeLessThan(110); // accumulated with 100s
+    expect(springVwap[idx2000Spring]!.value).toBeCloseTo(200, 6); // clean reset at 20:00 EDT!
+    expect(springVwap[idx2000Spring + 1]!.value).toBeCloseTo(210, 6);
+
+    // Fall Back: Sun Nov 1, 2026 02:00 EDT -> 01:00 EST (20:00 EST = Mon Nov 2 01:00 UTC)
+    const denseFall: CandleBar[] = [];
+    for (let t = tsSec('2026-10-31T20:00:00-04:00'); t <= tsSec('2026-11-01T19:00:00-05:00'); t += 3_600) {
+      denseFall.push(makeBar(t, 100, 100));
+    }
+    denseFall.push(
+      makeBar(tsSec('2026-11-01T19:55:00-05:00'), 110, 100), // Still Sun session (19:55 EST)
+      makeBar(tsSec('2026-11-01T20:00:00-05:00'), 300, 100), // Mon session start (20:00 EST -> resets!)
+      makeBar(tsSec('2026-11-01T20:05:00-05:00'), 320, 100),
+    );
+    const fallVwap = computeIntradayVwap(denseFall, '5minute');
+    const idx2000Fall = denseFall.length - 2;
+    expect(fallVwap[idx2000Fall - 1]!.value).toBeLessThan(110);
+    expect(fallVwap[idx2000Fall]!.value).toBeCloseTo(300, 6); // clean reset at 20:00 EST!
+    expect(fallVwap[idx2000Fall + 1]!.value).toBeCloseTo(310, 6);
+  });
+
+  it('computes 34,000 continuous 1-minute bars in well under 250ms (O(1) session boundary checks)', () => {
+    const startSec = tsSec('2026-06-01T09:30:00-04:00');
+    const bars: CandleBar[] = new Array(34_000);
+    for (let i = 0; i < 34_000; i++) {
+      const px = 500 + Math.sin(i * 0.01) * 5;
+      bars[i] = {
+        timeSec: startSec + i * 60,
+        open: px,
+        high: px + 0.5,
+        low: px - 0.5,
+        close: px + 0.1,
+        volume: 100 + (i % 50),
+      };
+    }
+    const t0 = performance.now();
+    const res = computeIntradayVwap(bars, 'minute');
+    const elapsedMs = performance.now() - t0;
+    expect(res).toHaveLength(34_000);
+    expect(Number.isFinite(res[33_999]!.value)).toBe(true);
+    expect(elapsedMs).toBeLessThan(250);
+  });
+
+  it('O(1) incremental tail steps match full-history EMA/SMA/VWAP/RSI/MACD across live mutations and bar rollovers', () => {
+    const startSec = tsSec('2026-06-08T09:30:00-04:00');
+    const bars: CandleBar[] = Array.from({ length: 80 }, (_, i) => {
+      const px = 100 + Math.sin(i * 0.25) * 4 + i * 0.1;
+      return {
+        timeSec: startSec + i * 300,
+        open: px - 0.2,
+        high: px + 0.6,
+        low: px - 0.5,
+        close: px,
+        volume: 500 + i * 10,
+      };
+    });
+
+    const vwapInit = computeIntradayVwapWithTailState(bars, '5minute');
+    const ema9Init = computeEmaWithTailState(bars, 9);
+    const ema20Init = computeEmaWithTailState(bars, 20);
+    const sma50Init = computeSmaWithTailState(bars, 50);
+    const rsiInit = computeRsiWithTailState(bars, 14);
+    const macdInit = computeMacdWithTailState(bars, 12, 26, 9);
+
+    // 1. In-bucket live tick mutation on last bar (index 79)
+    const mutatedLast: CandleBar = {
+      ...bars[79]!,
+      high: bars[79]!.high + 2.5,
+      close: bars[79]!.close + 2.2,
+    };
+    const barsMutated = [...bars.slice(0, -1), mutatedLast];
+
+    expect(stepVwapTail(vwapInit.penultimateState, mutatedLast).value).toBeCloseTo(
+      computeIntradayVwap(barsMutated, '5minute').at(-1)!.value,
+      10,
+    );
+    expect(stepEmaTail(ema9Init.penultimateState, mutatedLast.close).value).toBeCloseTo(
+      computeEma(barsMutated, 9).at(-1)!.value,
+      10,
+    );
+    expect(stepEmaTail(ema20Init.penultimateState, mutatedLast.close).value).toBeCloseTo(
+      computeEma(barsMutated, 20).at(-1)!.value,
+      10,
+    );
+    expect(stepSmaTail(sma50Init.penultimateState, mutatedLast.close)!).toBeCloseTo(
+      computeSma(barsMutated, 50).at(-1)!.value,
+      10,
+    );
+    expect(stepRsiTail(rsiInit.penultimateState!, mutatedLast.close).value).toBeCloseTo(
+      computeRsi(barsMutated, 14).at(-1)!.value,
+      10,
+    );
+    const macdMutStep = stepMacdTail(macdInit.penultimateState!, mutatedLast).point;
+    const macdMutFull = computeMacd(barsMutated, 12, 26, 9).at(-1)!;
+    expect(macdMutStep.macd).toBeCloseTo(macdMutFull.macd, 10);
+    expect(macdMutStep.signal).toBeCloseTo(macdMutFull.signal, 10);
+    expect(macdMutStep.histogram).toBeCloseTo(macdMutFull.histogram, 10);
+
+    // 2. Bar rollover: finalize mutatedLast (index 79), append brand-new bar (index 80)
+    const newBar: CandleBar = {
+      timeSec: mutatedLast.timeSec + 300,
+      open: mutatedLast.close,
+      high: mutatedLast.close + 0.8,
+      low: mutatedLast.close - 1.1,
+      close: mutatedLast.close - 0.9,
+      volume: 120,
+    };
+    const barsRolled = [...barsMutated, newBar];
+
+    const vwapPenNext = stepVwapTail(vwapInit.penultimateState, mutatedLast).nextState;
+    expect(stepVwapTail(vwapPenNext, newBar).value).toBeCloseTo(
+      computeIntradayVwap(barsRolled, '5minute').at(-1)!.value,
+      10,
+    );
+    const ema9PenNext = stepEmaTail(ema9Init.penultimateState, mutatedLast.close).nextState;
+    expect(stepEmaTail(ema9PenNext, newBar.close).value).toBeCloseTo(
+      computeEma(barsRolled, 9).at(-1)!.value,
+      10,
+    );
+    const rsiPenNext = stepRsiTail(rsiInit.penultimateState!, mutatedLast.close).nextState;
+    expect(stepRsiTail(rsiPenNext, newBar.close).value).toBeCloseTo(
+      computeRsi(barsRolled, 14).at(-1)!.value,
+      10,
+    );
+    const macdPenNext = stepMacdTail(macdInit.penultimateState!, mutatedLast).nextState;
+    const macdRollStep = stepMacdTail(macdPenNext, newBar).point;
+    const macdRollFull = computeMacd(barsRolled, 12, 26, 9).at(-1)!;
+    expect(macdRollStep.macd).toBeCloseTo(macdRollFull.macd, 10);
+    expect(macdRollStep.signal).toBeCloseTo(macdRollFull.signal, 10);
+    expect(macdRollStep.histogram).toBeCloseTo(macdRollFull.histogram, 10);
   });
 });

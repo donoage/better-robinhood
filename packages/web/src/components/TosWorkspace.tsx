@@ -1463,9 +1463,6 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
       const optionById = new Map<string, OptionContractQuote>();
       for (const q of availableOptions) optionById.set(q.optionId, q);
 
-      const heldLinked = activeAccountPositions.filter(
-        (p) => normalizeSymbol(p.symbol) === linkedSymbol,
-      );
       const chain = snapshot?.activeChain;
       const chainMatchesLinked = chain && normalizeSymbol(chain.symbol) === linkedSymbol;
 
@@ -1602,18 +1599,6 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
         }
       };
     }, [onVisibleOptionIdsChange]);
-
-    const linkedEquityPosition: EquityPosition | null = useMemo(() => {
-      const list = snapshot?.equityPositions ?? [];
-      const acct = snapshot?.activeAccountNumber;
-      return (
-        list.find(
-          (p) =>
-            normalizeSymbol(p.symbol) === linkedSymbol &&
-            (!acct || p.accountNumber === acct),
-        ) ?? null
-      );
-    }, [snapshot?.equityPositions, snapshot?.activeAccountNumber, linkedSymbol]);
 
     // Live Time & Sales Tape Synthesis (100% real telemetry from quotes, L2 book & option updates)
     const [tapeBySymbol, setTapeBySymbol] = useState<Record<string, TosTapePrint[]>>({});
@@ -2715,8 +2700,6 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
     }, [snapshot, focusedSymbol, linkedSymbol, matchedEquityBook]);
 
     const linkedMeta = focusedMeta;
-
-    const equityTape = tapeBySymbol[linkedSymbol] ?? EMPTY_TAPE;
 
     const renderPodChart = (idx: number, isMaximized: boolean) => {
       const pod = pods[idx]!;

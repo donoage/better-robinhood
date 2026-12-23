@@ -202,7 +202,6 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
 }) => {
   const [editingSymbol, setEditingSymbol] = useState(false);
   const [symbolDraft, setSymbolDraft] = useState(symbol);
-  const [tileWidth, setTileWidth] = useState<number>(420);
   const isPaper = useIsPaperTheme();
   const isPaperRef = useRef(isPaper);
   isPaperRef.current = isPaper;
@@ -776,9 +775,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
 
     const initialW = el.clientWidth;
     if (initialW > 0) {
-      const roundedInitW = Math.round(initialW);
-      setTileWidth(roundedInitW);
-      lastMeasuredWidthRef.current = roundedInitW;
+      lastMeasuredWidthRef.current = Math.round(initialW);
     }
 
     const resizeObs =
@@ -802,7 +799,6 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
             resizeRafRef.current = window.requestAnimationFrame(() => {
               resizeRafRef.current = null;
               if (chartRef.current !== chart) return;
-              setTileWidth((prev) => (Math.abs(prev - roundedW) >= 8 ? roundedW : prev));
               scheduleSyncOverlayPositions();
 
               const widthDelta = Math.abs(roundedW - lastMeasuredWidthRef.current);

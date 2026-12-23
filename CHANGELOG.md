@@ -2,6 +2,10 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.19] — 2026-12-23
+
+- Remove obsolete `tileWidth` resize state in `TosChartTile` (replaced by zero-JS CSS container queries) and clean up unused legacy `TosWorkspace` variables (`heldLinked`, `linkedEquityPosition`, `equityTape`) so Biome lint passes cleanly.
+
 ## [0.2.18] — 2026-12-23
 
 - Polish UI/UX and execution ergonomics across Desk and ToS Grid: validate `Shift+Click` DOM stop triggers against live mark before staging, guard Close-mode `All 0` quantity chip when zero contracts are available, prevent `Escape` during Workspace Preset inline rename from closing the popover, fix `PortfolioGreeksFooter` false empty state on non-tradable equities, remove duplicate in-flow Chain shimmer CLS, add `EquityTicket` L2 loading/empty states + freeze-aware polling + `Dollars ($)` ref-price/button sync, and anchor `ToastStack` below TopBar/banners while staying above modals (`z-[60]`).

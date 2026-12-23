@@ -2,6 +2,13 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.28] — 2026-12-23
+
+- **Harden Charts Bottom Dock `Flatten` Execution Guard:**
+  - Replace the single-click `Flatten` button in `ChartBottomDock` with `HoldConfirmButton` (enforcing `SAFE` 2-step confirmation with `Escape` cancel, mandatory `220ms` press-and-hold even in `ARMED 1-Click` mode, and position/account/mode remount keying) plus pre-warmed quote fetches on pointer down (`cockpitApi.warmQuote(..., { source: 'intent' })`).
+  - Forward `safetyMode`, `isLiveMode`, `isFrozenQuotes`, `isFlatteningAll`, `flatteningOptionIds`, and `flattenLockedOptionIds` from `App` → `ChartWorkspace` → `ChartBottomDock` so `ChartBottomDock` enforces full `HoldingsPanel` parity (`READ_ONLY`, frozen quotes, stale overnight RTH GTH marks, in-flight flatten, and `FLATTEN_BLOCKING_STATES` order locks).
+  - Add unit (`frontendAudit.test.ts`) and Playwright E2E (`cockpit.spec.ts` Test #18) regression coverage proving single clicks never dispatch `/api/v1/orders/flatten` in either `SAFE` or `ARMED 1-Click` mode.
+
 ## [0.2.27] — 2026-12-23
 
 - **Sub-second Holdings & Live Pricing Updates:**

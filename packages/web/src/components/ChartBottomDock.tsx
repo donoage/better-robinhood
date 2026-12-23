@@ -12,6 +12,8 @@ import {
   type PriceTrigger,
 } from '@better-robinhood/shared';
 import { ChevronDown, LineChart, X } from 'lucide-react';
+import { cockpitApi } from '../api/client';
+import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
 import {
   PRIVACY_MASK_AMOUNT,
   PRIVACY_MASK_COMPACT,
@@ -28,10 +30,58 @@ import {
   formatPct,
   formatStrikeCompact,
 } from '../utils/format';
+import { HoldConfirmButton } from './HoldConfirmButton';
+import { FLATTEN_BLOCKING_STATES } from './HoldingsSubRows';
 import { TickerLogo } from './TickerLogo';
+
+export interface ChartDockFlattenGuard {
+  disabled: boolean;
+  disabledTitle?: string;
+}
+
+export function getChartDockFlattenGuard(params: {
+  isLiveMode: boolean;
+  tradable: boolean;
+  isFrozenQuotes: boolean;
+  isStaleOvernightRth: boolean;
+  isFlattening: boolean;
+  lockedState?: string | null;
+}): ChartDockFlattenGuard {
+  if (params.isFlattening) {
+    return { disabled: true, disabledTitle: 'Flatten already in progress…' };
+  }
+  if (!params.tradable) {
+    return { disabled: true, disabledTitle: 'Position held in read-only Primary account' };
+  }
+  if (!params.isLiveMode) {
+    return { disabled: true, disabledTitle: 'Switch to LIVE mode to place exits' };
+  }
+  if (params.isFrozenQuotes) {
+    return { disabled: true, disabledTitle: 'Quotes FROZEN — refresh before exiting' };
+  }
+  if (params.isStaleOvernightRth) {
+    return {
+      disabled: true,
+      disabledTitle: 'Overnight GTH quote stale (awaiting live 24/5 mark)',
+    };
+  }
+  if (params.lockedState) {
+    return {
+      disabled: true,
+      disabledTitle: `Position locked (${params.lockedState.replace(/_/g, ' ')})`,
+    };
+  }
+  return { disabled: false };
+}
 
 export interface ChartBottomDockProps {
   snapshot: CockpitSnapshot | null;
+  safetyMode?: ExecutionSafetyMode;
+  isLiveMode?: boolean;
+  isFrozenQuotes?: boolean;
+  isFlatteningAll?: boolean;
+  flatteningOptionIds?: ReadonlySet<string>;
+  flattenLockedOptionIds?: ReadonlySet<string>;
   onSelectSymbol: (symbol: string) => void;
   onSelectContract?: (optionId: string, symbol: string) => void;
   onCancelOptionOrder?: (brokerOrderId: string) => Promise<void> | void;
@@ -120,6 +170,12 @@ function formatOptionOrderLabel(order: BrokerOrder): string {
 export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
   ({
     snapshot,
+    safetyMode = 'SAFE',
+    isLiveMode,
+    isFrozenQuotes = false,
+    isFlatteningAll = false,
+    flatteningOptionIds,
+    flattenLockedOptionIds,
     onSelectSymbol,
     onSelectContract,
     onCancelOptionOrder,
@@ -202,6 +258,21 @@ export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
         : list;
       return [...scoped].sort((a, b) => b.updatedAtMs - a.updatedAtMs).slice(0, 60);
     }, [snapshot?.localOrders, activeAccountNumber]);
+
+    const flattenLockedLocalByOptionId = useMemo(() => {
+      const map = new Map<string, LocalOrderRecord>();
+      for (const lo of snapshot?.localOrders ?? []) {
+        if (activeAccountNumber && lo.accountNumber !== activeAccountNumber) continue;
+        if (!FLATTEN_BLOCKING_STATES.has(lo.state)) continue;
+        const prev = map.get(lo.optionId);
+        if (!prev || lo.updatedAtMs > prev.updatedAtMs) {
+          map.set(lo.optionId, lo);
+        }
+      }
+      return map;
+    }, [snapshot?.localOrders, activeAccountNumber]);
+
+    const effectiveIsLiveMode = isLiveMode ?? snapshot?.policy.mode === 'LIVE';
 
     const portfolio = snapshot?.portfolio ?? null;
 
@@ -507,6 +578,22 @@ export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
                       const isShort = pos.positionType === 'short';
                       const flattenKey = `flatten-${pos.optionId}`;
                       const isFlattening = busyKeys.has(flattenKey);
+                      const flattenLockedLocal = flattenLockedLocalByOptionId.get(pos.optionId);
+                      const lockedState =
+                        flattenLockedLocal?.state ??
+                        (flattenLockedOptionIds?.has(pos.optionId) ? 'LOCKED' : null);
+                      const isPosFlattening =
+                        isFlattening ||
+                        isFlatteningAll ||
+                        Boolean(flatteningOptionIds?.has(pos.optionId));
+                      const flattenGuard = getChartDockFlattenGuard({
+                        isLiveMode: effectiveIsLiveMode,
+                        tradable: pos.tradable,
+                        isFrozenQuotes,
+                        isStaleOvernightRth: Boolean(pos.overnightStaleRth),
+                        isFlattening: isPosFlattening,
+                        lockedState,
+                      });
                       const cp = pos.optionType === 'call' ? 'C' : 'P';
                       const contractDetail = `${formatStrikeCompact(pos.strikeSubCents)}${cp} ${formatExpNumeric(pos.expirationDate)} · ${formatDteBadge(pos.dte)}`;
                       const alloc = getAllocationMeta(
@@ -604,14 +691,32 @@ export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
                                 Chart
                               </button>
                               {onFlattenOption && pos.tradable && pos.quantity > 0 && (
-                                <button
-                                  type="button"
-                                  disabled={isFlattening}
-                                  onClick={() => void runRowAction(flattenKey, () => onFlattenOption(pos))}
-                                  className="px-1.5 py-0.5 rounded-[4px] bg-[#3B1E1C] border border-[#D1594D]/45 text-[10px] font-sans font-semibold text-[#F2BCB6] hover:bg-[#D1594D]/30 disabled:opacity-50 transition-colors"
-                                >
-                                  {isFlattening ? 'Closing…' : 'Flatten'}
-                                </button>
+                                <HoldConfirmButton
+                                  key={`chart-dock-flatten:${pos.accountNumber}:${pos.optionId}:${pos.positionType}:${pos.quantity}:${safetyMode}`}
+                                  mode={safetyMode}
+                                  tone="crimson"
+                                  size="xs"
+                                  className="!h-[20px] !px-1.5 font-mono-num !text-[10px] font-semibold"
+                                  disabled={flattenGuard.disabled}
+                                  disabledTitle={flattenGuard.disabledTitle}
+                                  idleTitle={
+                                    privacyMode
+                                      ? 'Cancel working orders & armed TP/SL triggers, then close entire position (1 tick past touch)'
+                                      : `Cancel working orders & armed TP/SL triggers, then close all ${pos.quantity} contracts (1 tick past touch)`
+                                  }
+                                  holdDurationMs={220}
+                                  requireHoldEvenWhenOneClick={true}
+                                  label="Flatten"
+                                  confirmLabel={`FLATTEN ${privacyMode ? PRIVACY_MASK_QTY : pos.quantity}`}
+                                  executingLabel="Closing…"
+                                  onWarmStart={() =>
+                                    void cockpitApi.warmQuote(pos.optionId, { source: 'intent' })
+                                  }
+                                  onExecute={async () => {
+                                    await runRowAction(flattenKey, () => onFlattenOption(pos));
+                                  }}
+                                  dataTestId={`chart-dock-flatten-${pos.optionId}`}
+                                />
                               )}
                             </div>
                           </td>

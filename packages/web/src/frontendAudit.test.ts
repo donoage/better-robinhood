@@ -26,6 +26,7 @@ import {
   shouldReloadChainForHydratedRadius,
 } from './hooks/usePreferencesSync.js';
 import { getEffectiveWatchlistSymbols } from './components/WatchlistPane.js';
+import { getChartDockFlattenGuard } from './components/ChartBottomDock.js';
 import {
   makeOptionInstrumentKey,
   publishChartHover,
@@ -979,5 +980,77 @@ describe('UI modal & ticket audit regressions (Findings #24, #25, #29)', () => {
     expect(shouldReloadChainForHydratedRadius({ strikes: new Array(150) }, 50)).toBe(true);
     expect(shouldReloadChainForHydratedRadius({ strikes: new Array(25) }, 12)).toBe(false);
     expect(shouldReloadChainForHydratedRadius({ strikes: new Array(13) }, 12)).toBe(true);
+  });
+});
+
+describe('ChartBottomDock Flatten safety hardening', () => {
+  it('getChartDockFlattenGuard enforces LIVE mode, tradable, live quotes, GTH freshness, in-flight & lock guards', () => {
+    const clean = {
+      isLiveMode: true,
+      tradable: true,
+      isFrozenQuotes: false,
+      isStaleOvernightRth: false,
+      isFlattening: false,
+      lockedState: null,
+    };
+    expect(getChartDockFlattenGuard(clean)).toEqual({ disabled: false });
+
+    expect(getChartDockFlattenGuard({ ...clean, isFlattening: true })).toEqual({
+      disabled: true,
+      disabledTitle: 'Flatten already in progress…',
+    });
+    expect(getChartDockFlattenGuard({ ...clean, tradable: false })).toEqual({
+      disabled: true,
+      disabledTitle: 'Position held in read-only Primary account',
+    });
+    expect(getChartDockFlattenGuard({ ...clean, isLiveMode: false })).toEqual({
+      disabled: true,
+      disabledTitle: 'Switch to LIVE mode to place exits',
+    });
+    expect(getChartDockFlattenGuard({ ...clean, isFrozenQuotes: true })).toEqual({
+      disabled: true,
+      disabledTitle: 'Quotes FROZEN — refresh before exiting',
+    });
+    expect(getChartDockFlattenGuard({ ...clean, isStaleOvernightRth: true })).toEqual({
+      disabled: true,
+      disabledTitle: 'Overnight GTH quote stale (awaiting live 24/5 mark)',
+    });
+    expect(getChartDockFlattenGuard({ ...clean, lockedState: 'SUBMITTING' })).toEqual({
+      disabled: true,
+      disabledTitle: 'Position locked (SUBMITTING)',
+    });
+    expect(getChartDockFlattenGuard({ ...clean, lockedState: 'PENDING_REPLACE' })).toEqual({
+      disabled: true,
+      disabledTitle: 'Position locked (PENDING REPLACE)',
+    });
+  });
+
+  it('ChartBottomDock renders HoldConfirmButton with mandatory 220ms hold even in 1-Click mode and forwards safety props from App -> ChartWorkspace', () => {
+    const dockSrc = readFileSync(resolve(srcDir, 'components/ChartBottomDock.tsx'), 'utf8');
+    const workspaceSrc = readFileSync(resolve(srcDir, 'components/ChartWorkspace.tsx'), 'utf8');
+    const appSrc = readFileSync(resolve(srcDir, 'App.tsx'), 'utf8');
+
+    expect(dockSrc).toContain('<HoldConfirmButton');
+    expect(dockSrc).toContain('mode={safetyMode}');
+    expect(dockSrc).toContain('holdDurationMs={220}');
+    expect(dockSrc).toContain('requireHoldEvenWhenOneClick={true}');
+    expect(dockSrc).toContain("cockpitApi.warmQuote(pos.optionId, { source: 'intent' })");
+    expect(dockSrc).toContain('dataTestId={`chart-dock-flatten-${pos.optionId}`}');
+    expect(dockSrc).not.toMatch(/onClick=\{\(\)\s*=>\s*void\s+runRowAction\(flattenKey/);
+
+    expect(workspaceSrc).toContain('safetyMode={safetyMode}');
+    expect(workspaceSrc).toContain('isLiveMode={isLiveMode}');
+    expect(workspaceSrc).toContain('isFrozenQuotes={isFrozenQuotes}');
+    expect(workspaceSrc).toContain('isFlatteningAll={isFlatteningAll}');
+    expect(workspaceSrc).toContain('flatteningOptionIds={flatteningOptionIds}');
+    expect(workspaceSrc).toContain('flattenLockedOptionIds={flattenLockedOptionIds}');
+
+    const chartWsBlock = appSrc.slice(appSrc.indexOf('<ChartWorkspace'), appSrc.indexOf('onArmTriggerAtPrice'));
+    expect(chartWsBlock).toContain('safetyMode={safetyMode}');
+    expect(chartWsBlock).toContain('isLiveMode={isLiveMode}');
+    expect(chartWsBlock).toContain('isFrozenQuotes={isFrozenQuotes}');
+    expect(chartWsBlock).toContain('isFlatteningAll={isFlatteningAll}');
+    expect(chartWsBlock).toContain('flatteningOptionIds={flatteningOptionIds}');
+    expect(chartWsBlock).toContain('flattenLockedOptionIds={flattenLockedOptionIds}');
   });
 });

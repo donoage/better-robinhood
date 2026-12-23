@@ -26,6 +26,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { cockpitApi } from '../api/client';
+import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
 import { useIsPaperTheme } from '../hooks/useIsPaperTheme';
 import { computeFlowHeatmapBuckets } from '../lib/chartIndicators';
 import {
@@ -97,7 +98,12 @@ export interface ChartWorkspaceProps {
   activeSymbol: string;
   activeChain: ChainSnapshot | null;
   watchlistSymbols: readonly string[];
+  safetyMode?: ExecutionSafetyMode;
+  isLiveMode?: boolean;
   isFrozenQuotes: boolean;
+  isFlatteningAll?: boolean;
+  flatteningOptionIds?: ReadonlySet<string>;
+  flattenLockedOptionIds?: ReadonlySet<string>;
   onSelectSymbol: (symbol: string) => void;
   onSelectContractFromChart?: (quote: OptionContractQuote, side: 'buy' | 'sell') => void;
   onSelectContractById?: (optionId: string, symbol: string) => void;
@@ -219,7 +225,12 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   activeSymbol,
   activeChain,
   watchlistSymbols,
+  safetyMode = 'SAFE',
+  isLiveMode,
   isFrozenQuotes,
+  isFlatteningAll = false,
+  flatteningOptionIds,
+  flattenLockedOptionIds,
   onSelectSymbol,
   onSelectContractFromChart,
   onSelectContractById,
@@ -1352,6 +1363,12 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             >
               <ChartBottomDock
                 snapshot={snapshot}
+                safetyMode={safetyMode}
+                isLiveMode={isLiveMode}
+                isFrozenQuotes={isFrozenQuotes}
+                isFlatteningAll={isFlatteningAll}
+                flatteningOptionIds={flatteningOptionIds}
+                flattenLockedOptionIds={flattenLockedOptionIds}
                 onSelectSymbol={(sym) => handleJumpSymbol(sym)}
                 onSelectContract={(optionId, sym) => {
                   handleJumpSymbol(sym);

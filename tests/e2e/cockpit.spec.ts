@@ -2088,6 +2088,50 @@ test.describe('Better Robinhood E2E Suite', () => {
     await bottomDock.getByRole('tab', { name: /^Positions/i }).click();
     await expect(bottomDock.getByText(/Alloc/i).first()).toBeVisible();
 
+    // 6b. Verify ChartBottomDock Flatten requires LIVE mode, SAFE 2-step, and 220ms hold even in ARMED 1-Click
+    const header = page.locator('header');
+    const dockFlattenBtn = bottomDock.locator('[data-testid^="chart-dock-flatten-"]').first();
+    await expect(dockFlattenBtn).toBeVisible();
+    const roModeBtn = header.getByRole('button', { name: /SIM · (RO|READ-ONLY)/i });
+    if ((await roModeBtn.count()) > 0 && (await roModeBtn.first().isVisible())) {
+      await expect(dockFlattenBtn).toBeDisabled();
+      await expect(dockFlattenBtn).toHaveAttribute('title', /Switch to LIVE mode/i);
+      await roModeBtn.first().click();
+      await header.getByRole('button', { name: /Enable LIVE Order Routing/i }).click();
+      await header.getByRole('button', { name: /Confirm LIVE/i }).click();
+      await expect(header.getByRole('button', { name: /SIM · LIVE/i })).toBeVisible();
+    }
+    await header.getByRole('button', { name: 'Configure execution safety mode' }).click();
+    await header.getByRole('button', { name: /SAFE \(Default 2-Step\)/i }).click();
+    await expect(dockFlattenBtn).toBeEnabled();
+
+    let flattenRequests = 0;
+    const onReq = (req: import('@playwright/test').Request) => {
+      if (req.url().includes('/api/v1/orders/flatten') && req.method() === 'POST') {
+        flattenRequests += 1;
+      }
+    };
+    page.on('request', onReq);
+    try {
+      await dockFlattenBtn.click();
+      await expect(dockFlattenBtn).toContainText(/FLATTEN/i);
+      expect(flattenRequests).toBe(0);
+      await page.keyboard.press('Escape');
+      await expect(dockFlattenBtn).toContainText(/^Flatten$/);
+      expect(flattenRequests).toBe(0);
+
+      // Even in ARMED 1-Click mode, a quick tap must NOT fire Flatten (220ms mandatory hold)
+      await header.getByRole('button', { name: 'Configure execution safety mode' }).click();
+      await header.getByRole('button', { name: /ARMED · 1-Click Direct/i }).click();
+      await dockFlattenBtn.click();
+      await expect(dockFlattenBtn).toContainText(/^Flatten$/);
+      expect(flattenRequests).toBe(0);
+    } finally {
+      page.off('request', onReq);
+      await header.getByRole('button', { name: 'Configure execution safety mode' }).click();
+      await header.getByRole('button', { name: /SAFE \(Default 2-Step\)/i }).click();
+    }
+
     // 7. Open and close Quick Trade slide-over drawer
     await page.getByTestId('chart-trade-btn').click();
     await expect(page.getByTestId('chart-trade-drawer')).toBeVisible();

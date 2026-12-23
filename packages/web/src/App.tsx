@@ -3880,7 +3880,12 @@ export const App: React.FC = () => {
                 activeSymbol={liveActiveChain?.symbol ?? selectedEquitySymbol ?? 'SPY'}
                 activeChain={liveActiveChain}
                 watchlistSymbols={snapshot?.watchlistSymbols ?? []}
+                safetyMode={safetyMode}
+                isLiveMode={isLiveMode}
                 isFrozenQuotes={isFrozenQuotes}
+                isFlatteningAll={isFlatteningAll}
+                flatteningOptionIds={flatteningOptionIds}
+                flattenLockedOptionIds={flattenLockedOptionIds}
                 onSelectSymbol={handleSelectSymbol}
                 onSelectContractFromChart={(quote, side) => {
                   const heldPos = snapshot?.optionPositions.find(

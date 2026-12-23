@@ -2,6 +2,11 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.22] — 2026-12-23
+
+- Eliminate TopBar center portfolio telemetry (`NET LIQ`, `Day P&L`, `OPT BP`) mid-number clipping across desktop viewports (`1280px–2200px+`) by staggering secondary chrome labels (`Tools`, `Light`/`Dark`, brand caption, `Agentic`/`Primary`, `Presets`, `Margin · PDT`) and adding safe headroom to Group 2 CSS `@container` thresholds so `OPT BP` stays continuously visible from `1440px` upward.
+- Enforce symmetric left/right child clipping checks across `1280×800`, `1440×900`, `1600×900`, and `1920×1080` in `assertZeroTopBarOverlap`, and keep Sim E2E telemetry fresh across multi-step Test #12 when background polling is disabled.
+
 ## [0.2.21] — 2026-12-23
 
 - Make `/api/v1/quotes/warm` deduplication assertions in `server.test.ts` match single-contract warm calls so concurrent non-blocking background quote batches cannot cause CI races.

@@ -569,14 +569,14 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             className="flex items-center gap-2 min-[1024px]:pr-2 min-[1024px]:border-r min-[1024px]:border-white/[0.075] shrink-0"
           >
             <BetterRobinhoodMark size={24} tone={brandTone} />
-            <div className="hidden min-[1560px]:block leading-none">
+            <div className="hidden min-[1720px]:block leading-none">
               <div className="font-display font-semibold text-xs tracking-[0.015em] text-[#F4F5F7] whitespace-nowrap inline-flex items-center gap-1">
                 <span className="text-[#26A69A]">Better</span>
                 <span>Robinhood</span>
               </div>
               <div
                 title={snapshot?.marketSessionLabel ?? 'TELEMETRY'}
-                className="text-2xs font-mono-num text-[#7A8190] tracking-wider uppercase whitespace-nowrap mt-0.5 max-w-[164px] min-[1840px]:max-w-[260px] truncate"
+                className="text-2xs font-mono-num text-[#7A8190] tracking-wider uppercase whitespace-nowrap mt-0.5 max-w-[140px] min-[2200px]:max-w-[240px] truncate"
               >
                 {snapshot?.marketSessionLabel ?? 'TELEMETRY'}
               </div>
@@ -635,7 +635,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   <span className="text-[#D4A14B] animate-pulse">Switching…</span>
                 ) : (
                   <>
-                    <span className="hidden min-[1380px]:inline">
+                    <span className="hidden min-[1820px]:inline">
                       {activeAccount?.agenticAllowed ? 'Agentic ' : 'Primary '}
                     </span>
                     {formatAcct(activeAccount?.accountNumber)}
@@ -853,20 +853,20 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               }}
               aria-label="Open Multi-Leg Spread Builder"
               title="Multi-Leg Spread Builder (Verticals, Iron Condors, Straddles & Payoff)"
-              className="h-7 px-1.5 min-[1360px]:px-2 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-[#26A69A]/40 text-[#9BA1AE] hover:text-[#F4F5F7] flex items-center gap-1 text-data font-display font-medium active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 shrink-0 whitespace-nowrap"
+              className="h-7 px-1.5 min-[1440px]:px-2 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-[#26A69A]/40 text-[#9BA1AE] hover:text-[#F4F5F7] flex items-center gap-1 text-data font-display font-medium active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 shrink-0 whitespace-nowrap"
             >
               <Layers
                 className="w-3 h-3 text-[#26A69A] shrink-0"
                 strokeWidth={1.75}
                 aria-hidden="true"
               />
-              <span className="hidden min-[1360px]:inline">Spread</span>
+              <span className="hidden min-[1440px]:inline">Spread</span>
             </button>
           )}
 
-          {/* Quiet Account Type Caption (visible on >=1720px so it never squeezes VIX/SPX at 1560-1700px) */}
+          {/* Quiet Account Type Caption (visible on >=2050px so it never squeezes OPT BP/VIX at 1720-1920px) */}
           {activeAccount && (
-            <div className="hidden min-[1720px]:inline-flex items-center gap-1 text-data text-[#7A8190] font-mono-num pl-1 shrink-0 whitespace-nowrap">
+            <div className="hidden min-[2050px]:inline-flex items-center gap-1 text-data text-[#7A8190] font-mono-num pl-1 shrink-0 whitespace-nowrap">
               <span className="capitalize">{activeAccount.type.replace(/_/g, ' ')}</span>
               {activeAccount.type !== 'cash' && activeAccount.dayTradeCount != null && (
                 <>
@@ -891,10 +891,10 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             Uses a CSS @container so optional telemetry (VIX, SPX, CASH) only renders when Group 2
             actually has room — preventing mid-number clipping regardless of left/right pill widths. */}
         <div className="@container flex-1 min-w-0 overflow-hidden">
-          <div className="flex items-center justify-center gap-1.5 min-[920px]:gap-2 min-[1120px]:gap-3 min-[1400px]:gap-3.5 min-w-0">
+          <div className="flex items-center justify-center gap-1.5 min-[920px]:gap-2 min-[1360px]:gap-3 min-[1440px]:gap-3.5 min-w-0">
           {/* Open Hero NET LIQ + Glowing Sparkline + Day P&L */}
           <div
-            className="flex items-center gap-1.5 min-[920px]:gap-2 min-[1200px]:gap-2.5 shrink-0"
+            className="flex items-center gap-1.5 min-[920px]:gap-2 min-[1360px]:gap-2.5 shrink-0"
             title={
               privacyMode
                 ? 'Privacy Mode active — balances hidden (Shift+P)'
@@ -940,7 +940,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               </div>
             </div>
 
-            <div className="leading-tight text-right whitespace-nowrap">
+            <div className="hidden @min-[215px]:block leading-tight text-right whitespace-nowrap">
               <div
                 className={`font-mono-num tabular-nums text-xs font-semibold ${
                   dayPnlPositive ? 'text-[#26A69A]' : 'text-[#D1594D]'
@@ -962,9 +962,10 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             </div>
           </div>
 
+          {/* Open Hero OPT BP (container-queried so it never clips mid-number on narrow strips) */}
+          <div className="hidden @min-[325px]:flex items-center gap-1.5 min-[920px]:gap-2 min-[1360px]:gap-3 min-[1440px]:gap-3.5 shrink-0 whitespace-nowrap">
           <div className="w-px h-6 bg-white/[0.08] shrink-0" aria-hidden="true" />
 
-          {/* Open Hero OPT BP */}
           <div
             className="leading-none shrink-0 whitespace-nowrap"
             title={
@@ -1010,6 +1011,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               )}
             </div>
           </div>
+          </div>
 
           {/* Live VIX / SPX Index Pulse from Robinhood MCP (container-queried so it never clips mid-number) */}
           {snapshot?.marketPulse && snapshot.marketPulse.length > 0 && (() => {
@@ -1017,7 +1019,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             const spx = snapshot.marketPulse.find((p) => p.symbol === 'SPX');
             if (!vix && !spx) return null;
             return (
-              <div className="hidden @min-[415px]:flex items-center gap-3 shrink-0 whitespace-nowrap">
+              <div className="hidden @min-[445px]:flex items-center gap-3 shrink-0 whitespace-nowrap">
                 <div className="w-px h-6 bg-white/[0.08] shrink-0" aria-hidden="true" />
                 {vix && (
                   <button
@@ -1050,7 +1052,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                     type="button"
                     data-testid="topbar-pulse-spx"
                     onClick={() => onSelectSymbol?.('SPX')}
-                    className="hidden @min-[535px]:block leading-none text-left rounded px-1.5 py-0.5 -mx-1.5 hover:bg-white/[0.06] transition-colors cursor-pointer"
+                    className="hidden @min-[565px]:block leading-none text-left rounded px-1.5 py-0.5 -mx-1.5 hover:bg-white/[0.06] transition-colors cursor-pointer"
                     title={`S&P 500 Index: ${(spx.priceSubCents / SUBCENTS_PER_DOLLAR).toFixed(2)} (${formatPct(spx.changePct, true, 2)}) — click to load SPX`}
                   >
                     <div className="flex items-center gap-1 text-2xs uppercase tracking-[0.08em] text-[#7A8190] font-semibold mb-0.5">
@@ -1076,7 +1078,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
           })()}
 
           {/* Open CASH (container-queried so it only renders when there is room) */}
-          <div className="hidden @min-[650px]:flex items-center gap-3.5 shrink-0 whitespace-nowrap">
+          <div className="hidden @min-[680px]:flex items-center gap-3.5 shrink-0 whitespace-nowrap">
             <div className="w-px h-6 bg-white/[0.08] shrink-0" aria-hidden="true" />
             <div className="leading-none">
               <div className="text-2xs uppercase tracking-[0.08em] text-[#7A8190] font-semibold mb-0.5">
@@ -1106,14 +1108,14 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                 aria-expanded={openMenu === 'presets'}
                 aria-label="Workspace layout presets"
                 title="Workspace Layout Presets (Save, switch & export layouts)"
-                className={`h-7 px-1.5 min-[1440px]:px-2 rounded-md border flex items-center justify-center gap-1 text-data font-display font-medium active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 shrink-0 whitespace-nowrap ${
+                className={`h-7 px-1.5 min-[1900px]:px-2 rounded-md border flex items-center justify-center gap-1 text-data font-display font-medium active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 shrink-0 whitespace-nowrap ${
                   openMenu === 'presets'
                     ? 'border-[#26A69A]/45 bg-[#26A69A]/14 text-[#4DC4B8]'
                     : 'border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7]'
                 }`}
               >
                 <Bookmark className="w-3 h-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                <span className="hidden min-[1440px]:inline">Presets</span>
+                <span className="hidden min-[1900px]:inline">Presets</span>
               </button>
               {openMenu === 'presets' && (
                 <WorkspacePresetsPopover
@@ -1162,14 +1164,14 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               onClick={onToggleTheme}
               aria-label={themeMode === 'dark' ? 'Switch to Light theme' : 'Switch to Dark theme'}
               title="Switch between Dark and Light color theme (T)"
-              className="h-7 px-1.5 lg:w-[64px] rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7] flex items-center justify-center gap-1 text-data font-display font-medium active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 shrink-0 whitespace-nowrap"
+              className="h-7 w-7 min-[1580px]:w-[64px] min-[1580px]:px-1.5 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7] flex items-center justify-center gap-1 text-data font-display font-medium active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 shrink-0 whitespace-nowrap"
             >
               {themeMode === 'dark' ? (
                 <Sun className="w-3 h-3 shrink-0" strokeWidth={1.65} aria-hidden="true" />
               ) : (
                 <Moon className="w-3 h-3 shrink-0" strokeWidth={1.65} aria-hidden="true" />
               )}
-              <span className="hidden lg:inline">{themeMode === 'dark' ? 'Light' : 'Dark'}</span>
+              <span className="hidden min-[1580px]:inline">{themeMode === 'dark' ? 'Light' : 'Dark'}</span>
             </button>
           )}
 
@@ -1200,7 +1202,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             className="h-7 px-1.5 lg:px-2 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7] flex items-center justify-center gap-1.5 text-data font-display font-medium active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 shrink-0 whitespace-nowrap"
           >
             <Search className="w-3 h-3 shrink-0" strokeWidth={1.65} aria-hidden="true" />
-            <span className="hidden lg:inline">Search</span>
+            <span className="hidden min-[1360px]:inline">Search</span>
             <kbd className="hidden lg:inline-flex items-center justify-center font-mono-num text-2xs font-semibold leading-none px-1.5 py-[3px] rounded-[4px] bg-[#141517] border border-white/[0.11] text-[#8F95A0] shadow-[inset_0_-1px_0_rgba(255,255,255,0.06)]">
               ⌘K
             </kbd>
@@ -1271,8 +1273,8 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   <span>{snapshot?.pendingApprovalsCount}</span>
                 </span>
               )}
-              <span className="hidden min-[1180px]:inline text-[#7A8190]">·</span>
-              <span className="hidden min-[1180px]:inline font-display text-data text-[#9BA1AE]">
+              <span className="hidden min-[1520px]:inline text-[#7A8190]">·</span>
+              <span className="hidden min-[1520px]:inline font-display text-data text-[#9BA1AE]">
                 Tools
               </span>
               <ChevronDown

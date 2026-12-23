@@ -92,7 +92,13 @@ async function assertZeroTopBarOverlap(page: Page, viewportLabel: string): Promi
           width: number;
           height: number;
         }> = [];
-        Array.from(group.children).forEach((child, c) => {
+        const itemsParent =
+          group.children.length === 1 &&
+          group.children[0] instanceof HTMLElement &&
+          window.getComputedStyle(group.children[0]).display.includes('flex')
+            ? group.children[0]
+            : group;
+        Array.from(itemsParent.children).forEach((child, c) => {
           const style = window.getComputedStyle(child);
           if (style.display === 'none' || style.visibility === 'hidden') return;
           const r = child.getBoundingClientRect();
@@ -107,6 +113,8 @@ async function assertZeroTopBarOverlap(page: Page, viewportLabel: string): Promi
           y: gRect.y,
           width: gRect.width,
           height: gRect.height,
+          scrollWidth: group.scrollWidth,
+          clientWidth: group.clientWidth,
           visibleChildren,
         };
       }),
@@ -132,6 +140,10 @@ async function assertZeroTopBarOverlap(page: Page, viewportLabel: string): Promi
     expect(cur.x + cur.width, `${viewportLabel}: group ${i} clips right edge`).toBeLessThanOrEqual(
       headerBox.x + headerBox.width + 1,
     );
+    expect(
+      cur.scrollWidth,
+      `${viewportLabel}: header group ${i} clips internal content (${cur.scrollWidth} > ${cur.clientWidth})`,
+    ).toBeLessThanOrEqual(cur.clientWidth + 1);
     if (i > 0) {
       const prev = snapshot.groups[i - 1]!;
       expect(
@@ -140,15 +152,25 @@ async function assertZeroTopBarOverlap(page: Page, viewportLabel: string): Promi
       ).toBeLessThanOrEqual(cur.x + 1);
     }
 
-    // Check all visible child controls inside each group never overlap siblings
+    // Check all visible child controls inside each group never overlap siblings or clip group bounds
     const visibleBoxes = cur.visibleChildren;
-    for (let j = 1; j < visibleBoxes.length; j++) {
-      const prev = visibleBoxes[j - 1]!;
-      const next = visibleBoxes[j]!;
+    for (let j = 0; j < visibleBoxes.length; j++) {
+      const item = visibleBoxes[j]!;
       expect(
-        prev.x + prev.width,
-        `${viewportLabel}: TopBar item "${prev.label}" overlaps "${next.label}"`,
-      ).toBeLessThanOrEqual(next.x + 1);
+        item.x,
+        `${viewportLabel}: TopBar item "${item.label}" clips left of group ${i} (${item.x} < ${cur.x})`,
+      ).toBeGreaterThanOrEqual(cur.x - 1);
+      expect(
+        item.x + item.width,
+        `${viewportLabel}: TopBar item "${item.label}" clips right of group ${i} (${item.x + item.width} > ${cur.x + cur.width})`,
+      ).toBeLessThanOrEqual(cur.x + cur.width + 1);
+      if (j > 0) {
+        const prev = visibleBoxes[j - 1]!;
+        expect(
+          prev.x + prev.width,
+          `${viewportLabel}: TopBar item "${prev.label}" overlaps "${item.label}"`,
+        ).toBeLessThanOrEqual(item.x + 1);
+      }
     }
   }
 }
@@ -293,9 +315,15 @@ test.describe('Better Robinhood E2E Suite', () => {
     // Zero TopBar overlap at 1440×900
     await assertZeroTopBarOverlap(page, '1440x900');
 
-    // Zero TopBar overlap at 1280×800
+    // Zero TopBar overlap & zero clipping at 1280×800, 1600×900, and 1920×1080 (OPT BP stays visible >=1440px)
     await page.setViewportSize({ width: 1280, height: 800 });
     await assertZeroTopBarOverlap(page, '1280x800');
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await assertZeroTopBarOverlap(page, '1600x900');
+    await expect(header.getByText('OPT BP')).toBeVisible();
+    await page.setViewportSize({ width: 1920, height: 1080 });
+    await assertZeroTopBarOverlap(page, '1920x1080');
+    await expect(header.getByText('OPT BP')).toBeVisible();
 
     clean.assertClean();
   });
@@ -1428,6 +1456,8 @@ test.describe('Better Robinhood E2E Suite', () => {
     await expect(row.getByText('TRL 15%')).toHaveCount(0, { timeout: 10_000 });
 
     // 4b. Verify Flatten cancels BOTH an existing resting order AND an armed exit trigger on this contract, then sells all
+    // Keep telemetry fresh across this long multi-step scenario while background polling is disabled in Sim E2E
+    await bffCtx.refreshAll(1 as RequestLane);
     await rowTpslBtn.click();
     await expect(triggerDialog).toBeVisible();
     await triggerDialog.getByTestId('trigger-mode-trail-btn').click();
@@ -1489,6 +1519,7 @@ test.describe('Better Robinhood E2E Suite', () => {
     await header.getByRole('button', { name: /SAFE \(Default 2-Step\)/i }).click();
 
     // 5. Verify QuickTicket local guardrails immediately block oversized opening qty without flashing
+    await bffCtx.refreshAll(1 as RequestLane);
     const qtyInput = ticket.locator('input[aria-label="Contract quantity"]');
     await qtyInput.fill('500');
     await qtyInput.press('Enter');

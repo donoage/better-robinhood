@@ -272,6 +272,8 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
   const vwapTailStateRef = useRef<VwapTailState | null>(null);
   const ema9TailStateRef = useRef<EmaTailState | null>(null);
   const ema20TailStateRef = useRef<EmaTailState | null>(null);
+  const lastIncrementalBarsRef = useRef<readonly CandleBar[] | null>(null);
+  const vwapHydratedIntervalRef = useRef<ChartInterval | null>(null);
 
   // Latest prop/state refs for imperative chart event handlers
   const slotIndexRef = useRef(slotIndex);
@@ -1370,6 +1372,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     if (!candleSeries || !volumeSeries || !chart) return;
 
     if (sanitizedBars.length === 0) {
+      lastIncrementalBarsRef.current = null;
       suppressRangeEmitRef.current = true;
       try {
         candleSeries.setData([]);
@@ -1398,13 +1401,6 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     }
 
     const isAreaMode = chartStyleRef.current === 'area' && Boolean(areaSeries);
-    const candleData: CandlestickData<UTCTimestamp>[] = new Array(sanitizedBars.length);
-    const areaData: AreaData<UTCTimestamp>[] | null = isAreaMode
-      ? new Array(sanitizedBars.length)
-      : null;
-    const volumeData: HistogramData<UTCTimestamp>[] = new Array(sanitizedBars.length);
-    const normalizedForSync: CandleBar[] = new Array(sanitizedBars.length);
-
     const palette = getOpenMarketChartPalette(isPaperRef.current);
     const isContractSeries = Boolean(seriesKey?.startsWith('opt:'));
     const liveMutationBounds: ChartBounds =
@@ -1417,6 +1413,191 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       renderNowMs,
       isContractSeries,
     );
+
+    const contextKey = `${effectiveSeriesKey}:${interval}:${bounds}`;
+    const isSameContext = fittedContextKeyRef.current === contextKey;
+    const prevBars = isSameContext ? barsRef.current : [];
+    const prevBarsLen = isSameContext ? prevBarsLenRef.current : 0;
+    const newBarsLen = sanitizedBars.length;
+
+    const canIncrementalTail =
+      isSameContext &&
+      (!isAreaMode || areaHydratedRef.current) &&
+      prevBars.length >= 2 &&
+      prevBarsLen === prevBars.length &&
+      newBarsLen >= prevBarsLen &&
+      newBarsLen - prevBarsLen <= 3 &&
+      sanitizedBars[0]!.timeSec === prevBars[0]!.timeSec &&
+      sanitizedBars[prevBarsLen - 1]!.timeSec === prevBars[prevBarsLen - 1]!.timeSec &&
+      sanitizedBars[prevBarsLen - 2]!.timeSec === prevBars[prevBarsLen - 2]!.timeSec &&
+      sanitizedBars[prevBarsLen - 2]!.open === prevBars[prevBarsLen - 2]!.open &&
+      sanitizedBars[prevBarsLen - 2]!.high === prevBars[prevBarsLen - 2]!.high &&
+      sanitizedBars[prevBarsLen - 2]!.low === prevBars[prevBarsLen - 2]!.low &&
+      sanitizedBars[prevBarsLen - 2]!.close === prevBars[prevBarsLen - 2]!.close &&
+      sanitizedBars[prevBarsLen - 2]!.volume === prevBars[prevBarsLen - 2]!.volume;
+
+    if (canIncrementalTail) {
+      const startIdx = prevBarsLen - 1;
+      const tailBars: CandleBar[] = [];
+      for (let i = startIdx; i < newBarsLen; i++) {
+        const b = sanitizedBars[i]!;
+        const isLast = i === newBarsLen - 1;
+        const livePx =
+          isLast &&
+          allowLiveMutation &&
+          isTickInCandleBucket(b.timeSec, interval, renderNowMs) &&
+          liveSpotRef.current &&
+          Number.isFinite(liveSpotRef.current) &&
+          liveSpotRef.current > 0
+            ? liveSpotRef.current / SUBCENTS_PER_DOLLAR
+            : null;
+        const close = livePx ?? b.close;
+        const high = livePx !== null ? Math.max(b.high, livePx) : b.high;
+        const low = livePx !== null ? Math.min(b.low, livePx) : b.low;
+        tailBars.push({
+          timeSec: b.timeSec,
+          open: b.open,
+          high,
+          low,
+          close,
+          volume: b.volume,
+        });
+      }
+
+      const curRangeBeforeUpdate =
+        newBarsLen > prevBarsLen ? chart.timeScale().getVisibleLogicalRange() : null;
+      const preservedTailRange =
+        newBarsLen > prevBarsLen && curRangeBeforeUpdate
+          ? computePreservedLogicalRangeAfterSetData({
+              prevBarsLen,
+              prevFirstBarTimeSec: prevBars[0]!.timeSec,
+              newBars: sanitizedBars,
+              curRange: curRangeBeforeUpdate,
+            })
+          : null;
+
+      let tailSucceeded = false;
+      let nextVwapState = vwapTailStateRef.current;
+      let nextEma9State = ema9TailStateRef.current;
+      let nextEma20State = ema20TailStateRef.current;
+      suppressRangeEmitRef.current = true;
+      try {
+        for (let k = 0; k < tailBars.length; k++) {
+          const bar = tailBars[k]!;
+          const t = bar.timeSec as UTCTimestamp;
+          candleSeries.update({
+            time: t,
+            open: bar.open,
+            high: bar.high,
+            low: bar.low,
+            close: bar.close,
+          });
+          if (isAreaMode && areaSeries) {
+            areaSeries.update({
+              time: t,
+              value: bar.close,
+            });
+          }
+          volumeSeries.update({
+            time: t,
+            value: bar.volume,
+            color: bar.close >= bar.open ? palette.upVolume : palette.downVolume,
+          });
+        }
+        if (
+          showVwapRef.current &&
+          vwapSeriesRef.current &&
+          nextVwapState &&
+          vwapHydratedIntervalRef.current === interval
+        ) {
+          for (let k = 0; k < tailBars.length; k++) {
+            const bar = tailBars[k]!;
+            const stepped = stepVwapTail(nextVwapState, bar);
+            if (Number.isFinite(stepped.value)) {
+              vwapSeriesRef.current.update({
+                time: bar.timeSec as UTCTimestamp,
+                value: stepped.value,
+              });
+            }
+            if (k < tailBars.length - 1) {
+              nextVwapState = stepped.nextState;
+            }
+          }
+        }
+        if (
+          showEmaRef.current &&
+          ema9SeriesRef.current &&
+          nextEma9State &&
+          ema20SeriesRef.current &&
+          nextEma20State
+        ) {
+          for (let k = 0; k < tailBars.length; k++) {
+            const bar = tailBars[k]!;
+            const t = bar.timeSec as UTCTimestamp;
+            const s9 = stepEmaTail(nextEma9State, bar.close);
+            if (Number.isFinite(s9.value)) {
+              ema9SeriesRef.current.update({ time: t, value: s9.value });
+            }
+            if (k < tailBars.length - 1) {
+              nextEma9State = s9.nextState;
+            }
+            const s20 = stepEmaTail(nextEma20State, bar.close);
+            if (Number.isFinite(s20.value)) {
+              ema20SeriesRef.current.update({ time: t, value: s20.value });
+            }
+            if (k < tailBars.length - 1) {
+              nextEma20State = s20.nextState;
+            }
+          }
+        }
+        if (preservedTailRange) {
+          try {
+            chart.timeScale().setVisibleLogicalRange(preservedTailRange);
+          } catch {
+            // ignore transient range errors
+          }
+        }
+        tailSucceeded = true;
+      } catch {
+        tailSucceeded = false;
+      } finally {
+        suppressRangeEmitRef.current = false;
+      }
+
+      if (tailSucceeded) {
+        vwapTailStateRef.current = nextVwapState;
+        ema9TailStateRef.current = nextEma9State;
+        ema20TailStateRef.current = nextEma20State;
+        prevBars[prevBarsLen - 1] = tailBars[0]!;
+        for (let k = 1; k < tailBars.length; k++) {
+          prevBars.push(tailBars[k]!);
+        }
+        barsRef.current = prevBars;
+        prevBarsLenRef.current = newBarsLen;
+        const latest = tailBars[tailBars.length - 1]!;
+        lastBarRef.current = latest;
+        lastIncrementalBarsRef.current = sanitizedBars;
+        if (!isCrosshairActiveRef.current && ohlcvRef.current) {
+          ohlcvRef.current.textContent = formatOhlcvLine(
+            latest.open,
+            latest.high,
+            latest.low,
+            latest.close,
+            latest.volume,
+          );
+        }
+        return;
+      }
+    }
+
+    lastIncrementalBarsRef.current = null;
+    const candleData: CandlestickData<UTCTimestamp>[] = new Array(sanitizedBars.length);
+    const areaData: AreaData<UTCTimestamp>[] | null = isAreaMode
+      ? new Array(sanitizedBars.length)
+      : null;
+    const volumeData: HistogramData<UTCTimestamp>[] = new Array(sanitizedBars.length);
+    const normalizedForSync: CandleBar[] = new Array(sanitizedBars.length);
+
     for (let i = 0; i < sanitizedBars.length; i++) {
       const b = sanitizedBars[i]!;
       const t = b.timeSec as UTCTimestamp;
@@ -1462,12 +1643,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       };
     }
 
-    const contextKey = `${effectiveSeriesKey}:${interval}:${bounds}`;
-    const isSameContext = fittedContextKeyRef.current === contextKey;
-    const prevBars = isSameContext ? barsRef.current : [];
-    const prevBarsLen = isSameContext ? prevBarsLenRef.current : 0;
     const prevFirstBarTimeSec = prevBars.length > 0 ? prevBars[0]!.timeSec : null;
-    const newBarsLen = normalizedForSync.length;
     const curRangeBeforeSetData =
       isSameContext && prevBarsLen > 0 ? chart.timeScale().getVisibleLogicalRange() : null;
     const preservedRange = isSameContext
@@ -1586,6 +1762,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     if (!vwapSeries) return;
     if (!showVwap || sanitizedBars.length === 0) {
       vwapTailStateRef.current = null;
+      vwapHydratedIntervalRef.current = null;
       suppressRangeEmitRef.current = true;
       try {
         vwapSeries.applyOptions({ visible: false });
@@ -1595,9 +1772,17 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       }
       return;
     }
+    if (
+      lastIncrementalBarsRef.current === sanitizedBars &&
+      vwapTailStateRef.current !== null &&
+      vwapHydratedIntervalRef.current === interval
+    ) {
+      return;
+    }
     const sourceBars = barsRef.current.length > 0 ? barsRef.current : sanitizedBars;
     const { points: pts, penultimateState } = computeIntradayVwapWithTailState(sourceBars, interval);
     vwapTailStateRef.current = penultimateState;
+    vwapHydratedIntervalRef.current = interval;
     const lineData: LineData<UTCTimestamp>[] = [];
     for (const p of pts) {
       if (Number.isFinite(p.value)) {
@@ -1633,6 +1818,15 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       } finally {
         suppressRangeEmitRef.current = false;
       }
+      return;
+    }
+    if (
+      lastIncrementalBarsRef.current === sanitizedBars &&
+      ema9SeriesRef.current !== null &&
+      ema20SeriesRef.current !== null &&
+      ema9TailStateRef.current !== null &&
+      ema20TailStateRef.current !== null
+    ) {
       return;
     }
     const palette = getOpenMarketChartPalette(isPaperRef.current);

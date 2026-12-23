@@ -237,6 +237,8 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
   const vwapTailStateRef = useRef<VwapTailState | null>(null);
   const rsiTailStateRef = useRef<RsiTailState | null>(null);
   const macdTailStateRef = useRef<MacdTailState | null>(null);
+  const lastIncrementalBarsRef = useRef<readonly CandleBar[] | null>(null);
+  const maHydratedKeyRef = useRef<string>('');
   const missedHiddenTickRef = useRef<boolean>(false);
   const [visResumeNonce, setVisResumeNonce] = useState<number>(0);
   const isCrosshairActiveRef = useRef<boolean>(false);
@@ -1122,6 +1124,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
     const macdSignalSeries = macdSignalSeriesRef.current;
 
     if (sanitizedBars.length === 0) {
+      lastIncrementalBarsRef.current = null;
       suppressRangeInteractionRef.current = true;
       try {
         candleSeries.setData([]);
@@ -1154,6 +1157,315 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
     const stepSecOverride = undefined;
     const allowLiveMutation = canMutateLiveCandle(symbol, interval, bounds, renderNowMs);
 
+    const contextKey = `${symbol}:${timeframeId}:${interval}:${bounds}:${showStudies ? '1' : '0'}`;
+    const isSameContext = fittedContextKeyRef.current === contextKey;
+    const prevBars = isSameContext ? barsRef.current : [];
+    const prevBarsLen = prevBars.length;
+    const newBarsLen = sanitizedBars.length;
+
+    const canIncrementalTail =
+      isSameContext &&
+      prevBarsLen >= 2 &&
+      newBarsLen >= prevBarsLen &&
+      newBarsLen - prevBarsLen <= 3 &&
+      sanitizedBars[0]!.timeSec === prevBars[0]!.timeSec &&
+      sanitizedBars[prevBarsLen - 1]!.timeSec === prevBars[prevBarsLen - 1]!.timeSec &&
+      sanitizedBars[prevBarsLen - 2]!.timeSec === prevBars[prevBarsLen - 2]!.timeSec &&
+      sanitizedBars[prevBarsLen - 2]!.open === prevBars[prevBarsLen - 2]!.open &&
+      sanitizedBars[prevBarsLen - 2]!.high === prevBars[prevBarsLen - 2]!.high &&
+      sanitizedBars[prevBarsLen - 2]!.low === prevBars[prevBarsLen - 2]!.low &&
+      sanitizedBars[prevBarsLen - 2]!.close === prevBars[prevBarsLen - 2]!.close &&
+      sanitizedBars[prevBarsLen - 2]!.volume === prevBars[prevBarsLen - 2]!.volume;
+
+    if (canIncrementalTail) {
+      const startIdx = prevBarsLen - 1;
+      const tailBars: CandleBar[] = [];
+      for (let i = startIdx; i < newBarsLen; i++) {
+        const b = sanitizedBars[i]!;
+        const isLast = i === newBarsLen - 1;
+        const livePx =
+          isLast &&
+          allowLiveMutation &&
+          isTickInCandleBucket(b.timeSec, interval, renderNowMs, stepSecOverride) &&
+          liveSpotRef.current &&
+          Number.isFinite(liveSpotRef.current) &&
+          liveSpotRef.current > 0
+            ? liveSpotRef.current / SUBCENTS_PER_DOLLAR
+            : null;
+        const close = livePx ?? b.close;
+        const high = livePx !== null ? Math.max(b.high, livePx) : b.high;
+        const low = livePx !== null ? Math.min(b.low, livePx) : b.low;
+        tailBars.push({
+          timeSec: b.timeSec,
+          open: b.open,
+          high,
+          low,
+          close,
+          volume: b.volume,
+        });
+      }
+
+      const curRangeBeforeUpdate =
+        newBarsLen > prevBarsLen ? chart.timeScale().getVisibleLogicalRange() : null;
+      const preservedTailRange =
+        newBarsLen > prevBarsLen && curRangeBeforeUpdate
+          ? computePreservedLogicalRangeAfterSetData({
+              prevBarsLen,
+              prevFirstBarTimeSec: prevBars[0]!.timeSec,
+              newBars: sanitizedBars,
+              curRange: curRangeBeforeUpdate,
+            })
+          : null;
+
+      let tailSucceeded = false;
+      let maSteppedCleanly = !showMovingAveragesRef.current;
+      let nextRsiState = rsiTailStateRef.current;
+      let nextLatestRsi = latestRsiRef.current;
+      let nextMacdState = macdTailStateRef.current;
+      let nextLatestMacd = latestMacdRef.current;
+      let nextMacdPointsFull: MacdPoint[] | null = null;
+      const appendedMacdPoints: Array<{ replaceLast: boolean; pt: MacdPoint }> = [];
+      let nextEma9State = ema9TailStateRef.current;
+      let nextEma20State = ema20TailStateRef.current;
+      let nextSma50State = sma50TailStateRef.current;
+      let nextVwapState = vwapTailStateRef.current;
+      const getNextBarAt = (idx: number): CandleBar =>
+        idx < startIdx ? prevBars[idx]! : tailBars[idx - startIdx]!;
+      const buildTempWorkingBars = (): CandleBar[] => [
+        ...prevBars.slice(0, startIdx),
+        ...tailBars,
+      ];
+
+      suppressRangeInteractionRef.current = true;
+      try {
+        for (let k = 0; k < tailBars.length; k++) {
+          const bar = tailBars[k]!;
+          const t = bar.timeSec as UTCTimestamp;
+          candleSeries.update({
+            time: t,
+            open: bar.open,
+            high: bar.high,
+            low: bar.low,
+            close: bar.close,
+          });
+          volumeSeries.update({
+            time: t,
+            value: bar.volume,
+            color: bar.close >= bar.open ? palette.upVolume : palette.downVolume,
+          });
+        }
+
+        if (showStudies && rsiSeries && macdHistSeries && macdLineSeries && macdSignalSeries) {
+          if (nextRsiState) {
+            for (let k = 0; k < tailBars.length; k++) {
+              const bar = tailBars[k]!;
+              const stepped = stepRsiTail(nextRsiState, bar.close);
+              if (Number.isFinite(stepped.value)) {
+                rsiSeries.update({ time: bar.timeSec as UTCTimestamp, value: stepped.value });
+                nextLatestRsi = stepped.value;
+              }
+              if (k < tailBars.length - 1) {
+                nextRsiState = stepped.nextState;
+              }
+            }
+          } else if (newBarsLen > 14) {
+            const rsiRes = computeRsiWithTailState(buildTempWorkingBars(), 14);
+            nextRsiState = rsiRes.penultimateState;
+            const rsiData: LineData<UTCTimestamp>[] = [];
+            for (const p of rsiRes.points) {
+              if (Number.isFinite(p.value)) {
+                rsiData.push({ time: p.timeSec as UTCTimestamp, value: p.value });
+              }
+            }
+            rsiSeries.setData(rsiData);
+            nextLatestRsi = rsiData.length > 0 ? rsiData[rsiData.length - 1]!.value : null;
+          }
+
+          if (nextMacdState) {
+            for (let k = 0; k < tailBars.length; k++) {
+              const bar = tailBars[k]!;
+              const stepped = stepMacdTail(nextMacdState, bar);
+              const pt = stepped.point;
+              if (
+                Number.isFinite(pt.macd) &&
+                Number.isFinite(pt.signal) &&
+                Number.isFinite(pt.histogram)
+              ) {
+                const t = pt.timeSec as UTCTimestamp;
+                macdHistSeries.update({
+                  time: t,
+                  value: pt.histogram,
+                  color: pt.histogram >= 0 ? palette.macdHistUp : palette.macdHistDown,
+                });
+                macdLineSeries.update({ time: t, value: pt.macd });
+                macdSignalSeries.update({ time: t, value: pt.signal });
+                appendedMacdPoints.push({
+                  replaceLast: k === 0 && macdPointsRef.current.length > 0,
+                  pt,
+                });
+                nextLatestMacd = { macd: pt.macd, signal: pt.signal, histogram: pt.histogram };
+              }
+              if (k < tailBars.length - 1) {
+                nextMacdState = stepped.nextState;
+              }
+            }
+          } else if (newBarsLen >= 34) {
+            const macdRes = computeMacdWithTailState(buildTempWorkingBars(), 12, 26, 9);
+            nextMacdState = macdRes.penultimateState;
+            nextMacdPointsFull = macdRes.points;
+            const macdLineData: LineData<UTCTimestamp>[] = [];
+            const macdSignalData: LineData<UTCTimestamp>[] = [];
+            const macdHistData: HistogramData<UTCTimestamp>[] = [];
+            let lastMacdPoint: { macd: number; signal: number; histogram: number } | null = null;
+            for (const p of macdRes.points) {
+              const t = p.timeSec as UTCTimestamp;
+              if (Number.isFinite(p.macd)) macdLineData.push({ time: t, value: p.macd });
+              if (Number.isFinite(p.signal)) macdSignalData.push({ time: t, value: p.signal });
+              if (Number.isFinite(p.histogram)) {
+                macdHistData.push({
+                  time: t,
+                  value: p.histogram,
+                  color: p.histogram >= 0 ? palette.macdHistUp : palette.macdHistDown,
+                });
+              }
+              if (Number.isFinite(p.macd) && Number.isFinite(p.signal) && Number.isFinite(p.histogram)) {
+                lastMacdPoint = { macd: p.macd, signal: p.signal, histogram: p.histogram };
+              }
+            }
+            macdHistSeries.setData(macdHistData);
+            macdLineSeries.setData(macdLineData);
+            macdSignalSeries.setData(macdSignalData);
+            nextLatestMacd = lastMacdPoint;
+          }
+        }
+
+        const maKey = `${timeframeId}:${interval}`;
+        const higherTf = isHigherTimeframe(timeframeId, interval);
+        if (
+          showMovingAveragesRef.current &&
+          maHydratedKeyRef.current === maKey &&
+          ema9SeriesRef.current &&
+          nextEma9State &&
+          ema20SeriesRef.current &&
+          nextEma20State &&
+          sma50SeriesRef.current &&
+          (higherTf || (vwapSeriesRef.current && nextVwapState))
+        ) {
+          for (let k = 0; k < tailBars.length; k++) {
+            const bar = tailBars[k]!;
+            const barIdx = startIdx + k;
+            const t = bar.timeSec as UTCTimestamp;
+            const s9 = stepEmaTail(nextEma9State, bar.close);
+            if (Number.isFinite(s9.value)) {
+              ema9SeriesRef.current.update({ time: t, value: s9.value });
+            }
+            if (k < tailBars.length - 1) {
+              nextEma9State = s9.nextState;
+            }
+            const s20 = stepEmaTail(nextEma20State, bar.close);
+            if (Number.isFinite(s20.value)) {
+              ema20SeriesRef.current.update({ time: t, value: s20.value });
+            }
+            if (k < tailBars.length - 1) {
+              nextEma20State = s20.nextState;
+            }
+            if (barIdx >= 49) {
+              let prevSum = 0;
+              for (let j = barIdx - 49; j < barIdx; j++) {
+                prevSum += getNextBarAt(j).close;
+              }
+              const s50State: SmaTailState = { period: 50, prevWindowSum: prevSum };
+              const s50Val = stepSmaTail(s50State, bar.close);
+              if (s50Val !== null && Number.isFinite(s50Val)) {
+                sma50SeriesRef.current.update({ time: t, value: s50Val });
+                if (barIdx === 49) {
+                  sma50SeriesRef.current.applyOptions({ visible: true });
+                }
+              }
+              if (k === tailBars.length - 1) {
+                nextSma50State = s50State;
+              }
+            }
+            if (!higherTf && vwapSeriesRef.current && nextVwapState) {
+              const sv = stepVwapTail(nextVwapState, bar);
+              if (Number.isFinite(sv.value)) {
+                vwapSeriesRef.current.update({ time: t, value: sv.value });
+              }
+              if (k < tailBars.length - 1) {
+                nextVwapState = sv.nextState;
+              }
+            }
+          }
+          maSteppedCleanly = true;
+        }
+
+        if (preservedTailRange) {
+          try {
+            chart.timeScale().setVisibleLogicalRange(preservedTailRange);
+          } catch {
+            // ignore transient layout errors
+          }
+        }
+        tailSucceeded = true;
+      } catch {
+        tailSucceeded = false;
+      } finally {
+        suppressRangeInteractionRef.current = false;
+      }
+
+      if (tailSucceeded) {
+        prevBars[prevBarsLen - 1] = tailBars[0]!;
+        for (let k = 1; k < tailBars.length; k++) {
+          prevBars.push(tailBars[k]!);
+        }
+        barsRef.current = prevBars;
+        barsCountRef.current = prevBars.length;
+        const latest = tailBars[tailBars.length - 1]!;
+        lastBarRef.current = latest;
+        rsiTailStateRef.current = nextRsiState;
+        latestRsiRef.current = nextLatestRsi;
+        macdTailStateRef.current = nextMacdState;
+        latestMacdRef.current = nextLatestMacd;
+        if (nextMacdPointsFull !== null) {
+          macdPointsRef.current = nextMacdPointsFull;
+        } else {
+          for (const item of appendedMacdPoints) {
+            if (item.replaceLast && macdPointsRef.current.length > 0) {
+              macdPointsRef.current[macdPointsRef.current.length - 1] = item.pt;
+            } else {
+              macdPointsRef.current.push(item.pt);
+            }
+          }
+        }
+        ema9TailStateRef.current = nextEma9State;
+        ema20TailStateRef.current = nextEma20State;
+        sma50TailStateRef.current = nextSma50State;
+        vwapTailStateRef.current = nextVwapState;
+        lastIncrementalBarsRef.current = maSteppedCleanly ? sanitizedBars : null;
+        if (showStudies && !isCrosshairActiveRef.current) {
+          if (rsiValueRef.current) {
+            rsiValueRef.current.textContent = formatRsiValue(nextLatestRsi);
+          }
+          if (macdValueRef.current) {
+            macdValueRef.current.textContent = nextLatestMacd
+              ? formatMacdValues(nextLatestMacd.macd, nextLatestMacd.signal, nextLatestMacd.histogram)
+              : '—';
+          }
+        }
+        if (!isCrosshairActiveRef.current && ohlcvRef.current) {
+          ohlcvRef.current.textContent = formatOhlcvLine(
+            latest.open,
+            latest.high,
+            latest.low,
+            latest.close,
+            latest.volume,
+          );
+        }
+        return;
+      }
+    }
+
+    lastIncrementalBarsRef.current = null;
     const candleData: CandlestickData<UTCTimestamp>[] = new Array(sanitizedBars.length);
     const volumeData: HistogramData<UTCTimestamp>[] = new Array(sanitizedBars.length);
     const workingBars: CandleBar[] = new Array(sanitizedBars.length);
@@ -1197,10 +1509,6 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       };
     }
 
-    const contextKey = `${symbol}:${timeframeId}:${interval}:${bounds}:${showStudies ? '1' : '0'}`;
-    const isSameContext = fittedContextKeyRef.current === contextKey;
-    const prevBars = isSameContext ? barsRef.current : [];
-    const prevBarsLen = prevBars.length;
     const prevFirstBarTimeSec = prevBarsLen > 0 ? prevBars[0]!.timeSec : null;
     const curRangeBeforeSetData =
       isSameContext && prevBarsLen > 0 ? chart.timeScale().getVisibleLogicalRange() : null;
@@ -1357,6 +1665,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       ema20TailStateRef.current = null;
       sma50TailStateRef.current = null;
       vwapTailStateRef.current = null;
+      maHydratedKeyRef.current = '';
       suppressRangeInteractionRef.current = true;
       try {
         if (ema9SeriesRef.current) {
@@ -1378,6 +1687,20 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       } finally {
         suppressRangeInteractionRef.current = false;
       }
+      return;
+    }
+
+    const maKey = `${timeframeId}:${interval}`;
+    if (
+      lastIncrementalBarsRef.current === sanitizedBars &&
+      maHydratedKeyRef.current === maKey &&
+      ema9SeriesRef.current !== null &&
+      ema20SeriesRef.current !== null &&
+      ema9TailStateRef.current !== null &&
+      ema20TailStateRef.current !== null &&
+      (isHigherTimeframe(timeframeId, interval) || vwapTailStateRef.current !== null) &&
+      (barsRef.current.length < 50 || sma50TailStateRef.current !== null)
+    ) {
       return;
     }
 
@@ -1487,6 +1810,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
         vwapSeries.setData([]);
         vwapSeries.applyOptions({ visible: false });
       }
+      maHydratedKeyRef.current = maKey;
     } finally {
       suppressRangeInteractionRef.current = false;
     }

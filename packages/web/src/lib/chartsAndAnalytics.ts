@@ -58,6 +58,33 @@ export interface ChartsCandlesResponse {
  */
 export function sanitizeCandleBars(rawBars: readonly CandleBar[]): CandleBar[] {
   if (rawBars.length === 0) return [];
+  let alreadyClean = true;
+  let prevTimeSec = 0;
+  for (let i = 0; i < rawBars.length; i++) {
+    const b = rawBars[i]!;
+    const t = b.timeSec;
+    if (
+      !Number.isInteger(t) ||
+      t <= prevTimeSec ||
+      !Number.isFinite(b.open) ||
+      !Number.isFinite(b.high) ||
+      !Number.isFinite(b.low) ||
+      !Number.isFinite(b.close) ||
+      b.high < b.open ||
+      b.high < b.close ||
+      b.low > b.open ||
+      b.low > b.close ||
+      !Number.isFinite(b.volume) ||
+      b.volume < 0
+    ) {
+      alreadyClean = false;
+      break;
+    }
+    prevTimeSec = t;
+  }
+  if (alreadyClean) {
+    return rawBars as CandleBar[];
+  }
   const byTime = new Map<number, CandleBar>();
   for (const b of rawBars) {
     const timeSec = Math.floor(b.timeSec);

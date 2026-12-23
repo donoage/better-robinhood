@@ -14,6 +14,7 @@ import {
   computeRsiWithTailState,
   computeSma,
   computeSmaWithTailState,
+  sanitizeCandleBars,
   stepEmaTail,
   stepMacdTail,
   stepRsiTail,
@@ -493,5 +494,28 @@ describe('Round-2 P1 #5: computePreservedLogicalRangeAfterSetData (TosChartTile 
     const multiTileSrc = readFileSync(resolve(libDir, '..', 'components', 'MultiChartTile.tsx'), 'utf8');
     expect(tosTileSrc).toContain('computePreservedLogicalRangeAfterSetData');
     expect(multiTileSrc).toContain('computePreservedLogicalRangeAfterSetData');
+  });
+
+  it('sanitizeCandleBars O(N) fast path returns clean ascending input verbatim and falls back on dirty inputs', () => {
+    const clean: CandleBar[] = [
+      { timeSec: 1_700_000_000, open: 100, high: 102, low: 99, close: 101, volume: 1000 },
+      { timeSec: 1_700_000_060, open: 101, high: 103, low: 100.5, close: 102.5, volume: 0 },
+      { timeSec: 1_700_000_120, open: 102.5, high: 102.5, low: 101, close: 101.5, volume: 550 },
+    ];
+    expect(sanitizeCandleBars(clean)).toBe(clean);
+
+    // Dirty cases: unsorted, duplicate timestamp, fractional timeSec, invalid OHLC bounds, negative volume
+    const dirty: CandleBar[] = [
+      { timeSec: 1_700_000_120.7, open: 102, high: 100, low: 104, close: 101, volume: -5 },
+      { timeSec: 1_700_000_060, open: 100, high: 101, low: 99, close: 100.5, volume: 200 },
+      { timeSec: 1_700_000_060, open: 100, high: 103, low: 99, close: 102, volume: 300 },
+      { timeSec: 0, open: 100, high: 101, low: 99, close: 100, volume: 10 },
+    ];
+    const sanitized = sanitizeCandleBars(dirty);
+    expect(sanitized).not.toBe(dirty);
+    expect(sanitized).toEqual([
+      { timeSec: 1_700_000_060, open: 100, high: 103, low: 99, close: 102, volume: 300 },
+      { timeSec: 1_700_000_120, open: 102, high: 102, low: 101, close: 101, volume: 0 },
+    ]);
   });
 });

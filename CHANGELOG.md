@@ -2,6 +2,13 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.25] — 2026-12-23
+
+- Cut main web entry bundle size by **41.5%** (`692.57 kB` → `405.14 kB`, zero Vite >500 kB warnings) by lazy-loading `TradeLadder` (with hover/focus preloading and retryable error boundary), `RiskSettingsPopover`, and `WorkspacePresetsPopover`, and splitting `@better-robinhood/shared` and Desk holdings into parallel vendor/feature chunks.
+- Add incremental 1–3 bar chart tail updates (`MultiChartTile`, `TosChartTile`) and an `O(N)` clean-ascending fast path in `sanitizeCandleBars` so 5s/10s intraday candle polls step candles, volume, and indicators (`VWAP`, `EMA`, `SMA`, `RSI`, `MACD`) via `.update()` instead of full-series `.setData()` resets.
+- Speed up BFF hot paths and WebSocket fanout: cache prepared `SqliteLedger` watchlist/UI-preference statements and merged watchlist symbols; reuse warm in-memory candle coverage on TTL refresh with `ORDER BY time_sec DESC LIMIT` PG reads and `O(K)` tail-merging in `mergeCandleBars`; index `marketPulse` and fast-trigger lookups; and diff published option/equity quotes before broadcasting `QUOTE_DELTA` frames (with freshness-only heartbeats and stable `activeChain` references on quiet ticks).
+- Eliminate idle 1.5s React re-renders and improve 60fps drag smoothness: isolate `TopBar` freshness updates in `FreshnessStore`, scope `TosWorkspace.requiredIntervals` strictly to `linkedSymbol` pods, pre-group pod positions/options in `O(N)`, stabilize `HoldingsPanel` → `WatchlistPane` maps and narrow working-order chain comparisons, inline `O(1)` breakeven math in `QuickTicket`, and `requestAnimationFrame`-coalesce splitter drags.
+
 ## [0.2.24] — 2026-12-23
 
 - Add dedicated full-screen **Charts** workspace (`Alt+3`, lazy-loaded) featuring multi-tab chart workspaces, laid-out inline timeframe pills (`1m`–`1w`), `Candles`/`Hollow`/`Heikin-Ashi`/`Area` styles, native `lightweight-charts` v5 multi-pane indicators (`VWAP`, `EMA 9/20/50/200`, `SMA 50`, `Bollinger Bands`, `Est. CVD (OHLCV)`, `RSI`, `MACD`), live candle countdown, and full Dark + Warm Paper Light theme parity.

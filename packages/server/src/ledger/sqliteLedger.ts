@@ -235,6 +235,9 @@ export class SqliteLedger {
   private cachedReconcilingOrders: LocalOrderRecord[] | null = null;
   private readonly cachedRecentOrdersByKey = new Map<string, LocalOrderRecord[]>();
   private readonly cachedDailyNotionalByKey = new Map<string, number>();
+  private cachedWatchlistOverrides: { added: string[]; removed: string[]; updatedAtMs: number } | null = null;
+  private watchlistOverridesVersion = 0;
+  private cachedUiPreferences: { preferences: Record<string, unknown>; updatedAtMs: number } | null = null;
 
   private readonly stmtFindArmedTriggers: StatementSync;
   private readonly stmtFindTriggeredTriggers: StatementSync;
@@ -245,6 +248,10 @@ export class SqliteLedger {
   private readonly stmtListTriggersAll: StatementSync;
   private readonly stmtDailyNotionalByAcct: StatementSync;
   private readonly stmtDailyNotionalAll: StatementSync;
+  private readonly stmtGetWatchlistOverrides: StatementSync;
+  private readonly stmtSaveWatchlistOverrides: StatementSync;
+  private readonly stmtGetUiPreferences: StatementSync;
+  private readonly stmtSaveUiPreferences: StatementSync;
 
   constructor(dbPath?: string) {
     this.dbPath = dbPath ?? join(DEFAULT_DATA_DIR, 'cockpit.sqlite');
@@ -283,6 +290,27 @@ export class SqliteLedger {
       `SELECT id, action, quantity, filled_quantity, limit_price_sub_cents, multiplier, opening_exposure_cents, state
        FROM orders
        WHERE created_at_ms >= ? AND (position_effect = 'open' OR opening_exposure_cents > 0)`,
+    );
+    this.stmtGetWatchlistOverrides = this.db.prepare(
+      'SELECT added_json, removed_json, updated_at_ms FROM watchlist_overrides WHERE id = 1',
+    );
+    this.stmtSaveWatchlistOverrides = this.db.prepare(
+      `INSERT INTO watchlist_overrides (id, added_json, removed_json, updated_at_ms)
+       VALUES (1, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         added_json = excluded.added_json,
+         removed_json = excluded.removed_json,
+         updated_at_ms = excluded.updated_at_ms`,
+    );
+    this.stmtGetUiPreferences = this.db.prepare(
+      'SELECT prefs_json, updated_at_ms FROM ui_preferences WHERE id = 1',
+    );
+    this.stmtSaveUiPreferences = this.db.prepare(
+      `INSERT INTO ui_preferences (id, prefs_json, updated_at_ms)
+       VALUES (1, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         prefs_json = excluded.prefs_json,
+         updated_at_ms = excluded.updated_at_ms`,
     );
     if (this.dbPath !== ':memory:') {
       for (const path of [this.dbPath, `${this.dbPath}-wal`, `${this.dbPath}-shm`]) {
@@ -509,6 +537,9 @@ export class SqliteLedger {
         return result;
       } catch (err) {
         this.cachedRiskPolicy = null;
+        this.cachedWatchlistOverrides = null;
+        this.watchlistOverridesVersion += 1;
+        this.cachedUiPreferences = null;
         this.invalidateOrderCaches();
         this.invalidateTriggerCaches();
         try {
@@ -530,6 +561,9 @@ export class SqliteLedger {
       return result;
     } catch (err) {
       this.cachedRiskPolicy = null;
+      this.cachedWatchlistOverrides = null;
+      this.watchlistOverridesVersion += 1;
+      this.cachedUiPreferences = null;
       this.invalidateOrderCaches();
       this.invalidateTriggerCaches();
       try {
@@ -1651,11 +1685,23 @@ export class SqliteLedger {
   // Persistent User Watchlist Overrides (Add / Remove Tickers)
   // -------------------------------------------------------------------------
 
+  getWatchlistOverridesVersion(): number {
+    return this.watchlistOverridesVersion;
+  }
+
   getWatchlistOverridesWithMeta(): { added: string[]; removed: string[]; updatedAtMs: number } {
-    const row = this.db
-      .prepare('SELECT added_json, removed_json, updated_at_ms FROM watchlist_overrides WHERE id = 1')
-      .get() as { added_json?: string; removed_json?: string; updated_at_ms?: number | bigint } | undefined;
+    if (this.cachedWatchlistOverrides !== null) {
+      return {
+        added: [...this.cachedWatchlistOverrides.added],
+        removed: [...this.cachedWatchlistOverrides.removed],
+        updatedAtMs: this.cachedWatchlistOverrides.updatedAtMs,
+      };
+    }
+    const row = this.stmtGetWatchlistOverrides.get() as
+      | { added_json?: string; removed_json?: string; updated_at_ms?: number | bigint }
+      | undefined;
     if (!row) {
+      this.cachedWatchlistOverrides = { added: [], removed: [], updatedAtMs: 0 };
       return { added: [], removed: [], updatedAtMs: 0 };
     }
     const parseList = (raw?: string): string[] => {
@@ -1671,10 +1717,16 @@ export class SqliteLedger {
       }
     };
     const ts = Number(row.updated_at_ms ?? 0);
-    return {
+    const parsed = {
       added: parseList(row.added_json),
       removed: parseList(row.removed_json),
       updatedAtMs: Number.isFinite(ts) ? ts : 0,
+    };
+    this.cachedWatchlistOverrides = parsed;
+    return {
+      added: [...parsed.added],
+      removed: [...parsed.removed],
+      updatedAtMs: parsed.updatedAtMs,
     };
   }
 
@@ -1688,17 +1740,14 @@ export class SqliteLedger {
     removed: string[],
     nowMs: number,
   ): { added: string[]; removed: string[] } {
-    this.db
-      .prepare(
-        `INSERT INTO watchlist_overrides (id, added_json, removed_json, updated_at_ms)
-         VALUES (1, ?, ?, ?)
-         ON CONFLICT(id) DO UPDATE SET
-           added_json = excluded.added_json,
-           removed_json = excluded.removed_json,
-           updated_at_ms = excluded.updated_at_ms`,
-      )
-      .run(JSON.stringify(added), JSON.stringify(removed), nowMs);
-    return { added, removed };
+    this.stmtSaveWatchlistOverrides.run(JSON.stringify(added), JSON.stringify(removed), nowMs);
+    this.cachedWatchlistOverrides = {
+      added: [...added],
+      removed: [...removed],
+      updatedAtMs: nowMs,
+    };
+    this.watchlistOverridesVersion += 1;
+    return { added: [...added], removed: [...removed] };
   }
 
   setWatchlistOverrides(
@@ -1743,24 +1792,36 @@ export class SqliteLedger {
   // -------------------------------------------------------------------------
 
   getUiPreferencesWithMeta(): { preferences: Record<string, unknown>; updatedAtMs: number } {
-    const row = this.db
-      .prepare('SELECT prefs_json, updated_at_ms FROM ui_preferences WHERE id = 1')
-      .get() as { prefs_json?: string; updated_at_ms?: number | bigint } | undefined;
+    if (this.cachedUiPreferences !== null) {
+      return {
+        preferences: { ...this.cachedUiPreferences.preferences },
+        updatedAtMs: this.cachedUiPreferences.updatedAtMs,
+      };
+    }
+    const row = this.stmtGetUiPreferences.get() as
+      | { prefs_json?: string; updated_at_ms?: number | bigint }
+      | undefined;
     if (!row) {
+      this.cachedUiPreferences = { preferences: {}, updatedAtMs: 0 };
       return { preferences: {}, updatedAtMs: 0 };
     }
     const ts = Number(row.updated_at_ms ?? 0);
     const updatedAtMs = Number.isFinite(ts) ? ts : 0;
     if (!row.prefs_json) {
+      this.cachedUiPreferences = { preferences: {}, updatedAtMs };
       return { preferences: {}, updatedAtMs };
     }
     try {
       const parsed: unknown = JSON.parse(row.prefs_json);
       if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return { preferences: parsed as Record<string, unknown>, updatedAtMs };
+        const prefs = parsed as Record<string, unknown>;
+        this.cachedUiPreferences = { preferences: { ...prefs }, updatedAtMs };
+        return { preferences: { ...prefs }, updatedAtMs };
       }
+      this.cachedUiPreferences = { preferences: {}, updatedAtMs };
       return { preferences: {}, updatedAtMs };
     } catch {
+      this.cachedUiPreferences = { preferences: {}, updatedAtMs };
       return { preferences: {}, updatedAtMs };
     }
   }
@@ -1778,15 +1839,8 @@ export class SqliteLedger {
         if (value === undefined) continue;
         merged[key] = value;
       }
-      this.db
-        .prepare(
-          `INSERT INTO ui_preferences (id, prefs_json, updated_at_ms)
-           VALUES (1, ?, ?)
-           ON CONFLICT(id) DO UPDATE SET
-             prefs_json = excluded.prefs_json,
-             updated_at_ms = excluded.updated_at_ms`,
-        )
-        .run(JSON.stringify(merged), nowMs);
+      this.stmtSaveUiPreferences.run(JSON.stringify(merged), nowMs);
+      this.cachedUiPreferences = { preferences: { ...merged }, updatedAtMs: nowMs };
       return merged;
     });
   }

@@ -28,7 +28,6 @@ import {
   isIncomingChainRadiusSatisfied,
 } from './lib/chainSyncHelpers';
 import { ChainPanel } from './components/ChainPanel';
-import { TradeLadder } from './components/TradeLadder';
 import type { EquityTicketHandle } from './components/EquityTicket';
 import {
   HoldingsPanel,
@@ -50,7 +49,7 @@ import {
   type LoadedTicketSelection,
   type StrikeRadius,
 } from './components/StrikeLadder';
-import { TopBar, type ThemeMode, type WorkspaceView } from './components/TopBar';
+import { TopBar, type FreshnessStore, type ThemeMode, type WorkspaceView } from './components/TopBar';
 import {
   mergeFresherQuotesIntoIncomingSnapshot,
   useCockpitWebSocket,
@@ -109,6 +108,12 @@ const PriceTriggerPopover = React.lazy(() =>
 const RollPositionModal = React.lazy(() =>
   import('./components/RollPositionModal').then((m) => ({ default: m.RollPositionModal })),
 );
+const loadTradeLadder = () => import('./components/TradeLadder');
+const preloadTradeLadder = () => {
+  void loadTradeLadder().catch(() => {});
+};
+const createLazyTradeLadder = () =>
+  React.lazy(() => loadTradeLadder().then((m) => ({ default: m.TradeLadder })));
 const EquityTicket = React.lazy(() =>
   import('./components/EquityTicket').then((m) => ({ default: m.EquityTicket })),
 );
@@ -361,6 +366,19 @@ export const App: React.FC = () => {
     }
     return 'chain';
   });
+  const [hasMountedLadder, setHasMountedLadder] = useState<boolean>(
+    () => leftPaneView === 'ladder',
+  );
+  const [ladderRetryNonce, setLadderRetryNonce] = useState<number>(0);
+  const LazyTradeLadder = useMemo(() => {
+    void ladderRetryNonce;
+    return createLazyTradeLadder();
+  }, [ladderRetryNonce]);
+  useEffect(() => {
+    if (leftPaneView === 'ladder') {
+      setHasMountedLadder(true);
+    }
+  }, [leftPaneView]);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState<boolean>(false);
   const [deskChartPct, setDeskChartPct] = useState<number>(() => {
     try {
@@ -2691,6 +2709,9 @@ export const App: React.FC = () => {
 
   const handleChangeLeftPaneView = useCallback(
     (next: 'chain' | 'ladder') => {
+      if (next === 'ladder') {
+        setHasMountedLadder(true);
+      }
       setLeftPaneView(next);
       try {
         window.localStorage.setItem(LEFT_PANE_VIEW_STORAGE_KEY, next);
@@ -3008,6 +3029,29 @@ export const App: React.FC = () => {
     [persistPreferences, pushToast],
   );
 
+  const freshnessListenersRef = useRef<Set<() => void>>(new Set());
+  const freshnessLastPollMsRef = useRef<number>(0);
+  const freshnessStore = useMemo<FreshnessStore>(
+    () => ({
+      getLastPollSuccessMs: () => freshnessLastPollMsRef.current,
+      subscribe: (listener) => {
+        freshnessListenersRef.current.add(listener);
+        return () => {
+          freshnessListenersRef.current.delete(listener);
+        };
+      },
+    }),
+    [],
+  );
+  const latestFreshnessPollMs =
+    snapshot?.lastQuotePollSuccessMs ?? snapshot?.lastPollSuccessMs ?? 0;
+  freshnessLastPollMsRef.current = latestFreshnessPollMs;
+  useEffect(() => {
+    for (const listener of freshnessListenersRef.current) {
+      listener();
+    }
+  }, [latestFreshnessPollMs]);
+
   const selectedContractLevelsRef = useRef<{
     label: string;
     strikePrice: number;
@@ -3241,6 +3285,7 @@ export const App: React.FC = () => {
       {/* 46px Flat Matte Top Status & Safety Bar */}
       <TopBar
         snapshot={snapshot}
+        freshnessStore={freshnessStore}
         wsStatus={wsStatus}
         workspaceView={workspaceView}
         themeMode={themeMode}
@@ -3448,36 +3493,52 @@ export const App: React.FC = () => {
                   : 'min-[1100px]:w-[456px] min-[1280px]:w-[480px] min-[1440px]:w-[508px] min-[1800px]:w-[544px]'
               } ${compactTab === 'chain' ? 'block' : 'hidden min-[1100px]:block'}`}
             >
-              {/* Keep both ChainPanel and TradeLadder mounted so Chain <-> Ladder switching is instant (zero lazy-load/remount delay); inactive pane skips re-renders via isActive */}
-              <div
-                className={leftPaneView === 'ladder' ? 'h-full w-full' : 'hidden'}
-                aria-hidden={leftPaneView !== 'ladder'}
-              >
-                <TradeLadder
-                  isActive={leftPaneView === 'ladder'}
-                  snapshot={snapshot}
-                  quote={liveSelectedQuote}
-                  siblingQuote={siblingQuote}
-                  position={selectedPosition}
-                  quantity={ticketQty}
-                  safetyMode={safetyMode}
-                  isFrozenQuotes={isFrozenQuotes}
-                  isLiveMode={isLiveMode}
-                  smartFastPace={smartFastPace}
-                  smartFallbackToMarket={smartFallbackToMarket}
-                  onChangeQuantity={setTicketQty}
-                  onFlipCallPut={handleFlipCallPut}
-                  onSubmitOrder={handleSubmitOrder}
-                  onWalkOrder={handleWalkOrder}
-                  onCancelOrder={handleCancelOrder}
-                  onFlattenPosition={handleFlattenPosition}
-                  onCreatePriceTrigger={handleCreatePriceTrigger}
-                  onCancelPriceTrigger={handleCancelPriceTrigger}
-                  onMovePriceTrigger={handleMovePriceTrigger}
-                  onToggleTradingMode={handleToggleTradingMode}
-                  onSwitchToChain={handleSwitchLeftPaneToChain}
-                />
-              </div>
+              {/* Lazily mount TradeLadder on first switch to Ladder (preloaded on hover/focus), then keep mounted for instant Chain <-> Ladder toggling */}
+              {(hasMountedLadder || leftPaneView === 'ladder') && (
+                <div
+                  className={leftPaneView === 'ladder' ? 'h-full w-full' : 'hidden'}
+                  aria-hidden={leftPaneView !== 'ladder'}
+                >
+                  <LazyBladeErrorBoundary
+                    key={ladderRetryNonce}
+                    onFallbackToChain={handleSwitchLeftPaneToChain}
+                    onRetry={() => setLadderRetryNonce((n) => n + 1)}
+                  >
+                    <Suspense
+                      fallback={
+                        <div className="h-full w-full rounded-xl cockpit-panel flex items-center justify-center text-xs text-[#9BA1AE]">
+                          Loading Price Ladder…
+                        </div>
+                      }
+                    >
+                      <LazyTradeLadder
+                        isActive={leftPaneView === 'ladder'}
+                        snapshot={snapshot}
+                        quote={liveSelectedQuote}
+                        siblingQuote={siblingQuote}
+                        position={selectedPosition}
+                        quantity={ticketQty}
+                        safetyMode={safetyMode}
+                        isFrozenQuotes={isFrozenQuotes}
+                        isLiveMode={isLiveMode}
+                        smartFastPace={smartFastPace}
+                        smartFallbackToMarket={smartFallbackToMarket}
+                        onChangeQuantity={setTicketQty}
+                        onFlipCallPut={handleFlipCallPut}
+                        onSubmitOrder={handleSubmitOrder}
+                        onWalkOrder={handleWalkOrder}
+                        onCancelOrder={handleCancelOrder}
+                        onFlattenPosition={handleFlattenPosition}
+                        onCreatePriceTrigger={handleCreatePriceTrigger}
+                        onCancelPriceTrigger={handleCancelPriceTrigger}
+                        onMovePriceTrigger={handleMovePriceTrigger}
+                        onToggleTradingMode={handleToggleTradingMode}
+                        onSwitchToChain={handleSwitchLeftPaneToChain}
+                      />
+                    </Suspense>
+                  </LazyBladeErrorBoundary>
+                </div>
+              )}
               <div
                 className={leftPaneView === 'chain' ? 'h-full w-full' : 'hidden'}
                 aria-hidden={leftPaneView !== 'chain'}
@@ -3512,6 +3573,7 @@ export const App: React.FC = () => {
                   onFlattenAllPositions={handleRequestFlattenAll}
                   onFlattenContract={handleFlattenContract}
                   onSwitchToLadder={handleSwitchLeftPaneToLadder}
+                  onPreloadLadder={preloadTradeLadder}
                 />
               </div>
             </div>

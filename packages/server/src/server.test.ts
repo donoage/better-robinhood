@@ -5,7 +5,12 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { FakeRobinhoodMcpServer } from '@better-robinhood/fake-mcp';
 import Fastify from 'fastify';
-import { createApp, SESSION_COOKIE_NAME } from './api/createApp.js';
+import {
+  applyActiveChainOptionQuotesPure,
+  createApp,
+  isOptionQuoteDataEqual,
+  SESSION_COOKIE_NAME,
+} from './api/createApp.js';
 import {
   isMarketOpenForChartBounds,
   isTodayRthEntryFresh,
@@ -8811,5 +8816,157 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       await ctx.close();
       await mcp.stop();
     }
+  });
+
+  it('mergeCandleBars tail-merge fast path handles overlaps, gaps, maxBars cap, and unsorted fallback identically', () => {
+    const mk = (timeSec: number, close: number) => ({
+      timeSec,
+      open: close - 0.5,
+      high: close + 0.5,
+      low: close - 1,
+      close,
+      volume: 100,
+    });
+
+    // Pure tail overlap + append + maxBars trim
+    const existing = [mk(100, 10), mk(200, 11), mk(300, 12), mk(400, 13)];
+    const incoming = [mk(300, 12.5), mk(400, 13.5), mk(500, 14)];
+    const merged = mergeCandleBars(existing, incoming, 4);
+    expect(merged.map((b) => [b.timeSec, b.close])).toEqual([
+      [200, 11],
+      [300, 12.5],
+      [400, 13.5],
+      [500, 14],
+    ]);
+
+    // Gap preservation inside overlap region (existing has 350 not present in incoming)
+    const existingWithGap = [mk(100, 10), mk(300, 12), mk(350, 12.2), mk(400, 13)];
+    const incomingGap = [mk(300, 12.1), mk(400, 13.1), mk(500, 14.1)];
+    const mergedGap = mergeCandleBars(existingWithGap, incomingGap, 10);
+    expect(mergedGap.map((b) => [b.timeSec, b.close])).toEqual([
+      [100, 10],
+      [300, 12.1],
+      [350, 12.2],
+      [400, 13.1],
+      [500, 14.1],
+    ]);
+
+    // Unsorted existing falls back cleanly to Map + sort
+    const unsorted = [mk(400, 13), mk(100, 10), mk(300, 12)];
+    const mergedFallback = mergeCandleBars(unsorted, [mk(300, 12.9), mk(500, 15)], 10);
+    expect(mergedFallback.map((b) => [b.timeSec, b.close])).toEqual([
+      [100, 10],
+      [300, 12.9],
+      [400, 13],
+      [500, 15],
+    ]);
+  });
+
+  it('SqliteLedger.getWatchlistOverrides caches reads, isolates returned copies, and invalidates on mutations', () => {
+    const ledger = new SqliteLedger(':memory:');
+    try {
+      const v0 = ledger.getWatchlistOverridesVersion();
+      const first = ledger.getWatchlistOverrides();
+      expect(first).toEqual({ added: [], removed: [] });
+
+      // Mutating caller-returned arrays must not pollute the internal cache
+      first.added.push('MUTATED');
+      expect(ledger.getWatchlistOverrides()).toEqual({ added: [], removed: [] });
+
+      ledger.addWatchlistSymbol('pltr', 1_000);
+      expect(ledger.getWatchlistOverridesVersion()).toBeGreaterThan(v0);
+      expect(ledger.getWatchlistOverridesWithMeta()).toEqual({
+        added: ['PLTR'],
+        removed: [],
+        updatedAtMs: 1_000,
+      });
+
+      ledger.removeWatchlistSymbol('spy', 2_000);
+      expect(ledger.getWatchlistOverridesWithMeta()).toEqual({
+        added: ['PLTR'],
+        removed: ['SPY'],
+        updatedAtMs: 2_000,
+      });
+
+      ledger.setWatchlistOverrides(['msft', 'meta'], ['iwm'], 3_000);
+      expect(ledger.getWatchlistOverridesWithMeta()).toEqual({
+        added: ['MSFT', 'META'],
+        removed: ['IWM'],
+        updatedAtMs: 3_000,
+      });
+    } finally {
+      ledger.close();
+    }
+  });
+
+  it('applyActiveChainOptionQuotesPure preserves activeChain identity on quoteAsOfMs-only no-ops and updates on real changes', () => {
+    const baseCall = {
+      optionId: 'opt-c-600',
+      chainId: 'chain-spy',
+      symbol: 'SPY',
+      expirationDate: '2026-12-24',
+      strikeSubCents: 6_000_000,
+      optionType: 'call' as const,
+      multiplier: 100,
+      minTicks: { belowTickSubCents: 100, aboveTickSubCents: 100, cutoffPriceSubCents: 30_000 },
+      bidSubCents: 21_000,
+      askSubCents: 21_500,
+      markSubCents: 21_250,
+      lastTradeSubCents: 21_200,
+      priorCloseSubCents: 20_000,
+      delta: 0.51,
+      gamma: 0.04,
+      theta: -0.12,
+      vega: 0.09,
+      impliedVolatility: 0.18,
+      openInterest: 1500,
+      volume: 420,
+      quoteAsOfMs: 10_000,
+    };
+    const chain = {
+      symbol: 'SPY',
+      chainId: 'chain-spy',
+      underlyingPriceSubCents: 6_000_000,
+      underlyingChangePct: 0.42,
+      underlyingSparkline: [599, 600],
+      expirations: ['2026-12-24'],
+      selectedExpiration: '2026-12-24',
+      strikes: [
+        {
+          strikeSubCents: 6_000_000,
+          call: baseCall,
+          put: null,
+          heldCallQty: 2,
+          heldPutQty: 0,
+        },
+      ],
+      asOfMs: 10_000,
+    };
+
+    // Quote identical in every field except quoteAsOfMs -> NO-OP (exact same chain reference)
+    const sameDataQuote = { ...baseCall, quoteAsOfMs: 25_000 };
+    expect(isOptionQuoteDataEqual(baseCall, sameDataQuote)).toBe(true);
+    const noopRes = applyActiveChainOptionQuotesPure(
+      chain,
+      new Map([[baseCall.optionId, sameDataQuote]]),
+      new Map([[baseCall.optionId, 2]]),
+      25_000,
+    );
+    expect(noopRes.changed).toBe(false);
+    expect(noopRes.nextChain).toBe(chain);
+
+    // Real bid/mark change -> clones chain with updated quote & asOfMs
+    const updatedQuote = { ...baseCall, bidSubCents: 21_100, markSubCents: 21_300, quoteAsOfMs: 30_000 };
+    expect(isOptionQuoteDataEqual(baseCall, updatedQuote)).toBe(false);
+    const changedRes = applyActiveChainOptionQuotesPure(
+      chain,
+      new Map([[baseCall.optionId, updatedQuote]]),
+      new Map([[baseCall.optionId, 2]]),
+      30_000,
+    );
+    expect(changedRes.changed).toBe(true);
+    expect(changedRes.nextChain).not.toBe(chain);
+    expect(changedRes.nextChain.asOfMs).toBe(30_000);
+    expect(changedRes.nextChain.strikes[0]?.call?.bidSubCents).toBe(21_100);
   });
 });

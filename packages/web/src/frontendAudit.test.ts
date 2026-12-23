@@ -694,7 +694,8 @@ describe('UI modal & ticket audit regressions (Findings #24, #25, #29)', () => {
     const tosSrc = readFileSync(resolve(srcDir, 'components', 'TosWorkspace.tsx'), 'utf8');
     expect(tosSrc).toContain('handlePodChangeSymbol');
     expect(tosSrc).toContain('const shouldUpdate = i === idx || (targetGroup > 0 && p.linkGroup === targetGroup);');
-    expect(tosSrc).toContain('normalizeSymbol(q.symbol) === podSym');
+    expect(tosSrc).toContain('const podHeld = positionsBySym.get(podSym)');
+    expect(tosSrc).toContain('const podOptions = optionsBySym.get(podSym)');
   });
 
   it('Round-2 P1 #1: dispatchUnlockReconciling routes eq:<SYMBOL> to unlockEquitySymbol and optionIds to unlockReconciling', async () => {

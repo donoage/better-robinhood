@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { BetterRobinhoodMark } from './BrandMark';
 import {
   formatCentsDisplay,
@@ -57,17 +57,81 @@ import {
   isDesktopAlertsSupported,
   toggleDesktopAlerts,
 } from '../utils/desktopNotify';
-import { RiskSettingsPopover } from './RiskSettingsPopover';
 import { TickerLogo } from './TickerLogo';
-import { WorkspacePresetsPopover } from './WorkspacePresetsPopover';
 import type { HotkeyOverrides } from '../lib/hotkeyConfig';
 import type { WorkspaceLayoutSnapshot, WorkspacePreset } from '../lib/workspacePresets';
+
+const createLazyRiskSettingsPopover = () =>
+  React.lazy(() =>
+    import('./RiskSettingsPopover').then((m) => ({ default: m.RiskSettingsPopover })),
+  );
+const createLazyWorkspacePresetsPopover = () =>
+  React.lazy(() =>
+    import('./WorkspacePresetsPopover').then((m) => ({ default: m.WorkspacePresetsPopover })),
+  );
+
+class PopoverErrorBoundary extends React.Component<
+  {
+    label: string;
+    onRetry: () => void;
+    onClose: () => void;
+    children: React.ReactNode;
+  },
+  { hasError: boolean }
+> {
+  override state = { hasError: false };
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+  override componentDidCatch(): void {
+    // Prevent a failed lazy popover chunk from crashing the live trading cockpit
+  }
+  override render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          role="dialog"
+          aria-label={this.props.label}
+          className="animate-mode-pop absolute right-0 top-[38px] z-50 w-[260px] rounded-[6px] cockpit-elevated border border-white/[0.08] shadow-2xl p-3 text-xs space-y-2"
+        >
+          <div className="text-[#FFA9A3] font-medium">{this.props.label} failed to load.</div>
+          <div className="flex items-center justify-end gap-1.5">
+            <button
+              type="button"
+              onClick={this.props.onClose}
+              className="px-2 py-1 rounded bg-white/[0.08] hover:bg-white/[0.14] text-[#C4C9D4]"
+            >
+              Close
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                this.setState({ hasError: false });
+                this.props.onRetry();
+              }}
+              className="px-2 py-1 rounded bg-[#26A69A] text-[#141517] font-semibold"
+            >
+              Retry
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 export type WorkspaceView = 'desk' | 'tos' | 'chart';
 export type ThemeMode = 'dark' | 'paper';
 
+export interface FreshnessStore {
+  getLastPollSuccessMs: () => number;
+  subscribe: (listener: () => void) => () => void;
+}
+
 export interface TopBarProps {
   snapshot: CockpitSnapshot | null;
+  freshnessStore?: FreshnessStore;
   wsStatus: 'connecting' | 'open' | 'reconnecting' | 'closed';
   workspaceView: WorkspaceView;
   themeMode?: ThemeMode;
@@ -117,15 +181,24 @@ export interface TopBarProps {
 
 /* ==================== Isolated 1Hz Freshness Leaves ==================== */
 
+const NOOP_SUBSCRIBE = () => () => {};
+
 const FreshnessTicker: React.FC<{
   lastPollSuccessMs: number;
+  freshnessStore?: FreshnessStore;
   staleMs: number;
   frozenMs: number;
   variant?: 'compact' | 'detail';
   className?: string;
-}> = React.memo(({ lastPollSuccessMs, staleMs, frozenMs, variant = 'compact', className = '' }) => {
+}> = React.memo(({ lastPollSuccessMs, freshnessStore, staleMs, frozenMs, variant = 'compact', className = '' }) => {
+  const subscribedPollMs = useSyncExternalStore(
+    freshnessStore ? freshnessStore.subscribe : NOOP_SUBSCRIBE,
+    freshnessStore ? freshnessStore.getLastPollSuccessMs : () => lastPollSuccessMs,
+    freshnessStore ? freshnessStore.getLastPollSuccessMs : () => lastPollSuccessMs,
+  );
+  const effectiveLastPollSuccessMs = freshnessStore ? subscribedPollMs : lastPollSuccessMs;
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
-  const hasPoll = lastPollSuccessMs > 0;
+  const hasPoll = effectiveLastPollSuccessMs > 0;
 
   useEffect(() => {
     if (!hasPoll) return;
@@ -167,7 +240,7 @@ const FreshnessTicker: React.FC<{
     };
   }, [hasPoll]);
 
-  const freshness = computeFreshness(lastPollSuccessMs, nowMs, staleMs, frozenMs);
+  const freshness = computeFreshness(effectiveLastPollSuccessMs, nowMs, staleMs, frozenMs);
 
   if (variant === 'detail') {
     return (
@@ -185,7 +258,7 @@ const FreshnessTicker: React.FC<{
     );
   }
 
-  const compactText = lastPollSuccessMs <= 0 ? '—' : `${freshness.ageSec}s`;
+  const compactText = effectiveLastPollSuccessMs <= 0 ? '—' : `${freshness.ageSec}s`;
 
   return (
     <span
@@ -310,6 +383,7 @@ ArmedCountdown.displayName = 'ArmedCountdown';
 export const TopBar: React.FC<TopBarProps> = React.memo(
   ({
     snapshot,
+    freshnessStore,
     wsStatus,
     workspaceView,
     themeMode = 'dark',
@@ -357,6 +431,15 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
       privacyMode ? PRIVACY_MASK_ACCOUNT : maskAccountNumber(acctNum);
 
     const [openMenu, setOpenMenu] = useState<'mode' | 'tools' | 'settings' | 'armed' | 'presets' | null>(null);
+    const [popoverRetryNonce, setPopoverRetryNonce] = useState<number>(0);
+    const LazyRiskSettingsPopover = useMemo(() => {
+      void popoverRetryNonce;
+      return createLazyRiskSettingsPopover();
+    }, [popoverRetryNonce]);
+    const LazyWorkspacePresetsPopover = useMemo(() => {
+      void popoverRetryNonce;
+      return createLazyWorkspacePresetsPopover();
+    }, [popoverRetryNonce]);
     const [copiedDiag, setCopiedDiag] = useState(false);
     const [desktopAlertsOn, setDesktopAlertsOn] = useState<boolean>(() => isDesktopAlertsEnabled());
     const [desktopAlertsBlocked, setDesktopAlertsBlocked] = useState<boolean>(() =>
@@ -1144,13 +1227,22 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                 <span className="hidden min-[1960px]:inline">Presets</span>
               </button>
               {openMenu === 'presets' && (
-                <WorkspacePresetsPopover
-                  currentLayout={getCurrentWorkspaceLayout()}
-                  activePresetId={activePresetId}
-                  currentHotkeyOverrides={hotkeyOverrides}
-                  onApplyPreset={onApplyWorkspacePreset}
+                <PopoverErrorBoundary
+                  key={`presets-${popoverRetryNonce}`}
+                  label="Workspace Presets"
+                  onRetry={() => setPopoverRetryNonce((n) => n + 1)}
                   onClose={() => setOpenMenu(null)}
-                />
+                >
+                  <Suspense fallback={null}>
+                    <LazyWorkspacePresetsPopover
+                      currentLayout={getCurrentWorkspaceLayout()}
+                      activePresetId={activePresetId}
+                      currentHotkeyOverrides={hotkeyOverrides}
+                      onApplyPreset={onApplyWorkspacePreset}
+                      onClose={() => setOpenMenu(null)}
+                    />
+                  </Suspense>
+                </PopoverErrorBoundary>
               )}
             </div>
           )}
@@ -1266,6 +1358,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               </span>
               <FreshnessTicker
                 lastPollSuccessMs={snapshot?.lastQuotePollSuccessMs ?? snapshot?.lastPollSuccessMs ?? 0}
+                freshnessStore={freshnessStore}
                 staleMs={policy?.staleQuoteWarningMs ?? 5_000}
                 frozenMs={policy?.frozenQuoteBlockMs ?? 15_000}
                 variant="compact"
@@ -1345,6 +1438,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                     </div>
                     <FreshnessTicker
                       lastPollSuccessMs={snapshot?.lastQuotePollSuccessMs ?? snapshot?.lastPollSuccessMs ?? 0}
+                      freshnessStore={freshnessStore}
                       staleMs={policy?.staleQuoteWarningMs ?? 5_000}
                       frozenMs={policy?.frozenQuoteBlockMs ?? 15_000}
                       variant="detail"
@@ -1726,12 +1820,21 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             )}
 
             {openMenu === 'settings' && policy && (
-              <RiskSettingsPopover
-                policy={policy}
-                portfolio={portfolio}
-                onSave={onUpdatePolicy}
+              <PopoverErrorBoundary
+                key={`settings-${popoverRetryNonce}`}
+                label="Risk Settings"
+                onRetry={() => setPopoverRetryNonce((n) => n + 1)}
                 onClose={() => setOpenMenu(null)}
-              />
+              >
+                <Suspense fallback={null}>
+                  <LazyRiskSettingsPopover
+                    policy={policy}
+                    portfolio={portfolio}
+                    onSave={onUpdatePolicy}
+                    onClose={() => setOpenMenu(null)}
+                  />
+                </Suspense>
+              </PopoverErrorBoundary>
             )}
           </div>
 
@@ -2063,15 +2166,17 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     if (!prev.snapshot || !next.snapshot) return false;
     const ps = prev.snapshot;
     const ns = next.snapshot;
+    const hasFreshnessStore = Boolean(next.freshnessStore);
     return (
       ps.accounts === ns.accounts &&
       ps.activeAccountNumber === ns.activeAccountNumber &&
       ps.effectiveCaps === ns.effectiveCaps &&
       ps.isSimServer === ns.isSimServer &&
-      Math.floor((ps.lastPollSuccessMs ?? 0) / 1_000) ===
-        Math.floor((ns.lastPollSuccessMs ?? 0) / 1_000) &&
-      Math.floor((ps.lastQuotePollSuccessMs ?? 0) / 1_000) ===
-        Math.floor((ns.lastQuotePollSuccessMs ?? 0) / 1_000) &&
+      (hasFreshnessStore ||
+        (Math.floor((ps.lastPollSuccessMs ?? 0) / 1_000) ===
+          Math.floor((ns.lastPollSuccessMs ?? 0) / 1_000) &&
+          Math.floor((ps.lastQuotePollSuccessMs ?? 0) / 1_000) ===
+            Math.floor((ns.lastQuotePollSuccessMs ?? 0) / 1_000))) &&
       ps.marketPulse === ns.marketPulse &&
       ps.marketSessionLabel === ns.marketSessionLabel &&
       ps.pendingApprovalsCount === ns.pendingApprovalsCount &&

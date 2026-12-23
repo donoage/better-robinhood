@@ -32,6 +32,17 @@ export default defineConfig({
           if (id.includes('node_modules/lucide-react/') || id.includes('node_modules/zod/')) {
             return 'ui-vendor';
           }
+          if (id.includes('/packages/shared/') || id.includes('\\packages\\shared\\')) {
+            return 'shared-vendor';
+          }
+          if (
+            id.includes('/components/HoldingsPanel.') ||
+            id.includes('/components/HoldingsSubRows.') ||
+            id.includes('/components/WatchlistPane.') ||
+            id.includes('/components/PortfolioGreeksFooter.')
+          ) {
+            return 'desk-holdings';
+          }
           return undefined;
         },
       },

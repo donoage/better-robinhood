@@ -1266,16 +1266,33 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
         setIsDraggingContractSplit(true);
         document.body.style.cursor = 'col-resize';
 
+        let rafId: number | null = null;
+        let pendingPct: number | null = null;
+        const flushPendingPct = () => {
+          rafId = null;
+          if (pendingPct !== null) {
+            setContractSplitPct(pendingPct);
+            pendingPct = null;
+          }
+        };
+
         const onMove = (ev: PointerEvent) => {
           const deltaPct = ((ev.clientX - startX) / usableWidth) * 100;
           latestPct = clampContractSplitPct(startPct + deltaPct);
-          setContractSplitPct(latestPct);
+          pendingPct = latestPct;
+          if (rafId === null) {
+            rafId = window.requestAnimationFrame(flushPendingPct);
+          }
         };
 
         let cleaned = false;
         const cleanup = (commit: boolean) => {
           if (cleaned) return;
           cleaned = true;
+          if (rafId !== null) {
+            window.cancelAnimationFrame(rafId);
+            rafId = null;
+          }
           window.removeEventListener('pointermove', onMove);
           window.removeEventListener('pointerup', onUp);
           window.removeEventListener('pointercancel', onUp);
@@ -1284,8 +1301,14 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
           setIsDraggingContractSplit(false);
           contractDragCleanupRef.current = null;
           if (commit) {
+            if (pendingPct !== null) {
+              setContractSplitPct(pendingPct);
+              pendingPct = null;
+            }
             dirtyPrefKeysRef.current.add('deskContractSplitPct');
             onPersistPreference?.({ deskContractSplitPct: latestPct });
+          } else {
+            pendingPct = null;
           }
         };
 

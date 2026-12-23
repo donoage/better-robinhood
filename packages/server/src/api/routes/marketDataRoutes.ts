@@ -43,6 +43,7 @@ import {
   getTargetHistoryStartSec,
   INTERVAL_STEP_SEC,
   mergeCandleBars,
+  type CandleCoverage,
   type PgCandleCache,
   type PgCandleSeriesResult,
 } from '../../storage/pgCandleCache.js';
@@ -185,7 +186,10 @@ export interface RegisterMarketDataRoutesDeps {
   l2BookTtlMs: number;
   optionCandlesTtlMs: number;
   maxConcurrentQuoteWarms: number;
-  chartCandlesCache: Map<string, { data: SymbolCandles; fetchedAtMs: number }>;
+  chartCandlesCache: Map<
+    string,
+    { data: SymbolCandles; fetchedAtMs: number; coverage?: CandleCoverage | null }
+  >;
   chartCandlesInFlight: Map<string, Promise<SymbolCandles | null>>;
   underlyingQuotesCache: Map<string, number>;
   underlyingQuoteAsOfCache: Map<string, number>;
@@ -220,7 +224,12 @@ export interface RegisterMarketDataRoutesDeps {
     settlement?: 'pm' | 'am' | null,
     options?: { previewOnly?: boolean; minExpirationAfter?: string | null },
   ) => Promise<ChainSnapshot | null>;
-  setChartCandlesCacheEntry: (key: string, data: SymbolCandles, fetchedAtMs: number) => void;
+  setChartCandlesCacheEntry: (
+    key: string,
+    data: SymbolCandles,
+    fetchedAtMs: number,
+    coverage?: CandleCoverage | null,
+  ) => void;
   setPriceBookCacheEntry: (key: string, book: EquityPriceBookSnapshot | null, fetchedAtMs: number) => void;
   setOptionCandlesCacheEntry: (key: string, bars: CandleBar[], fetchedAtMs: number) => void;
   upsertQuoteRaceSafe: (incoming: OptionContractQuote) => OptionContractQuote;
@@ -519,10 +528,20 @@ export function registerMarketDataRoutes(
             const curCached = chartCandlesCache.get(cacheKey);
             if (curCached) {
               const merged = mergeCandleBars(fetchedBars, curCached.data.bars, maxBars);
+              const nextCov: CandleCoverage = curCached.coverage
+                ? {
+                    earliestFetchedSec: Math.min(curCached.coverage.earliestFetchedSec, chunkStartSec),
+                    latestFetchedSec: Math.max(curCached.coverage.latestFetchedSec, cursorEndSec),
+                  }
+                : {
+                    earliestFetchedSec: chunkStartSec,
+                    latestFetchedSec: cursorEndSec,
+                  };
               setChartCandlesCacheEntry(
                 cacheKey,
                 { ...curCached.data, bars: merged },
                 curCached.fetchedAtMs,
+                nextCov,
               );
             }
           }
@@ -597,24 +616,52 @@ export function registerMarketDataRoutes(
       const pgReady = Boolean(pgCandleCache?.isReady());
       if (missingSymbols.length > 0 && (mcpClient.getTransportState() === 'READY' || pgReady)) {
         const reqEpoch = getChartCacheEpoch();
-        const batchResultPromise = (async (): Promise<Map<string, SymbolCandles>> => {
-          const out = new Map<string, SymbolCandles>();
+        const batchResultPromise = (async (): Promise<
+          Map<string, { data: SymbolCandles; coverage: CandleCoverage | null }>
+        > => {
+          const out = new Map<string, { data: SymbolCandles; coverage: CandleCoverage | null }>();
           const pgBySym = new Map<string, PgCandleSeriesResult>();
           if (pgReady && pgCandleCache) {
-            const pgEntries = await Promise.all(
-              missingSymbols.map(async (sym) => ({
-                sym,
-                res: await pgCandleCache.getSeries(
+            const pgFetchSymbols: string[] = [];
+            for (const sym of missingSymbols) {
+              const cacheKey = `${sym}:${interval}:${bounds}`;
+              const warm = chartCandlesCache.get(cacheKey);
+              const warmCov = warm?.coverage ?? null;
+              const isIndex = mcpClient.isKnownIndexSymbol(sym);
+              const symTargetStartSec = getSymTargetStartSec(sym);
+              const symAnchorMs = getHistoryAnchorEndMs(nowMs, isIndex, interval, bounds);
+              const alignSec = interval === '15minute' ? 900 : 60;
+              const plan = getHistoryChunkPlan(isIndex, interval, bounds);
+              const oneChunkBackSec =
+                Math.floor(plan.stepBackFrom(symAnchorMs) / (alignSec * 1000)) * alignSec;
+              if (
+                warm &&
+                warm.data.bars.length > 0 &&
+                warmCov &&
+                warmCov.earliestFetchedSec <= symTargetStartSec + stepSec &&
+                warmCov.latestFetchedSec >= oneChunkBackSec
+              ) {
+                pgBySym.set(sym, { bars: warm.data.bars, coverage: warmCov });
+              } else {
+                pgFetchSymbols.push(sym);
+              }
+            }
+            if (pgFetchSymbols.length > 0) {
+              const pgEntries = await Promise.all(
+                pgFetchSymbols.map(async (sym) => ({
                   sym,
-                  interval,
-                  bounds,
-                  getSymReadFromSec(sym),
-                  maxBars,
-                ),
-              })),
-            );
-            for (const { sym, res } of pgEntries) {
-              pgBySym.set(sym, res);
+                  res: await pgCandleCache.getSeries(
+                    sym,
+                    interval,
+                    bounds,
+                    getSymReadFromSec(sym),
+                    maxBars,
+                  ),
+                })),
+              );
+              for (const { sym, res } of pgEntries) {
+                pgBySym.set(sym, res);
+              }
             }
           }
 
@@ -623,11 +670,14 @@ export function registerMarketDataRoutes(
               const pgSeries = pgBySym.get(sym);
               if (pgSeries && pgSeries.bars.length > 0) {
                 out.set(sym, {
-                  symbol: sym,
-                  interval,
-                  bounds,
-                  bars: pgSeries.bars,
-                  asOfMs: nowMs,
+                  data: {
+                    symbol: sym,
+                    interval,
+                    bounds,
+                    bars: pgSeries.bars,
+                    asOfMs: nowMs,
+                  },
+                  coverage: pgSeries.coverage,
                 });
               }
             }
@@ -641,7 +691,7 @@ export function registerMarketDataRoutes(
               RequestLane.INTERACTIVE,
             );
             for (const [sym, entry] of fetchedMap.entries()) {
-              out.set(sym, entry);
+              out.set(sym, { data: entry, coverage: null });
             }
             return out;
           }
@@ -737,12 +787,24 @@ export function registerMarketDataRoutes(
                   }
                   const mergedBars = mergeCandleBars(pgSeries?.bars ?? [], fetchedBars, maxBars);
                   if (mergedBars.length > 0 || fetchedEntry) {
+                    const prevCov = pgSeries?.coverage ?? null;
+                    const nextCov: CandleCoverage | null = fetchedEntry
+                      ? prevCov
+                        ? {
+                            earliestFetchedSec: Math.min(prevCov.earliestFetchedSec, alignedStartSec),
+                            latestFetchedSec: Math.max(prevCov.latestFetchedSec, latestCovSec),
+                          }
+                        : { earliestFetchedSec: alignedStartSec, latestFetchedSec: latestCovSec }
+                      : prevCov;
                     out.set(sym, {
-                      symbol: sym,
-                      interval,
-                      bounds,
-                      bars: mergedBars,
-                      asOfMs: fetchedEntry?.asOfMs ?? fetchedAt,
+                      data: {
+                        symbol: sym,
+                        interval,
+                        bounds,
+                        bars: mergedBars,
+                        asOfMs: fetchedEntry?.asOfMs ?? fetchedAt,
+                      },
+                      coverage: nextCov,
                     });
                   }
                 }),
@@ -885,7 +947,13 @@ export function registerMarketDataRoutes(
                 }> = [];
                 const mergedBySym = new Map<
                   string,
-                  { bars: CandleBar[]; earliestSec: number; asOfMs: number; targetStartSec: number }
+                  {
+                    bars: CandleBar[];
+                    earliestSec: number;
+                    latestSec: number;
+                    asOfMs: number;
+                    targetStartSec: number;
+                  }
                 >();
 
                 await Promise.all(
@@ -930,6 +998,7 @@ export function registerMarketDataRoutes(
                     mergedBySym.set(sym, {
                       bars: merged,
                       earliestSec: earliestCov,
+                      latestSec: latestCovSec,
                       asOfMs: entry1?.asOfMs ?? chunk1DoneMs,
                       targetStartSec: symTargetStartSec,
                     });
@@ -1008,11 +1077,19 @@ export function registerMarketDataRoutes(
                   const state = mergedBySym.get(sym);
                   if (state && (state.bars.length > 0 || fetchedChunk1.has(sym))) {
                     out.set(sym, {
-                      symbol: sym,
-                      interval,
-                      bounds,
-                      bars: state.bars,
-                      asOfMs: state.asOfMs,
+                      data: {
+                        symbol: sym,
+                        interval,
+                        bounds,
+                        bars: state.bars,
+                        asOfMs: state.asOfMs,
+                      },
+                      coverage: fetchedChunk1.has(sym)
+                        ? {
+                            earliestFetchedSec: state.earliestSec,
+                            latestFetchedSec: Math.max(state.earliestSec, state.latestSec),
+                          }
+                        : (pgBySym.get(sym)?.coverage ?? null),
                     });
                     if (fetchedChunk1.has(sym) && state.earliestSec > state.targetStartSec + stepSec) {
                       scheduleCandleBackfill({
@@ -1056,11 +1133,14 @@ export function registerMarketDataRoutes(
               const pgSeries = pgBySym.get(sym);
               if (pgSeries && pgSeries.bars.length > 0) {
                 out.set(sym, {
-                  symbol: sym,
-                  interval,
-                  bounds,
-                  bars: pgSeries.bars,
-                  asOfMs: nowMs,
+                  data: {
+                    symbol: sym,
+                    interval,
+                    bounds,
+                    bars: pgSeries.bars,
+                    asOfMs: nowMs,
+                  },
+                  coverage: pgSeries.coverage,
                 });
               }
             }
@@ -1077,9 +1157,9 @@ export function registerMarketDataRoutes(
             .then((fetchedMap) => {
               const entry = fetchedMap.get(sym) ?? null;
               if (entry && reqEpoch === getChartCacheEpoch()) {
-                setChartCandlesCacheEntry(cacheKey, entry, clock.now());
+                setChartCandlesCacheEntry(cacheKey, entry.data, clock.now(), entry.coverage);
               }
-              return entry;
+              return entry?.data ?? null;
             })
             .finally(() => {
               if (chartCandlesInFlight.get(cacheKey) === symPromise) {

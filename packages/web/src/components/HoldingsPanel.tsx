@@ -71,6 +71,7 @@ import {
   STUCK_LOCK_UNLOCK_MS,
   useStableArray,
   useStableMap,
+  useStableMapWith,
   useStableMarketPulse,
   useStableRecord,
   useStableUnderlyingQuoteDetails,
@@ -149,6 +150,63 @@ export interface HoldingsPanelProps {
   onRemoveWatchlistSymbol?: (symbol: string) => Promise<boolean | void>;
   serverPreferences?: Record<string, unknown> | null;
   onPersistPreference?: (patch: Record<string, unknown>) => void;
+}
+
+const positionSummariesEqual = (
+  a: WatchlistPositionSummary,
+  b: WatchlistPositionSummary,
+): boolean =>
+  a.optionCount === b.optionCount &&
+  a.shareQty === b.shareQty &&
+  a.totalPnlCents === b.totalPnlCents;
+
+const activeActivitiesEqual = (
+  a: { workingOrders: number; armedTriggers: number },
+  b: { workingOrders: number; armedTriggers: number },
+): boolean =>
+  a.workingOrders === b.workingOrders && a.armedTriggers === b.armedTriggers;
+
+function areWorkingOrderChainQuotesEqual(
+  ps: CockpitSnapshot,
+  ns: CockpitSnapshot,
+): boolean {
+  if (ps.activeChain?.strikes === ns.activeChain?.strikes) return true;
+  const neededIds = new Set<string>();
+  for (const ord of ps.brokerOrders) {
+    if (!isBrokerOrderWorking(ord)) continue;
+    const oid = ord.legs[0]?.optionId;
+    if (oid) neededIds.add(oid);
+  }
+  if (neededIds.size === 0) return true;
+  const prevStrikes = ps.activeChain?.strikes ?? [];
+  const nextStrikes = ns.activeChain?.strikes ?? [];
+  const prevById = new Map<
+    string,
+    { bidSubCents: number; askSubCents: number; minTicks: typeof PENNY_MIN_TICKS; overnightMarkOnly?: boolean }
+  >();
+  for (const row of prevStrikes) {
+    if (row.call && neededIds.has(row.call.optionId)) prevById.set(row.call.optionId, row.call);
+    if (row.put && neededIds.has(row.put.optionId)) prevById.set(row.put.optionId, row.put);
+  }
+  let matchedNext = 0;
+  for (const row of nextStrikes) {
+    const check = (q: typeof row.call) => {
+      if (!q || !neededIds.has(q.optionId)) return true;
+      matchedNext += 1;
+      const prev = prevById.get(q.optionId);
+      if (!prev) return false;
+      return (
+        prev.bidSubCents === q.bidSubCents &&
+        prev.askSubCents === q.askSubCents &&
+        prev.overnightMarkOnly === q.overnightMarkOnly &&
+        prev.minTicks.aboveTickSubCents === q.minTicks.aboveTickSubCents &&
+        prev.minTicks.belowTickSubCents === q.minTicks.belowTickSubCents &&
+        prev.minTicks.cutoffPriceSubCents === q.minTicks.cutoffPriceSubCents
+      );
+    };
+    if (!check(row.call) || !check(row.put)) return false;
+  }
+  return matchedNext === prevById.size;
 }
 
 const EMPTY_OPTIONS: OptionPosition[] = [];
@@ -1710,16 +1768,32 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
         document.body.style.userSelect = 'none';
 
         let latestWidth = startWidth;
+        let rafId: number | null = null;
+        let pendingWidth: number | null = null;
+        const flushPendingWidth = () => {
+          rafId = null;
+          if (pendingWidth !== null) {
+            setWatchlistWidthPx(pendingWidth);
+            pendingWidth = null;
+          }
+        };
         let cleaned = false;
         const onMove = (ev: PointerEvent) => {
           const dx = ev.clientX - startX;
           // Watchlist sits on the right: dragging left (dx < 0) widens Watchlist
           latestWidth = clampWatchlistWidthPx(startWidth - dx);
-          setWatchlistWidthPx(latestWidth);
+          pendingWidth = latestWidth;
+          if (rafId === null) {
+            rafId = window.requestAnimationFrame(flushPendingWidth);
+          }
         };
         const cleanup = (persist: boolean) => {
           if (cleaned) return;
           cleaned = true;
+          if (rafId !== null) {
+            window.cancelAnimationFrame(rafId);
+            rafId = null;
+          }
           watchlistDragCleanupRef.current = null;
           setIsDraggingWatchlistWidth(false);
           document.body.style.cursor = '';
@@ -1729,7 +1803,13 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
           window.removeEventListener('pointercancel', onEnd);
           window.removeEventListener('blur', onEnd);
           if (persist) {
+            if (pendingWidth !== null) {
+              setWatchlistWidthPx(pendingWidth);
+              pendingWidth = null;
+            }
             persistWatchlistWidthPx(latestWidth);
+          } else {
+            pendingWidth = null;
           }
         };
         const onEnd = () => cleanup(true);
@@ -1952,7 +2032,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
     }, [optionPositions]);
     const openPositionCountBySymbol = useStableMap(rawOpenPositionCountBySymbol);
 
-    const positionSummaryBySymbol = useMemo(() => {
+    const rawPositionSummaryBySymbol = useMemo(() => {
       const map = new Map<string, WatchlistPositionSummary>();
       for (const p of optionPositions) {
         const sym = resolveIndexQuoteSymbol(p.symbol);
@@ -1985,8 +2065,12 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
       }
       return map;
     }, [optionPositions, equityPositions]);
+    const positionSummaryBySymbol = useStableMapWith(
+      rawPositionSummaryBySymbol,
+      positionSummariesEqual,
+    );
 
-    const activeActivityBySymbol = useMemo(() => {
+    const rawActiveActivityBySymbol = useMemo(() => {
       const map = new Map<string, { workingOrders: number; armedTriggers: number }>();
       const bump = (rawSym: string, field: 'workingOrders' | 'armedTriggers') => {
         const sym = resolveIndexQuoteSymbol(rawSym);
@@ -2010,6 +2094,10 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
       }
       return map;
     }, [workingOrders, workingEquityOrders, priceTriggers]);
+    const activeActivityBySymbol = useStableMapWith(
+      rawActiveActivityBySymbol,
+      activeActivitiesEqual,
+    );
 
     const rawEquityDayDirectionBySymbol = useMemo(() => {
       const map = new Map<string, 'up' | 'down'>();
@@ -2702,8 +2790,6 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
     if (!prev.snapshot || !next.snapshot) return false;
     const ps = prev.snapshot;
     const ns = next.snapshot;
-    const hasWorkingOrders =
-      ps.brokerOrders.length > 0 || ns.brokerOrders.length > 0;
     return (
       ps.accounts === ns.accounts &&
       ps.activeAccountNumber === ns.activeAccountNumber &&
@@ -2724,7 +2810,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
       ps.activeChain?.underlyingPriceSubCents === ns.activeChain?.underlyingPriceSubCents &&
       ps.activeChain?.underlyingChangePct === ns.activeChain?.underlyingChangePct &&
       ps.activeChain?.underlyingSparkline === ns.activeChain?.underlyingSparkline &&
-      (!hasWorkingOrders || ps.activeChain?.strikes === ns.activeChain?.strikes) &&
+      areWorkingOrderChainQuotesEqual(ps, ns) &&
       Math.floor((ps.serverNowMs ?? 0) / 60_000) === Math.floor((ns.serverNowMs ?? 0) / 60_000)
     );
   },

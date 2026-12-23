@@ -305,6 +305,86 @@ export function mergeCandleBars(
   maxBars: number,
 ): CandleBar[] {
   if (existing.length === 0 && incoming.length === 0) return [];
+
+  // O(K) tail-merge fast path when incoming is strictly ascending and lands at/near the existing tail
+  if (existing.length > 0 && incoming.length > 0) {
+    let incomingAscending = true;
+    for (let i = 1; i < incoming.length; i++) {
+      if (incoming[i]!.timeSec <= incoming[i - 1]!.timeSec) {
+        incomingAscending = false;
+        break;
+      }
+    }
+    if (incomingAscending) {
+      const firstIncomingSec = incoming[0]!.timeSec;
+      let cutIdx = existing.length;
+      let tailOrdered = true;
+      let upperSec = Infinity;
+      while (cutIdx > 0 && existing[cutIdx - 1]!.timeSec >= firstIncomingSec) {
+        const curSec = existing[cutIdx - 1]!.timeSec;
+        if (curSec >= upperSec) {
+          tailOrdered = false;
+          break;
+        }
+        upperSec = curSec;
+        cutIdx -= 1;
+      }
+      if (tailOrdered && (cutIdx === 0 || existing[cutIdx - 1]!.timeSec < firstIncomingSec)) {
+        let prefixOrdered = true;
+        for (let i = 1; i < cutIdx; i++) {
+          if (existing[i]!.timeSec <= existing[i - 1]!.timeSec) {
+            prefixOrdered = false;
+            break;
+          }
+        }
+        if (prefixOrdered) {
+          const mergedTail: CandleBar[] = [];
+          let ei = cutIdx;
+          let ii = 0;
+          while (ei < existing.length && ii < incoming.length) {
+            const eb = existing[ei]!;
+            const ib = incoming[ii]!;
+            if (eb.timeSec < ib.timeSec) {
+              mergedTail.push(eb);
+              ei += 1;
+            } else if (ib.timeSec < eb.timeSec) {
+              mergedTail.push(ib);
+              ii += 1;
+            } else {
+              mergedTail.push(ib);
+              ei += 1;
+              ii += 1;
+            }
+          }
+          while (ei < existing.length) mergedTail.push(existing[ei++]!);
+          while (ii < incoming.length) mergedTail.push(incoming[ii++]!);
+
+          const totalLen = cutIdx + mergedTail.length;
+          const dropCount = totalLen > maxBars ? totalLen - maxBars : 0;
+          if (dropCount >= cutIdx) {
+            return mergedTail.slice(dropCount - cutIdx);
+          }
+          const result = existing.slice(dropCount, cutIdx);
+          for (let k = 0; k < mergedTail.length; k++) {
+            result.push(mergedTail[k]!);
+          }
+          return result;
+        }
+      }
+    }
+  } else if (incoming.length === 0) {
+    let existingAscending = true;
+    for (let i = 1; i < existing.length; i++) {
+      if (existing[i]!.timeSec <= existing[i - 1]!.timeSec) {
+        existingAscending = false;
+        break;
+      }
+    }
+    if (existingAscending) {
+      return existing.length > maxBars ? existing.slice(-maxBars) : [...existing];
+    }
+  }
+
   const byTime = new Map<number, CandleBar>();
   for (const bar of existing) {
     byTime.set(bar.timeSec, bar);
@@ -370,8 +450,9 @@ export class PgCandleCache {
           `SELECT time_sec, open, high, low, close, volume
            FROM chart_candles
            WHERE symbol = $1 AND "interval" = $2 AND bounds = $3 AND time_sec >= $4
-           ORDER BY time_sec ASC`,
-          [sym, interval, bounds, Math.max(0, Math.trunc(fromTimeSec))],
+           ORDER BY time_sec DESC
+           LIMIT $5`,
+          [sym, interval, bounds, Math.max(0, Math.trunc(fromTimeSec)), Math.max(1, Math.trunc(maxBars))],
         ),
       ]);
 
@@ -386,7 +467,8 @@ export class PgCandleCache {
       }
 
       const rawBars: CandleBar[] = [];
-      for (const row of barsRes.rows) {
+      for (let i = barsRes.rows.length - 1; i >= 0; i--) {
+        const row = barsRes.rows[i]!;
         const timeSec = Number(row.time_sec);
         if (
           !Number.isInteger(timeSec) ||

@@ -49,6 +49,29 @@ export function useStableMap<K, V>(next: ReadonlyMap<K, V>): ReadonlyMap<K, V> {
   return ref.current;
 }
 
+export function useStableMapWith<K, V>(
+  next: ReadonlyMap<K, V>,
+  valuesEqual: (a: V, b: V) => boolean,
+): ReadonlyMap<K, V> {
+  const ref = useRef<ReadonlyMap<K, V>>(next);
+  const prev = ref.current;
+  if (prev !== next) {
+    let same = prev.size === next.size;
+    if (same) {
+      for (const [k, v] of prev) {
+        if (!next.has(k) || !valuesEqual(v, next.get(k)!)) {
+          same = false;
+          break;
+        }
+      }
+    }
+    if (!same) {
+      ref.current = next;
+    }
+  }
+  return ref.current;
+}
+
 function recordsEqual(
   a: Readonly<Record<string, number>> | undefined,
   b: Readonly<Record<string, number>> | undefined,

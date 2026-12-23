@@ -745,16 +745,17 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
       }
     }, [maximizedPodIdx, podCount, focusedPodIdx]);
 
-    // Compute distinct required backend intervals strictly from visible pods (0..podCount-1)
+    // Compute distinct required backend intervals strictly from visible pods (0..podCount-1) matching linkedSymbol
     const requiredIntervals: FetchInterval[] = useMemo(() => {
       const seen = new Set<FetchInterval>();
       for (let i = 0; i < podCount; i++) {
         const pod = pods[i];
         if (!pod) continue;
+        if ((normalizeSymbol(pod.symbol) || linkedSymbol) !== linkedSymbol) continue;
         seen.add(TILE_SPEC_BY_ID[pod.timeframeId].sourceInterval);
       }
       return ALL_FETCH_INTERVALS.filter((iv) => seen.has(iv));
-    }, [pods, podCount]);
+    }, [pods, podCount, linkedSymbol]);
 
     const requiredIntervalsKey = requiredIntervals.join(',');
     const requiredIntervalsRef = useRef<FetchInterval[]>(requiredIntervals);
@@ -1336,11 +1337,15 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
     ]);
 
     // Gate L2 polling off outside US extended trading hours on real servers (sim stays live for testing)
+    const l2MinuteBucket =
+      snapshot?.serverNowMs && snapshot.serverNowMs > 0
+        ? Math.floor(snapshot.serverNowMs / 60_000)
+        : 0;
     const isL2MarketClosed = useMemo(() => {
       if (snapshot?.isSimServer) return false;
-      const nowMs = snapshot?.serverNowMs && snapshot.serverNowMs > 0 ? snapshot.serverNowMs : Date.now();
+      const nowMs = l2MinuteBucket > 0 ? l2MinuteBucket * 60_000 : Date.now();
       return !isUsEquityExtendedSessionOpen(nowMs);
-    }, [snapshot?.isSimServer, snapshot?.serverNowMs]);
+    }, [snapshot?.isSimServer, l2MinuteBucket]);
 
     // Equity L2 Price Book polling (abort-managed on symbol switch, manual refresh, and 5s interval)
     useEffect(() => {
@@ -1513,6 +1518,28 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
         }
       }
 
+      // Pre-group positions and available options by normalized symbol in O(N) before the pod loop
+      const positionsBySym = new Map<string, OptionPosition[]>();
+      for (const p of activeAccountPositions) {
+        const s = normalizeSymbol(p.symbol);
+        let arr = positionsBySym.get(s);
+        if (!arr) {
+          arr = [];
+          positionsBySym.set(s, arr);
+        }
+        arr.push(p);
+      }
+      const optionsBySym = new Map<string, OptionContractQuote[]>();
+      for (const q of availableOptions) {
+        const s = normalizeSymbol(q.symbol);
+        let arr = optionsBySym.get(s);
+        if (!arr) {
+          arr = [];
+          optionsBySym.set(s, arr);
+        }
+        arr.push(q);
+      }
+
       // Resolve distinct smart default contracts across pods 0..5, strictly scoped to each pod's own symbol
       // (never silently pulling an unrelated ticker's held option into a pod showing a different chart)
       const results: Array<{
@@ -1523,12 +1550,8 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
       for (let idx = 0; idx < pods.length; idx++) {
         const pod = pods[idx]!;
         const podSym = normalizeSymbol(pod.symbol) || linkedSymbol;
-        const podHeld = activeAccountPositions.filter(
-          (p) => normalizeSymbol(p.symbol) === podSym,
-        );
-        const podOptions = availableOptions.filter(
-          (q) => normalizeSymbol(q.symbol) === podSym,
-        );
+        const podHeld = positionsBySym.get(podSym) ?? [];
+        const podOptions = optionsBySym.get(podSym) ?? EMPTY_OPTIONS;
         const pickedQuote = pod.pickedOptionId ? optionById.get(pod.pickedOptionId) : undefined;
         let resolved: OptionContractQuote | null =
           pickedQuote && normalizeSymbol(pickedQuote.symbol) === podSym ? pickedQuote : null;
@@ -2405,14 +2428,35 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
         document.body.style.cursor = opts.cursor;
         setDraggingHandle(opts.handleId);
 
+        let rafId: number | null = null;
+        let pendingEv: PointerEvent | null = null;
+        const flushPendingMove = () => {
+          rafId = null;
+          const ev = pendingEv;
+          pendingEv = null;
+          if (ev) {
+            opts.onMove(ev);
+          }
+        };
+        const onMove = (ev: PointerEvent) => {
+          pendingEv = ev;
+          if (rafId === null) {
+            rafId = window.requestAnimationFrame(flushPendingMove);
+          }
+        };
+
         let cleaned = false;
         const cleanup = (commit: boolean) => {
           if (cleaned) return;
           cleaned = true;
+          if (rafId !== null) {
+            window.cancelAnimationFrame(rafId);
+            rafId = null;
+          }
           document.body.style.userSelect = prevUserSelect;
           document.body.style.cursor = prevCursor;
           setDraggingHandle(null);
-          window.removeEventListener('pointermove', opts.onMove);
+          window.removeEventListener('pointermove', onMove);
           window.removeEventListener('pointerup', onUp);
           window.removeEventListener('pointercancel', onUp);
           window.removeEventListener('blur', onUp);
@@ -2427,14 +2471,20 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
             activeDragCleanupRef.current = null;
           }
           if (commit) {
+            if (pendingEv) {
+              opts.onMove(pendingEv);
+              pendingEv = null;
+            }
             opts.onCommit();
+          } else {
+            pendingEv = null;
           }
         };
 
         const onUp = () => cleanup(true);
         const abortCleanup = () => cleanup(false);
         activeDragCleanupRef.current = abortCleanup;
-        window.addEventListener('pointermove', opts.onMove);
+        window.addEventListener('pointermove', onMove);
         window.addEventListener('pointerup', onUp);
         window.addEventListener('pointercancel', onUp);
         window.addEventListener('blur', onUp);

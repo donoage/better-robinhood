@@ -4,7 +4,6 @@ import {
   computeEstimatedShortCollateralCents,
   computeMidSubCents,
   computeNotionalCents,
-  computeOptionPayoffCurve,
   computeSideFavorableMidSubCents,
   computeSpreadBps,
   CONTRACT_LOCKING_STATES,
@@ -695,27 +694,21 @@ export const QuickTicket = React.memo(
           underlyingPriceSubCents > 0
             ? underlyingPriceSubCents / SUBCENTS_PER_DOLLAR
             : strikeDollars;
-        const curve = computeOptionPayoffCurve({
-          optionType: quote.optionType,
-          action,
-          strikeDollars,
-          premiumDollars,
-          underlyingDollars: spotDollars,
-          quantity: Math.max(1, quantity),
-          multiplier: Math.max(1, quote.multiplier),
-          steps: 9,
-        });
+        const breakeven =
+          quote.optionType === 'call'
+            ? Number((strikeDollars + premiumDollars).toFixed(2))
+            : Number(Math.max(0, strikeDollars - premiumDollars).toFixed(2));
         const popPct = estimateOptionPopPct({
           optionType: quote.optionType,
           action,
           spotDollars,
-          breakevenDollars: curve.breakeven,
+          breakevenDollars: breakeven,
           delta: quote.delta,
           iv: quote.impliedVolatility,
           dte,
         });
-        return { breakeven: curve.breakeven, popPct };
-      }, [quote, effectiveDisplayPriceSubCents, underlyingPriceSubCents, action, quantity, dte]);
+        return { breakeven, popPct };
+      }, [quote, effectiveDisplayPriceSubCents, underlyingPriceSubCents, action, dte]);
 
       // Estimated realized P&L preview when closing an existing long (STC) or short (BTC) position
       const closePnlPreview = useMemo(() => {

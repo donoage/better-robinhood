@@ -102,13 +102,139 @@ import {
   type OptionInstrumentInfo,
 } from '../mcp/officialMcpClient.js';
 import { RateGovernor, RateLimitError, RequestLane } from '../mcp/rateGovernor.js';
-import { PgCandleCache } from '../storage/pgCandleCache.js';
+import { PgCandleCache, type CandleCoverage } from '../storage/pgCandleCache.js';
 import { atomicWriteFile0600 } from '../storage/atomicFile.js';
 import { PgSettingsStore } from '../storage/pgSettingsStore.js';
 
 export const DEFAULT_BFF_HOST = '127.0.0.1';
 export const DEFAULT_BFF_PORT = 41973;
 export const SESSION_COOKIE_NAME = 'rh_cockpit_session';
+
+export function isOptionQuoteDataEqual(
+  a: OptionContractQuote | undefined,
+  b: OptionContractQuote,
+): boolean {
+  if (!a) return false;
+  if (a === b) return true;
+  return (
+    a.optionId === b.optionId &&
+    a.chainId === b.chainId &&
+    a.symbol === b.symbol &&
+    a.expirationDate === b.expirationDate &&
+    a.strikeSubCents === b.strikeSubCents &&
+    a.optionType === b.optionType &&
+    a.multiplier === b.multiplier &&
+    a.minTicks.aboveTickSubCents === b.minTicks.aboveTickSubCents &&
+    a.minTicks.belowTickSubCents === b.minTicks.belowTickSubCents &&
+    a.minTicks.cutoffPriceSubCents === b.minTicks.cutoffPriceSubCents &&
+    a.bidSubCents === b.bidSubCents &&
+    a.askSubCents === b.askSubCents &&
+    a.markSubCents === b.markSubCents &&
+    a.lastTradeSubCents === b.lastTradeSubCents &&
+    a.priorCloseSubCents === b.priorCloseSubCents &&
+    a.bidSize === b.bidSize &&
+    a.askSize === b.askSize &&
+    a.highFillRateBuySubCents === b.highFillRateBuySubCents &&
+    a.highFillRateSellSubCents === b.highFillRateSellSubCents &&
+    a.settleOnOpen === b.settleOnOpen &&
+    a.delta === b.delta &&
+    a.gamma === b.gamma &&
+    a.theta === b.theta &&
+    a.vega === b.vega &&
+    a.impliedVolatility === b.impliedVolatility &&
+    a.openInterest === b.openInterest &&
+    a.volume === b.volume &&
+    a.quoteUpdatedAtMs === b.quoteUpdatedAtMs &&
+    a.overnightMarkOnly === b.overnightMarkOnly &&
+    a.overnightStaleRth === b.overnightStaleRth
+  );
+}
+
+export function isEquityQuoteDataEqual(
+  a: EquityQuoteInfo | undefined,
+  b: EquityQuoteInfo,
+): boolean {
+  if (!a) return false;
+  if (a === b) return true;
+  if (
+    a.symbol !== b.symbol ||
+    a.lastPriceSubCents !== b.lastPriceSubCents ||
+    a.regPriceSubCents !== b.regPriceSubCents ||
+    a.bidSubCents !== b.bidSubCents ||
+    a.askSubCents !== b.askSubCents ||
+    a.priorCloseSubCents !== b.priorCloseSubCents ||
+    a.changePct !== b.changePct ||
+    a.regChangePct !== b.regChangePct ||
+    a.extPriceSubCents !== b.extPriceSubCents ||
+    a.extChangePct !== b.extChangePct ||
+    a.sessionLabel !== b.sessionLabel ||
+    a.lastTradeAtMs !== b.lastTradeAtMs ||
+    a.sparkline.length !== b.sparkline.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.sparkline.length; i++) {
+    if (a.sparkline[i] !== b.sparkline[i]) return false;
+  }
+  return true;
+}
+
+export function applyActiveChainOptionQuotesPure(
+  activeChain: ChainSnapshot,
+  mergedFreshQuotes: ReadonlyMap<string, OptionContractQuote>,
+  heldByOptionId: ReadonlyMap<string, number> | null,
+  nowMs: number,
+): { nextChain: ChainSnapshot; changed: boolean } {
+  if (mergedFreshQuotes.size === 0) {
+    return { nextChain: activeChain, changed: false };
+  }
+  let anyRowChanged = false;
+  const nextStrikes = activeChain.strikes.map((row) => {
+    const freshCall = row.call ? mergedFreshQuotes.get(row.call.optionId) : undefined;
+    const freshPut = row.put ? mergedFreshQuotes.get(row.put.optionId) : undefined;
+    const nextCall =
+      freshCall && (!row.call || !isOptionQuoteDataEqual(row.call, freshCall))
+        ? freshCall
+        : row.call;
+    const nextPut =
+      freshPut && (!row.put || !isOptionQuoteDataEqual(row.put, freshPut))
+        ? freshPut
+        : row.put;
+    const nextHeldCall = heldByOptionId
+      ? (row.call ? (heldByOptionId.get(row.call.optionId) ?? 0) : 0)
+      : row.heldCallQty;
+    const nextHeldPut = heldByOptionId
+      ? (row.put ? (heldByOptionId.get(row.put.optionId) ?? 0) : 0)
+      : row.heldPutQty;
+    if (
+      nextCall === row.call &&
+      nextPut === row.put &&
+      nextHeldCall === row.heldCallQty &&
+      nextHeldPut === row.heldPutQty
+    ) {
+      return row;
+    }
+    anyRowChanged = true;
+    return {
+      ...row,
+      call: nextCall,
+      put: nextPut,
+      heldCallQty: nextHeldCall,
+      heldPutQty: nextHeldPut,
+    };
+  });
+  if (!anyRowChanged) {
+    return { nextChain: activeChain, changed: false };
+  }
+  return {
+    nextChain: {
+      ...activeChain,
+      strikes: nextStrikes,
+      asOfMs: nowMs,
+    },
+    changed: true,
+  };
+}
 
 export interface CreateAppOptions {
   host?: string;
@@ -527,7 +653,10 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
 
   const MAX_CHART_CACHE_ENTRIES = 200;
   let chartCacheEpoch = 0;
-  const chartCandlesCache = new Map<string, { data: SymbolCandles; fetchedAtMs: number }>();
+  const chartCandlesCache = new Map<
+    string,
+    { data: SymbolCandles; fetchedAtMs: number; coverage?: CandleCoverage | null }
+  >();
   const chartCandlesInFlight = new Map<string, Promise<SymbolCandles | null>>();
 
   // Enriched Robinhood MCP caches (strict TTLs to prevent rate-limit bloat)
@@ -568,9 +697,13 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
   let watchlistsEpoch = 0;
   let isClosing = false;
   let marketPulse: IndexQuotePulse[] = [];
+  let marketPulseBySym = new Map<string, IndexQuotePulse>();
   let lastMarketPulsePollMs = 0;
   let marketPulseInFlight = false;
   let liveWatchlistSymbols: string[] = [];
+  let cachedMergedWatchlistSymbols: string[] | null = null;
+  let cachedMergedWatchlistOverridesVersion = -1;
+  let cachedMergedLiveWatchlistRef: string[] | null = null;
   let optionWatchlistIds: string[] = [];
   let lastWatchlistsPollMs = 0;
   let watchlistsInFlight = false;
@@ -585,7 +718,28 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
   const optionCandlesCache = new Map<string, { bars: CandleBar[]; fetchedAtMs: number }>();
   const optionCandlesInFlight = new Map<string, Promise<CandleBar[]>>();
 
+  function setMarketPulse(quotes: IndexQuotePulse[]): void {
+    marketPulse = quotes;
+    const nextMap = new Map<string, IndexQuotePulse>();
+    for (const m of quotes) {
+      const upper = m.symbol.trim().toUpperCase();
+      if (!upper) continue;
+      if (!nextMap.has(upper)) nextMap.set(upper, m);
+      const norm = resolveIndexQuoteSymbol(upper);
+      if (norm && !nextMap.has(norm)) nextMap.set(norm, m);
+    }
+    marketPulseBySym = nextMap;
+  }
+
   function getMergedWatchlistSymbols(): string[] {
+    const overridesVersion = ledger.getWatchlistOverridesVersion();
+    if (
+      cachedMergedWatchlistSymbols !== null &&
+      cachedMergedWatchlistOverridesVersion === overridesVersion &&
+      cachedMergedLiveWatchlistRef === liveWatchlistSymbols
+    ) {
+      return cachedMergedWatchlistSymbols;
+    }
     const overrides = ledger.getWatchlistOverrides();
     const removedSet = new Set(overrides.removed.map((s) => s.trim().toUpperCase()));
     const merged: string[] = [];
@@ -620,14 +774,20 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         merged.push(sym);
       }
     }
-    return merged.slice(0, 32);
+    const result = merged.slice(0, 32);
+    cachedMergedWatchlistSymbols = result;
+    cachedMergedWatchlistOverridesVersion = overridesVersion;
+    cachedMergedLiveWatchlistRef = liveWatchlistSymbols;
+    return result;
   }
 
   function clearEnrichmentCaches(): void {
     enrichmentEpoch += 1;
-    marketPulse = [];
+    setMarketPulse([]);
     lastMarketPulsePollMs = 0;
     liveWatchlistSymbols = [];
+    cachedMergedWatchlistSymbols = null;
+    cachedMergedLiveWatchlistRef = null;
     optionWatchlistIds = [];
     lastWatchlistsPollMs = 0;
     earningsCache.clear();
@@ -639,9 +799,18 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     optionCandlesInFlight.clear();
   }
 
-  function setChartCandlesCacheEntry(key: string, data: SymbolCandles, fetchedAtMs: number): void {
+  function setChartCandlesCacheEntry(
+    key: string,
+    data: SymbolCandles,
+    fetchedAtMs: number,
+    coverage?: CandleCoverage | null,
+  ): void {
     chartCandlesCache.delete(key);
-    chartCandlesCache.set(key, { data, fetchedAtMs });
+    chartCandlesCache.set(key, {
+      data,
+      fetchedAtMs,
+      ...(coverage !== undefined ? { coverage } : {}),
+    });
     while (chartCandlesCache.size > MAX_CHART_CACHE_ENTRIES) {
       const oldestKey = chartCandlesCache.keys().next().value;
       if (oldestKey === undefined) break;
@@ -1230,6 +1399,9 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         ? (pendingApprovalsCache.get(activeAccountNumber)?.count ?? 0)
         : 0;
 
+    const watchlistSymbols = getMergedWatchlistSymbols();
+    const activeSyms = collectActiveUnderlyingSymbols(watchlistSymbols);
+
     return {
       snapshotSeq,
       serverNowMs: nowMs,
@@ -1266,10 +1438,10 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       activeChain,
       dailyOpenNotionalUsedCents,
       priceTriggers: triggerEngine.listTriggers(100, activeAccountNumber),
-      underlyingQuotes: buildActiveUnderlyingQuotes(),
-      underlyingQuoteDetails: buildActiveUnderlyingQuoteDetails(),
+      underlyingQuotes: buildActiveUnderlyingQuotes(activeSyms),
+      underlyingQuoteDetails: buildActiveUnderlyingQuoteDetails(activeSyms),
       marketPulse,
-      watchlistSymbols: getMergedWatchlistSymbols(),
+      watchlistSymbols,
       optionWatchlistIds: [...optionWatchlistIds],
       activeEarnings,
       realizedPnl,
@@ -1281,7 +1453,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
 
   const wsAlive = new WeakMap<WsSocketLike, boolean>();
 
-  function buildActiveUnderlyingQuotes(): Record<string, number> {
+  function collectActiveUnderlyingSymbols(watchlistSymbols?: readonly string[]): Set<string> {
     const activeSyms = new Set<string>();
     const addSym = (raw: string | null | undefined) => {
       if (!raw) return;
@@ -1293,14 +1465,18 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     };
     addSym(activeChain?.symbol);
     addSym(selectedChainSymbol);
-    for (const s of getMergedWatchlistSymbols()) addSym(s);
+    for (const s of watchlistSymbols ?? getMergedWatchlistSymbols()) addSym(s);
     for (const p of optionPositions) addSym(p.symbol);
     for (const p of equityPositions) addSym(p.symbol);
     for (const s of triggerEngine.getArmedUnderlyingSymbols(activeAccountNumber)) addSym(s);
     for (const m of marketPulse) addSym(m.symbol);
+    return activeSyms;
+  }
 
+  function buildActiveUnderlyingQuotes(activeSyms?: Iterable<string>): Record<string, number> {
+    const syms = activeSyms ?? collectActiveUnderlyingSymbols();
     const out: Record<string, number> = {};
-    for (const sym of activeSyms) {
+    for (const sym of syms) {
       const val = underlyingQuotesCache.get(sym);
       if (val !== undefined) out[sym] = val;
     }
@@ -1331,9 +1507,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         ...(eq.quoteAsOfMs > 0 ? { quoteAsOfMs: eq.quoteAsOfMs } : {}),
       };
     }
-    const pulse = marketPulse.find(
-      (m) => m.symbol.toUpperCase() === sym || resolveIndexQuoteSymbol(m.symbol) === sym,
-    );
+    const pulse = marketPulseBySym.get(sym);
     if (pulse && pulse.priceSubCents > 0) {
       return {
         priceSubCents: pulse.priceSubCents,
@@ -1351,27 +1525,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
   function buildActiveUnderlyingQuoteDetails(
     explicitSymbols?: Iterable<string>,
   ): NonNullable<CockpitSnapshot['underlyingQuoteDetails']> {
-    const activeSyms = new Set<string>();
-    const addSym = (raw: string | null | undefined) => {
-      if (!raw) return;
-      const upper = raw.trim().toUpperCase();
-      if (!upper) return;
-      activeSyms.add(upper);
-      const norm = resolveIndexQuoteSymbol(upper);
-      if (norm) activeSyms.add(norm);
-    };
-    if (explicitSymbols) {
-      for (const s of explicitSymbols) addSym(s);
-    } else {
-      addSym(activeChain?.symbol);
-      addSym(selectedChainSymbol);
-      for (const s of getMergedWatchlistSymbols()) addSym(s);
-      for (const p of optionPositions) addSym(p.symbol);
-      for (const p of equityPositions) addSym(p.symbol);
-      for (const s of triggerEngine.getArmedUnderlyingSymbols(activeAccountNumber)) addSym(s);
-      for (const m of marketPulse) addSym(m.symbol);
-    }
-
+    const activeSyms = explicitSymbols ? explicitSymbols : collectActiveUnderlyingSymbols();
     const out: NonNullable<CockpitSnapshot['underlyingQuoteDetails']> = {};
     for (const sym of activeSyms) {
       const detail = toUnderlyingQuoteDetail(sym, equityQuoteCache.get(sym));
@@ -1383,21 +1537,40 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
   let hasEverHadWsClient = false;
   let lastIdleBackgroundTickMs = 0;
   let lastClosedBackgroundTickMs = 0;
+  let lastQuoteDeltaBroadcastMs = 0;
+  const lastPublishedOptionQuotes = new Map<string, OptionContractQuote>();
+  const lastPublishedEquityQuotes = new Map<string, EquityQuoteInfo>();
   let lastBroadcastOptionPositions: readonly OptionPosition[] | null = null;
   let lastBroadcastEquityPositions: readonly EquityPosition[] | null = null;
   let lastBroadcastPriceTriggersVersion: number | null = null;
   let lastBroadcastAccountNumber: string | null = null;
 
   function resetBroadcastDeltaRefs(): void {
+    lastQuoteDeltaBroadcastMs = 0;
+    lastPublishedOptionQuotes.clear();
+    lastPublishedEquityQuotes.clear();
     lastBroadcastOptionPositions = null;
     lastBroadcastEquityPositions = null;
     lastBroadcastPriceTriggersVersion = null;
     lastBroadcastAccountNumber = null;
   }
 
+  function computeFreshnessHeartbeatIntervalMs(): number {
+    const policy = ledger.getRiskPolicy();
+    return Math.max(
+      500,
+      Math.min(
+        4_000,
+        Math.floor(policy.frozenQuoteBlockMs / 3),
+        Math.floor(policy.staleQuoteWarningMs / 2),
+      ),
+    );
+  }
+
   function broadcastSnapshot(): void {
     if (wsClients.size === 0) return;
     const snap = buildSnapshot();
+    lastQuoteDeltaBroadcastMs = snap.serverNowMs;
     lastBroadcastOptionPositions = snap.optionPositions;
     lastBroadcastEquityPositions = snap.equityPositions;
     lastBroadcastPriceTriggersVersion = ledger.getPriceTriggersVersion();
@@ -1486,8 +1659,10 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     if (sendEquityPositions) lastBroadcastEquityPositions = equityPositions;
     if (sendTriggers) lastBroadcastPriceTriggersVersion = curTriggersVersion;
 
+    const broadcastNowMs = clock.now();
+    lastQuoteDeltaBroadcastMs = broadcastNowMs;
     const data: QuoteDeltaPayload = {
-      serverNowMs: clock.now(),
+      serverNowMs: broadcastNowMs,
       lastPollSuccessMs,
       lastQuotePollSuccessMs,
       activeAccountNumber,
@@ -1537,7 +1712,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         .then((quotes) => {
           if (epoch === enrichmentEpoch && !isClosing) {
             if (quotes.length > 0) {
-              marketPulse = quotes;
+              setMarketPulse(quotes);
               const mirrorAsOfMs = clock.now();
               for (const pulse of quotes) {
                 const sym = pulse.symbol.trim().toUpperCase();
@@ -2231,50 +2406,14 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         heldByOptionId.set(pos.optionId, (heldByOptionId.get(pos.optionId) ?? 0) + signed);
       }
     }
-    let touchedActiveChain = false;
-    let anyRowChanged = false;
-    const nextStrikes = activeChain.strikes.map((row) => {
-      const freshCall = row.call ? mergedFreshQuotes.get(row.call.optionId) : undefined;
-      const freshPut = row.put ? mergedFreshQuotes.get(row.put.optionId) : undefined;
-      if (freshCall || freshPut) touchedActiveChain = true;
-      const nextCall = freshCall ?? row.call;
-      const nextPut = freshPut ?? row.put;
-      const nextHeldCall = heldByOptionId
-        ? (row.call ? (heldByOptionId.get(row.call.optionId) ?? 0) : 0)
-        : row.heldCallQty;
-      const nextHeldPut = heldByOptionId
-        ? (row.put ? (heldByOptionId.get(row.put.optionId) ?? 0) : 0)
-        : row.heldPutQty;
-      if (
-        nextCall === row.call &&
-        nextPut === row.put &&
-        nextHeldCall === row.heldCallQty &&
-        nextHeldPut === row.heldPutQty
-      ) {
-        return row;
-      }
-      anyRowChanged = true;
-      return {
-        ...row,
-        call: nextCall,
-        put: nextPut,
-        heldCallQty: nextHeldCall,
-        heldPutQty: nextHeldPut,
-      };
-    });
-    if (!touchedActiveChain) return false;
-    if (!anyRowChanged) {
-      activeChain = {
-        ...activeChain,
-        asOfMs: clock.now(),
-      };
-      return true;
-    }
-    activeChain = {
-      ...activeChain,
-      strikes: nextStrikes,
-      asOfMs: clock.now(),
-    };
+    const { nextChain, changed } = applyActiveChainOptionQuotesPure(
+      activeChain,
+      mergedFreshQuotes,
+      heldByOptionId,
+      clock.now(),
+    );
+    if (!changed) return false;
+    activeChain = nextChain;
     return true;
   }
 
@@ -2282,31 +2421,60 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     eqMap: Map<string, EquityQuoteInfo>,
     deltaUnderlyingSymbols: string[],
   ): { touchedChain: boolean; touchedEquityPositions: boolean } {
-    recordEquityQuotes(eqMap);
-    for (const sym of eqMap.keys()) {
-      deltaUnderlyingSymbols.push(sym);
+    const changedSyms = new Set<string>();
+    for (const [sym, eqVal] of eqMap.entries()) {
+      const upperSym = sym.toUpperCase();
+      if (eqVal.lastPriceSubCents <= 0) continue;
+      if ((underlyingQuoteAsOfCache.get(upperSym) ?? 0) > eqVal.quoteAsOfMs) {
+        continue;
+      }
+      const prevPublished = lastPublishedEquityQuotes.get(upperSym);
+      if (!isEquityQuoteDataEqual(prevPublished, eqVal)) {
+        changedSyms.add(upperSym);
+        deltaUnderlyingSymbols.push(sym);
+        lruSet(lastPublishedEquityQuotes, upperSym, eqVal, MAX_UNDERLYING_QUOTES_CACHE);
+      }
     }
-    equityPositions = mergeQuotesIntoEquityPositions(equityPositions);
+    recordEquityQuotes(eqMap);
+    const prevEquityPositions = equityPositions;
+    if (changedSyms.size > 0) {
+      equityPositions = mergeQuotesIntoEquityPositions(equityPositions);
+    }
+    const touchedEquityPositions = equityPositions !== prevEquityPositions;
     let touchedChain = false;
     if (activeChain) {
       const chainSymUpper = activeChain.symbol.toUpperCase();
       const canonicalUpper = resolveIndexQuoteSymbol(activeChain.symbol).toUpperCase();
-      const touchedChainSym = eqMap.has(activeChain.symbol) || eqMap.has(canonicalUpper);
+      const touchedChainSym =
+        changedSyms.has(chainSymUpper) ||
+        changedSyms.has(canonicalUpper) ||
+        eqMap.has(activeChain.symbol) ||
+        eqMap.has(canonicalUpper);
       const eq = touchedChainSym
         ? equityQuoteCache.get(chainSymUpper) ?? equityQuoteCache.get(canonicalUpper)
         : undefined;
       if (eq) {
         const nextSparkline = eq.sparkline.length > 0 ? eq.sparkline : activeChain.underlyingSparkline;
-        activeChain = {
-          ...activeChain,
-          underlyingPriceSubCents: eq.lastPriceSubCents,
-          underlyingChangePct: eq.changePct,
-          underlyingSparkline: nextSparkline,
-        };
-        touchedChain = true;
+        const sparklineChanged =
+          nextSparkline !== activeChain.underlyingSparkline &&
+          (nextSparkline.length !== activeChain.underlyingSparkline.length ||
+            nextSparkline.some((v, idx) => v !== activeChain!.underlyingSparkline[idx]));
+        if (
+          activeChain.underlyingPriceSubCents !== eq.lastPriceSubCents ||
+          activeChain.underlyingChangePct !== eq.changePct ||
+          sparklineChanged
+        ) {
+          activeChain = {
+            ...activeChain,
+            underlyingPriceSubCents: eq.lastPriceSubCents,
+            underlyingChangePct: eq.changePct,
+            underlyingSparkline: sparklineChanged ? nextSparkline : activeChain.underlyingSparkline,
+          };
+          touchedChain = true;
+        }
       }
     }
-    return { touchedChain, touchedEquityPositions: equityPositions.length > 0 };
+    return { touchedChain, touchedEquityPositions };
   }
 
   function mergeQuotesIntoOptionPositions(rawPositions: OptionPosition[]): OptionPosition[] {
@@ -2985,16 +3153,8 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       // so off-hours cadence never causes fastQuoteTickCount % 3 watchlist starvation or cursor skips.
       const hasArmedTriggers = armedSymbols.length > 0 || armedOptionIds.length > 0;
       const hasWorkingPre =
-        brokerOrders.some((o) =>
-          ['queued', 'confirmed', 'partially_filled', 'unconfirmed', 'pending_approval'].includes(
-            o.state.toLowerCase(),
-          ),
-        ) ||
-        equityOrders.some((o) =>
-          ['queued', 'confirmed', 'partially_filled', 'unconfirmed', 'pending_approval'].includes(
-            o.state.toLowerCase(),
-          ),
-        );
+        brokerOrders.some((o) => WORKING_ORDER_STATE_SET.has(o.state.toLowerCase())) ||
+        equityOrders.some((o) => WORKING_ORDER_STATE_SET.has(o.state.toLowerCase()));
       if (
         hasEverHadWsClient &&
         wsClients.size === 0 &&
@@ -3167,19 +3327,39 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
 
       if (optQuotesRes.status === 'fulfilled' && optQuotesRes.value && optQuotesRes.value.size > 0) {
         const freshQuotes = optQuotesRes.value;
-        const mergedFreshQuotes = new Map<string, OptionContractQuote>();
+        const changedFreshQuotes = new Map<string, OptionContractQuote>();
         for (const q of freshQuotes.values()) {
           const mergedQuote = upsertQuoteRaceSafe(q);
-          mergedFreshQuotes.set(mergedQuote.optionId, mergedQuote);
-          deltaOptionIds.push(mergedQuote.optionId);
+          const prevPublished = lastPublishedOptionQuotes.get(mergedQuote.optionId);
+          if (!isOptionQuoteDataEqual(prevPublished, mergedQuote)) {
+            changedFreshQuotes.set(mergedQuote.optionId, mergedQuote);
+            deltaOptionIds.push(mergedQuote.optionId);
+            lruSet(lastPublishedOptionQuotes, mergedQuote.optionId, mergedQuote, MAX_QUOTE_CACHE);
+          }
         }
-        optionPositions = mergeQuotesIntoOptionPositions(optionPositions);
-        deltaTouchedOptionPositions = optionPositions.length > 0;
-        if (applyActiveChainOptionQuotes(mergedFreshQuotes, true)) {
+        const pollNowMs = clock.now();
+        if (changedFreshQuotes.size > 0) {
+          const prevOptPos = optionPositions;
+          optionPositions = mergeQuotesIntoOptionPositions(optionPositions);
+          deltaTouchedOptionPositions = optionPositions !== prevOptPos;
+          if (applyActiveChainOptionQuotes(changedFreshQuotes, true)) {
+            deltaTouchedChain = true;
+          }
+        } else if (
+          activeChain &&
+          pollNowMs - activeChain.asOfMs >= 15_000 &&
+          activeChain.strikes.some(
+            (r) =>
+              (r.call && freshQuotes.has(r.call.optionId)) ||
+              (r.put && freshQuotes.has(r.put.optionId)),
+          )
+        ) {
+          // Keep activeChain.asOfMs fresh every 15s during flat live polling so frontend chain cache TTL & tooltip stay live
+          activeChain = { ...activeChain, asOfMs: pollNowMs };
           deltaTouchedChain = true;
         }
-        lastPollSuccessMs = clock.now();
-        lastQuotePollSuccessMs = lastPollSuccessMs;
+        lastPollSuccessMs = pollNowMs;
+        lastQuotePollSuccessMs = pollNowMs;
         quotesUpdatedForBroadcast = true;
       }
 
@@ -3212,23 +3392,36 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         if (startEpoch !== authSessionEpoch || isClosing) return;
       }
 
-      // Push lightweight QUOTE_DELTA frame immediately (~2KB vs ~50KB full snapshot) before Step 3 runs!
+      // Push lightweight QUOTE_DELTA frame immediately when data changed, or a freshness-only heartbeat
+      // capped by both frozenQuoteBlockMs/3 and staleQuoteWarningMs/2 so UI freshness & guards stay accurate.
       if (quotesUpdatedForBroadcast) {
-        broadcastQuoteDelta({
-          optionIds: deltaOptionIds,
-          underlyingSymbols: deltaUnderlyingSymbols,
-          includeOptionPositions: deltaTouchedOptionPositions,
-          includeEquityPositions: deltaTouchedEquityPositions,
-          includeTriggers: evaluatedTriggers,
-          touchedChain: deltaTouchedChain,
-        });
+        const hasRealDelta =
+          deltaOptionIds.length > 0 ||
+          deltaUnderlyingSymbols.length > 0 ||
+          deltaTouchedChain ||
+          deltaTouchedOptionPositions ||
+          deltaTouchedEquityPositions ||
+          (evaluatedTriggers &&
+            ledger.getPriceTriggersVersion() !== lastBroadcastPriceTriggersVersion);
+        const heartbeatIntervalMs = computeFreshnessHeartbeatIntervalMs();
+        const needsFreshnessHeartbeat =
+          lastQuoteDeltaBroadcastMs === 0 ||
+          clock.now() - lastQuoteDeltaBroadcastMs >= heartbeatIntervalMs;
+        if (hasRealDelta || needsFreshnessHeartbeat) {
+          broadcastQuoteDelta({
+            optionIds: deltaOptionIds,
+            underlyingSymbols: deltaUnderlyingSymbols,
+            includeOptionPositions: deltaTouchedOptionPositions,
+            includeEquityPositions: deltaTouchedEquityPositions,
+            includeTriggers: evaluatedTriggers,
+            touchedChain: deltaTouchedChain,
+          });
+        }
       }
 
       // 3. Schedule non-blocking refresh of orders + option positions + portfolio so 1.5s quote ticks never stall
       const hasWorking = brokerOrders.some((o) =>
-        ['queued', 'confirmed', 'partially_filled', 'unconfirmed', 'pending_approval'].includes(
-          o.state.toLowerCase(),
-        ),
+        WORKING_ORDER_STATE_SET.has(o.state.toLowerCase()),
       );
       const ordersCadenceMs = hasWorking ? 2_500 : 5_000;
       const acct = activeAccountNumber;
@@ -3397,23 +3590,37 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
 
     const ignoreClosed = opts.ignoreMarketClosed ?? isSimServer;
     const nowMs = clock.now();
+    let posById: Map<string, OptionPosition> | null = null;
+    let chainQuoteById: Map<string, OptionContractQuote> | null = null;
     const resolveContractMeta = (optId: string) => {
       const q = quoteCache.get(optId);
-      const p = optionPositions.find((x) => x.optionId === optId);
       const inst = instrumentCache.get(optId);
-      let sym = q?.symbol ?? p?.symbol ?? inst?.symbol;
-      let exp = q?.expirationDate ?? p?.expirationDate ?? inst?.expirationDate;
-      let settle = q?.settleOnOpen ?? p?.settleOnOpen ?? inst?.settleOnOpen;
+      let sym = q?.symbol ?? inst?.symbol;
+      let exp = q?.expirationDate ?? inst?.expirationDate;
+      let settle = q?.settleOnOpen ?? inst?.settleOnOpen;
+      if (!sym || !exp || settle === undefined) {
+        if (posById === null) {
+          posById = new Map();
+          for (const x of optionPositions) posById.set(x.optionId, x);
+        }
+        const p = posById.get(optId);
+        sym = sym ?? p?.symbol;
+        exp = exp ?? p?.expirationDate;
+        settle = settle ?? p?.settleOnOpen;
+      }
       if ((!sym || !exp || settle === undefined) && activeChain) {
-        const hitRow = activeChain.strikes.find(
-          (row) => row.call?.optionId === optId || row.put?.optionId === optId,
-        );
-        if (hitRow) {
-          const hitQuote =
-            hitRow.call?.optionId === optId ? hitRow.call : hitRow.put;
-          sym = sym ?? hitQuote?.symbol ?? activeChain.symbol;
-          exp = exp ?? hitQuote?.expirationDate ?? activeChain.selectedExpiration;
-          settle = settle ?? hitQuote?.settleOnOpen;
+        if (chainQuoteById === null) {
+          chainQuoteById = new Map();
+          for (const row of activeChain.strikes) {
+            if (row.call) chainQuoteById.set(row.call.optionId, row.call);
+            if (row.put) chainQuoteById.set(row.put.optionId, row.put);
+          }
+        }
+        const hitQuote = chainQuoteById.get(optId);
+        if (hitQuote) {
+          sym = sym ?? hitQuote.symbol ?? activeChain.symbol;
+          exp = exp ?? hitQuote.expirationDate ?? activeChain.selectedExpiration;
+          settle = settle ?? hitQuote.settleOnOpen;
         }
       }
       return { q, sym, exp, settle };
@@ -3523,18 +3730,25 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       let deltaTouchedEquityPositions = false;
 
       if (optQuotesRes.status === 'fulfilled' && optQuotesRes.value && optQuotesRes.value.size > 0) {
-        const mergedFreshQuotes = new Map<string, OptionContractQuote>();
+        const changedFreshQuotes = new Map<string, OptionContractQuote>();
         for (const q of optQuotesRes.value.values()) {
           const mergedQuote = upsertQuoteRaceSafe(q);
-          mergedFreshQuotes.set(mergedQuote.optionId, mergedQuote);
-          deltaOptionIds.push(mergedQuote.optionId);
+          const prevPublished = lastPublishedOptionQuotes.get(mergedQuote.optionId);
+          if (!isOptionQuoteDataEqual(prevPublished, mergedQuote)) {
+            changedFreshQuotes.set(mergedQuote.optionId, mergedQuote);
+            deltaOptionIds.push(mergedQuote.optionId);
+            lruSet(lastPublishedOptionQuotes, mergedQuote.optionId, mergedQuote, MAX_QUOTE_CACHE);
+          }
         }
-        if (optionPositions.some((p) => mergedFreshQuotes.has(p.optionId))) {
-          optionPositions = mergeQuotesIntoOptionPositions(optionPositions);
-          deltaTouchedOptionPositions = true;
-        }
-        if (applyActiveChainOptionQuotes(mergedFreshQuotes, false)) {
-          deltaTouchedChain = true;
+        if (changedFreshQuotes.size > 0) {
+          if (optionPositions.some((p) => changedFreshQuotes.has(p.optionId))) {
+            const prevOptPos = optionPositions;
+            optionPositions = mergeQuotesIntoOptionPositions(optionPositions);
+            deltaTouchedOptionPositions = optionPositions !== prevOptPos;
+          }
+          if (applyActiveChainOptionQuotes(changedFreshQuotes, false)) {
+            deltaTouchedChain = true;
+          }
         }
         lastQuotePollSuccessMs = clock.now();
         updatedSnapshotState = true;
@@ -3564,14 +3778,28 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         );
       }
       if (updatedSnapshotState && startEpoch === authSessionEpoch && !isClosing) {
-        broadcastQuoteDelta({
-          optionIds: deltaOptionIds,
-          underlyingSymbols: deltaUnderlyingSymbols,
-          includeOptionPositions: deltaTouchedOptionPositions,
-          includeEquityPositions: deltaTouchedEquityPositions,
-          includeTriggers: hasArmedTriggers,
-          touchedChain: deltaTouchedChain,
-        });
+        const hasRealDelta =
+          deltaOptionIds.length > 0 ||
+          deltaUnderlyingSymbols.length > 0 ||
+          deltaTouchedChain ||
+          deltaTouchedOptionPositions ||
+          deltaTouchedEquityPositions ||
+          (hasArmedTriggers &&
+            ledger.getPriceTriggersVersion() !== lastBroadcastPriceTriggersVersion);
+        const heartbeatIntervalMs = computeFreshnessHeartbeatIntervalMs();
+        const needsFreshnessHeartbeat =
+          lastQuoteDeltaBroadcastMs === 0 ||
+          clock.now() - lastQuoteDeltaBroadcastMs >= heartbeatIntervalMs;
+        if (hasRealDelta || needsFreshnessHeartbeat) {
+          broadcastQuoteDelta({
+            optionIds: deltaOptionIds,
+            underlyingSymbols: deltaUnderlyingSymbols,
+            includeOptionPositions: deltaTouchedOptionPositions,
+            includeEquityPositions: deltaTouchedEquityPositions,
+            includeTriggers: hasArmedTriggers,
+            touchedChain: deltaTouchedChain,
+          });
+        }
       }
     } catch {
       // Non-fatal; standard poll / next 750ms tick retries

@@ -2,6 +2,10 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.26] — 2026-12-23
+
+- Harden `confirmSafeTwoStepClick` in `tests/e2e/cockpit.spec.ts` so fast Holdings row unmounts after Flatten (once the confirmation click has been dispatched) do not trip `not.toContainText` waiting on a detached locator, while still failing fast on unclicked remounts or pointer-intercepted clicks.
+
 ## [0.2.25] — 2026-12-23
 
 - Cut main web entry bundle size by **41.5%** (`692.57 kB` → `405.14 kB`, zero Vite >500 kB warnings) by lazy-loading `TradeLadder` (with hover/focus preloading and retryable error boundary), `RiskSettingsPopover`, and `WorkspacePresetsPopover`, and splitting `@better-robinhood/shared` and Desk holdings into parallel vendor/feature chunks.

@@ -189,13 +189,34 @@ async function confirmSafeTwoStepClick(
   await expect(button).toContainText(expectedConfirmPattern);
   // Wait for useHoldAction's anti-bounce timer to unlock (`opacity-100` on countdown badge)
   await expect(button.locator('span.opacity-100')).toBeVisible();
-  // Guard against sub-ms Date.now() vs setTimeout boundary without any sleep
+  // Guard against sub-ms Date.now() vs setTimeout boundary AND fast row unmount (e.g. Flatten) without any sleep
+  let clickedConfirm = false;
   await expect(async () => {
-    const text = (await button.textContent()) ?? '';
-    if (expectedConfirmPattern.test(text)) {
-      await button.click();
+    if (clickedConfirm && (await button.count()) === 0) return;
+    let text: string;
+    try {
+      text = (await button.textContent({ timeout: 1_000 })) ?? '';
+    } catch (err) {
+      if (clickedConfirm && (await button.count()) === 0) return;
+      throw err;
     }
-    await expect(button).not.toContainText(expectedConfirmPattern);
+    if (expectedConfirmPattern.test(text)) {
+      await button.click({ timeout: 1_000 });
+      clickedConfirm = true;
+    } else if (!clickedConfirm) {
+      throw new Error(
+        `Expected confirmation text ${expectedConfirmPattern} before confirm click, got "${text}"`,
+      );
+    }
+    if ((await button.count()) === 0) return;
+    let afterText: string;
+    try {
+      afterText = (await button.textContent({ timeout: 1_000 })) ?? '';
+    } catch (err) {
+      if ((await button.count()) === 0) return;
+      throw err;
+    }
+    expect(afterText).not.toMatch(expectedConfirmPattern);
   }).toPass({ timeout: 5_000 });
 }
 

@@ -1018,7 +1018,7 @@ const StrikeLadderRow = React.memo<StrikeLadderRowProps>(
       <div
         data-strike-idx={idx}
         onClick={() => onSelectSide(q, held, 'body', idx)}
-        className={`group/half relative grid grid-cols-[72px_36px_40px_38px_46px_minmax(0,1fr)_52px_52px] items-center gap-1 px-2 py-[1.5px] border-b border-white/[0.04] cursor-pointer overflow-hidden [contain:layout_style] ${
+        className={`group/half relative grid grid-cols-[58px_32px_34px_minmax(0,1fr)_46px_46px] @[420px]:grid-cols-[66px_36px_38px_42px_minmax(0,1fr)_50px_50px] @[500px]:grid-cols-[72px_36px_40px_38px_46px_minmax(0,1fr)_52px_52px] items-center gap-1 px-2 py-[1.5px] border-b border-white/[0.04] cursor-pointer overflow-hidden [contain:layout_style] ${
           selected
             ? isCalls
               ? 'bg-[#26A69A]/[0.11] ring-1 ring-inset ring-[#26A69A]/70 shadow-[inset_2px_0_0_#26A69A]'
@@ -1075,10 +1075,10 @@ const StrikeLadderRow = React.memo<StrikeLadderRowProps>(
         <span className="relative z-10 font-mono-num tabular-nums text-data leading-none text-[#9BA1AE] text-right whitespace-nowrap">
           {formatDeltaCell(q?.delta)}
         </span>
-        <span className="relative z-10 font-mono-num tabular-nums text-compact leading-none text-[#7A8190]/80 text-right whitespace-nowrap">
+        <span className="hidden @[500px]:block relative z-10 font-mono-num tabular-nums text-compact leading-none text-[#7A8190]/80 text-right whitespace-nowrap">
           {formatGammaCell(q?.gamma)}
         </span>
-        <span className="relative z-10 font-mono-num tabular-nums text-compact leading-none text-[#5E6472] text-right whitespace-nowrap">
+        <span className="hidden @[420px]:block relative z-10 font-mono-num tabular-nums text-compact leading-none text-[#5E6472] text-right whitespace-nowrap">
           {q?.openInterest != null ? `${(q.openInterest / 1000).toFixed(1)}k` : '—'}
         </span>
         <div className="relative z-10 flex items-center justify-center gap-1 min-w-0">
@@ -1599,14 +1599,14 @@ export const StrikeLadder = React.memo<StrikeLadderProps>(
               </div>
             </div>
           ) : (
-            <div className="grid grid-cols-[72px_36px_40px_38px_46px_minmax(0,1fr)_52px_52px] items-center gap-1 px-2 py-1.5">
+            <div className="grid grid-cols-[58px_32px_34px_minmax(0,1fr)_46px_46px] @[420px]:grid-cols-[66px_36px_38px_42px_minmax(0,1fr)_50px_50px] @[500px]:grid-cols-[72px_36px_40px_38px_46px_minmax(0,1fr)_52px_52px] items-center gap-1 px-2 py-1.5">
               <span>STRIKE</span>
               <span className="text-right text-[#D4A14B]/85" title="Live Probability of Profit (Long BTO POP %)">
                 POP
               </span>
               <span className="text-right">Δ</span>
-              <span className="text-right text-[#646A75]">Γ</span>
-              <span className="text-right">OI</span>
+              <span className="hidden @[500px]:block text-right text-[#646A75]">Γ</span>
+              <span className="hidden @[420px]:block text-right">OI</span>
               <span className="text-center">POS</span>
               <span className="text-center text-[#26A69A]/80">BID</span>
               <span className="text-center text-[#D1594D]/80">ASK</span>

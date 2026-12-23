@@ -2528,7 +2528,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
             activeChainUnderlyingSparkline={stableActiveChainSparkline}
             openPositionCountBySymbol={openPositionCountBySymbol}
             equityDayDirectionBySymbol={equityDayDirectionBySymbol}
-            showOnNarrowRail={activeTab === 'options'}
+            showOnNarrowRail={true}
             widthPx={watchlistWidthPx}
             serverPreferencesLoaded={serverPreferencesLoaded}
             serverWatchlistSort={serverWatchlistSort}

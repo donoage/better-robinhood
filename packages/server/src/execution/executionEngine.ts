@@ -7336,6 +7336,7 @@ export class ExecutionEngine {
           quantity: intent.quantity,
           limitPriceSubCents: intent.limitPriceSubCents,
           timeInForce: intent.timeInForce,
+          marketHours: intent.marketHours,
           legs: intent.legs.map((l) => ({
             optionId: l.optionId,
             action: l.action,

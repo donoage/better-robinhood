@@ -3307,15 +3307,17 @@ export const App: React.FC = () => {
       ) : null}
 
       {/* Desktop Auto-Update Ready Banner (Electron packaged builds only) */}
-      <DesktopUpdateBanner
-        state={desktopUpdate.state}
-        visible={desktopUpdate.visible}
-        armedTriggerCount={armedTriggerCount}
-        onRestartToUpdate={() => {
-          void desktopUpdate.restartToUpdate();
-        }}
-        onDismiss={desktopUpdate.dismiss}
-      />
+      {desktopUpdate.visible && (
+        <DesktopUpdateBanner
+          state={desktopUpdate.state}
+          visible={desktopUpdate.visible}
+          armedTriggerCount={armedTriggerCount}
+          onRestartToUpdate={() => {
+            void desktopUpdate.restartToUpdate();
+          }}
+          onDismiss={desktopUpdate.dismiss}
+        />
+      )}
 
       {/* Compact <1100px 3-Tab Switcher (Desk only — sits above workspace & toast stack) */}
       {workspaceView === 'desk' && (

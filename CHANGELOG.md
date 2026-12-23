@@ -2,6 +2,11 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.20] — 2026-12-23
+
+- Decouple background account/option/equity position & order polling from `runFastBackgroundTick` with independent in-flight guards so 1.5s quote ticks never stall behind portfolio/order fetches, and include `marketHours` in multi-leg order idempotency `payloadHash`.
+- Add responsive container breakpoints to single-side (`Calls`/`Puts`) `StrikeLadder` columns so `ASK` buttons never clip on narrow panes, keep `WatchlistPane` accessible on narrow rails across all Holdings tabs, clear `MultiChartTile` delayed chain-link timers on symbol change and remove orphaned ladder hover lines on Candles ↔ Area toggles, and conditionally mount `DesktopUpdateBanner` only when visible.
+
 ## [0.2.19] — 2026-12-23
 
 - Remove obsolete `tileWidth` resize state in `TosChartTile` (replaced by zero-JS CSS container queries) and clean up unused legacy `TosWorkspace` variables (`heldLinked`, `linkedEquityPosition`, `equityTape`) so Biome lint passes cleanly.

@@ -2885,6 +2885,8 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
    * - Equity positions every 15s
    */
   let fastTickInFlight = false;
+  let accountOrdersPollInFlight = false;
+  let equityPollInFlight = false;
   async function runFastBackgroundTick(): Promise<void> {
     if (fastTickInFlight || pollInFlight || mcpClient.getTransportState() !== 'READY') return;
     fastTickInFlight = true;
@@ -3138,10 +3140,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         });
       }
 
-      // 3. Refresh orders + option positions + portfolio:
-      //    - 2.5s while working orders rest (fresh marketable orders already run a 1-token
-      //      watchFastFillSettlement check at 320ms/700ms so Lane 2 stays within its 2.0 req/s cap)
-      //    - 5.0s when idle
+      // 3. Schedule non-blocking refresh of orders + option positions + portfolio so 1.5s quote ticks never stall
       const hasWorking = brokerOrders.some((o) =>
         ['queued', 'confirmed', 'partially_filled', 'unconfirmed', 'pending_approval'].includes(
           o.state.toLowerCase(),
@@ -3149,85 +3148,113 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       );
       const ordersCadenceMs = hasWorking ? 2_500 : 5_000;
       const acct = activeAccountNumber;
-      let accountStateUpdated = false;
-      if (acct && now - lastOrdersPositionsPollMs >= ordersCadenceMs) {
+      if (acct && !accountOrdersPollInFlight && now - lastOrdersPositionsPollMs >= ordersCadenceMs) {
         lastOrdersPositionsPollMs = now;
+        accountOrdersPollInFlight = true;
         const startOptMutSeq = optionPositionMutationSeq;
-        const [portRes, rawOptPos, orders] = await Promise.all([
-          mcpClient.getPortfolioWithSparkline(acct, RequestLane.BACKGROUND),
-          mcpClient.getOptionPositions(acct, RequestLane.BACKGROUND, quoteCache, undefined, shutdownAbortController.signal),
-          mcpClient.getOptionOrders(acct, RequestLane.BACKGROUND, {
-            maxPages: 2,
-            signal: shutdownAbortController.signal,
-          }),
-        ]);
-        if (startEpoch !== authSessionEpoch) return;
-        if (acct === activeAccountNumber) {
-          await ensurePositionInstruments(rawOptPos, RequestLane.BACKGROUND);
-          if (startEpoch !== authSessionEpoch) return;
-          if (acct === activeAccountNumber && startOptMutSeq === optionPositionMutationSeq) {
-            portfolio = portRes.portfolio;
-            if (portRes.sparkline.length > 0) portfolioSparkline = portRes.sparkline;
-            brokerOrders = orders;
-            executionEngine.syncBrokerOrdersToLedger(orders);
-            optionPositions = reconcileOptionPositionsWorkingClose(
-              mergeQuotesIntoOptionPositions(rawOptPos),
-              orders,
-            );
-            loadedPositionsAccountNumber = acct;
-            syncHeldQtyOntoActiveChain();
-            triggerEngine.reconcileOptionExitTriggers(acct, optionPositions, { notify: false });
-            lastPollSuccessMs = clock.now();
-            saveActiveAccountCache();
-            accountStateUpdated = true;
+        void (async () => {
+          try {
+            const [portRes, rawOptPos, orders] = await Promise.all([
+              mcpClient.getPortfolioWithSparkline(acct, RequestLane.BACKGROUND),
+              mcpClient.getOptionPositions(
+                acct,
+                RequestLane.BACKGROUND,
+                quoteCache,
+                undefined,
+                shutdownAbortController.signal,
+              ),
+              mcpClient.getOptionOrders(acct, RequestLane.BACKGROUND, {
+                maxPages: 2,
+                signal: shutdownAbortController.signal,
+              }),
+            ]);
+            if (isClosing || startEpoch !== authSessionEpoch) return;
+            if (acct === activeAccountNumber) {
+              await ensurePositionInstruments(rawOptPos, RequestLane.BACKGROUND);
+              if (isClosing || startEpoch !== authSessionEpoch) return;
+              if (acct === activeAccountNumber && startOptMutSeq === optionPositionMutationSeq) {
+                portfolio = portRes.portfolio;
+                if (portRes.sparkline.length > 0) portfolioSparkline = portRes.sparkline;
+                brokerOrders = orders;
+                executionEngine.syncBrokerOrdersToLedger(orders);
+                optionPositions = reconcileOptionPositionsWorkingClose(
+                  mergeQuotesIntoOptionPositions(rawOptPos),
+                  orders,
+                );
+                loadedPositionsAccountNumber = acct;
+                syncHeldQtyOntoActiveChain();
+                triggerEngine.reconcileOptionExitTriggers(acct, optionPositions, { notify: false });
+                lastPollSuccessMs = clock.now();
+                saveActiveAccountCache();
+                broadcastSnapshot();
+              }
+            }
+          } catch {
+            // RateGovernor / mcpClient already updated transport state
+          } finally {
+            accountOrdersPollInFlight = false;
           }
-        }
+        })();
       }
 
-      // 4. Refresh equity positions & equity orders: 5.0s while equity orders are working, 15s idle
+      // 4. Schedule non-blocking refresh of equity positions & equity orders: 5.0s working, 15s idle
       const hasWorkingEquity = equityOrders.some((o) =>
         WORKING_ORDER_STATE_SET.has(o.state.toLowerCase()),
       );
       const equityCadenceMs = hasWorkingEquity ? 5_000 : 15_000;
-      if (acct && acct === activeAccountNumber && now - lastEquityPositionsPollMs >= equityCadenceMs) {
+      if (
+        acct &&
+        acct === activeAccountNumber &&
+        !equityPollInFlight &&
+        now - lastEquityPositionsPollMs >= equityCadenceMs
+      ) {
         lastEquityPositionsPollMs = now;
+        equityPollInFlight = true;
         const startEqMutSeq = equityPositionMutationSeq;
-        const [fetchedEqPos, fetchedEqOrds] = await Promise.all([
-          mcpClient.getEquityPositions(
-            acct,
-            RequestLane.BACKGROUND,
-            shutdownAbortController.signal,
-          ),
-          mcpClient
-            .getEquityOrders(acct, RequestLane.BACKGROUND, {
-              maxPages: 2,
-              signal: shutdownAbortController.signal,
-            })
-            .catch(() => null),
-        ]);
-        if (startEpoch !== authSessionEpoch) return;
-        if (acct === activeAccountNumber && startEqMutSeq === equityPositionMutationSeq) {
-          const nextEqOrders = fetchedEqOrds ?? equityOrders;
-          if (fetchedEqOrds) {
-            equityOrders = fetchedEqOrds;
-            equityExecutionEngine.syncBrokerOrdersToLedger(fetchedEqOrds);
+        void (async () => {
+          try {
+            const [fetchedEqPos, fetchedEqOrds] = await Promise.all([
+              mcpClient.getEquityPositions(
+                acct,
+                RequestLane.BACKGROUND,
+                shutdownAbortController.signal,
+              ),
+              mcpClient
+                .getEquityOrders(acct, RequestLane.BACKGROUND, {
+                  maxPages: 2,
+                  signal: shutdownAbortController.signal,
+                })
+                .catch(() => null),
+            ]);
+            if (isClosing || startEpoch !== authSessionEpoch) return;
+            if (acct === activeAccountNumber && startEqMutSeq === equityPositionMutationSeq) {
+              const nextEqOrders = fetchedEqOrds ?? equityOrders;
+              if (fetchedEqOrds) {
+                equityOrders = fetchedEqOrds;
+                equityExecutionEngine.syncBrokerOrdersToLedger(fetchedEqOrds);
+              }
+              equityPositions = reconcileEquityPositionsWorkingClose(
+                mergeQuotesIntoEquityPositions(fetchedEqPos),
+                nextEqOrders,
+              );
+              loadedEquityPositionsAccountNumber = acct;
+              triggerEngine.reconcileEquityExitTriggers(acct, equityPositions, { notify: false });
+              saveActiveAccountCache();
+              broadcastSnapshot();
+            }
+          } catch {
+            // RateGovernor / mcpClient already updated transport state
+          } finally {
+            equityPollInFlight = false;
           }
-          equityPositions = reconcileEquityPositionsWorkingClose(
-            mergeQuotesIntoEquityPositions(fetchedEqPos),
-            nextEqOrders,
-          );
-          loadedEquityPositionsAccountNumber = acct;
-          triggerEngine.reconcileEquityExitTriggers(acct, equityPositions, { notify: false });
-          saveActiveAccountCache();
-          accountStateUpdated = true;
-        }
+        })();
       }
 
       if (startEpoch !== authSessionEpoch) return;
       // 5. Kick off non-blocking TTL-throttled secondary enrichment (index pulse, watchlists, earnings, realized P&L, approvals)
       scheduleBackgroundEnrichment();
 
-      if (accountStateUpdated || !quotesUpdatedForBroadcast) {
+      if (!quotesUpdatedForBroadcast) {
         broadcastSnapshot();
       }
     } catch {

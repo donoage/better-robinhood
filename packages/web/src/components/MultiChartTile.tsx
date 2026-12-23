@@ -329,7 +329,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
         linkClickTimerRef.current = null;
       }
     };
-  }, []);
+  }, [symbol, readOnlySymbol]);
 
   useEffect(() => {
     if (!editingSymbol) {
@@ -1229,6 +1229,15 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     const chart = chartRef.current;
     const candleSeries = candleSeriesRef.current;
     if (!chart || !candleSeries) return;
+    if (ladderHoverLineRef.current && ladderHoverSeriesRef.current) {
+      try {
+        ladderHoverSeriesRef.current.removePriceLine(ladderHoverLineRef.current);
+      } catch {
+        // ignore if already removed
+      }
+      ladderHoverLineRef.current = null;
+      ladderHoverSeriesRef.current = null;
+    }
     const isArea = chartStyle === 'area';
     let areaSeries = areaSeriesRef.current;
     if (isArea && !areaSeries) {

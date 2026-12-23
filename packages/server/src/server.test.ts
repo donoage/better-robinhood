@@ -1628,12 +1628,17 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       payload: { optionId: targetOptId },
     });
     sim.clearCallLog();
+    const isFocusedTickCall = (c: { toolName: string; args: Record<string, unknown> }) => {
+      if (c.toolName !== 'get_option_quotes') return false;
+      const ids = (c.args.instrument_ids ?? c.args.option_ids) as string[] | undefined;
+      return Array.isArray(ids) && ids.length > 0 && ids[0] === targetOptId;
+    };
     await clock.advance(5_050);
-    for (let i = 0; i < 60 && !sim.getCallLog().some((c) => c.toolName === 'get_option_quotes'); i++) {
+    for (let i = 0; i < 60 && !sim.getCallLog().some(isFocusedTickCall); i++) {
       await new Promise<void>((r) => setImmediate(r));
-      await clock.advance(50);
+      await clock.advance(100);
     }
-    const tickQuoteCall = sim.getCallLog().find((c) => c.toolName === 'get_option_quotes');
+    const tickQuoteCall = sim.getCallLog().find(isFocusedTickCall);
     expect(tickQuoteCall).toBeDefined();
     const batchIds = (tickQuoteCall?.args.instrument_ids ?? tickQuoteCall?.args.option_ids) as string[];
     expect(batchIds[0]).toBe(targetOptId);
@@ -4739,12 +4744,12 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     expect(freshSpx.bidSize).toBe(32);
     expect(freshSpx.overnightMarkOnly).toBeUndefined();
 
-    // 5. Broker-reordered >25-ID response still prioritizes caller's front-of-batch IDs under the 25-ID cap
-    //    and uses a 30-minute lookback window + interpolated fallback when zero non-interpolated bars exist.
+    // 5. Broker-reordered >50-ID response still prioritizes caller's front-of-batch IDs under the 50-ID cap
+    //    (chunked in <=25-ID historicals calls) and uses a 30-minute lookback window + interpolated fallback.
     await clock.advance(6_000);
     quoteUpdatedAtIso = '2026-12-17T21:14:59.903Z';
     const quietOtmId = 'opt-spx-quiet-otm';
-    const fillerIds = Array.from({ length: 27 }, (_, idx) => `opt-spx-filler-${idx}`);
+    const fillerIds = Array.from({ length: 52 }, (_, idx) => `opt-spx-filler-${idx}`);
     hints.set(quietOtmId, {
       ...hints.get(spxOptId)!,
       optionId: quietOtmId,
@@ -4842,14 +4847,18 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       return prevImpl(toolName, args, opts);
     };
     const prioritizedBatch = [spxOptId, spxOptId, quietOtmId, ...fillerIds];
+    const histCallsBefore = calls.filter((c) => c.toolName === 'get_option_historicals').length;
     const reorderedRes = await client.getOptionQuotes(prioritizedBatch, RequestLane.BACKGROUND, hints);
-    const lastHistCall = calls.filter((c) => c.toolName === 'get_option_historicals').at(-1)!;
-    const requestedHistIds = lastHistCall.args.instrument_ids as string[];
-    expect(requestedHistIds).toHaveLength(25);
-    expect(new Set(requestedHistIds).size).toBe(25);
+    const newHistCalls = calls
+      .filter((c) => c.toolName === 'get_option_historicals')
+      .slice(histCallsBefore);
+    expect(newHistCalls).toHaveLength(2);
+    const requestedHistIds = newHistCalls.flatMap((c) => c.args.instrument_ids as string[]);
+    expect(requestedHistIds).toHaveLength(50);
+    expect(new Set(requestedHistIds).size).toBe(50);
     expect(requestedHistIds[0]).toBe(spxOptId);
     expect(requestedHistIds[1]).toBe(quietOtmId);
-    expect(Date.parse(String(lastHistCall.args.start_time))).toBe(clock.now() - 30 * 60_000);
+    expect(Date.parse(String(newHistCalls[0]!.args.start_time))).toBe(clock.now() - 30 * 60_000);
     expect(reorderedRes.get(spxOptId)?.overnightMarkOnly).toBe(true);
     expect(reorderedRes.get(spxOptId)?.overnightStaleRth).toBeUndefined();
     expect(reorderedRes.get(spxOptId)?.markSubCents).toBe(31_000);

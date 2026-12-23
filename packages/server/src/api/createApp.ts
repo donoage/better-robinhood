@@ -47,11 +47,13 @@ import Fastify, {
   type FastifyRequest,
 } from 'fastify';
 import { registerAuthRoutes } from './routes/authRoutes.js';
+import { registerGexRoutes } from './routes/gexRoutes.js';
 import { registerMarketDataRoutes } from './routes/marketDataRoutes.js';
 import { registerOrderRoutes } from './routes/orderRoutes.js';
 import { registerPolicyRoutes } from './routes/policyRoutes.js';
 import { registerPreferencesRoutes } from './routes/preferencesRoutes.js';
 import { registerTriggerRoutes } from './routes/triggerRoutes.js';
+import { registerUpdateRoutes } from './routes/updateRoutes.js';
 import { registerWatchlistRoutes } from './routes/watchlistRoutes.js';
 import {
   createLoopbackSecurityValidators,
@@ -4649,6 +4651,25 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     broadcastSnapshot,
     broadcastQuoteDelta,
     sendDomainError,
+  });
+
+  registerGexRoutes(app, {
+    mcpClient,
+    getCachedSpotSubCents: (symbol) => {
+      const upper = symbol.trim().toUpperCase();
+      const direct = underlyingQuotesCache.get(upper) ?? 0;
+      if (direct > 0) return direct;
+      const norm = resolveIndexQuoteSymbol(upper);
+      return norm ? (underlyingQuotesCache.get(norm) ?? 0) : 0;
+    },
+    getActiveChain: () => activeChain,
+    clock,
+    sendDomainError,
+  });
+
+  registerUpdateRoutes(app, {
+    isSimServer,
+    clock,
   });
 
   registerWatchlistRoutes(app, {

@@ -13,9 +13,11 @@ import {
   BellOff,
   BookOpen,
   Bookmark,
+  CandlestickChart,
   ChevronDown,
   ChevronRight,
   ClipboardCopy,
+  Download,
   ExternalLink,
   Eye,
   EyeOff,
@@ -61,7 +63,7 @@ import { WorkspacePresetsPopover } from './WorkspacePresetsPopover';
 import type { HotkeyOverrides } from '../lib/hotkeyConfig';
 import type { WorkspaceLayoutSnapshot, WorkspacePreset } from '../lib/workspacePresets';
 
-export type WorkspaceView = 'desk' | 'tos';
+export type WorkspaceView = 'desk' | 'tos' | 'chart';
 export type ThemeMode = 'dark' | 'paper';
 
 export interface TopBarProps {
@@ -102,6 +104,15 @@ export interface TopBarProps {
     preset: WorkspacePreset,
     options: { applyHotkeys: boolean; preferencesPatch: Record<string, unknown> },
   ) => void;
+  hasPendingUpdate?: boolean;
+  isDownloadingUpdate?: boolean;
+  downloadingVersionLabel?: string | null;
+  downloadingPercent?: number | null;
+  updateVersionLabel?: string | null;
+  updateReleaseUrl?: string | null;
+  isCheckingUpdates?: boolean;
+  onCheckForUpdates?: () => void;
+  onApplyUpdate?: () => void;
 }
 
 /* ==================== Isolated 1Hz Freshness Leaves ==================== */
@@ -332,6 +343,15 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     hotkeyOverrides,
     getCurrentWorkspaceLayout,
     onApplyWorkspacePreset,
+    hasPendingUpdate = false,
+    isDownloadingUpdate = false,
+    downloadingVersionLabel = null,
+    downloadingPercent = null,
+    updateVersionLabel = null,
+    updateReleaseUrl = null,
+    isCheckingUpdates = false,
+    onCheckForUpdates,
+    onApplyUpdate,
   }) => {
     const formatAcct = (acctNum: string | null | undefined) =>
       privacyMode ? PRIVACY_MASK_ACCOUNT : maskAccountNumber(acctNum);
@@ -569,14 +589,14 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             className="flex items-center gap-2 min-[1024px]:pr-2 min-[1024px]:border-r min-[1024px]:border-white/[0.075] shrink-0"
           >
             <BetterRobinhoodMark size={24} tone={brandTone} />
-            <div className="hidden min-[1720px]:block leading-none">
+            <div className="hidden min-[1780px]:block leading-none">
               <div className="font-display font-semibold text-xs tracking-[0.015em] text-[#F4F5F7] whitespace-nowrap inline-flex items-center gap-1">
                 <span className="text-[#26A69A]">Better</span>
                 <span>Robinhood</span>
               </div>
               <div
                 title={snapshot?.marketSessionLabel ?? 'TELEMETRY'}
-                className="text-2xs font-mono-num text-[#7A8190] tracking-wider uppercase whitespace-nowrap mt-0.5 max-w-[140px] min-[2200px]:max-w-[240px] truncate"
+                className="text-2xs font-mono-num text-[#7A8190] tracking-wider uppercase whitespace-nowrap mt-0.5 max-w-[140px] min-[2240px]:max-w-[240px] truncate"
               >
                 {snapshot?.marketSessionLabel ?? 'TELEMETRY'}
               </div>
@@ -635,7 +655,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   <span className="text-[#D4A14B] animate-pulse">Switching…</span>
                 ) : (
                   <>
-                    <span className="hidden min-[1820px]:inline">
+                    <span className="hidden min-[1880px]:inline">
                       {activeAccount?.agenticAllowed ? 'Agentic ' : 'Primary '}
                     </span>
                     {formatAcct(activeAccount?.accountNumber)}
@@ -818,6 +838,12 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   Icon: LayoutGrid,
                   tip: 'ToS Grid: 2, 4, or 6 paired Chart + Active Trader pods (Alt+2)',
                 },
+                {
+                  id: 'chart' as const,
+                  label: 'Charts',
+                  Icon: CandlestickChart,
+                  tip: 'Dedicated Charts: Full-screen multi-pane chart, GEX profile, drawings, L2 & tape (Alt+3)',
+                },
               ]
             ).map(({ id, label, Icon, tip }) => {
               const active = workspaceView === id;
@@ -829,7 +855,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   aria-pressed={active}
                   data-testid={`workspace-btn-${id}`}
                   onClick={() => onChangeWorkspaceView(id)}
-                  className={`h-[22px] px-2 rounded text-data font-display inline-flex items-center gap-1 shrink-0 whitespace-nowrap active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 ${
+                  className={`h-[22px] px-1.5 min-[1360px]:px-2 rounded text-data font-display inline-flex items-center gap-1 shrink-0 whitespace-nowrap active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 ${
                     active
                       ? 'bg-[#F4F5F7] text-[#141517] font-semibold'
                       : 'text-[#9BA1AE] font-medium hover:text-[#F4F5F7] hover:bg-white/[0.05]'
@@ -853,20 +879,20 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               }}
               aria-label="Open Multi-Leg Spread Builder"
               title="Multi-Leg Spread Builder (Verticals, Iron Condors, Straddles & Payoff)"
-              className="h-7 px-1.5 min-[1440px]:px-2 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-[#26A69A]/40 text-[#9BA1AE] hover:text-[#F4F5F7] flex items-center gap-1 text-data font-display font-medium active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 shrink-0 whitespace-nowrap"
+              className="h-7 px-1.5 min-[1560px]:px-2 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-[#26A69A]/40 text-[#9BA1AE] hover:text-[#F4F5F7] flex items-center gap-1 text-data font-display font-medium active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 shrink-0 whitespace-nowrap"
             >
               <Layers
                 className="w-3 h-3 text-[#26A69A] shrink-0"
                 strokeWidth={1.75}
                 aria-hidden="true"
               />
-              <span className="hidden min-[1440px]:inline">Spread</span>
+              <span className="hidden min-[1560px]:inline">Spread</span>
             </button>
           )}
 
-          {/* Quiet Account Type Caption (visible on >=2050px so it never squeezes OPT BP/VIX at 1720-1920px) */}
+          {/* Quiet Account Type Caption (visible on >=2120px so it never squeezes OPT BP/VIX at 1720-1920px) */}
           {activeAccount && (
-            <div className="hidden min-[2050px]:inline-flex items-center gap-1 text-data text-[#7A8190] font-mono-num pl-1 shrink-0 whitespace-nowrap">
+            <div className="hidden min-[2120px]:inline-flex items-center gap-1 text-data text-[#7A8190] font-mono-num pl-1 shrink-0 whitespace-nowrap">
               <span className="capitalize">{activeAccount.type.replace(/_/g, ' ')}</span>
               {activeAccount.type !== 'cash' && activeAccount.dayTradeCount != null && (
                 <>
@@ -1108,14 +1134,14 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                 aria-expanded={openMenu === 'presets'}
                 aria-label="Workspace layout presets"
                 title="Workspace Layout Presets (Save, switch & export layouts)"
-                className={`h-7 px-1.5 min-[1900px]:px-2 rounded-md border flex items-center justify-center gap-1 text-data font-display font-medium active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 shrink-0 whitespace-nowrap ${
+                className={`h-7 px-1.5 min-[1960px]:px-2 rounded-md border flex items-center justify-center gap-1 text-data font-display font-medium active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 shrink-0 whitespace-nowrap ${
                   openMenu === 'presets'
                     ? 'border-[#26A69A]/45 bg-[#26A69A]/14 text-[#4DC4B8]'
                     : 'border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7]'
                 }`}
               >
                 <Bookmark className="w-3 h-3 shrink-0" strokeWidth={1.75} aria-hidden="true" />
-                <span className="hidden min-[1900px]:inline">Presets</span>
+                <span className="hidden min-[1960px]:inline">Presets</span>
               </button>
               {openMenu === 'presets' && (
                 <WorkspacePresetsPopover
@@ -1164,14 +1190,14 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               onClick={onToggleTheme}
               aria-label={themeMode === 'dark' ? 'Switch to Light theme' : 'Switch to Dark theme'}
               title="Switch between Dark and Light color theme (T)"
-              className="h-7 w-7 min-[1580px]:w-[64px] min-[1580px]:px-1.5 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7] flex items-center justify-center gap-1 text-data font-display font-medium active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 shrink-0 whitespace-nowrap"
+              className="h-7 w-7 min-[1660px]:w-[64px] min-[1660px]:px-1.5 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7] flex items-center justify-center gap-1 text-data font-display font-medium active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 shrink-0 whitespace-nowrap"
             >
               {themeMode === 'dark' ? (
                 <Sun className="w-3 h-3 shrink-0" strokeWidth={1.65} aria-hidden="true" />
               ) : (
                 <Moon className="w-3 h-3 shrink-0" strokeWidth={1.65} aria-hidden="true" />
               )}
-              <span className="hidden min-[1580px]:inline">{themeMode === 'dark' ? 'Light' : 'Dark'}</span>
+              <span className="hidden min-[1660px]:inline">{themeMode === 'dark' ? 'Light' : 'Dark'}</span>
             </button>
           )}
 
@@ -1202,7 +1228,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             className="h-7 px-1.5 lg:px-2 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7] flex items-center justify-center gap-1.5 text-data font-display font-medium active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 shrink-0 whitespace-nowrap"
           >
             <Search className="w-3 h-3 shrink-0" strokeWidth={1.65} aria-hidden="true" />
-            <span className="hidden min-[1360px]:inline">Search</span>
+            <span className="hidden min-[1500px]:inline">Search</span>
             <kbd className="hidden lg:inline-flex items-center justify-center font-mono-num text-2xs font-semibold leading-none px-1.5 py-[3px] rounded-[4px] bg-[#141517] border border-white/[0.11] text-[#8F95A0] shadow-[inset_0_-1px_0_rgba(255,255,255,0.06)]">
               ⌘K
             </kbd>
@@ -1273,10 +1299,18 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   <span>{snapshot?.pendingApprovalsCount}</span>
                 </span>
               )}
-              <span className="hidden min-[1520px]:inline text-[#7A8190]">·</span>
-              <span className="hidden min-[1520px]:inline font-display text-data text-[#9BA1AE]">
+              <span className="hidden min-[1620px]:inline text-[#7A8190]">·</span>
+              <span className="hidden min-[1620px]:inline font-display text-data text-[#9BA1AE]">
                 Tools
               </span>
+              {hasPendingUpdate && (
+                <span
+                  data-testid="topbar-update-dot"
+                  aria-label="Update available"
+                  title={updateVersionLabel ? `Update ${updateVersionLabel} available` : 'Update available'}
+                  className="w-1.5 h-1.5 rounded-full bg-[#26A69A] ring-2 ring-[#26A69A]/30 shrink-0"
+                />
+              )}
               <ChevronDown
                 className={`w-3 h-3 text-[#7A8190] shrink-0 transition-transform duration-150 ${
                   openMenu === 'tools' || openMenu === 'settings' ? 'rotate-180' : ''
@@ -1566,6 +1600,74 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                     </span>
                     <kbd className="kbd-cap">?</kbd>
                   </button>
+
+                  {(onCheckForUpdates || hasPendingUpdate || isDownloadingUpdate) && (
+                    <div className="pt-0.5">
+                      {isDownloadingUpdate ? (
+                        <div
+                          data-testid="tools-downloading-update-row"
+                          className="w-full px-2.5 py-2 rounded-[6px] bg-[#26A69A]/10 border border-[#26A69A]/25 text-[#4DC4B8] font-medium flex items-center justify-between"
+                        >
+                          <span className="inline-flex items-center gap-2">
+                            <Download className="w-3.5 h-3.5 animate-pulse" />
+                            <span>
+                              Downloading {downloadingVersionLabel ?? 'Update'}
+                              {downloadingPercent != null ? ` (${downloadingPercent}%)` : '…'}
+                            </span>
+                          </span>
+                        </div>
+                      ) : hasPendingUpdate && onApplyUpdate ? (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            data-testid="tools-apply-update-btn"
+                            onClick={() => {
+                              setOpenMenu(null);
+                              onApplyUpdate();
+                            }}
+                            className="flex-1 px-2.5 py-2 rounded-[6px] bg-[#26A69A]/14 border border-[#26A69A]/35 text-[#4DC4B8] hover:bg-[#26A69A]/22 font-semibold flex items-center justify-between transition-colors"
+                          >
+                            <span className="inline-flex items-center gap-2">
+                              <Download className="w-3.5 h-3.5" />
+                              <span>
+                                Update {updateVersionLabel ?? ''} Ready
+                              </span>
+                            </span>
+                            <ChevronRight className="w-3.5 h-3.5" />
+                          </button>
+                          {updateReleaseUrl && (
+                            <a
+                              href={updateReleaseUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              title="View release notes on GitHub"
+                              className="h-8 px-2 rounded-[6px] border border-white/[0.1] text-compact text-[#9BA1AE] hover:text-[#F4F5F7] hover:bg-white/[0.06] inline-flex items-center"
+                            >
+                              Notes
+                            </a>
+                          )}
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          data-testid="tools-check-updates-btn"
+                          disabled={isCheckingUpdates}
+                          onClick={() => {
+                            onCheckForUpdates?.();
+                          }}
+                          className="w-full px-2.5 py-2 rounded-[6px] hover:bg-white/[0.06] text-[#F4F5F7] flex items-center justify-between transition-colors disabled:opacity-55"
+                        >
+                          <span className="inline-flex items-center gap-2">
+                            <Download className="w-3.5 h-3.5 text-[#9BA1AE]" />
+                            <span>
+                              {isCheckingUpdates ? 'Checking for Updates…' : 'Check for Updates'}
+                            </span>
+                          </span>
+                          <ChevronRight className="w-3.5 h-3.5 text-[#7A8190]" />
+                        </button>
+                      )}
+                    </div>
+                  )}
 
                   <button
                     type="button"

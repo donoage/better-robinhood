@@ -18,7 +18,7 @@ import {
 export const WORKSPACE_PRESETS_STORAGE_KEY = 'brh:workspace-presets:v1';
 export const WORKSPACE_PRESETS_UPDATED_EVENT = 'brh:workspace-presets-updated';
 
-export type PresetWorkspaceMode = 'desk' | 'tos';
+export type PresetWorkspaceMode = 'desk' | 'tos' | 'chart';
 export type PresetLeftPaneView = 'chain' | 'ladder';
 export type PresetPodCount = 1 | 2 | 4 | 6;
 export type PresetChartBounds = 'regular' | 'extended' | '24_5';
@@ -343,7 +343,7 @@ function sanitizePresetId(raw: unknown): string {
   return `preset-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-const WorkspaceModeSchema = z.enum(['desk', 'tos']);
+const WorkspaceModeSchema = z.enum(['desk', 'tos', 'chart']);
 const LeftPaneViewSchema = z.enum(['chain', 'ladder']);
 const ChartBoundsSchema = z.enum(['regular', 'extended', '24_5']);
 const OrderTypeSchema = z.enum(['smart_chase', 'limit', 'market']);
@@ -445,7 +445,7 @@ export function sanitizeWorkspaceLayout(
   if (!raw || typeof raw !== 'object') return base;
 
   const workspaceView: PresetWorkspaceMode =
-    raw.workspaceView === 'tos' ? 'tos' : 'desk';
+    raw.workspaceView === 'tos' ? 'tos' : raw.workspaceView === 'chart' ? 'chart' : 'desk';
 
   const d = raw.desk;
   const desk: DeskLayoutPresetConfig = {

@@ -1470,7 +1470,7 @@ test.describe('Better Robinhood E2E Suite', () => {
     // Dismiss any top-right toast overlapping QuickTicket's top Buy/Limit controls before clicking
     const dismissToasts = page.locator('button[aria-label="Dismiss notification"]');
     while ((await dismissToasts.count()) > 0 && (await dismissToasts.first().isVisible())) {
-      await dismissToasts.first().click();
+      await dismissToasts.first().click({ timeout: 2_000 }).catch(() => {});
     }
     await ticket.getByRole('button', { name: 'Buy', exact: true }).click();
     await ticket.getByRole('button', { name: 'Limit', exact: true }).click();
@@ -1564,7 +1564,7 @@ test.describe('Better Robinhood E2E Suite', () => {
 
     // Place a passive resting limit buy on the same contract so both a working broker order + armed trigger exist
     while ((await dismissToasts.count()) > 0 && (await dismissToasts.first().isVisible())) {
-      await dismissToasts.first().click();
+      await dismissToasts.first().click({ timeout: 2_000 }).catch(() => {});
     }
     await ticket.getByRole('button', { name: 'Buy', exact: true }).click();
     await ticket.getByRole('button', { name: 'Limit', exact: true }).click();
@@ -2008,6 +2008,74 @@ test.describe('Better Robinhood E2E Suite', () => {
     await expect
       .poll(async () => Math.abs((await scroller.evaluate((el) => el.scrollTop)) - initialTop))
       .toBeLessThan(80);
+
+    clean.assertClean();
+  });
+
+  test('18. Dedicated Charts Workspace (Alt+3), GEX Profile HUD, multi-tab, drawing tools, L2/Heatmap Docks, Trade drawer & Capital Allocation %', async ({
+    page,
+  }) => {
+    const clean = attachCleanlinessListeners(page);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(baseUrl);
+
+    // 1. Verify per-position Capital Allocation % badge renders on Desk Holdings rows
+    const holdings = page.locator('section[aria-label="Live Holdings and Instant Exit Ladder"]');
+    await expect(holdings.locator('[data-testid^="holdings-row-alloc-"]').first()).toBeVisible({
+      timeout: 10_000,
+    });
+    await expect(holdings.locator('[data-testid^="holdings-row-alloc-"]').first()).toContainText(
+      /\d+\.\d%/,
+    );
+
+    // 2. Switch to Dedicated Charts workspace via TopBar button
+    await page.getByTestId('workspace-btn-chart').click();
+    const chartWs = page.getByTestId('chart-workspace');
+    await expect(chartWs).toBeVisible();
+    await expect(page.getByTestId('chart-workspace-canvas')).toBeVisible();
+    await assertZeroTopBarOverlap(page, 'charts-1440x900');
+
+    // 3. Verify GEX Profile HUD hydrates from /api/v1/charts/gex-profile
+    await expect(page.getByTestId('chart-gex-hud')).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId('chart-gex-hud')).toContainText(/Net GEX/i);
+
+    // 4. Switch timeframe pill inline (4h) & add a second chart tab
+    await page.getByTestId('chart-tf-4h').click();
+    await expect(page.getByTestId('chart-tf-4h')).toHaveAttribute('aria-pressed', 'true');
+    await page.getByTestId('chart-add-tab-btn').click();
+    await expect(
+      chartWs.getByRole('tablist', { name: 'Chart tabs' }).getByRole('tab'),
+    ).toHaveCount(2);
+    await expect(page.getByText(/Loading .* candles/)).toHaveCount(0, { timeout: 10_000 });
+    await expect(page.getByTestId('chart-gex-hud')).toBeVisible({ timeout: 10_000 });
+
+    // 5. Place a horizontal line drawing on the canvas and verify Arm Trigger button appears
+    await page.getByTestId('chart-tool-hline').click();
+    const canvas = page.getByTestId('chart-workspace-canvas');
+    const box = await canvas.boundingBox();
+    expect(box).not.toBeNull();
+    if (box) {
+      await page.mouse.click(box.x + box.width * 0.4, box.y + box.height * 0.45);
+    }
+    await expect(page.getByTestId('chart-tool-arm-trigger')).toBeVisible();
+
+    // 6. Verify Right Dock (Orderbook + Tape/Heatmap) & Bottom Dock (Positions with Alloc %)
+    await expect(page.getByTestId('chart-right-orderbook')).toBeVisible();
+    await expect(page.getByTestId('chart-right-tape')).toBeVisible();
+    const bottomDock = page.getByTestId('chart-bottom-dock');
+    await expect(bottomDock).toBeVisible();
+    await bottomDock.getByRole('tab', { name: /^Positions/i }).click();
+    await expect(bottomDock.getByText(/Alloc/i).first()).toBeVisible();
+
+    // 7. Open and close Quick Trade slide-over drawer
+    await page.getByTestId('chart-trade-btn').click();
+    await expect(page.getByTestId('chart-trade-drawer')).toBeVisible();
+    await page.getByRole('button', { name: 'Close trade drawer' }).click();
+    await expect(page.getByTestId('chart-trade-drawer')).toHaveCount(0);
+
+    // 8. Verify zero TopBar overlap at 1280×800 in Charts workspace
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await assertZeroTopBarOverlap(page, 'charts-1280x800');
 
     clean.assertClean();
   });

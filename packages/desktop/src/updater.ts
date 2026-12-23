@@ -4,6 +4,7 @@ import type { DesktopBuildConfig } from './security.js';
 
 export const DESKTOP_UPDATE_CHANNELS = {
   getState: 'desktop:update:get-state',
+  checkNow: 'desktop:update:check-now',
   restartToInstall: 'desktop:update:restart-to-install',
   stateChanged: 'desktop:update:state-changed',
 } as const;
@@ -16,10 +17,18 @@ export const MAC_VERIFICATION_WATCHDOG_MS = 3 * 60_000;
 export type DesktopUpdateState =
   | { status: 'idle' }
   | {
+      status: 'downloading';
+      version: string;
+      percent: number | null;
+      releaseName: string | null;
+      releaseUrl: string | null;
+    }
+  | {
       status: 'downloaded';
       version: string;
       releaseName: string | null;
       releaseDate: string | null;
+      releaseUrl?: string | null;
       installing: boolean;
       error: string | null;
     };
@@ -39,6 +48,11 @@ export interface AutoUpdaterUpdateInfoLike {
   version?: unknown;
   releaseName?: unknown;
   releaseDate?: unknown;
+  releaseUrl?: unknown;
+}
+
+export interface AutoUpdaterProgressInfoLike {
+  percent?: unknown;
 }
 
 export interface AutoUpdaterCheckResultLike {
@@ -106,10 +120,40 @@ function sanitizeOptionalString(raw: unknown, maxLen: number): string | null {
   return trimmed.slice(0, maxLen);
 }
 
+function sanitizeOptionalReleaseUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:') return null;
+    if (parsed.hostname.toLowerCase() !== 'github.com') return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function buildGitHubReleaseUrl(
+  repo: DesktopBuildConfig['githubUpdateRepo'],
+  version: string,
+): string | null {
+  if (!repo) return null;
+  const tag = version.startsWith('v') || version.startsWith('V') ? version : `v${version}`;
+  return `https://github.com/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/releases/tag/${encodeURIComponent(tag)}`;
+}
+
+function sanitizePercent(raw: unknown): number | null {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return null;
+  const clamped = Math.max(0, Math.min(100, raw));
+  return Math.round(clamped);
+}
+
 function sanitizeUpdateInfo(info: AutoUpdaterUpdateInfoLike | null | undefined): {
   version: string;
   releaseName: string | null;
   releaseDate: string | null;
+  releaseUrl: string | null;
 } | null {
   if (!info || typeof info !== 'object') return null;
   const version = sanitizeOptionalString(info.version, 64);
@@ -118,17 +162,27 @@ function sanitizeUpdateInfo(info: AutoUpdaterUpdateInfoLike | null | undefined):
     version,
     releaseName: sanitizeOptionalString(info.releaseName, 160),
     releaseDate: sanitizeOptionalString(info.releaseDate, 64),
+    releaseUrl: sanitizeOptionalReleaseUrl(info.releaseUrl),
   };
 }
 
 function statesEqual(a: DesktopUpdateState, b: DesktopUpdateState): boolean {
   if (a.status !== b.status) return false;
   if (a.status === 'idle' && b.status === 'idle') return true;
+  if (a.status === 'downloading' && b.status === 'downloading') {
+    return (
+      a.version === b.version &&
+      a.percent === b.percent &&
+      a.releaseName === b.releaseName &&
+      a.releaseUrl === b.releaseUrl
+    );
+  }
   if (a.status === 'downloaded' && b.status === 'downloaded') {
     return (
       a.version === b.version &&
       a.releaseName === b.releaseName &&
       a.releaseDate === b.releaseDate &&
+      (a.releaseUrl ?? null) === (b.releaseUrl ?? null) &&
       a.installing === b.installing &&
       a.error === b.error
     );
@@ -234,6 +288,9 @@ export function createDesktopUpdateController(
         nativeMacFailedForCheck = true;
         lastNativeMacError = 'Timed out waiting for macOS update verification.';
         pendingMacVerificationInfo = null;
+        if (state.status === 'downloading') {
+          setState({ status: 'idle' });
+        }
         syncCheckingNotification();
         resolveMacVerificationWaiters();
         scheduleNextCheck(UPDATE_POLL_INTERVAL_MS);
@@ -317,6 +374,7 @@ export function createDesktopUpdateController(
       version: parsed.version,
       releaseName: parsed.releaseName,
       releaseDate: parsed.releaseDate,
+      ...(parsed.releaseUrl ? { releaseUrl: parsed.releaseUrl } : {}),
       installing: false,
       error: null,
     });
@@ -339,6 +397,9 @@ export function createDesktopUpdateController(
     nativeMacUpdater.on('update-not-available', () => {
       nativeMacVerifiedForCheck = false;
       nativeMacNotAvailableForCheck = true;
+      if (state.status === 'downloading') {
+        setState({ status: 'idle' });
+      }
       if (pendingMacVerificationInfo !== null) {
         setPendingMacVerification(null);
         scheduleNextCheck(UPDATE_POLL_INTERVAL_MS);
@@ -349,6 +410,9 @@ export function createDesktopUpdateController(
       nativeMacVerifiedForCheck = false;
       nativeMacFailedForCheck = true;
       lastNativeMacError = formatErrorMessage(err);
+      if (state.status === 'downloading') {
+        setState({ status: 'idle' });
+      }
       if (pendingMacVerificationInfo !== null) {
         // Squirrel rejected an unsigned/read-only/corrupt bundle before banner surfaced;
         // back off to hourly poll to avoid a 5-minute cached re-serve loop.
@@ -380,6 +444,42 @@ export function createDesktopUpdateController(
             owner: repo.owner,
             repo: repo.repo,
           });
+          // Register optional download-progress listeners defensively so minimal unit-test mocks
+          // that only stub `update-downloaded` and `error` continue working unchanged.
+          try {
+            const optionalEmitter = updater as unknown as {
+              on?: (event: string, listener: (arg: unknown) => void) => unknown;
+            };
+            optionalEmitter.on?.('update-available', (rawInfo) => {
+              if (opts.isQuitting() || installingForUpdate || state.status === 'downloaded') {
+                return;
+              }
+              const parsed = sanitizeUpdateInfo(rawInfo as AutoUpdaterUpdateInfoLike);
+              if (!parsed) return;
+              const releaseUrl = parsed.releaseUrl ?? buildGitHubReleaseUrl(repo, parsed.version);
+              setState({
+                status: 'downloading',
+                version: parsed.version,
+                percent: null,
+                releaseName: parsed.releaseName,
+                releaseUrl,
+              });
+            });
+            optionalEmitter.on?.('download-progress', (rawProgress) => {
+              if (opts.isQuitting() || installingForUpdate || state.status !== 'downloading') {
+                return;
+              }
+              const progress = rawProgress as AutoUpdaterProgressInfoLike | null | undefined;
+              const percent = sanitizePercent(progress?.percent);
+              if (percent === null) return;
+              setState({
+                ...state,
+                percent,
+              });
+            });
+          } catch {
+            // Ignore mocks that reject non-core event names
+          }
           updater.on('update-downloaded', (info) => {
             if (opts.isQuitting()) return;
             const parsed = sanitizeUpdateInfo(info);
@@ -405,7 +505,9 @@ export function createDesktopUpdateController(
               }
               return;
             }
-            if (state.status === 'downloaded' && !inFlightCheck) {
+            if (state.status === 'downloading') {
+              setState({ status: 'idle' });
+            } else if (state.status === 'downloaded' && !inFlightCheck) {
               // Polling is paused once downloaded, so an out-of-band error here means
               // native verification rejected the staged payload.
               nativeMacVerifiedForCheck = false;
@@ -451,6 +553,9 @@ export function createDesktopUpdateController(
           } else if (nativeMacFailedForCheck || nativeMacNotAvailableForCheck) {
             // Native Squirrel already rejected or reported not-available during this check;
             // stay idle and let hourly polling continue cleanly.
+            if (state.status === 'downloading') {
+              setState({ status: 'idle' });
+            }
           } else if (nativeMacVerifiedForCheck) {
             markDownloaded(downloaded);
           } else {
@@ -458,11 +563,16 @@ export function createDesktopUpdateController(
             clearScheduledTimer();
             setPendingMacVerification(downloaded);
           }
+        } else if (state.status === 'downloading') {
+          setState({ status: 'idle' });
         }
         return true;
       } catch (err) {
         pendingDownloadedInfo = null;
         lastCheckError = formatErrorMessage(err);
+        if (state.status === 'downloading') {
+          setState({ status: 'idle' });
+        }
         return false;
       } finally {
         inFlightCheck = null;
@@ -660,6 +770,9 @@ export function createDesktopUpdateController(
       nativeMacVerifiedForCheck = false;
       setPendingMacVerification(null);
       clearScheduledTimer();
+      if (state.status === 'downloading') {
+        setState({ status: 'idle' });
+      }
     },
     getState(): DesktopUpdateState {
       return state;

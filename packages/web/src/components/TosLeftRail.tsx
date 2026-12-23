@@ -968,6 +968,7 @@ export const TosLeftRail: React.FC<TosLeftRailProps> = React.memo(
               <div className="flex-1 min-h-0 overflow-y-auto cockpit-scroll divide-y divide-white/[0.04] bg-[#111214]">
                 {(() => {
                   const acct = snapshot?.activeAccountNumber ?? null;
+                  const netLiqCents = snapshot?.portfolio?.totalValueCents ?? 0;
                   const optPos = (snapshot?.optionPositions ?? []).filter(
                     (p) => p.quantity > 0 && (!acct || p.accountNumber === acct),
                   );
@@ -986,6 +987,11 @@ export const TosLeftRail: React.FC<TosLeftRailProps> = React.memo(
                       {optPos.map((pos) => {
                         const pnl = pos.unrealizedPnlCents ?? 0;
                         const pnlCls = pnl >= 0 ? 'text-[#26A69A]' : 'text-[#D1594D]';
+                        const valCents =
+                          pos.marketValueCents !== 0
+                            ? Math.abs(pos.marketValueCents)
+                            : Math.round((pos.markSubCents * pos.quantity * pos.multiplier) / 100);
+                        const allocPct = netLiqCents > 0 ? (valCents / netLiqCents) * 100 : null;
                         return (
                           <button
                             key={pos.optionId}
@@ -1004,6 +1010,22 @@ export const TosLeftRail: React.FC<TosLeftRailProps> = React.memo(
                               </div>
                               <div className="font-mono-num text-[10px] text-[#7A818E]">
                                 {pos.expirationDate.slice(5)} · Mk ${formatSubCentsPlain(pos.markSubCents)}
+                                {allocPct != null && (
+                                  <span
+                                    className={
+                                      privacyMode
+                                        ? ' text-[#7A818E]'
+                                        : allocPct >= 40
+                                          ? ' text-[#EDA199] font-semibold'
+                                          : allocPct >= 25
+                                            ? ' text-[#E6C27D] font-semibold'
+                                            : ' text-[#9BA1AE]'
+                                    }
+                                  >
+                                    {' '}
+                                    · {privacyMode ? '••%' : `${allocPct.toFixed(1)}%`}
+                                  </span>
+                                )}
                               </div>
                             </div>
                             <div className="text-right shrink-0 font-mono-num text-2xs">
@@ -1022,6 +1044,10 @@ export const TosLeftRail: React.FC<TosLeftRailProps> = React.memo(
                       {eqPos.map((pos) => {
                         const pnl = pos.totalPnlCents ?? 0;
                         const pnlCls = pnl >= 0 ? 'text-[#26A69A]' : 'text-[#D1594D]';
+                        const allocPct =
+                          netLiqCents > 0
+                            ? (Math.abs(pos.marketValueCents) / netLiqCents) * 100
+                            : null;
                         return (
                           <button
                             key={pos.symbol}
@@ -1039,6 +1065,22 @@ export const TosLeftRail: React.FC<TosLeftRailProps> = React.memo(
                               </div>
                               <div className="font-mono-num text-[10px] text-[#7A818E]">
                                 Last ${formatSubCentsPlain(pos.lastPriceSubCents)}
+                                {allocPct != null && (
+                                  <span
+                                    className={
+                                      privacyMode
+                                        ? ' text-[#7A818E]'
+                                        : allocPct >= 40
+                                          ? ' text-[#EDA199] font-semibold'
+                                          : allocPct >= 25
+                                            ? ' text-[#E6C27D] font-semibold'
+                                            : ' text-[#9BA1AE]'
+                                    }
+                                  >
+                                    {' '}
+                                    · {privacyMode ? '••%' : `${allocPct.toFixed(1)}%`}
+                                  </span>
+                                )}
                               </div>
                             </div>
                             <div className="text-right shrink-0 font-mono-num text-2xs">

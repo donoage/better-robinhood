@@ -24,6 +24,7 @@ export type HotkeyActionId =
   | 'focus_ticker_search'
   | 'workspace_desk'
   | 'workspace_tos'
+  | 'workspace_chart'
   | 'toggle_left_pane'
   | 'toggle_ticket_asset_class'
   | 'holdings_tab_options'
@@ -104,6 +105,13 @@ export const HOTKEY_ACTIONS: readonly HotkeyActionSpec[] = [
     category: 'workspace',
     defaultCombo: 'Alt+2',
     description: 'Switch workspace to ToS Flexible Grid',
+  },
+  {
+    id: 'workspace_chart',
+    label: 'Dedicated Charts Workspace',
+    category: 'workspace',
+    defaultCombo: 'Alt+3',
+    description: 'Switch workspace to Dedicated Full-Screen Charts (GEX, Drawings, L2 & Flow)',
   },
   {
     id: 'toggle_left_pane',

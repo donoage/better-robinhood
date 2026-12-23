@@ -1231,3 +1231,50 @@ export const WsServerMessageSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('HEARTBEAT'), serverNowMs: z.number().int() }),
 ]);
 export type WsServerMessage = z.infer<typeof WsServerMessageSchema>;
+
+// ---------------------------------------------------------------------------
+// Dedicated Charting GEX Profile & System Update Status Contracts
+// ---------------------------------------------------------------------------
+
+export const GexStrikeLevelSchema = z.object({
+  strikeSubCents: z.number().int().positive(),
+  callGexDollars: z.number(),
+  putGexDollars: z.number(),
+  netGexDollars: z.number(),
+  callOpenInterest: z.number().int().nonnegative(),
+  putOpenInterest: z.number().int().nonnegative(),
+  callVolume: z.number().int().nonnegative(),
+  putVolume: z.number().int().nonnegative(),
+});
+export type GexStrikeLevel = z.infer<typeof GexStrikeLevelSchema>;
+
+export const GexProfileResponseSchema = z.object({
+  ok: z.literal(true),
+  symbol: z.string().min(1),
+  spotSubCents: z.number().int().nonnegative(),
+  expirationsIncluded: z.array(z.string()),
+  availableExpirations: z.array(z.string()),
+  netGexDollars: z.number(),
+  callWallStrikeSubCents: z.number().int().positive().nullable(),
+  putWallStrikeSubCents: z.number().int().positive().nullable(),
+  gammaFlipStrikeSubCents: z.number().int().positive().nullable(),
+  maxPainStrikeSubCents: z.number().int().positive().nullable(),
+  topOiStrikeSubCents: z.number().int().positive().nullable(),
+  strikes: z.array(GexStrikeLevelSchema),
+  asOfMs: z.number().int(),
+});
+export type GexProfileResponse = z.infer<typeof GexProfileResponseSchema>;
+
+export const SystemUpdateStatusSchema = z.object({
+  ok: z.literal(true),
+  currentVersion: z.string().min(1),
+  latestVersion: z.string().min(1).nullable(),
+  updateAvailable: z.boolean(),
+  releaseName: z.string().nullable(),
+  releaseUrl: z.string().nullable(),
+  releaseDate: z.string().nullable(),
+  releaseNotesSummary: z.string().nullable(),
+  checkedAtMs: z.number().int(),
+  checkFailed: z.boolean(),
+});
+export type SystemUpdateStatus = z.infer<typeof SystemUpdateStatusSchema>;

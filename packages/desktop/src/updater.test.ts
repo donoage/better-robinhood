@@ -769,6 +769,172 @@ describe('Desktop auto-update controller', () => {
     expect(await stoppedCheck).toMatchObject({ status: 'unavailable' });
   });
 
+  it('emits downloading progress states on update-available and download-progress and transitions cleanly to downloaded or back to idle on error', async () => {
+    const updater = new FakeAutoUpdater();
+    const states: DesktopUpdateState[] = [];
+    let releaseDownload!: () => void;
+    let rejectDownload!: (err: Error) => void;
+    let mode: 'succeed' | 'fail' = 'succeed';
+
+    updater.checkHandler = async () => ({
+      updateInfo: { version: '0.2.23' },
+      downloadPromise: new Promise<void>((res, rej) => {
+        releaseDownload = res;
+        rejectDownload = rej;
+      }),
+    });
+
+    const controller = createDesktopUpdateController({
+      config: { githubUpdateRepo: { owner: 'donoage', repo: 'better-robinhood' } },
+      isPackaged: true,
+      platformSlug: 'win-x64',
+      isQuitting: () => false,
+      setQuitting: () => {},
+      stopLocalBff: async () => {},
+      loadAutoUpdater: async () => updater,
+      onStateChange: (s) => states.push(s),
+      onInstallFailure: () => {},
+    });
+
+    // Flow A: update-available -> download-progress (rounded + deduplicated) -> downloaded
+    const check1 = controller.checkNow();
+    await flushMicrotasks();
+
+    updater.emit('update-available', {
+      version: '0.2.23',
+      releaseName: 'Better Robinhood v0.2.23',
+    });
+    expect(controller.getState()).toEqual({
+      status: 'downloading',
+      version: '0.2.23',
+      percent: null,
+      releaseName: 'Better Robinhood v0.2.23',
+      releaseUrl: 'https://github.com/donoage/better-robinhood/releases/tag/v0.2.23',
+    });
+
+    updater.emit('download-progress', { percent: 41.6 });
+    updater.emit('download-progress', { percent: 42.1 }); // rounds to 42 -> deduplicated!
+    updater.emit('download-progress', { percent: 150 }); // clamped to 100
+    updater.emit('update-downloaded', {
+      version: '0.2.23',
+      releaseName: 'Better Robinhood v0.2.23',
+      releaseDate: '2026-12-23T12:00:00Z',
+    });
+    releaseDownload();
+
+    expect(await check1).toEqual({ status: 'downloaded', version: '0.2.23' });
+    expect(states).toEqual([
+      {
+        status: 'downloading',
+        version: '0.2.23',
+        percent: null,
+        releaseName: 'Better Robinhood v0.2.23',
+        releaseUrl: 'https://github.com/donoage/better-robinhood/releases/tag/v0.2.23',
+      },
+      {
+        status: 'downloading',
+        version: '0.2.23',
+        percent: 42,
+        releaseName: 'Better Robinhood v0.2.23',
+        releaseUrl: 'https://github.com/donoage/better-robinhood/releases/tag/v0.2.23',
+      },
+      {
+        status: 'downloading',
+        version: '0.2.23',
+        percent: 100,
+        releaseName: 'Better Robinhood v0.2.23',
+        releaseUrl: 'https://github.com/donoage/better-robinhood/releases/tag/v0.2.23',
+      },
+      {
+        status: 'downloaded',
+        version: '0.2.23',
+        releaseName: 'Better Robinhood v0.2.23',
+        releaseDate: '2026-12-23T12:00:00Z',
+        installing: false,
+        error: null,
+      },
+    ]);
+
+    // Flow B: download failure resets downloading -> idle and returns error from checkNow
+    mode = 'fail';
+    const failUpdater = new FakeAutoUpdater();
+    const failStates: DesktopUpdateState[] = [];
+    failUpdater.checkHandler = async () => ({
+      updateInfo: { version: '0.2.24' },
+      downloadPromise: new Promise<void>((res, rej) => {
+        releaseDownload = res;
+        rejectDownload = rej;
+      }),
+    });
+    const failController = createDesktopUpdateController({
+      config: { githubUpdateRepo: { owner: 'donoage', repo: 'better-robinhood' } },
+      isPackaged: true,
+      platformSlug: 'win-x64',
+      isQuitting: () => false,
+      setQuitting: () => {},
+      stopLocalBff: async () => {},
+      loadAutoUpdater: async () => failUpdater,
+      onStateChange: (s) => failStates.push(s),
+      onInstallFailure: () => {},
+    });
+
+    const check2 = failController.checkNow();
+    await flushMicrotasks();
+    failUpdater.emit('update-available', { version: '0.2.24' });
+    failUpdater.emit('download-progress', { percent: 15 });
+    expect(mode).toBe('fail');
+    rejectDownload(new Error('Network reset during download'));
+
+    expect(await check2).toEqual({
+      status: 'error',
+      error: 'Network reset during download',
+    });
+    expect(failController.getState()).toEqual({ status: 'idle' });
+    expect(failStates.map((s) => s.status)).toEqual(['downloading', 'downloading', 'idle']);
+  });
+
+  it('stays backward-compatible with minimal AutoUpdaterLike mocks that only stub update-downloaded and error', async () => {
+    let downloadedListener: ((info: { version?: unknown }) => void) | null = null;
+    const minimalUpdater: AutoUpdaterLike = {
+      autoDownload: false,
+      autoInstallOnAppQuit: false,
+      requestHeaders: null,
+      setFeedURL: () => {},
+      checkForUpdates: async () => ({
+        updateInfo: { version: '0.2.25' },
+        downloadPromise: Promise.resolve().then(() => {
+          downloadedListener?.({ version: '0.2.25' });
+        }),
+      }),
+      quitAndInstall: () => {},
+      on(event: string, listener: (...args: unknown[]) => void) {
+        if (event === 'update-downloaded') {
+          downloadedListener = listener as (info: { version?: unknown }) => void;
+          return minimalUpdater;
+        }
+        if (event === 'error') {
+          return minimalUpdater;
+        }
+        throw new Error(`Unsupported event: ${event}`);
+      },
+    };
+
+    const controller = createDesktopUpdateController({
+      config: { githubUpdateRepo: { owner: 'donoage', repo: 'better-robinhood' } },
+      isPackaged: true,
+      platformSlug: 'linux-x64',
+      isQuitting: () => false,
+      setQuitting: () => {},
+      stopLocalBff: async () => {},
+      loadAutoUpdater: async () => minimalUpdater,
+      onStateChange: () => {},
+      onInstallFailure: () => {},
+    });
+
+    expect(await controller.checkNow()).toEqual({ status: 'downloaded', version: '0.2.25' });
+    expect(controller.getState()).toMatchObject({ status: 'downloaded', version: '0.2.25' });
+  });
+
   it('keeps sandboxed preload.cts free of non-electron runtime imports and aligned with IPC channel names', () => {
     const preloadSrc = readFileSync(resolve(srcDir, 'preload.cts'), 'utf8');
     // Match runtime imports (excluding `import type`)
@@ -778,6 +944,7 @@ describe('Desktop auto-update controller', () => {
     expect(runtimeImports).toEqual(['electron']);
     expect(preloadSrc).not.toMatch(/\brequire\s*\(/);
     expect(preloadSrc).toContain(`'${DESKTOP_UPDATE_CHANNELS.getState}'`);
+    expect(preloadSrc).toContain(`'${DESKTOP_UPDATE_CHANNELS.checkNow}'`);
     expect(preloadSrc).toContain(`'${DESKTOP_UPDATE_CHANNELS.restartToInstall}'`);
     expect(preloadSrc).toContain(`'${DESKTOP_UPDATE_CHANNELS.stateChanged}'`);
   });

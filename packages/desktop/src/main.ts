@@ -49,6 +49,7 @@ import {
   DESKTOP_UPDATE_CHANNELS,
   type DesktopUpdateController,
   type DesktopUpdateState,
+  type ManualUpdateCheckResult,
   type RestartToUpdateResult,
 } from './updater.js';
 
@@ -291,6 +292,19 @@ function registerDesktopUpdateIpc(): void {
   });
 
   ipcMain.handle(
+    DESKTOP_UPDATE_CHANNELS.checkNow,
+    async (event): Promise<ManualUpdateCheckResult> => {
+      if (!isAuthorizedIpcEvent(event)) {
+        return { status: 'unavailable', reason: 'Unauthorized IPC sender.' };
+      }
+      if (!updateController) {
+        return { status: 'unavailable', reason: 'Auto-updater is not initialized.' };
+      }
+      return updateController.checkNow();
+    },
+  );
+
+  ipcMain.handle(
     DESKTOP_UPDATE_CHANNELS.restartToInstall,
     async (event): Promise<RestartToUpdateResult> => {
       if (!isAuthorizedIpcEvent(event)) {
@@ -403,13 +417,21 @@ function showOrRecreateMainWindow(): void {
 function refreshTrayMenu(updateState: DesktopUpdateState = { status: 'idle' }): void {
   if (!tray) return;
   const versionLabel =
-    updateState.status === 'downloaded' ? formatUpdateVersionTag(updateState.version) : null;
+    updateState.status === 'downloaded' || updateState.status === 'downloading'
+      ? formatUpdateVersionTag(updateState.version)
+      : null;
+  const downloadPctLabel =
+    updateState.status === 'downloading' && updateState.percent !== null
+      ? ` (${updateState.percent}%)`
+      : '';
   tray.setToolTip(
     updateState.status === 'downloaded' && versionLabel
       ? updateState.installing
         ? `Better Robinhood (Restarting to Install ${versionLabel}…)`
         : `Better Robinhood (Update ${versionLabel} Ready)`
-      : 'Better Robinhood (Local Engine Active)',
+      : updateState.status === 'downloading' && versionLabel
+        ? `Better Robinhood (Downloading ${versionLabel}${downloadPctLabel}…)`
+        : 'Better Robinhood (Local Engine Active)',
   );
 
   const template: MenuItemConstructorOptions[] = [
@@ -432,6 +454,14 @@ function refreshTrayMenu(updateState: DesktopUpdateState = { status: 'idle' }): 
         click: () => {
           void updateController?.restartToInstall();
         },
+      },
+    );
+  } else if (updateState.status === 'downloading' && versionLabel) {
+    template.push(
+      { type: 'separator' },
+      {
+        label: `Downloading Update ${versionLabel}${downloadPctLabel}…`,
+        enabled: false,
       },
     );
   } else if (autoUpdateConfigured) {

@@ -326,7 +326,19 @@ const TickCellSelectButton = React.memo<{
       quote.markSubCents > 0
         ? quote.markSubCents
         : 0;
-    const displayPriceSubCents = priceSubCents > 0 ? priceSubCents : overnightLiveMarkSubCents;
+    const overnightStaleRefMarkSubCents =
+      priceSubCents <= 0 &&
+      overnightLiveMarkSubCents <= 0 &&
+      quote?.overnightStaleRth &&
+      quote.markSubCents > 0
+        ? quote.markSubCents
+        : 0;
+    const displayPriceSubCents =
+      priceSubCents > 0
+        ? priceSubCents
+        : overnightLiveMarkSubCents > 0
+          ? overnightLiveMarkSubCents
+          : overnightStaleRefMarkSubCents;
     const flashRef = usePriceFlashRef(displayPriceSubCents, contractKey);
 
     const handleSelectClick = useCallback(
@@ -338,7 +350,9 @@ const TickCellSelectButton = React.memo<{
     );
 
     const tooltip = quote?.overnightStaleRth
-      ? `Overnight GTH quote stale (awaiting live 24/5 mark) — click to inspect`
+      ? quote.markSubCents > 0
+        ? `Prior RTH Mark $${formatSubCentsPlain(quote.markSubCents)} (awaiting live GTH 24/5 print — execution blocked until fresh GTH mark)`
+        : `Overnight GTH quote stale (awaiting live 24/5 mark) — click to inspect`
       : quote?.overnightMarkOnly
         ? `GTH 15s Mark $${formatSubCentsPlain(quote.markSubCents)} (NBBO paused overnight) — click to load ${action}`
         : side === 'bid'
@@ -379,6 +393,10 @@ const TickCellSelectButton = React.memo<{
             formatSubCentsPlain(priceSubCents)
           ) : overnightLiveMarkSubCents > 0 ? (
             <span className="opacity-70">{formatSubCentsPlain(overnightLiveMarkSubCents)}</span>
+          ) : overnightStaleRefMarkSubCents > 0 ? (
+            <span className="text-[#6E7582] opacity-75">
+              {formatSubCentsPlain(overnightStaleRefMarkSubCents)}
+            </span>
           ) : (
             '—'
           )}

@@ -297,7 +297,7 @@ function parseSafetyModePref(raw: unknown): ExecutionSafetyMode | null {
 }
 
 function parseWorkspaceViewPref(raw: unknown): WorkspaceView | null {
-  if (raw === 'desk' || raw === 'tos') {
+  if (raw === 'desk' || raw === 'tos' || raw === 'chart') {
     return raw;
   }
   // Gracefully map legacy 'charts' / 'chain' saved preferences to 'desk'

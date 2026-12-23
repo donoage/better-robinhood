@@ -2,6 +2,16 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.24] — 2026-12-23
+
+- Add dedicated full-screen **Charts** workspace (`Alt+3`, lazy-loaded) featuring multi-tab chart workspaces, laid-out inline timeframe pills (`1m`–`1w`), `Candles`/`Hollow`/`Heikin-Ashi`/`Area` styles, native `lightweight-charts` v5 multi-pane indicators (`VWAP`, `EMA 9/20/50/200`, `SMA 50`, `Bollinger Bands`, `Est. CVD (OHLCV)`, `RSI`, `MACD`), live candle countdown, and full Dark + Warm Paper Light theme parity.
+- Add live right-edge **GEX Profile** overlay computed locally from Robinhood MCP option chains (`GET /api/v1/charts/gex-profile` with 30s LRU cache and single-flight deduplication), plotting Call/Put GEX strike bars and labeled `Call wall`, `Put wall`, `Gamma flip`, `Max pain`, and `Top ★` levels.
+- Add interactive **Left Drawing Rail** (`ChartDrawingRail` + `DrawingsPrimitive`: Trendline, Ray, Horizontal Level with 1-click Arm Price Trigger, Parallel Channel, Fib Retracement, Shift+Drag Measure ruler, Supply/Demand Zone, Text Note, OHLC Magnet snap, Lock/Hide/Undo/Clear, per-symbol `localStorage` persistence).
+- Add resizable **Right Dock** (`Orderbook: Book | Delta | DOM` via live Robinhood L2 + `Tape: Trades | Heatmap | Mini-Chain`), collapsible **Bottom Dock** (`Balances | Positions | Open orders | Triggers | Activity | Portfolio`), and Quick `Trade` slide-over drawer.
+- Add **per-position Capital Allocation %** (`% of Net Liq`) badges with concentration tinting and Privacy Mode masking across Desk Holdings (Options & Equities), ToS Left Rail, and Charts Bottom Dock; suppress false `100.0%` wide-spread badges on `GTH 15s` mark-only quotes.
+- Expand Cboe GTH overnight 15s mark enrichment from 25 to **50 contracts** (in parallel 25-ID chunks) and render muted prior-RTH reference marks on unenriched `overnightStaleRth` chain strikes while keeping execution safety blocks intact.
+- Unify **in-app update notifications** across Desktop and Web: add live download progress (`%`) and manual `Check for Updates` IPC in Electron, add zero-telemetry `GET /api/v1/system/update-status` for browser/self-hosted users (detecting newer GitHub Releases and stale web bundles), and add a TopBar `Tools` update status/check row.
+
 ## [0.2.23] — 2026-12-23
 
 - Rebind keyboard number keys `1`–`9` to switch the active chart timeframe across Desk and ToS Grid (replacing `1`–`6` watchlist ticker switching, with automatic `brh:hotkeys:v1` migration for existing overrides) and normalize the timeframe catalog to `30s`, `1m`, `5m`, `15m`, `30m`, `1h`, `4h`, `1d`, and `1w` with backwards-compatible layout hydration and per-interval refresh gating.

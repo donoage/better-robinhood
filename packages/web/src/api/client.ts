@@ -4,8 +4,10 @@ import {
   ChainSnapshotSchema,
   CockpitSnapshotSchema,
   EquityPriceBookSnapshotSchema,
+  GexProfileResponseSchema,
   GuardEvaluationSchema,
   PriceTriggerSchema,
+  SystemUpdateStatusSchema,
   type AuditEvent,
   type CandleBar,
   type ChainSnapshot,
@@ -17,6 +19,7 @@ import {
   type EquityOrderSubmitRequest,
   type EquityOrderWalkRequest,
   type EquityPriceBookSnapshot,
+  type GexProfileResponse,
   type GuardEvaluation,
   type LocalOrderRecord,
   type MultiLegOrderSubmitRequestInput,
@@ -27,6 +30,7 @@ import {
   type PriceTrigger,
   type RiskPolicy,
   type SingleLegOrderIntent,
+  type SystemUpdateStatus,
   type WsServerMessage,
   type BrokerOrder,
 } from '@better-robinhood/shared';
@@ -610,6 +614,35 @@ export class CockpitApiClient {
     );
     if (!res?.book) return null;
     const parsed = EquityPriceBookSnapshotSchema.safeParse(res.book);
+    return parsed.success ? parsed.data : null;
+  }
+
+  public async getGexProfile(
+    symbol: string,
+    opts?: { expirations?: number; strikeRadius?: number; signal?: AbortSignal },
+  ): Promise<GexProfileResponse | null> {
+    const upper = symbol.trim().toUpperCase();
+    if (!upper) return null;
+    const query = new URLSearchParams({ symbol: upper });
+    if (opts?.expirations != null) query.set('expirations', String(opts.expirations));
+    if (opts?.strikeRadius != null) query.set('strikeRadius', String(opts.strikeRadius));
+    const res = await this.request<unknown>(`/api/v1/charts/gex-profile?${query.toString()}`, {
+      method: 'GET',
+      signal: opts?.signal,
+    });
+    const parsed = GexProfileResponseSchema.safeParse(res);
+    return parsed.success ? parsed.data : null;
+  }
+
+  public async getSystemUpdateStatus(
+    opts?: { force?: boolean; signal?: AbortSignal },
+  ): Promise<SystemUpdateStatus | null> {
+    const suffix = opts?.force ? '?force=1' : '';
+    const res = await this.request<unknown>(`/api/v1/system/update-status${suffix}`, {
+      method: 'GET',
+      signal: opts?.signal,
+    });
+    const parsed = SystemUpdateStatusSchema.safeParse(res);
     return parsed.success ? parsed.data : null;
   }
 

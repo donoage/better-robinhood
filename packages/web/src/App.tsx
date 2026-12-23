@@ -19,7 +19,7 @@ import {
   type PriceTrigger,
   type RiskPolicy,
 } from '@better-robinhood/shared';
-import { AlertTriangle, RefreshCw } from 'lucide-react';
+import { AlertTriangle, RefreshCw, X } from 'lucide-react';
 import { BetterRobinhoodMark } from './components/BrandMark';
 import { BootSplash } from './components/BootSplash';
 import { ApiError, cockpitApi } from './api/client';
@@ -114,6 +114,9 @@ const EquityTicket = React.lazy(() =>
 );
 const FlattenAllModal = React.lazy(() =>
   import('./components/FlattenAllModal').then((m) => ({ default: m.FlattenAllModal })),
+);
+const ChartWorkspace = React.lazy(() =>
+  import('./components/ChartWorkspace').then((m) => ({ default: m.ChartWorkspace })),
 );
 
 class LazyBladeErrorBoundary extends React.Component<
@@ -451,7 +454,7 @@ export const App: React.FC = () => {
   const [activePresetId, setActivePresetId] = useState<string | null>(null);
   const [workspacePresetNonce, setWorkspacePresetNonce] = useState<number>(0);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const desktopUpdate = useDesktopUpdate();
+  const desktopUpdate = useDesktopUpdate({ isSimServer: snapshot?.isSimServer });
 
   // Refs for hot React.memo callbacks, SWR chain cache, and race guards
   const ticketRef = useRef<QuickTicketHandle | null>(null);
@@ -3271,6 +3274,49 @@ export const App: React.FC = () => {
         hotkeyOverrides={hotkeyOverrides}
         getCurrentWorkspaceLayout={getCurrentWorkspaceLayout}
         onApplyWorkspacePreset={handleApplyWorkspacePreset}
+        hasPendingUpdate={
+          desktopUpdate.state.status === 'downloaded' ||
+          desktopUpdate.webUpdate.status === 'web-available' ||
+          desktopUpdate.webUpdate.status === 'bundle-stale'
+        }
+        isDownloadingUpdate={desktopUpdate.state.status === 'downloading'}
+        downloadingVersionLabel={
+          desktopUpdate.state.status === 'downloading' ? desktopUpdate.state.version : null
+        }
+        downloadingPercent={
+          desktopUpdate.state.status === 'downloading' ? desktopUpdate.state.percent : null
+        }
+        updateVersionLabel={
+          desktopUpdate.state.status === 'downloaded'
+            ? desktopUpdate.state.version
+            : desktopUpdate.webUpdate.status === 'web-available' ||
+                desktopUpdate.webUpdate.status === 'bundle-stale'
+              ? desktopUpdate.webUpdate.version
+              : null
+        }
+        updateReleaseUrl={
+          desktopUpdate.state.status === 'downloaded'
+            ? (desktopUpdate.state.releaseUrl ?? null)
+            : desktopUpdate.webUpdate.status === 'web-available'
+              ? desktopUpdate.webUpdate.releaseUrl
+              : null
+        }
+        isCheckingUpdates={desktopUpdate.checking}
+        onCheckForUpdates={() => {
+          void desktopUpdate.checkForUpdates();
+        }}
+        onApplyUpdate={() => {
+          if (desktopUpdate.state.status === 'downloaded') {
+            void desktopUpdate.restartToUpdate();
+          } else if (desktopUpdate.webUpdate.status === 'bundle-stale') {
+            desktopUpdate.reloadPage();
+          } else if (
+            desktopUpdate.webUpdate.status === 'web-available' &&
+            desktopUpdate.webUpdate.releaseUrl
+          ) {
+            window.open(desktopUpdate.webUpdate.releaseUrl, '_blank', 'noopener,noreferrer');
+          }
+        }}
       />
 
       {/* Rate-Limit or Frozen Telemetry Warning Strip */}
@@ -3318,15 +3364,17 @@ export const App: React.FC = () => {
         </div>
       ) : null}
 
-      {/* Desktop Auto-Update Ready Banner (Electron packaged builds only) */}
+      {/* Unified Desktop + Web Auto-Update Banner */}
       {desktopUpdate.visible && (
         <DesktopUpdateBanner
           state={desktopUpdate.state}
+          webUpdate={desktopUpdate.webUpdate}
           visible={desktopUpdate.visible}
           armedTriggerCount={armedTriggerCount}
           onRestartToUpdate={() => {
             void desktopUpdate.restartToUpdate();
           }}
+          onReloadPage={desktopUpdate.reloadPage}
           onDismiss={desktopUpdate.dismiss}
         />
       )}
@@ -3749,6 +3797,195 @@ export const App: React.FC = () => {
               </div>
             </div>
           </main>
+        ) : workspaceView === 'chart' ? (
+        /* Dedicated OpenMarket-Style Full-Screen Charts Workspace (Alt+3) */
+        <main className="relative z-10 flex-1 min-h-0 min-w-0 flex overflow-hidden">
+          <LazyBladeErrorBoundary
+            title="Charts workspace failed to load."
+            fallbackLabel="Switch to Desk"
+            onRetry={() => window.location.reload()}
+            onFallbackToChain={() => handleChangeWorkspaceView('desk')}
+          >
+            <Suspense
+              fallback={
+                <div className="h-full w-full flex items-center justify-center bg-[#111214] text-xs font-mono-num text-[#9BA1AE]">
+                  Loading Dedicated Charts Workspace…
+                </div>
+              }
+            >
+              <ChartWorkspace
+                snapshot={snapshot}
+                activeSymbol={liveActiveChain?.symbol ?? selectedEquitySymbol ?? 'SPY'}
+                activeChain={liveActiveChain}
+                watchlistSymbols={snapshot?.watchlistSymbols ?? []}
+                isFrozenQuotes={isFrozenQuotes}
+                onSelectSymbol={handleSelectSymbol}
+                onSelectContractFromChart={(quote, side) => {
+                  const heldPos = snapshot?.optionPositions.find(
+                    (p) =>
+                      p.optionId === quote.optionId &&
+                      (!snapshot.activeAccountNumber ||
+                        p.accountNumber === snapshot.activeAccountNumber),
+                  );
+                  const action: OptionAction =
+                    side === 'buy'
+                      ? heldPos?.positionType === 'short'
+                        ? 'BTC'
+                        : 'BTO'
+                      : heldPos?.positionType === 'long'
+                        ? 'STC'
+                        : 'STO';
+                  const limit =
+                    side === 'buy'
+                      ? quote.askSubCents > 0
+                        ? quote.askSubCents
+                        : quote.markSubCents
+                      : quote.bidSubCents > 0
+                        ? quote.bidSubCents
+                        : quote.markSubCents;
+                  handleSelectContractFromLadder({
+                    quote,
+                    action,
+                    limitPriceSubCents: limit,
+                    pegSource: side === 'buy' ? 'ASK' : 'BID',
+                  });
+                }}
+                onSelectContractById={(optionId) => {
+                  const pos = snapshot?.optionPositions.find((p) => p.optionId === optionId);
+                  if (pos) loadPositionIntoTicket(pos, 'close');
+                }}
+                onCancelOptionOrder={handleCancelOrder}
+                onCancelEquityOrder={handleCancelEquityOrder}
+                onCancelTrigger={handleCancelPriceTrigger}
+                onFlattenOption={async (pos) => {
+                  await handleFlattenPosition(pos);
+                }}
+                onArmTriggerAtPrice={(sym, priceDollars) => {
+                  const pos = snapshot?.optionPositions.find(
+                    (p) =>
+                      p.quantity > 0 &&
+                      (!snapshot.activeAccountNumber ||
+                        p.accountNumber === snapshot.activeAccountNumber) &&
+                      (p.symbol.toUpperCase() === sym.toUpperCase() ||
+                        normalizeIndexSymbol(p.symbol) === normalizeIndexSymbol(sym)),
+                  );
+                  if (pos) {
+                    setChartTriggerTarget({
+                      optionId: pos.optionId,
+                      targetSubCents: Math.round(priceDollars * SUBCENTS_PER_DOLLAR),
+                    });
+                  } else {
+                    pushToast(
+                      'info',
+                      `No Open ${sym} Option Position`,
+                      `Open a ${sym} option position to arm an auto-exit trigger at $${priceDollars.toFixed(2)}.`,
+                    );
+                  }
+                }}
+                renderTradeDrawer={({ symbol: drawerSym, assetClass, onClose }) => {
+                  const drawerUpper = drawerSym.toUpperCase();
+                  const drawerNorm = normalizeIndexSymbol(drawerUpper);
+                  const drawerSpot =
+                    snapshot?.underlyingQuotes[drawerUpper] ??
+                    snapshot?.underlyingQuotes[drawerNorm] ??
+                    0;
+                  const quoteMatchesDrawer = Boolean(
+                    liveSelectedQuote &&
+                      (liveSelectedQuote.symbol.toUpperCase() === drawerUpper ||
+                        normalizeIndexSymbol(liveSelectedQuote.symbol) === drawerNorm),
+                  );
+                  const drawerQuote = quoteMatchesDrawer ? liveSelectedQuote : null;
+                  const drawerSiblingQuote = quoteMatchesDrawer ? siblingQuote : null;
+                  const drawerOptPosition = quoteMatchesDrawer ? selectedPosition : null;
+                  const drawerEqPos =
+                    snapshot?.equityPositions.find(
+                      (p) =>
+                        p.symbol.toUpperCase() === drawerUpper &&
+                        (!snapshot.activeAccountNumber ||
+                          p.accountNumber === snapshot.activeAccountNumber),
+                    ) ?? null;
+                  return (
+                    <div className="h-full flex flex-col">
+                      <div className="shrink-0 h-8 px-2.5 bg-[#181A1E] border-b border-white/[0.08] flex items-center justify-between">
+                        <span className="font-display text-xs font-bold text-[#F4F5F7]">
+                          Quick Trade · {drawerSym} ({assetClass === 'option' ? 'Options' : 'Shares'})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={onClose}
+                          aria-label="Close trade drawer"
+                          className="h-6 w-6 rounded text-[#9BA1AE] hover:text-[#F4F5F7] hover:bg-white/[0.08] inline-flex items-center justify-center"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <div className="flex-1 min-h-0 overflow-hidden">
+                        {assetClass === 'option' ? (
+                          <QuickTicket
+                            ref={ticketRef}
+                            snapshot={snapshot}
+                            quote={drawerQuote}
+                            siblingQuote={drawerSiblingQuote}
+                            position={drawerOptPosition}
+                            underlyingPriceSubCents={
+                              drawerSpot > 0
+                                ? drawerSpot
+                                : quoteMatchesDrawer
+                                  ? ticketUnderlyingPriceSubCents
+                                  : 0
+                            }
+                            action={ticketAction}
+                            orderType={orderType}
+                            limitPriceSubCents={ticketLimitSubCents}
+                            quantity={ticketQty}
+                            safetyMode={safetyMode}
+                            isFrozenQuotes={isFrozenQuotes}
+                            isLiveMode={isLiveMode}
+                            smartFastPace={smartFastPace}
+                            smartFallbackToMarket={smartFallbackToMarket}
+                            previewRefreshNonce={previewRefreshNonce}
+                            onChangeAction={setTicketAction}
+                            onChangeOrderType={handleChangeOrderType}
+                            onChangeLimitPrice={setTicketLimitSubCents}
+                            onChangeQuantity={setTicketQty}
+                            onChangeSmartFastPace={handleChangeSmartFastPace}
+                            onChangeSmartFallbackToMarket={handleChangeSmartFallbackToMarket}
+                            onFlipCallPut={handleFlipCallPut}
+                            onSubmitOrder={handleSubmitOrder}
+                            onWalkOrder={handleWalkOrder}
+                            onCancelOrder={handleCancelOrder}
+                            onToggleTradingMode={handleToggleTradingMode}
+                          />
+                        ) : (
+                          <Suspense
+                            fallback={
+                              <div className="h-full flex items-center justify-center text-xs font-mono-num text-[#9BA1AE]">
+                                Loading Shares Ticket…
+                              </div>
+                            }
+                          >
+                            <EquityTicket
+                              ref={equityTicketRef}
+                              snapshot={snapshot}
+                              symbol={drawerSym}
+                              spotSubCents={drawerSpot}
+                              position={drawerEqPos}
+                              safetyMode={safetyMode}
+                              isFrozenQuotes={isFrozenQuotes}
+                              isLiveMode={isLiveMode}
+                              onSubmitEquityOrder={handleSubmitEquityOrder}
+                              onToggleTradingMode={handleToggleTradingMode}
+                            />
+                          </Suspense>
+                        )}
+                      </div>
+                    </div>
+                  );
+                }}
+              />
+            </Suspense>
+          </LazyBladeErrorBoundary>
+        </main>
         ) : (
         /* ThinkOrSwim Flexible Grid: 2/4/6 Paired Pods + Collapsible Watchlist & Tape Rail */
         <main className="relative z-10 flex-1 min-h-0 min-w-0 flex overflow-hidden">

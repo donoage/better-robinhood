@@ -199,6 +199,7 @@ interface HoldingsContentPaneProps {
   realizedPnlYtdCents: number | null;
   spreadWarningBps: number;
   allowMarketOrders: boolean;
+  portfolioTotalValueCents: number;
   serverNowMs: number;
   safetyMode: ExecutionSafetyMode;
   isLiveMode: boolean;
@@ -266,6 +267,7 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
     realizedPnlYtdCents,
     spreadWarningBps,
     allowMarketOrders,
+    portfolioTotalValueCents,
     serverNowMs,
     safetyMode,
     isLiveMode,
@@ -531,6 +533,10 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                 const costBasisCents = Math.round(
                   (pos.averageCostPerShareSubCents * pos.quantity * pos.multiplier) / 100,
                 );
+                const allocPct =
+                  portfolioTotalValueCents > 0
+                    ? (Math.abs(positionValueCents) / portfolioTotalValueCents) * 100
+                    : null;
 
                 const exitTone = isShort ? 'emerald' : 'crimson';
                 const closeActionCode = isShort ? 'BTC' : 'STC';
@@ -674,8 +680,29 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                           )}
                         </div>
 
-                        {/* Single-Line Total $ Value + Inline Tabular P&L $ & % */}
+                        {/* Single-Line Capital Allocation % + Total $ Value + Inline Tabular P&L $ & % */}
                         <div className="shrink-0 flex items-baseline gap-1.5 font-mono-num leading-none whitespace-nowrap">
+                          {allocPct != null && (
+                            <span
+                              data-testid={`holdings-row-alloc-${pos.optionId}`}
+                              title={
+                                privacyMode
+                                  ? 'Privacy Mode active — capital allocation hidden'
+                                  : `Capital allocation: ${allocPct.toFixed(1)}% of Net Liq (${formatCentsDisplay(Math.abs(positionValueCents))} / ${formatCentsDisplay(portfolioTotalValueCents)})`
+                              }
+                              className={`text-2xs font-semibold rounded px-1.5 py-[2px] border tabular-nums ${
+                                privacyMode
+                                  ? 'text-[#8F95A0] bg-white/[0.04] border-white/[0.07]'
+                                  : allocPct >= 40
+                                    ? 'text-[#EDA199] bg-[#D1594D]/14 border-[#D1594D]/35'
+                                    : allocPct >= 25
+                                      ? 'text-[#E6C27D] bg-[#D4A14B]/14 border-[#D4A14B]/35'
+                                      : 'text-[#9BA1AE] bg-white/[0.04] border-white/[0.07]'
+                              }`}
+                            >
+                              {privacyMode ? '••%' : `${allocPct.toFixed(1)}%`}
+                            </span>
+                          )}
                           <span
                             data-testid={`holdings-row-value-${pos.optionId}`}
                             title={
@@ -778,7 +805,7 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                               />
                             </span>
                           )}
-                          {isWideSpread && (
+                          {!pos.overnightMarkOnly && !pos.overnightStaleRth && isWideSpread && (
                             <span
                               title={`Wide bid-ask spread ${(spreadBps / 100).toFixed(1)}%`}
                               className="text-2xs text-[#D4A14B] font-semibold shrink-0"
@@ -1382,10 +1409,37 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                         Avg <span className="text-[#9BA1AE]">{formatSubCentsDisplay(eq.averageCostSubCents)}</span>
                         {' · '}Last <span className="text-[#D1D5DB]">{formatSubCentsDisplay(eq.lastPriceSubCents)}</span>
                       </span>
-                      <span className="text-[#9BA1AE] shrink-0">
-                        {privacyMode
-                          ? PRIVACY_MASK_AMOUNT
-                          : formatCentsDisplay(eq.marketValueCents)}
+                      <span className="inline-flex items-center gap-1.5 text-[#9BA1AE] shrink-0">
+                        {portfolioTotalValueCents > 0 && (() => {
+                          const eqAllocPct =
+                            (Math.abs(eq.marketValueCents) / portfolioTotalValueCents) * 100;
+                          return (
+                            <span
+                              data-testid={`holdings-eq-alloc-${eq.symbol}`}
+                              title={
+                                privacyMode
+                                  ? 'Privacy Mode active — capital allocation hidden'
+                                  : `Capital allocation: ${eqAllocPct.toFixed(1)}% of Net Liq (${formatCentsDisplay(Math.abs(eq.marketValueCents))} / ${formatCentsDisplay(portfolioTotalValueCents)})`
+                              }
+                              className={`text-2xs font-semibold rounded px-1 py-px border tabular-nums ${
+                                privacyMode
+                                  ? 'text-[#8F95A0] bg-white/[0.04] border-white/[0.07]'
+                                  : eqAllocPct >= 40
+                                    ? 'text-[#EDA199] bg-[#D1594D]/14 border-[#D1594D]/35'
+                                    : eqAllocPct >= 25
+                                      ? 'text-[#E6C27D] bg-[#D4A14B]/14 border-[#D4A14B]/35'
+                                      : 'text-[#9BA1AE] bg-white/[0.04] border-white/[0.07]'
+                              }`}
+                            >
+                              {privacyMode ? '••%' : `${eqAllocPct.toFixed(1)}%`}
+                            </span>
+                          );
+                        })()}
+                        <span>
+                          {privacyMode
+                            ? PRIVACY_MASK_AMOUNT
+                            : formatCentsDisplay(eq.marketValueCents)}
+                        </span>
                       </span>
                     </div>
                     <div
@@ -2511,6 +2565,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
             realizedPnlYtdCents={realizedPnlYtdCents}
             spreadWarningBps={spreadWarningBps}
             allowMarketOrders={allowMarketOrders}
+            portfolioTotalValueCents={snapshot?.portfolio?.totalValueCents ?? 0}
             serverNowMs={
               snapshot?.serverNowMs ? Math.floor(snapshot.serverNowMs / 60_000) * 60_000 : 0
             }

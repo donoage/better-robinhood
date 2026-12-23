@@ -41,7 +41,7 @@ export interface CockpitHotkeyActions {
   onToggleTheme?: () => void;
   onEscape: () => void;
   onMobileTabSwitch: (tab: 'holdings' | 'chain') => void;
-  onWorkspaceViewSwitch?: (view: 'desk' | 'tos') => void;
+  onWorkspaceViewSwitch?: (view: 'desk' | 'tos' | 'chart') => void;
   onOpenCommandPalette?: () => void;
 }
 
@@ -63,6 +63,7 @@ function isEditableTarget(target: EventTarget | null): boolean {
 const DISPATCH_ORDER: readonly HotkeyActionId[] = [
   'workspace_desk',
   'workspace_tos',
+  'workspace_chart',
   'expiration_prev',
   'expiration_next',
   'cancel_all',
@@ -113,6 +114,9 @@ function invokeHotkeyAction(a: CockpitHotkeyActions, id: HotkeyActionId): void {
     case 'workspace_tos':
       if (a.onWorkspaceViewSwitch) a.onWorkspaceViewSwitch('tos');
       else a.onMobileTabSwitch('chain');
+      return;
+    case 'workspace_chart':
+      a.onWorkspaceViewSwitch?.('chart');
       return;
     case 'expiration_prev':
       a.onSwitchExpiration(-1);

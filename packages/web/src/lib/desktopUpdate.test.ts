@@ -4,6 +4,8 @@ import {
   getDesktopUpdateBridge,
   parseDesktopUpdateState,
   parseRestartToUpdateResult,
+  parseSystemUpdateStatus,
+  sanitizeSafeReleaseUrl,
   shouldShowDesktopUpdateBanner,
 } from './desktopUpdate.js';
 
@@ -96,5 +98,95 @@ describe('Desktop update web bridge helpers', () => {
     };
     (globalThis as { window?: unknown }).window = { betterRobinhoodDesktop: completeBridge };
     expect(getDesktopUpdateBridge()).toBe(completeBridge);
+  });
+
+  it('parses downloading states, clamps percent, and sanitizes release URLs to github.com HTTPS only', () => {
+    expect(parseDesktopUpdateState({ status: 'downloading', version: '   ' })).toEqual({
+      status: 'idle',
+    });
+    expect(
+      parseDesktopUpdateState({
+        status: 'downloading',
+        version: '0.2.23',
+        percent: 42.4,
+        releaseName: ' v0.2.23 ',
+        releaseUrl: 'https://github.com/donoage/better-robinhood/releases/tag/v0.2.23',
+      }),
+    ).toEqual({
+      status: 'downloading',
+      version: '0.2.23',
+      percent: 42,
+      releaseName: 'v0.2.23',
+      releaseUrl: 'https://github.com/donoage/better-robinhood/releases/tag/v0.2.23',
+    });
+    expect(
+      parseDesktopUpdateState({
+        status: 'downloading',
+        version: '0.2.23',
+        percent: 140,
+        releaseName: null,
+        releaseUrl: 'javascript:alert(1)',
+      }),
+    ).toEqual({
+      status: 'downloading',
+      version: '0.2.23',
+      percent: 100,
+      releaseName: null,
+      releaseUrl: null,
+    });
+
+    expect(sanitizeSafeReleaseUrl('https://github.com/donoage/better-robinhood/releases')).toBe(
+      'https://github.com/donoage/better-robinhood/releases',
+    );
+    expect(sanitizeSafeReleaseUrl('http://github.com/donoage/better-robinhood')).toBeNull();
+    expect(sanitizeSafeReleaseUrl('https://evil.example/releases')).toBeNull();
+  });
+
+  it('supports unified downloading, web-available, and bundle-stale states in banner visibility and system status parsing', () => {
+    const downloading = {
+      status: 'downloading' as const,
+      version: '0.2.23',
+      percent: 30,
+      releaseName: 'v0.2.23',
+      releaseUrl: null,
+    };
+    expect(shouldShowDesktopUpdateBanner(downloading, null)).toBe(true);
+    expect(shouldShowDesktopUpdateBanner(downloading, '0.2.23')).toBe(false);
+
+    const webAvail = {
+      status: 'web-available' as const,
+      currentVersion: '0.2.22',
+      version: '0.2.23',
+      releaseName: 'v0.2.23',
+      releaseUrl: 'https://github.com/donoage/better-robinhood/releases/tag/v0.2.23',
+      releaseDate: '2026-12-23T12:00:00Z',
+      releaseNotesSummary: 'New features',
+    };
+    expect(shouldShowDesktopUpdateBanner(webAvail, null)).toBe(true);
+    expect(shouldShowDesktopUpdateBanner(webAvail, '0.2.23')).toBe(false);
+
+    const stale = {
+      status: 'bundle-stale' as const,
+      previousVersion: '0.2.22',
+      version: '0.2.23',
+    };
+    expect(shouldShowDesktopUpdateBanner(stale, null)).toBe(true);
+    expect(shouldShowDesktopUpdateBanner(stale, '0.2.23')).toBe(false);
+
+    expect(parseSystemUpdateStatus(null)).toBeNull();
+    expect(
+      parseSystemUpdateStatus({
+        ok: true,
+        currentVersion: '0.2.22',
+        latestVersion: '0.2.23',
+        updateAvailable: true,
+        releaseName: 'v0.2.23',
+        releaseUrl: 'https://github.com/donoage/better-robinhood/releases/tag/v0.2.23',
+        releaseDate: '2026-12-23T12:00:00Z',
+        releaseNotesSummary: 'Highlights',
+        checkedAtMs: 1_700_000_000_000,
+        checkFailed: false,
+      }),
+    ).toMatchObject({ ok: true, latestVersion: '0.2.23', updateAvailable: true });
   });
 });

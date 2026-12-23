@@ -2242,7 +2242,7 @@ export class OfficialRobinhoodMcpClient {
       const cached = this.overnightOptionMarkCache.get(quote.optionId);
       if (cached && nowMs - cached.fetchedAtMs < OfficialRobinhoodMcpClient.OVERNIGHT_MARK_TTL_MS) {
         applyOvernightMark(markedStale, cached.markSubCents, cached.barTsMs);
-      } else if (canFetchHistoricals && toFetchIds.length < 25) {
+      } else if (canFetchHistoricals && toFetchIds.length < 50) {
         toFetchIds.push(quote.optionId);
       }
     }
@@ -2251,25 +2251,34 @@ export class OfficialRobinhoodMcpClient {
 
     try {
       const startTimeIso = new Date(nowMs - 30 * 60_000).toISOString();
-      const sortedKey = [...toFetchIds].sort().join(',');
-      const raw = await this.callToolRaw(
-        'get_option_historicals',
-        this.filterArgsBySchema('get_option_historicals', {
-          instrument_ids: toFetchIds,
-          interval: '15second',
-          bounds: '24_5',
-          start_time: startTimeIso,
+      const chunks: string[][] = [];
+      for (let i = 0; i < toFetchIds.length; i += 25) {
+        chunks.push(toFetchIds.slice(i, i + 25));
+      }
+      const chunkResults = await Promise.all(
+        chunks.map(async (chunk) => {
+          const sortedKey = [...chunk].sort().join(',');
+          const raw = await this.callToolRaw(
+            'get_option_historicals',
+            this.filterArgsBySchema('get_option_historicals', {
+              instrument_ids: chunk,
+              interval: '15second',
+              bounds: '24_5',
+              start_time: startTimeIso,
+            }),
+            {
+              lane,
+              coalesceKey: `get_option_historicals:gth:${sortedKey}`,
+              idempotent: true,
+              signal,
+            },
+          );
+          return extractArray(raw, ['results', 'historicals', 'data']);
         }),
-        {
-          lane,
-          coalesceKey: `get_option_historicals:gth:${sortedKey}`,
-          idempotent: true,
-          signal,
-        },
       );
       if (signal?.aborted) return;
 
-      const results = extractArray(raw, ['results', 'historicals', 'data']);
+      const results = chunkResults.flat();
       const liveById = new Map<string, { markSubCents: number; barTsMs: number }>();
 
       for (const item of results) {

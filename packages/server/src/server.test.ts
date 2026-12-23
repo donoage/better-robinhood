@@ -8658,4 +8658,144 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       await mcp.stop();
     }
   });
+
+  it('updateOptionPositions on an unloaded non-active account preserves optionPositionsLoaded=false and does not cancel sibling EXIT triggers as CANCELLED_FLAT', async () => {
+    const clock = new FakeClock(Date.UTC(2026, 2, 16, 15, 0, 0));
+    const mcp = new FakeRobinhoodMcpServer({ port: 0, devBypassToken: 'r4-nonactive-opt-tok' });
+    const started = await mcp.start();
+    const tokenStore = new InMemoryTokenStore({
+      accessToken: 'r4-nonactive-opt-tok',
+      refreshToken: null,
+      expiresAtMs: clock.now() + 3_600_000,
+      clientId: 'sim-client',
+      redirectUri: 'http://127.0.0.1:41973/oauth/callback',
+      issuer: started.baseUrl,
+    });
+    const ctx = createApp({
+      port: 0,
+      mcpUrl: started.mcpUrl,
+      isSimServer: true,
+      dbPath: ':memory:',
+      tokenStore,
+      clock,
+      staticDir: null,
+      disableBackgroundPolling: true,
+      ignoreMarketClosed: true,
+      logLevel: 'silent',
+    });
+
+    const settleClock = async <T>(p: Promise<T>): Promise<T> => {
+      let done = false;
+      let val!: T;
+      let err: unknown;
+      let failed = false;
+      p.then(
+        (v) => {
+          val = v;
+          done = true;
+        },
+        (e) => {
+          err = e;
+          failed = true;
+          done = true;
+        },
+      );
+      while (!done) {
+        await new Promise<void>((r) => setImmediate(r));
+        if (!done && clock.pendingCount() > 0) {
+          await clock.advance(50);
+        }
+      }
+      if (failed) throw err;
+      return val;
+    };
+
+    try {
+      await settleClock(ctx.initializeConnection());
+      const snap = ctx.buildSnapshot();
+      const nonActiveAcct = 'ACCT-UNLOADED-R4';
+      expect(nonActiveAcct).not.toBe(snap.activeAccountNumber);
+
+      // Arm an option EXIT stop-loss on contract X in an unloaded non-active account.
+      const contractX = 'opt-r4-contract-x';
+      const contractY = 'opt-r4-contract-y';
+      const now = clock.now();
+      ctx.ledger.insertPriceTrigger({
+        id: 'trig-r4-nonactive-x',
+        ocoGroupId: null,
+        accountNumber: nonActiveAcct,
+        assetClass: 'option',
+        optionId: contractX,
+        contractLabel: 'SPY 600C 03/20',
+        underlyingSymbol: 'SPY',
+        positionType: 'long',
+        priceBasis: 'OPTION_MARK',
+        triggerRole: 'EXIT',
+        quantity: 2,
+        condition: 'STOP_LOSS_BELOW',
+        targetUnderlyingSubCents: 40_000,
+        trailOffsetSubCents: null,
+        trailPercentBps: null,
+        trailWatermarkSubCents: null,
+        exitPercent: 100,
+        exitStyle: 'SMART',
+        confirmTicks: 1,
+        consecutiveHits: 0,
+        lastObservedUnderlyingSubCents: null,
+        status: 'ARMED',
+        firedOrderId: null,
+        firedRefId: null,
+        statusReason: null,
+        createdAtMs: now,
+        updatedAtMs: now,
+      });
+
+      // Simulate a single-contract execution callback updating ONLY contract Y on the unloaded non-active account.
+      const engineStateProvider = (
+        ctx.executionEngine as unknown as {
+          stateProvider: {
+            updateOptionPositions: (positions: unknown[], accountNumber?: string) => void;
+          };
+        }
+      ).stateProvider;
+      const basePos = snap.optionPositions[0]!;
+      engineStateProvider.updateOptionPositions(
+        [
+          {
+            ...basePos,
+            optionId: contractY,
+            accountNumber: nonActiveAcct,
+            quantity: 1,
+            availableQty: 1,
+            workingCloseQty: 0,
+          },
+        ],
+        nonActiveAcct,
+      );
+
+      // Contract X's armed stop-loss MUST remain ARMED (never CANCELLED_FLAT from a partial unloaded write!).
+      const afterFirst = ctx.ledger.findPriceTriggerById('trig-r4-nonactive-x');
+      expect(afterFirst?.status).toBe('ARMED');
+
+      // A second single-contract update MUST STILL see optionPositionsLoaded === false and keep Contract X ARMED!
+      engineStateProvider.updateOptionPositions(
+        [
+          {
+            ...basePos,
+            optionId: contractY,
+            accountNumber: nonActiveAcct,
+            quantity: 2,
+            availableQty: 2,
+            workingCloseQty: 0,
+          },
+        ],
+        nonActiveAcct,
+      );
+      const afterSecond = ctx.ledger.findPriceTriggerById('trig-r4-nonactive-x');
+      expect(afterSecond?.status).toBe('ARMED');
+    } finally {
+      await ctx.close();
+      await mcp.stop();
+    }
+  });
 });

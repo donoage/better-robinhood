@@ -861,13 +861,16 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       optionPositionMutationSeq += 1;
       if (accountNumber && accountNumber !== activeAccountNumber) {
         const existing = accountDataCache.get(accountNumber) ?? createEmptyAccountCacheEntry();
+        const wasLoaded = Boolean(existing.optionPositionsLoaded);
         lruSet(
           accountDataCache,
           accountNumber,
-          { ...existing, optionPositions: [...merged], optionPositionsLoaded: true },
+          { ...existing, optionPositions: [...merged], optionPositionsLoaded: wasLoaded },
           MAX_ACCOUNT_DATA_CACHE,
         );
-        triggerEngineRef?.reconcileOptionExitTriggers(accountNumber, merged, { notify: false });
+        if (wasLoaded) {
+          triggerEngineRef?.reconcileOptionExitTriggers(accountNumber, merged, { notify: false });
+        }
         return;
       }
       const targetAcct = accountNumber ?? activeAccountNumber;

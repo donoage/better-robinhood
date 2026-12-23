@@ -2,6 +2,10 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.16] — 2026-12-22
+
+- Prevent partial single-contract option position updates on unloaded non-active accounts from marking the account loaded and cancelling sibling option exit triggers as flat.
+
 ## [0.2.15] — 2026-12-22
 
 - Gate option and equity flatten/walk actions against in-progress startup reconciliation before disarming triggers or cancelling broker orders, and re-arm equity/entry triggers cleanly on `STARTUP_RECONCILING` instead of failing permanently.

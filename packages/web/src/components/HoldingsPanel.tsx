@@ -73,6 +73,7 @@ import {
   useStableMap,
   useStableMarketPulse,
   useStableRecord,
+  useStableUnderlyingQuoteDetails,
   WATCHLIST_WIDTH_STORAGE_KEY,
   WORKING_BROKER_STATES,
   WorkingOrderSubRow,
@@ -82,6 +83,7 @@ import { PortfolioGreeksFooter } from './PortfolioGreeksFooter';
 import {
   WatchlistPane,
   resolveUnderlyingSpotSubCents,
+  type WatchlistPositionSummary,
   type WatchlistSortMode,
 } from './WatchlistPane';
 
@@ -1845,6 +1847,9 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
 
     const watchlistSymbols = snapshot?.watchlistSymbols;
     const stableUnderlyingQuotes = useStableRecord(underlyingQuotes);
+    const stableUnderlyingQuoteDetails = useStableUnderlyingQuoteDetails(
+      snapshot?.underlyingQuoteDetails,
+    );
     const stableMarketPulse = useStableMarketPulse(snapshot?.marketPulse);
     const activeChainSymbol = snapshot?.activeChain?.symbol ?? null;
     const activeChainUnderlyingPriceSubCents =
@@ -1860,7 +1865,9 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
     const serverWatchlistSort: WatchlistSortMode | undefined =
       rawServerWatchlistSort === 'default' ||
       rawServerWatchlistSort === 'asc' ||
-      rawServerWatchlistSort === 'desc'
+      rawServerWatchlistSort === 'desc' ||
+      rawServerWatchlistSort === 'chg_desc' ||
+      rawServerWatchlistSort === 'chg_asc'
         ? rawServerWatchlistSort
         : undefined;
     const serverWatchlistExpanded: boolean | undefined =
@@ -1890,6 +1897,65 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
       return map;
     }, [optionPositions]);
     const openPositionCountBySymbol = useStableMap(rawOpenPositionCountBySymbol);
+
+    const positionSummaryBySymbol = useMemo(() => {
+      const map = new Map<string, WatchlistPositionSummary>();
+      for (const p of optionPositions) {
+        const sym = resolveIndexQuoteSymbol(p.symbol);
+        const cur = map.get(sym);
+        if (cur) {
+          cur.optionCount += 1;
+          cur.totalPnlCents += p.unrealizedPnlCents;
+        } else {
+          map.set(sym, {
+            optionCount: 1,
+            shareQty: 0,
+            totalPnlCents: p.unrealizedPnlCents,
+          });
+        }
+      }
+      for (const eq of equityPositions) {
+        if (eq.quantity <= 0) continue;
+        const sym = resolveIndexQuoteSymbol(eq.symbol);
+        const cur = map.get(sym);
+        if (cur) {
+          cur.shareQty += eq.quantity;
+          cur.totalPnlCents += eq.totalPnlCents;
+        } else {
+          map.set(sym, {
+            optionCount: 0,
+            shareQty: eq.quantity,
+            totalPnlCents: eq.totalPnlCents,
+          });
+        }
+      }
+      return map;
+    }, [optionPositions, equityPositions]);
+
+    const activeActivityBySymbol = useMemo(() => {
+      const map = new Map<string, { workingOrders: number; armedTriggers: number }>();
+      const bump = (rawSym: string, field: 'workingOrders' | 'armedTriggers') => {
+        const sym = resolveIndexQuoteSymbol(rawSym);
+        if (!sym) return;
+        const cur = map.get(sym);
+        if (cur) {
+          cur[field] += 1;
+        } else {
+          map.set(sym, {
+            workingOrders: field === 'workingOrders' ? 1 : 0,
+            armedTriggers: field === 'armedTriggers' ? 1 : 0,
+          });
+        }
+      };
+      for (const o of workingOrders) bump(o.chainSymbol, 'workingOrders');
+      for (const o of workingEquityOrders) bump(o.symbol, 'workingOrders');
+      for (const t of priceTriggers) {
+        if (t.status === 'ARMED' || t.status === 'TRIGGERED') {
+          bump(t.underlyingSymbol, 'armedTriggers');
+        }
+      }
+      return map;
+    }, [workingOrders, workingEquityOrders, priceTriggers]);
 
     const rawEquityDayDirectionBySymbol = useMemo(() => {
       const map = new Map<string, 'up' | 'down'>();
@@ -2201,7 +2267,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
         aria-label="Live Holdings and Instant Exit Ladder"
         onMouseEnter={handleZoneMouseEnter}
         onMouseLeave={handleZoneMouseLeave}
-        className="@container/holdings relative h-full flex flex-col cockpit-panel bg-[#141517] rounded-[6px] overflow-hidden"
+        className="@container/holdings relative h-full flex flex-col cockpit-panel !border-0 !rounded-none !shadow-none bg-[#141517] overflow-hidden"
       >
         {/* Tier 1 Header (h-[36px]): Crisp Compact Underline Tabs + Prominent Flatten All (N) */}
         <div className="shrink-0 h-[36px] px-2 border-b border-white/[0.075] bg-[#141517] flex items-center justify-between gap-1.5 flex-nowrap">
@@ -2489,6 +2555,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
               role="separator"
               tabIndex={0}
               aria-orientation="vertical"
+              data-orientation="vertical"
               aria-label="Resize holdings and watchlist width"
               aria-valuenow={watchlistWidthPx}
               aria-valuemin={MIN_WATCHLIST_WIDTH_PX}
@@ -2499,27 +2566,15 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
               onDoubleClick={handleResetWatchlistWidth}
               onKeyDown={handleWatchlistResizeKeyDown}
               title="Drag to resize watchlist · Double-click to reset"
-              className={`hidden @[470px]/holdings:flex w-[5px] shrink-0 cursor-col-resize select-none items-center justify-center transition-colors group ${
-                isDraggingWatchlistWidth
-                  ? 'bg-white/[0.22]'
-                  : 'bg-transparent hover:bg-white/[0.14]'
-              }`}
-            >
-              <span
-                aria-hidden="true"
-                className={`w-[1px] h-8 rounded-full transition-colors ${
-                  isDraggingWatchlistWidth
-                    ? 'bg-white/60'
-                    : 'bg-white/[0.14] group-hover:bg-white/40'
-                }`}
-              />
-            </div>
+              className="split-resize-handle hidden @[470px]/holdings:flex shrink-0"
+            />
           )}
 
           {/* Integrated Collapsible Live Watchlist (Side-by-side right rail on >=470px; bottom strip on narrow rail) */}
           <WatchlistPane
             watchlistSymbols={watchlistSymbols}
             underlyingQuotes={stableUnderlyingQuotes}
+            underlyingQuoteDetails={stableUnderlyingQuoteDetails}
             marketPulse={stableMarketPulse}
             resolvedActiveSymbol={resolvedActiveSymbol}
             activeChainSymbol={activeChainSymbol}
@@ -2527,6 +2582,8 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
             activeChainUnderlyingChangePct={activeChainUnderlyingChangePct}
             activeChainUnderlyingSparkline={stableActiveChainSparkline}
             openPositionCountBySymbol={openPositionCountBySymbol}
+            positionSummaryBySymbol={positionSummaryBySymbol}
+            activeActivityBySymbol={activeActivityBySymbol}
             equityDayDirectionBySymbol={equityDayDirectionBySymbol}
             showOnNarrowRail={true}
             widthPx={watchlistWidthPx}
@@ -2606,6 +2663,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
       ps.priceTriggers === ns.priceTriggers &&
       ps.realizedPnl === ns.realizedPnl &&
       ps.underlyingQuotes === ns.underlyingQuotes &&
+      ps.underlyingQuoteDetails === ns.underlyingQuoteDetails &&
       ps.watchlistSymbols === ns.watchlistSymbols &&
       ps.activeChain?.symbol === ns.activeChain?.symbol &&
       ps.activeChain?.underlyingPriceSubCents === ns.activeChain?.underlyingPriceSubCents &&

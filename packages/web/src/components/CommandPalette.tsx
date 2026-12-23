@@ -358,7 +358,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
     // Build deduplicated ticker list from user-ordered effective watchlist + held symbols
     const effectiveWatchlist = getEffectiveWatchlistSymbols(snapshot?.watchlistSymbols);
-    const effectiveWatchlistCanon = effectiveWatchlist.map((s) => resolveIndexQuoteSymbol(s));
     const tickerSymbols: string[] = [];
     const knownSet = new Set<string>();
     for (const rawSym of effectiveWatchlist) {
@@ -402,7 +401,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
       const heldCount = heldCountBySymbol.get(sym) ?? 0;
       const isCurrent = activeSymbol === sym;
       const spotText = formatSpotPrice(getSpotSubCents(snapshot, sym));
-      const watchlistIdx = effectiveWatchlistCanon.indexOf(sym);
 
       const badge = isCurrent
         ? { text: 'ACTIVE', tone: 'white' as const }
@@ -422,7 +420,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         sublabel,
         badge,
         priceText: spotText,
-        shortcut: watchlistIdx >= 0 && watchlistIdx < 6 ? [String(watchlistIdx + 1)] : undefined,
         icon: <TickerLogo symbol={sym} size={15} />,
         keywords: `${sym} ticker option chain chart ${heldCount > 0 ? 'held position' : 'watchlist'}`,
         exactSymbol: sym,

@@ -235,8 +235,10 @@ export const QuickTicket = React.memo(
       const [priceInputText, setPriceInputText] = useState(() =>
         formatSubCentsPlain(limitPriceSubCents),
       );
+      const priceInputTextRef = useRef(priceInputText);
       const [isEditingPrice, setIsEditingPrice] = useState(false);
       const [qtyInputText, setQtyInputText] = useState(() => String(quantity));
+      const qtyInputTextRef = useRef(qtyInputText);
       const [isEditingQty, setIsEditingQty] = useState(false);
       const [timeInForce, setTimeInForce] = useState<'gfd' | 'gtc'>('gfd');
       const [localSmartFastPace, setLocalSmartFastPace] = useState<boolean>(() =>
@@ -457,14 +459,18 @@ export const QuickTicket = React.memo(
       // Sync input text when limitPriceSubCents updates externally
       useEffect(() => {
         if (!isEditingPrice) {
-          setPriceInputText(formatSubCentsPlain(limitPriceSubCents));
+          const next = formatSubCentsPlain(limitPriceSubCents);
+          priceInputTextRef.current = next;
+          setPriceInputText(next);
         }
       }, [limitPriceSubCents, isEditingPrice]);
 
       // Sync qty input draft when quantity updates externally (presets, +/-, close clamps)
       useEffect(() => {
         if (!isEditingQty) {
-          setQtyInputText(String(quantity));
+          const next = String(quantity);
+          qtyInputTextRef.current = next;
+          setQtyInputText(next);
         }
       }, [quantity, isEditingQty]);
 
@@ -1163,26 +1169,35 @@ export const QuickTicket = React.memo(
         privacyMode,
       ]);
 
-      const flushManualPrice = useCallback((): number => {
+      const flushManualPrice = useCallback((rawOverride?: string): number => {
         setIsEditingPrice(false);
         if (!quote) return limitPriceSubCents;
+        const candidate = (
+          rawOverride ??
+          priceInputRef.current?.value ??
+          priceInputTextRef.current
+        ).trim();
         try {
-          const parsed = parseDecimalToSubCents(priceInputText);
+          const parsed = parseDecimalToSubCents(candidate);
           if (parsed > 0) {
             const snapped = roundToTick(parsed, quote.minTicks, 'nearest');
             userEditedLimitRef.current = quote.optionId;
+            const formatted = formatSubCentsPlain(snapped);
+            priceInputTextRef.current = formatted;
             onChangeLimitPrice(snapped);
-            setPriceInputText(formatSubCentsPlain(snapped));
+            setPriceInputText(formatted);
             return snapped;
           }
         } catch {
           // revert to previous valid price
         }
-        setPriceInputText(formatSubCentsPlain(limitPriceSubCents));
+        const fallback = formatSubCentsPlain(limitPriceSubCents);
+        priceInputTextRef.current = fallback;
+        setPriceInputText(fallback);
         return limitPriceSubCents;
-      }, [quote, priceInputText, limitPriceSubCents, onChangeLimitPrice]);
+      }, [quote, limitPriceSubCents, onChangeLimitPrice]);
 
-      const flushManualQty = useCallback((): number => {
+      const flushManualQty = useCallback((rawOverride?: string): number => {
         setIsEditingQty(false);
         const cap =
           action === 'STC'
@@ -1190,18 +1205,26 @@ export const QuickTicket = React.memo(
             : action === 'BTC'
               ? Math.max(1, heldShortQty)
               : 500;
-        const trimmed = qtyInputText.trim();
+        const trimmed = (
+          rawOverride ??
+          qtyInputRef.current?.value ??
+          qtyInputTextRef.current
+        ).trim();
         const parsed = /^\d+$/.test(trimmed) ? Math.trunc(Number(trimmed)) : NaN;
         if (Number.isFinite(parsed) && parsed >= 1) {
           const clamped = Math.min(cap, parsed);
+          const nextText = String(clamped);
+          qtyInputTextRef.current = nextText;
           onChangeQuantity(clamped);
-          setQtyInputText(String(clamped));
+          setQtyInputText(nextText);
           return clamped;
         }
         const fallback = Math.max(1, Math.min(cap, quantity));
-        setQtyInputText(String(fallback));
+        const fallbackText = String(fallback);
+        qtyInputTextRef.current = fallbackText;
+        setQtyInputText(fallbackText);
         return fallback;
-      }, [action, heldLongQty, heldShortQty, qtyInputText, quantity, onChangeQuantity]);
+      }, [action, heldLongQty, heldShortQty, quantity, onChangeQuantity]);
 
       const handleExecute = useCallback(async () => {
         if (!currentIntent || submittingRef.current) return;
@@ -1212,7 +1235,7 @@ export const QuickTicket = React.memo(
           }
           return;
         }
-        if (isEditingQty && qtyInputText.trim() !== String(quantity)) {
+        if (isEditingQty && qtyInputTextRef.current.trim() !== String(quantity)) {
           flushManualQty();
           if (qtyInputRef.current && document.activeElement === qtyInputRef.current) {
             qtyInputRef.current.blur();
@@ -1246,7 +1269,6 @@ export const QuickTicket = React.memo(
         isEditingPrice,
         flushManualPrice,
         isEditingQty,
-        qtyInputText,
         quantity,
         flushManualQty,
         limitPriceSubCents,
@@ -1257,7 +1279,7 @@ export const QuickTicket = React.memo(
 
       const handleExecuteSecondary = useCallback(async () => {
         if (!currentIntent || secondaryBlockReason || submittingRef.current) return;
-        if (isEditingQty && qtyInputText.trim() !== String(quantity)) {
+        if (isEditingQty && qtyInputTextRef.current.trim() !== String(quantity)) {
           flushManualQty();
           if (qtyInputRef.current && document.activeElement === qtyInputRef.current) {
             qtyInputRef.current.blur();
@@ -1289,7 +1311,6 @@ export const QuickTicket = React.memo(
         currentIntent,
         secondaryBlockReason,
         isEditingQty,
-        qtyInputText,
         quantity,
         flushManualQty,
         secondaryOrderType,
@@ -1545,7 +1566,7 @@ export const QuickTicket = React.memo(
           <section
             aria-label="Order Execution Blade"
             data-quick-ticket="true"
-            className="h-full w-full flex flex-col rounded-[6px] cockpit-panel bg-[#141517] border border-white/[0.075] overflow-hidden"
+            className="h-full w-full flex flex-col cockpit-panel !border-0 !rounded-none !shadow-none bg-[#141517] overflow-hidden"
           >
             <div className="shrink-0 px-3.5 py-2.5 bg-[#181A1E] border-b border-white/[0.075] flex items-center justify-between">
               <span className="font-display text-sm font-bold text-[#E8EAEE] tracking-tight">
@@ -1616,10 +1637,10 @@ export const QuickTicket = React.memo(
         <section
           aria-label="Order Execution Blade"
           data-quick-ticket="true"
-          className="h-full w-full flex flex-col rounded-[6px] cockpit-panel bg-[#141517] border border-white/[0.075] overflow-hidden"
+          className="h-full w-full flex flex-col cockpit-panel !border-0 !rounded-none !shadow-none bg-[#141517] overflow-hidden"
         >
           {/* 1. Blade Header: Hero Contract + Mark + Call|Put Flip + Delta/IV */}
-          <div className="shrink-0 px-3.5 pt-2.5 pb-2.5 bg-[#181A1E] border-b border-white/[0.075]">
+          <div className="shrink-0 px-3 pt-2.5 pb-2.5 bg-[#181A1E] border-b border-white/[0.075]">
             {/* Line 1: Hero Contract + Exp + DTE + Live Mark + Optional Close Button */}
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 min-w-0">
@@ -1892,7 +1913,7 @@ export const QuickTicket = React.memo(
           </div>
 
           {/* 3. Execution Mode Strip (SMART ⚡ | LMT | MKT) + Compact TIF & Session Pill */}
-          <div className="shrink-0 px-3.5 pt-2.5 pb-2 border-b border-white/[0.075] space-y-1.5">
+          <div className="shrink-0 px-3 pt-2.5 pb-2 border-b border-white/[0.075] space-y-1.5">
             <div
               role="group"
               aria-label="Order execution mode"
@@ -1939,9 +1960,9 @@ export const QuickTicket = React.memo(
               })}
             </div>
 
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5">
-                <span className="font-mono-num text-2xs uppercase tracking-wider font-semibold text-[#858C98]">
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 min-w-0">
+              <div className="flex items-center gap-1.5 shrink-0">
+                <span className="font-mono-num text-2xs uppercase tracking-wider font-semibold text-[#858C98] shrink-0">
                   TIF
                 </span>
                 <div
@@ -2190,27 +2211,34 @@ export const QuickTicket = React.memo(
                         cancelPriceOnBlurRef.current = false;
                         setIsEditingPrice(true);
                       }}
-                      onChange={(e) => setPriceInputText(e.target.value)}
-                      onBlur={() => {
+                      onChange={(e) => {
+                        priceInputTextRef.current = e.target.value;
+                        setPriceInputText(e.target.value);
+                      }}
+                      onBlur={(e) => {
                         if (cancelPriceOnBlurRef.current) {
                           cancelPriceOnBlurRef.current = false;
                           setIsEditingPrice(false);
-                          setPriceInputText(formatSubCentsPlain(limitPriceSubCents));
+                          const reset = formatSubCentsPlain(limitPriceSubCents);
+                          priceInputTextRef.current = reset;
+                          setPriceInputText(reset);
                           return;
                         }
-                        flushManualPrice();
+                        flushManualPrice(e.currentTarget.value);
                       }}
                       onKeyDown={(e) => {
                         if (e.key === 'Escape') {
                           e.preventDefault();
                           cancelPriceOnBlurRef.current = true;
                           setIsEditingPrice(false);
-                          setPriceInputText(formatSubCentsPlain(limitPriceSubCents));
+                          const reset = formatSubCentsPlain(limitPriceSubCents);
+                          priceInputTextRef.current = reset;
+                          setPriceInputText(reset);
                           e.currentTarget.blur();
                           return;
                         }
                         if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey) {
-                          flushManualPrice();
+                          flushManualPrice(e.currentTarget.value);
                           e.currentTarget.blur();
                         }
                       }}
@@ -2364,6 +2392,7 @@ export const QuickTicket = React.memo(
                   }}
                   onChange={(e) => {
                     const digits = e.target.value.replace(/[^0-9]/g, '');
+                    qtyInputTextRef.current = digits;
                     setQtyInputText(digits);
                     if (digits.length > 0) {
                       const raw = Math.trunc(Number(digits));
@@ -2373,28 +2402,32 @@ export const QuickTicket = React.memo(
                       }
                     }
                   }}
-                  onBlur={() => {
+                  onBlur={(e) => {
                     if (cancelQtyOnBlurRef.current) {
                       cancelQtyOnBlurRef.current = false;
                       setIsEditingQty(false);
+                      const reset = String(qtyBeforeEditRef.current);
+                      qtyInputTextRef.current = reset;
                       onChangeQuantity(qtyBeforeEditRef.current);
-                      setQtyInputText(String(qtyBeforeEditRef.current));
+                      setQtyInputText(reset);
                       return;
                     }
-                    flushManualQty();
+                    flushManualQty(e.currentTarget.value);
                   }}
                   onKeyDown={(e) => {
                     if (e.key === 'Escape') {
                       e.preventDefault();
                       cancelQtyOnBlurRef.current = true;
                       setIsEditingQty(false);
+                      const reset = String(qtyBeforeEditRef.current);
+                      qtyInputTextRef.current = reset;
                       onChangeQuantity(qtyBeforeEditRef.current);
-                      setQtyInputText(String(qtyBeforeEditRef.current));
+                      setQtyInputText(reset);
                       e.currentTarget.blur();
                       return;
                     }
                     if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey) {
-                      flushManualQty();
+                      flushManualQty(e.currentTarget.value);
                       e.currentTarget.blur();
                     }
                   }}

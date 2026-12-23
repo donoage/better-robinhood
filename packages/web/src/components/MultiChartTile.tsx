@@ -1991,12 +1991,12 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       {/* OpenMarket Editorial Flat 32px Header Bar */}
       <div
         className={`shrink-0 h-[32px] ${
-          isUltraCompactTile ? 'px-1' : isCompactTile ? 'px-1.5' : 'px-2'
+          isUltraCompactTile ? 'px-1.5' : isCompactTile ? 'px-2' : 'px-2.5'
         } border-b ${
           isPaper
             ? 'border-[#181A1E]/[0.10] bg-[#EFECE4]'
             : 'border-white/[0.075] bg-[#181A1E]'
-        } flex items-center justify-between gap-1 select-none`}
+        } flex items-center justify-between gap-1.5 overflow-hidden select-none`}
       >
         {/* Left: Editable Ticker + Live Spot & %Chg + Imperative OHLCV Readout */}
         <div className="flex items-center gap-1 min-w-0 flex-1 overflow-hidden">

@@ -155,6 +155,54 @@ describe('workspacePresets', () => {
     expect(importWorkspacePresetJson(protoPayload).ok).toBe(false);
   });
 
+  it('supports 1-pod ToS layout and normalizes legacy D/Wk/Mo/12h pod timeframes on import', () => {
+    const storage = createMemoryStorage();
+    const layout = createDefaultWorkspaceLayout();
+    layout.workspaceView = 'tos';
+    layout.tos.podCount = 1;
+    layout.tos.podTimeframes = ['30s', '1m', '5m', '1h', '4h', '1w'];
+
+    const saved = saveCurrentWorkspacePreset('Single Focus ToS', layout, { storage });
+    expect(saved.layout.tos.podCount).toBe(1);
+    const patch = applyWorkspacePresetToStorage(saved, { storage });
+    expect(patch.tosPodCount).toBe(1);
+
+    const captured = captureCurrentWorkspaceLayout({ workspaceView: 'tos' }, storage);
+    expect(captured.tos.podCount).toBe(1);
+    expect(captured.tos.podTimeframes).toEqual(['30s', '1m', '5m', '1h', '4h', '1w']);
+
+    const legacyJson = JSON.stringify({
+      version: 1,
+      kind: 'brh-workspace-preset',
+      preset: {
+        name: 'Legacy ToS Preset',
+        layout: {
+          workspaceView: 'tos',
+          tos: {
+            podCount: 4,
+            podTimeframes: ['5m', '15m', '12h', 'D', 'Wk', 'Mo'],
+          },
+          preferences: {
+            chartInterval: '30second',
+          },
+        },
+      },
+    });
+    const imported = importWorkspacePresetJson(legacyJson);
+    expect(imported.ok).toBe(true);
+    if (imported.ok) {
+      expect(imported.presets[0]!.layout.tos.podTimeframes).toEqual([
+        '5m',
+        '15m',
+        '4h',
+        '1d',
+        '1w',
+        '1w',
+      ]);
+      expect(imported.presets[0]!.layout.preferences.chartInterval).toBe('30second');
+    }
+  });
+
   it('sanitizes out-of-range numeric dimensions, control characters, and invalid hotkeys on import', () => {
     const raw = JSON.stringify({
       version: 1,

@@ -11,6 +11,7 @@ import {
   resolveIndexQuoteSymbol,
 } from '@better-robinhood/shared';
 import { type CandleBar, type ChartBounds, type ChartInterval } from './chartsAndAnalytics';
+import { isHigherTimeframeInterval } from './chartTimeframes';
 
 /**
  * TradingView "Scale price chart only" autoscaleInfoProvider for lightweight-charts v5.
@@ -531,7 +532,7 @@ export function computeSessionReferenceOpen(
   interval: ChartInterval,
 ): number | null {
   if (bars.length === 0) return null;
-  if (interval === 'day') {
+  if (isHigherTimeframeInterval(interval)) {
     if (bars.length >= 2) {
       const prevClose = bars[bars.length - 2]!.close;
       return Number.isFinite(prevClose) && prevClose > 0 ? prevClose : null;

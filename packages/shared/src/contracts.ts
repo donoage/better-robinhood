@@ -1006,6 +1006,21 @@ export const IndexQuotePulseSchema = z.object({
 });
 export type IndexQuotePulse = z.infer<typeof IndexQuotePulseSchema>;
 
+export const UnderlyingQuoteSessionLabelSchema = z.enum(['RTH', 'PM', 'AH', '24H']);
+export type UnderlyingQuoteSessionLabel = z.infer<typeof UnderlyingQuoteSessionLabelSchema>;
+
+export const UnderlyingQuoteDetailSchema = z.object({
+  priceSubCents: z.number().int().nonnegative(),
+  regPriceSubCents: z.number().int().nonnegative().optional(),
+  prevCloseSubCents: z.number().int().nonnegative(),
+  changePct: z.number(),
+  extPriceSubCents: z.number().int().nonnegative().optional(),
+  extChangePct: z.number().optional(),
+  sessionLabel: UnderlyingQuoteSessionLabelSchema.optional(),
+  quoteAsOfMs: z.number().int().nonnegative().optional(),
+});
+export type UnderlyingQuoteDetail = z.infer<typeof UnderlyingQuoteDetailSchema>;
+
 export const WatchlistSummarySchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
@@ -1105,6 +1120,7 @@ export const CockpitSnapshotSchema = z.object({
   dailyOpenNotionalUsedCents: z.number().int(),
   priceTriggers: z.array(PriceTriggerSchema).default([]),
   underlyingQuotes: z.record(z.number().int()).default({}),
+  underlyingQuoteDetails: z.record(UnderlyingQuoteDetailSchema).optional(),
   marketPulse: z.array(IndexQuotePulseSchema).optional(),
   watchlistSymbols: z.array(z.string()).optional(),
   optionWatchlistIds: z.array(z.string()).optional(),
@@ -1170,6 +1186,7 @@ export const QuoteDeltaPayloadSchema = z.object({
   activeAccountNumber: z.string().nullable().optional(),
   optionQuotes: z.array(OptionContractQuoteSchema),
   underlyingQuotes: z.record(z.number().int()),
+  underlyingQuoteDetails: z.record(UnderlyingQuoteDetailSchema).optional(),
   activeChainUpdate: z
     .object({
       symbol: z.string().min(1),

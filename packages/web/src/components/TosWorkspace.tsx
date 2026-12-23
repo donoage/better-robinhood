@@ -23,12 +23,17 @@ import {
 import { cockpitApi } from '../api/client';
 import { decideRateLimitRecoveryAction } from '../lib/chainSyncHelpers';
 import type { ExecutionSafetyMode } from '../hooks/useHoldAction';
-import {
-  aggregateTo12HourBars,
-  type CandleBar,
-  type ChartBounds,
-  type ChartInterval,
+import type {
+  CandleBar,
+  ChartBounds,
+  ChartInterval,
 } from '../lib/chartsAndAnalytics';
+import {
+  NORMALIZED_CHART_INTERVALS,
+  NORMALIZED_CHART_TIMEFRAMES,
+  normalizeTimeframeId,
+  type NormalizedChartInterval,
+} from '../lib/chartTimeframes';
 import { isUsEquityExtendedSessionOpen, sanitizeTickerSymbol } from '../lib/chartUtils';
 import { formatPct } from '../utils/format';
 import { TickerLogo } from './TickerLogo';
@@ -55,19 +60,13 @@ export interface TosWorkspaceProps {
   onFlattenEquityPosition?: (pos: EquityPosition, maxQuantity?: number) => Promise<boolean | void>;
   onCreatePriceTrigger: (req: CreatePriceTriggerRequest) => Promise<void>;
   onVisibleOptionIdsChange?: (optionIds: string[]) => void;
+  timeframeRequest?: { timeframeId: TosTimeframeId; seq: number } | null;
+  onConsumeTimeframeRequest?: () => void;
 }
 
-type FetchInterval =
-  | '5minute'
-  | '15minute'
-  | '30minute'
-  | 'hour'
-  | '4hour'
-  | 'day'
-  | 'week'
-  | 'month';
+type FetchInterval = NormalizedChartInterval;
 
-type PodCount = 2 | 4 | 6;
+type PodCount = 1 | 2 | 4 | 6;
 type PodMode = 'option' | 'equity';
 type PodLinkGroup = 0 | 1 | 2 | 3 | 4;
 
@@ -84,18 +83,11 @@ type BarsByInterval = Partial<Record<FetchInterval, CandleBar[]>>;
 type LoadingByInterval = Partial<Record<FetchInterval, boolean>>;
 type ErrorsByInterval = Partial<Record<FetchInterval, string | null>>;
 
-const ALL_FETCH_INTERVALS: readonly FetchInterval[] = [
-  '5minute',
-  '15minute',
-  '30minute',
-  'hour',
-  '4hour',
-  'day',
-  'week',
-  'month',
-];
+const ALL_FETCH_INTERVALS: readonly FetchInterval[] = NORMALIZED_CHART_INTERVALS;
 
 const INTRADAY_SET: ReadonlySet<FetchInterval> = new Set([
+  '30second',
+  'minute',
   '5minute',
   '15minute',
   '30minute',
@@ -103,13 +95,17 @@ const INTRADAY_SET: ReadonlySet<FetchInterval> = new Set([
   '4hour',
 ]);
 
-const HIGHER_TF_SET: ReadonlySet<FetchInterval> = new Set(['day', 'week', 'month']);
+const HIGHER_TF_SET: ReadonlySet<FetchInterval> = new Set(['day', 'week']);
 
 const WAVE_SIZE = 3;
 const SYMBOL_SWITCH_DEBOUNCE_MS = 150;
 const CACHE_MAX_ENTRIES = 48;
+const FAST_30S_CACHE_TTL_MS = 4_500;
+const FAST_1M_CACHE_TTL_MS = 9_000;
 const INTRADAY_CACHE_TTL_MS = 25_000;
 const HIGHER_TF_CACHE_TTL_MS = 55_000;
+const FAST_30S_REFRESH_MS = 5_000;
+const FAST_1M_REFRESH_MS = 10_000;
 const INTRADAY_REFRESH_MS = 30_000;
 const HIGHER_TF_REFRESH_MS = 60_000;
 const L2_POLL_MS = 5_000;
@@ -132,9 +128,9 @@ const CASH_INDEX_SYMBOLS: ReadonlySet<string> = new Set([
 ]);
 
 const VALID_BOUNDS: ReadonlySet<ChartBounds> = new Set(['regular', 'extended', '24_5']);
-const VALID_POD_COUNTS: ReadonlySet<PodCount> = new Set([2, 4, 6]);
+const VALID_POD_COUNTS: ReadonlySet<PodCount> = new Set([1, 2, 4, 6]);
 
-const DEFAULT_POD_TIMEFRAMES: readonly TosTimeframeId[] = ['5m', '15m', '1h', 'D', '4h', 'Wk'];
+const DEFAULT_POD_TIMEFRAMES: readonly TosTimeframeId[] = ['5m', '15m', '1h', '1d', '4h', '1w'];
 const DEFAULT_POD_SPLIT_PCT = 54;
 const MIN_POD_SPLIT_PCT = 30;
 const MAX_POD_SPLIT_PCT = 72;
@@ -147,6 +143,7 @@ const STORAGE_KEYS = {
   row2Pcts: 'rh_cockpit_tos_row2_pcts_v1',
   row3Pcts: 'rh_cockpit_tos_row3_pcts_v1',
   podSplits: 'rh_cockpit_tos_pod_splits_v1',
+  podTimeframes: 'rh_cockpit_tos_pod_timeframes_v1',
   showStudies: 'rh_cockpit_tos_show_studies_v1',
   showMovingAverages: 'rh_cockpit_tos_show_mas_v1',
   bounds: 'rh_cockpit_tos_bounds_v1',
@@ -171,26 +168,46 @@ interface TileSpec {
   label: string;
   interval: ChartInterval;
   sourceInterval: FetchInterval;
-  isDerived12h?: boolean;
 }
 
-const TILE_SPEC_BY_ID: Record<TosTimeframeId, TileSpec> = {
-  '5m': { id: '5m', label: '5m', interval: '5minute', sourceInterval: '5minute' },
-  '15m': { id: '15m', label: '15m', interval: '15minute', sourceInterval: '15minute' },
-  '30m': { id: '30m', label: '30m', interval: '30minute', sourceInterval: '30minute' },
-  '1h': { id: '1h', label: '1h', interval: 'hour', sourceInterval: 'hour' },
-  '4h': { id: '4h', label: '4h', interval: '4hour', sourceInterval: '4hour' },
-  '12h': {
-    id: '12h',
-    label: '12h',
-    interval: '4hour',
-    sourceInterval: '4hour',
-    isDerived12h: true,
-  },
-  D: { id: 'D', label: 'D', interval: 'day', sourceInterval: 'day' },
-  Wk: { id: 'Wk', label: 'Wk', interval: 'week', sourceInterval: 'week' },
-  Mo: { id: 'Mo', label: 'Mo', interval: 'month', sourceInterval: 'month' },
-};
+const TILE_SPEC_BY_ID: Record<TosTimeframeId, TileSpec> = Object.fromEntries(
+  NORMALIZED_CHART_TIMEFRAMES.map((tf) => [
+    tf.id,
+    {
+      id: tf.id,
+      label: tf.label,
+      interval: tf.interval,
+      sourceInterval: tf.interval,
+    },
+  ]),
+) as Record<TosTimeframeId, TileSpec>;
+
+function getCacheTtlMs(interval: FetchInterval): number {
+  if (interval === '30second') return FAST_30S_CACHE_TTL_MS;
+  if (interval === 'minute') return FAST_1M_CACHE_TTL_MS;
+  return INTRADAY_SET.has(interval) ? INTRADAY_CACHE_TTL_MS : HIGHER_TF_CACHE_TTL_MS;
+}
+
+function getIntervalRefreshPeriodMs(interval: FetchInterval): number {
+  if (interval === '30second') return FAST_30S_REFRESH_MS;
+  if (interval === 'minute') return FAST_1M_REFRESH_MS;
+  return INTRADAY_SET.has(interval) ? INTRADAY_REFRESH_MS : HIGHER_TF_REFRESH_MS;
+}
+
+function getIntradayRefreshMs(targets: readonly FetchInterval[]): number {
+  if (targets.includes('30second')) return FAST_30S_REFRESH_MS;
+  if (targets.includes('minute')) return FAST_1M_REFRESH_MS;
+  return INTRADAY_REFRESH_MS;
+}
+
+function parsePodTimeframes(raw: unknown): TosTimeframeId[] | null {
+  if (!Array.isArray(raw) || raw.length === 0) return null;
+  const out: TosTimeframeId[] = [];
+  for (let i = 0; i < 6; i++) {
+    out.push(normalizeTimeframeId(raw[i]) ?? DEFAULT_POD_TIMEFRAMES[i]!);
+  }
+  return out;
+}
 
 const EMPTY_BARS: CandleBar[] = [];
 const EMPTY_OPTIONS: OptionContractQuote[] = [];
@@ -426,10 +443,11 @@ function positionToQuote(
 
 function buildInitialPods(initialSymbol: string): PodConfig[] {
   const storedSplits = readStoredJson(STORAGE_KEYS.podSplits, parsePodSplits);
+  const storedTimeframes = readStoredJson(STORAGE_KEYS.podTimeframes, parsePodTimeframes);
   return DEFAULT_POD_TIMEFRAMES.map((tf, idx) => ({
     symbol: initialSymbol,
     linkGroup: 0,
-    timeframeId: tf,
+    timeframeId: storedTimeframes?.[idx] ?? tf,
     mode: 'option',
     pickedOptionId: null,
     chartSplitPct: storedSplits?.[idx] ?? DEFAULT_POD_SPLIT_PCT,
@@ -456,6 +474,8 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
     onFlattenEquityPosition,
     onCreatePriceTrigger,
     onVisibleOptionIdsChange,
+    timeframeRequest,
+    onConsumeTimeframeRequest,
   }) => {
     const activeChainNorm = normalizeSymbol(snapshot?.activeChain?.symbol) || 'SPY';
 
@@ -672,6 +692,8 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
 
     // UI state
     const [maximizedPodIdx, setMaximizedPodIdx] = useState<number | null>(null);
+    const maximizedPodIdxRef = useRef<number | null>(null);
+    maximizedPodIdxRef.current = maximizedPodIdx;
     const [compactTab, setCompactTab] = useState<'pods' | 'rail'>('pods');
     const [symbolInput, setSymbolInput] = useState<string>('');
     const [editingSymbol, setEditingSymbol] = useState<boolean>(false);
@@ -681,6 +703,9 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
     const [focusedPodIdx, setFocusedPodIdx] = useState<number>(0);
     const focusedPodIdxRef = useRef<number>(0);
     focusedPodIdxRef.current = focusedPodIdx;
+    const podCountRef = useRef<PodCount>(podCount);
+    podCountRef.current = podCount;
+    const lastTimeframeSeqRef = useRef<number>(0);
 
     // Extra multi-symbol candle state for pods whose symbol differs from linkedSymbol
     const [extraBarsByKey, setExtraBarsByKey] = useState<Record<string, CandleBar[]>>({});
@@ -763,6 +788,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
     const rateLimitRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const lastIntradayRefreshMsRef = useRef<number>(0);
     const lastHigherTfRefreshMsRef = useRef<number>(0);
+    const lastRefreshByIntervalRef = useRef<Partial<Record<FetchInterval, number>>>({});
     const isSimServerRef = useRef<boolean>(false);
     isSimServerRef.current = Boolean(snapshot?.isSimServer);
     const fetchSeqRef = useRef<number>(0);
@@ -788,7 +814,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
         const cache = candleCacheRef.current;
         const entry = cache.get(key);
         if (!entry) return null;
-        const ttl = INTRADAY_SET.has(interval) ? INTRADAY_CACHE_TTL_MS : HIGHER_TF_CACHE_TTL_MS;
+        const ttl = getCacheTtlMs(interval);
         const isFresh = Date.now() - entry.cachedAtMs <= ttl;
         if (!isFresh && !allowStale) return null;
         cache.delete(key);
@@ -875,6 +901,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
             if (item.value.bars.length > 0) {
               writeCachedBars(sym, iv, b, item.value.bars);
               updates[iv] = item.value.bars;
+              lastRefreshByIntervalRef.current[iv] = Date.now();
               if (INTRADAY_SET.has(iv)) refreshedIntraday = true;
               if (HIGHER_TF_SET.has(iv)) refreshedHigherTf = true;
             }
@@ -1133,10 +1160,15 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
         if (typeof document !== 'undefined' && document.hidden) return;
         const nowMs = Date.now();
         if (rateLimitedUntilRef.current > nowMs) return;
+        const dueIntradayTargets = intradayTargets.filter((iv) => {
+          if ((readCachedBars(linkedSymbol, iv, bounds, true)?.length ?? 0) === 0) return true;
+          const lastMs = lastRefreshByIntervalRef.current[iv] ?? 0;
+          return nowMs - lastMs >= Math.max(2_000, getIntervalRefreshPeriodMs(iv) - 1_000);
+        });
         const includeHigherTf = shouldRefreshHigherTf(nowMs);
         const batchTargets: FetchInterval[] = includeHigherTf
-          ? [...intradayTargets, ...higherTfTargets]
-          : [...intradayTargets];
+          ? [...dueIntradayTargets, ...higherTfTargets]
+          : dueIntradayTargets;
         if (batchTargets.length === 0) return;
 
         activeAbort?.abort();
@@ -1153,11 +1185,13 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
           if (controller.signal.aborted || seq !== fetchSeqRef.current) return;
           const updates: BarsByInterval = {};
           const errorUpdates: ErrorsByInterval = {};
+          const doneMs = Date.now();
           for (let idx = 0; idx < settled.length; idx++) {
             const item = settled[idx]!;
             const iv = batchTargets[idx]!;
             if (item.status === 'fulfilled') {
               errorUpdates[iv] = null;
+              lastRefreshByIntervalRef.current[iv] = doneMs;
               if (item.value.bars.length > 0) {
                 writeCachedBars(linkedSymbol, iv, bounds, item.value.bars);
                 updates[iv] = item.value.bars;
@@ -1170,8 +1204,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
               }
             }
           }
-          const doneMs = Date.now();
-          if (intradayTargets.length > 0) {
+          if (dueIntradayTargets.length > 0) {
             lastIntradayRefreshMsRef.current = doneMs;
           }
           if (includeHigherTf) {
@@ -1196,14 +1229,15 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
         });
       };
 
-      const timer = setInterval(runPeriodicRefresh, INTRADAY_REFRESH_MS);
+      const refreshIntervalMs = getIntradayRefreshMs(intradayTargets);
+      const timer = setInterval(runPeriodicRefresh, refreshIntervalMs);
 
       const handleVisibilityChange = () => {
         if (document.visibilityState !== 'visible') return;
         const nowMs = Date.now();
         const intradayDue =
           intradayTargets.length > 0 &&
-          nowMs - lastIntradayRefreshMsRef.current >= Math.max(2_000, INTRADAY_REFRESH_MS - 3_000);
+          nowMs - lastIntradayRefreshMsRef.current >= Math.max(2_000, refreshIntervalMs - 2_000);
         if (intradayDue || shouldRefreshHigherTf(nowMs)) {
           runPeriodicRefresh();
         }
@@ -1386,12 +1420,6 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
     // Strictly gate L2 book to current linkedSymbol so stale depth never leaks across switches
     const matchedEquityBook: EquityPriceBookSnapshot | null =
       equityBook && normalizeSymbol(equityBook.symbol) === linkedSymbol ? equityBook : null;
-
-    // Derived 12h bars from current symbol's 4h bars (computed only when 4h bars exist)
-    const bars12h = useMemo(
-      () => aggregateTo12HourBars(activeBarsByInterval['4hour'] ?? EMPTY_BARS),
-      [activeBarsByInterval['4hour']],
-    );
 
     // Smart Option Slot Defaults & Available Options List
     const activeAccountPositions = useMemo(() => {
@@ -2022,12 +2050,26 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
       }
     }, [bounds, isAuthenticated, linkedSymbol, loadVisibleTimeframes]);
 
-    // Per-pod updates
+    // Per-pod updates (side effects strictly outside setState updaters)
     const handlePodChangeTimeframe = useCallback((idx: number, nextTf: TosTimeframeId) => {
-      setPods((prev) =>
-        prev.map((p, i) => (i === idx ? { ...p, timeframeId: nextTf } : p)),
+      const next = podsRef.current.map((p, i) => (i === idx ? { ...p, timeframeId: nextTf } : p));
+      podsRef.current = next;
+      setPods(next);
+      writeStoredValue(
+        STORAGE_KEYS.podTimeframes,
+        JSON.stringify(next.map((p) => p.timeframeId)),
       );
     }, []);
+
+    // Apply keyboard number-key timeframe switches (1..9) to the focused or maximized pod (default pod 0)
+    useEffect(() => {
+      if (!timeframeRequest || timeframeRequest.seq === lastTimeframeSeqRef.current) return;
+      lastTimeframeSeqRef.current = timeframeRequest.seq;
+      const targetRaw = maximizedPodIdxRef.current ?? focusedPodIdxRef.current;
+      const targetIdx = Math.max(0, Math.min(podCountRef.current - 1, targetRaw));
+      handlePodChangeTimeframe(targetIdx, timeframeRequest.timeframeId);
+      onConsumeTimeframeRequest?.();
+    }, [timeframeRequest, handlePodChangeTimeframe, onConsumeTimeframeRequest]);
 
     const handlePodChangeMode = useCallback((idx: number, nextMode: PodMode) => {
       setPods((prev) =>
@@ -2166,10 +2208,15 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
           extraFetchAbortRef.current?.abort();
         };
       }
+      const extraIntervals = extraPodTargetsKey
+        .split(',')
+        .map((tok) => tok.split('|')[1] as FetchInterval | undefined)
+        .filter((iv): iv is FetchInterval => Boolean(iv));
+      const extraRefreshMs = getIntradayRefreshMs(extraIntervals);
       const intervalId = window.setInterval(() => {
         if (typeof document !== 'undefined' && document.hidden) return;
         refreshExtraPods(false);
-      }, INTRADAY_REFRESH_MS);
+      }, extraRefreshMs);
       const onVisibility = () => {
         if (document.visibilityState === 'visible') {
           refreshExtraPods(false);
@@ -2188,7 +2235,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
       refreshExtraPods(true);
     }, [handleManualRefresh, refreshExtraPods]);
 
-    // Pre-memoize per-symbol availableOptions & derived 12h bars so React.memo on TosActiveTraderCell/TosChartTile holds
+    // Pre-memoize per-symbol availableOptions so React.memo on TosActiveTraderCell/TosChartTile holds
     const availableOptionsBySymbol = useMemo(() => {
       const map = new Map<string, OptionContractQuote[]>();
       for (const q of availableOptions) {
@@ -2203,16 +2250,6 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
       }
       return map;
     }, [availableOptions]);
-
-    const extraBars12hByKey = useMemo(() => {
-      const out: Record<string, CandleBar[]> = {};
-      for (const [k, raw] of Object.entries(extraBarsByKey)) {
-        if (k.includes('|4hour|') && raw.length > 0) {
-          out[k] = aggregateTo12HourBars(raw);
-        }
-      }
-      return out;
-    }, [extraBarsByKey]);
 
     // Pre-memoized per-pod callback arrays (indices 0..5) so React.memo on TosChartTile
     // and TosActiveTraderCell is preserved across 1.5s WebSocket quote ticks
@@ -2710,11 +2747,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
       const rawPodBars = isPrimarySym
         ? (activeBarsByInterval[spec.sourceInterval] ?? EMPTY_BARS)
         : (extraBarsByKey[extraKey] ?? EMPTY_BARS);
-      const bars = spec.isDerived12h
-        ? isPrimarySym
-          ? bars12h
-          : (extraBars12hByKey[extraKey] ?? EMPTY_BARS)
-        : rawPodBars;
+      const bars = rawPodBars;
       const isLoading = isPrimarySym
         ? Boolean(activeLoadingByInterval[spec.sourceInterval])
         : Boolean(extraLoadingByKey[extraKey]);
@@ -2871,20 +2904,25 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
     };
 
     const gridTemplateStyle: React.CSSProperties =
-      podCount === 2
+      podCount === 1
         ? {
-            gridTemplateColumns: `${col2Pcts[0]}fr 6px ${col2Pcts[1]}fr`,
+            gridTemplateColumns: '1fr',
             gridTemplateRows: '1fr',
           }
-        : podCount === 4
+        : podCount === 2
           ? {
               gridTemplateColumns: `${col2Pcts[0]}fr 6px ${col2Pcts[1]}fr`,
-              gridTemplateRows: `${row2Pcts[0]}fr 6px ${row2Pcts[1]}fr`,
+              gridTemplateRows: '1fr',
             }
-          : {
-              gridTemplateColumns: `${col2Pcts[0]}fr 6px ${col2Pcts[1]}fr`,
-              gridTemplateRows: `${row3Pcts[0]}fr 6px ${row3Pcts[1]}fr 6px ${row3Pcts[2]}fr`,
-            };
+          : podCount === 4
+            ? {
+                gridTemplateColumns: `${col2Pcts[0]}fr 6px ${col2Pcts[1]}fr`,
+                gridTemplateRows: `${row2Pcts[0]}fr 6px ${row2Pcts[1]}fr`,
+              }
+            : {
+                gridTemplateColumns: `${col2Pcts[0]}fr 6px ${col2Pcts[1]}fr`,
+                gridTemplateRows: `${row3Pcts[0]}fr 6px ${row3Pcts[1]}fr 6px ${row3Pcts[2]}fr`,
+              };
 
     return (
       <div
@@ -3027,7 +3065,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
               </button>
             )}
 
-            {/* 2 | 4 | 6 Paired Pod Layout Selector */}
+            {/* 1 | 2 | 4 | 6 Paired Pod Layout Selector */}
             <div
               role="group"
               aria-label="ToS grid pod count"
@@ -3036,14 +3074,18 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
               <span className="hidden min-[1280px]:inline text-2xs uppercase tracking-wider font-display font-semibold text-[#7A8190] px-1 select-none">
                 Pods
               </span>
-              {([2, 4, 6] as const).map((count) => (
+              {([1, 2, 4, 6] as const).map((count) => (
                 <button
                   key={count}
                   type="button"
                   data-testid={`tos-layout-${count}`}
                   aria-pressed={podCount === count}
                   onClick={() => handleChangePodCount(count)}
-                  title={`${count} paired [Chart | Active Trader] pods`}
+                  title={
+                    count === 1
+                      ? '1 full-size paired [Chart | Active Trader] pod'
+                      : `${count} paired [Chart | Active Trader] pods`
+                  }
                   className={`h-5 px-2 rounded text-compact font-mono-num font-semibold active:scale-[0.98] transition-all duration-150 ${
                     podCount === count
                       ? 'bg-[#F4F5F7] text-[#141517]'
@@ -3295,8 +3337,10 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
                 style={gridTemplateStyle}
                 className="flex-1 min-w-0 min-h-0 grid overflow-hidden"
               >
-                {/* Render visible paired pods (2 -> 2x1 side-by-side, 4 -> 2x2, 6 -> 2x3) */}
-                {podCount === 2 ? (
+                {/* Render visible paired pods (1 -> 1x1 full-size, 2 -> 2x1 side-by-side, 4 -> 2x2, 6 -> 2x3) */}
+                {podCount === 1 ? (
+                  renderDesktopPod(0, 1, 1)
+                ) : podCount === 2 ? (
                   <>
                     {renderDesktopPod(0, 1, 1)}
                     {renderDesktopPod(1, 3, 1)}
@@ -3319,37 +3363,39 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
                   </>
                 )}
 
-                {/* Outer Vertical Column Resize Handle (all 2-column layouts: 2, 4, and 6 pods) */}
-                <div
-                  role="separator"
-                  tabIndex={0}
-                  aria-orientation="vertical"
-                  aria-label="Resize left and right pod columns"
-                  aria-valuenow={Math.round(col2Pcts[0])}
-                  aria-valuemin={MIN_COL2_PCT}
-                  aria-valuemax={100 - MIN_COL2_PCT}
-                  data-testid="tos-col-resize-0"
-                  data-dragging={draggingHandle === 'col-0' ? 'true' : undefined}
-                  style={{ gridColumn: 2, gridRow: '1 / -1' }}
-                  onPointerDown={handleStartColResize}
-                  onDoubleClick={() => persistCol2Pcts([...DEFAULT_COL2_PCTS])}
-                  onKeyDown={handleColResizeKeyDown}
-                  title="Drag to resize columns · Double-click to reset"
-                  className={`cursor-col-resize select-none flex items-center justify-center rounded-sm z-10 transition-colors group ${
-                    draggingHandle === 'col-0'
-                      ? 'bg-white/[0.22]'
-                      : 'bg-white/[0.06] hover:bg-white/[0.16]'
-                  }`}
-                >
-                  <span
-                    aria-hidden="true"
-                    className={`w-px h-10 rounded-full transition-colors ${
+                {/* Outer Vertical Column Resize Handle (only for 2-column layouts: 2, 4, and 6 pods) */}
+                {podCount > 1 && (
+                  <div
+                    role="separator"
+                    tabIndex={0}
+                    aria-orientation="vertical"
+                    aria-label="Resize left and right pod columns"
+                    aria-valuenow={Math.round(col2Pcts[0])}
+                    aria-valuemin={MIN_COL2_PCT}
+                    aria-valuemax={100 - MIN_COL2_PCT}
+                    data-testid="tos-col-resize-0"
+                    data-dragging={draggingHandle === 'col-0' ? 'true' : undefined}
+                    style={{ gridColumn: 2, gridRow: '1 / -1' }}
+                    onPointerDown={handleStartColResize}
+                    onDoubleClick={() => persistCol2Pcts([...DEFAULT_COL2_PCTS])}
+                    onKeyDown={handleColResizeKeyDown}
+                    title="Drag to resize columns · Double-click to reset"
+                    className={`cursor-col-resize select-none flex items-center justify-center rounded-sm z-10 transition-colors group ${
                       draggingHandle === 'col-0'
-                        ? 'bg-white/60'
-                        : 'bg-white/[0.08] group-hover:bg-white/40'
+                        ? 'bg-white/[0.22]'
+                        : 'bg-white/[0.06] hover:bg-white/[0.16]'
                     }`}
-                  />
-                </div>
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`w-px h-10 rounded-full transition-colors ${
+                        draggingHandle === 'col-0'
+                          ? 'bg-white/60'
+                          : 'bg-white/[0.08] group-hover:bg-white/40'
+                      }`}
+                    />
+                  </div>
+                )}
 
                 {/* Outer Horizontal Row Resize Handles (0 for 2-pod side-by-side; 1 for 4 pods; 2 for 6 pods) */}
                 {(podCount === 6

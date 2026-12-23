@@ -1131,9 +1131,12 @@ const SHORTCUT_SECTIONS: Array<{
     ],
   },
   {
-    title: 'Chain & Watchlist',
+    title: 'Charts & Chain',
     rows: [
-      { keys: ['1', '–', '6'], desc: 'Switch pinned watchlist (SPY, QQQ, NVDA, TSLA, AAPL, IWM)' },
+      {
+        keys: ['1', '–', '9'],
+        desc: 'Switch active chart timeframe (30s, 1m, 5m, 15m, 30m, 1h, 4h, 1d, 1w)',
+      },
       { keys: ['0'], desc: 'Jump to nearest 0DTE / shortest expiration' },
       { keys: ['↑', '↓'], desc: 'Step highlighted strike row up / down' },
       { keys: ['Alt', '←/→'], desc: 'Previous / next expiration pill' },

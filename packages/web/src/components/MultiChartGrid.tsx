@@ -22,6 +22,12 @@ import type {
   SymbolCandles,
 } from '../lib/chartsAndAnalytics';
 import {
+  NORMALIZED_CHART_TIMEFRAMES,
+  normalizeChartInterval,
+  TIMEFRAME_SPEC_BY_ID,
+  type NormalizedTimeframeId,
+} from '../lib/chartTimeframes';
+import {
   formatDteBadge,
   formatExpNumeric,
   formatStrikeCompact,
@@ -53,6 +59,8 @@ export interface MultiChartGridProps {
   priceTriggers: readonly PriceTrigger[];
   focusSymbolRequest?: { symbol: string; seq: number } | null;
   onConsumeFocusRequest?: () => void;
+  timeframeRequest?: { timeframeId: NormalizedTimeframeId; seq: number } | null;
+  onConsumeTimeframeRequest?: () => void;
   onLinkToChain: (symbol: string, openBlade?: boolean) => void;
   onPickChartTrigger: (symbol: string, targetSubCents: number) => void;
   embeddedDeskMode?: boolean;
@@ -138,7 +146,10 @@ function getCandleRefreshMs(interval: ChartInterval): number {
     case 'minute':
       return 10_000;
     case 'hour':
+    case '4hour':
     case 'day':
+    case 'week':
+    case 'month':
       return 60_000;
     default:
       return 20_000;
@@ -155,34 +166,10 @@ interface PersistedPrefs {
 
 const VALID_LAYOUTS = new Set<MultiChartLayout>([1, 2, 4, 6]);
 const VALID_DESK_LAYOUTS = new Set<DeskChartLayout>([1, 2, 4]);
-const VALID_INTERVALS = new Set<ChartInterval>([
-  '15second',
-  '30second',
-  'minute',
-  '5minute',
-  '15minute',
-  'hour',
-  'day',
-]);
 const VALID_BOUNDS = new Set<ChartBounds>(['regular', 'extended', '24_5']);
-const CHART_INTERVAL_ALIASES: Record<string, ChartInterval> = {
-  '15s': '15second',
-  '30s': '30second',
-  '1m': 'minute',
-  '5m': '5minute',
-  '15m': '15minute',
-  '1h': 'hour',
-  '1d': 'day',
-  '1D': 'day',
-};
 
 function parseChartIntervalPref(raw: unknown): ChartInterval | null {
-  if (typeof raw !== 'string') return null;
-  const trimmed = raw.trim();
-  if (VALID_INTERVALS.has(trimmed as ChartInterval)) {
-    return trimmed as ChartInterval;
-  }
-  return CHART_INTERVAL_ALIASES[trimmed] ?? CHART_INTERVAL_ALIASES[trimmed.toLowerCase()] ?? null;
+  return normalizeChartInterval(raw);
 }
 
 function parseSlotsPref(raw: unknown): string[] | null {
@@ -225,9 +212,7 @@ function loadPersistedPrefs(): PersistedPrefs {
     const layout = VALID_LAYOUTS.has(parsed.layout as MultiChartLayout)
       ? (parsed.layout as MultiChartLayout)
       : fallback.layout;
-    const interval = VALID_INTERVALS.has(parsed.interval as ChartInterval)
-      ? (parsed.interval as ChartInterval)
-      : fallback.interval;
+    const interval = parseChartIntervalPref(parsed.interval) ?? fallback.interval;
     const bounds = VALID_BOUNDS.has(parsed.bounds as ChartBounds)
       ? (parsed.bounds as ChartBounds)
       : fallback.bounds;
@@ -304,15 +289,15 @@ function placeSymbolInSlot(prev: string[], symbol: string, targetSlotIdx: number
   return next;
 }
 
-const TIMEFRAME_OPTIONS: ReadonlyArray<{ id: ChartInterval; label: string }> = [
-  { id: '15second', label: '15s' },
-  { id: '30second', label: '30s' },
-  { id: 'minute', label: '1m' },
-  { id: '5minute', label: '5m' },
-  { id: '15minute', label: '15m' },
-  { id: 'hour', label: '1h' },
-  { id: 'day', label: '1D' },
-];
+const TIMEFRAME_OPTIONS: ReadonlyArray<{
+  id: ChartInterval;
+  label: string;
+  hotkey: string;
+}> = NORMALIZED_CHART_TIMEFRAMES.map((tf) => ({
+  id: tf.interval,
+  label: tf.label,
+  hotkey: tf.hotkey,
+}));
 
 const WALL_LAYOUT_OPTIONS: ReadonlyArray<{ id: MultiChartLayout; label: string; tip: string }> = [
   { id: 1, label: '1', tip: 'Single chart (1×1)' },
@@ -336,6 +321,8 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
     priceTriggers,
     focusSymbolRequest,
     onConsumeFocusRequest,
+    timeframeRequest,
+    onConsumeTimeframeRequest,
     onLinkToChain,
     onPickChartTrigger,
     embeddedDeskMode = false,
@@ -794,6 +781,19 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
         setMaximizedSlotIdx((cur) => (cur !== null && cur >= 0 ? targetSlot : cur));
       }
     }, [embeddedDeskMode, activeUpper, onPersistPreference]);
+
+    const lastTimeframeSeqRef = useRef<number>(0);
+
+    // Apply keyboard number-key timeframe switches (1..9) to the active Desk chart(s)
+    useEffect(() => {
+      if (!timeframeRequest || timeframeRequest.seq === lastTimeframeSeqRef.current) return;
+      lastTimeframeSeqRef.current = timeframeRequest.seq;
+      const nextInterval = TIMEFRAME_SPEC_BY_ID[timeframeRequest.timeframeId].interval;
+      dirtyPrefKeysRef.current.add('chartInterval');
+      setIntervalState(nextInterval);
+      onPersistPreference?.({ chartInterval: nextInterval });
+      onConsumeTimeframeRequest?.();
+    }, [timeframeRequest, onPersistPreference, onConsumeTimeframeRequest]);
 
     // Handle external focus requests cleanly outside state updater (never triggers duplicate chain loads!)
     useEffect(() => {
@@ -1611,10 +1611,14 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
     return (
       <section
         aria-label={embeddedDeskMode ? 'Hero Live Chart' : 'Multi-Chart Live Wall'}
-        className={`@container relative h-full w-full min-h-0 flex flex-col border rounded-[4px] overflow-hidden transition-colors ${
-          isPaper
-            ? 'bg-[#EAE6DC] border-[#181A1E]/[0.10]'
-            : 'bg-[#111215] border-white/[0.075]'
+        className={`@container relative h-full w-full min-h-0 flex flex-col overflow-hidden transition-colors ${
+          embeddedDeskMode
+            ? isPaper
+              ? 'bg-[#EAE6DC]'
+              : 'bg-[#111215]'
+            : isPaper
+              ? 'bg-[#EAE6DC] border border-[#181A1E]/[0.10] rounded-[4px]'
+              : 'bg-[#111215] border border-white/[0.075] rounded-[4px]'
         }`}
       >
         {/* Top Shimmer Loading Rail */}
@@ -1636,7 +1640,7 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
         {/* OpenMarket Editorial Flat Toolbar: 32px in Desk Mode, 36px in Full Charts Wall */}
         <div
           className={`shrink-0 ${
-            embeddedDeskMode ? 'h-[32px] px-2' : 'h-[36px] px-2.5'
+            embeddedDeskMode ? 'h-[32px] px-2.5' : 'h-[36px] px-2.5'
           } border-b flex items-center justify-between gap-2 select-none ${
             isPaper
               ? 'border-[#181A1E]/[0.10] bg-[#EFECE4]'
@@ -1655,13 +1659,6 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
                   : 'bg-[#141517] border-white/[0.075]'
               }`}
             >
-              <span
-                className={`hidden 2xl:inline text-2xs uppercase tracking-wider font-sans font-semibold px-1 select-none ${
-                  isPaper ? 'text-[#646A75]' : 'text-[#6E7584]'
-                }`}
-              >
-                Charts
-              </span>
               {(embeddedDeskMode ? DESK_LAYOUT_OPTIONS : WALL_LAYOUT_OPTIONS).map((opt) => {
                 const active = maximizedSlotIdx === null && layout === opt.id;
                 return (
@@ -1727,12 +1724,13 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
                     key={tf.id}
                     type="button"
                     aria-pressed={active}
+                    title={`Switch chart to ${tf.label} (${tf.hotkey})`}
                     onClick={() => {
                       dirtyPrefKeysRef.current.add('chartInterval');
                       setIntervalState(tf.id);
                       onPersistPreference?.({ chartInterval: tf.id });
                     }}
-                    className={`h-5 px-1 @[640px]:px-1.5 rounded-[3px] transition-colors ${
+                    className={`h-5 px-1 @[640px]:px-1.5 rounded-[3px] whitespace-nowrap transition-colors ${
                       active
                         ? isPaper
                           ? 'bg-[#181A1E] text-[#F6F3EB] font-bold'

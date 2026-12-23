@@ -145,6 +145,49 @@ describe('hotkeyConfig', () => {
     expect(detectHotkeyConflicts(resolvedSwapped)).toEqual([]);
   });
 
+  it('binds number keys 1..9 to normalized chart timeframes instead of watchlist slots', () => {
+    const defaults = getDefaultHotkeyBindings();
+    expect(defaults.timeframe_1).toBe('1');
+    expect(defaults.timeframe_2).toBe('2');
+    expect(defaults.timeframe_3).toBe('3');
+    expect(defaults.timeframe_4).toBe('4');
+    expect(defaults.timeframe_5).toBe('5');
+    expect(defaults.timeframe_6).toBe('6');
+    expect(defaults.timeframe_7).toBe('7');
+    expect(defaults.timeframe_8).toBe('8');
+    expect(defaults.timeframe_9).toBe('9');
+    expect('watchlist_1' in defaults).toBe(false);
+  });
+
+  it('migrates legacy watchlist_1..6 overrides cleanly out of brh:hotkeys:v1 on load', () => {
+    const storage = createMemoryStorage();
+    storage.setItem(
+      HOTKEYS_STORAGE_KEY,
+      JSON.stringify({
+        version: 1,
+        overrides: {
+          watchlist_1: 'Alt+1',
+          watchlist_2: 'Alt+2',
+          toggle_theme: 'Alt+T',
+        },
+      }),
+    );
+
+    expect(loadHotkeyOverrides(storage)).toEqual({ toggle_theme: 'Alt+T' });
+    const persisted = JSON.parse(storage.getItem(HOTKEYS_STORAGE_KEY) ?? '{}') as {
+      overrides?: Record<string, string>;
+    };
+    expect(persisted.overrides).toEqual({ toggle_theme: 'Alt+T' });
+
+    // If ONLY legacy keys existed, the storage key is removed cleanly
+    storage.setItem(
+      HOTKEYS_STORAGE_KEY,
+      JSON.stringify({ version: 1, overrides: { watchlist_1: 'Shift+1' } }),
+    );
+    expect(loadHotkeyOverrides(storage)).toEqual({});
+    expect(storage.getItem(HOTKEYS_STORAGE_KEY)).toBeNull();
+  });
+
   it('persists overrides to storage, resets single action, and resets all defaults', () => {
     const storage = createMemoryStorage();
 

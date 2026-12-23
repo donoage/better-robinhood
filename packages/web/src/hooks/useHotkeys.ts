@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { OrderExecutionType } from '@better-robinhood/shared';
+import type { NormalizedTimeframeId } from '../lib/chartTimeframes';
 import {
   HOTKEYS_STORAGE_KEY,
   HOTKEYS_UPDATED_EVENT,
@@ -17,7 +18,7 @@ export interface CockpitHotkeyActions {
   /** Optional controlled hotkey overrides. When omitted, reads from localStorage (`brh:hotkeys:v1`) and updates live. */
   customBindings?: HotkeyOverrides | null;
   onFocusTickerSearch: () => void;
-  onSelectWatchlistIndex: (idx: number) => void; // 1..6 -> idx 0..5 (SPY, QQQ, NVDA, TSLA, AAPL, IWM)
+  onSelectTimeframe?: (timeframeId: NormalizedTimeframeId) => void; // 1..9 -> 30s, 1m, 5m, 15m, 30m, 1h, 4h, 1d, 1w
   onSelect0Dte: () => void;
   onMoveStrike: (delta: -1 | 1) => void;
   onSwitchExpiration: (delta: -1 | 1) => void;
@@ -68,12 +69,15 @@ const DISPATCH_ORDER: readonly HotkeyActionId[] = [
   'toggle_privacy',
   'focus_ticker_search',
   'toggle_help_modal',
-  'watchlist_1',
-  'watchlist_2',
-  'watchlist_3',
-  'watchlist_4',
-  'watchlist_5',
-  'watchlist_6',
+  'timeframe_1',
+  'timeframe_2',
+  'timeframe_3',
+  'timeframe_4',
+  'timeframe_5',
+  'timeframe_6',
+  'timeframe_7',
+  'timeframe_8',
+  'timeframe_9',
   'select_0dte',
   'strike_up',
   'strike_down',
@@ -128,23 +132,32 @@ function invokeHotkeyAction(a: CockpitHotkeyActions, id: HotkeyActionId): void {
     case 'toggle_help_modal':
       a.onToggleHelpModal();
       return;
-    case 'watchlist_1':
-      a.onSelectWatchlistIndex(0);
+    case 'timeframe_1':
+      a.onSelectTimeframe?.('30s');
       return;
-    case 'watchlist_2':
-      a.onSelectWatchlistIndex(1);
+    case 'timeframe_2':
+      a.onSelectTimeframe?.('1m');
       return;
-    case 'watchlist_3':
-      a.onSelectWatchlistIndex(2);
+    case 'timeframe_3':
+      a.onSelectTimeframe?.('5m');
       return;
-    case 'watchlist_4':
-      a.onSelectWatchlistIndex(3);
+    case 'timeframe_4':
+      a.onSelectTimeframe?.('15m');
       return;
-    case 'watchlist_5':
-      a.onSelectWatchlistIndex(4);
+    case 'timeframe_5':
+      a.onSelectTimeframe?.('30m');
       return;
-    case 'watchlist_6':
-      a.onSelectWatchlistIndex(5);
+    case 'timeframe_6':
+      a.onSelectTimeframe?.('1h');
+      return;
+    case 'timeframe_7':
+      a.onSelectTimeframe?.('4h');
+      return;
+    case 'timeframe_8':
+      a.onSelectTimeframe?.('1d');
+      return;
+    case 'timeframe_9':
+      a.onSelectTimeframe?.('1w');
       return;
     case 'select_0dte':
       a.onSelect0Dte();

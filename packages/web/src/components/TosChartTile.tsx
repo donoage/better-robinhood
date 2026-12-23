@@ -45,6 +45,12 @@ import {
   type VwapTailState,
 } from '../lib/chartsAndAnalytics';
 import {
+  isHigherTimeframeInterval,
+  NORMALIZED_CHART_TIMEFRAMES,
+  TIMEFRAME_SPEC_BY_ID,
+  type NormalizedTimeframeId,
+} from '../lib/chartTimeframes';
+import {
   attachChartWheelInteractions,
   canMutateLiveCandle,
   computePreservedLogicalRangeAfterSetData,
@@ -63,19 +69,9 @@ import {
 } from '../lib/ladderChartSync';
 import { TickerLogo } from './TickerLogo';
 
-export type TosTimeframeId = '5m' | '15m' | '30m' | '1h' | '4h' | '12h' | 'D' | 'Wk' | 'Mo';
+export type TosTimeframeId = NormalizedTimeframeId;
 
-const ALL_TOS_TIMEFRAMES: readonly TosTimeframeId[] = [
-  '5m',
-  '15m',
-  '30m',
-  '1h',
-  '4h',
-  '12h',
-  'D',
-  'Wk',
-  'Mo',
-];
+const ALL_TOS_TIMEFRAMES: readonly TosTimeframeId[] = NORMALIZED_CHART_TIMEFRAMES.map((t) => t.id);
 
 export interface TosChartTileProps {
   timeframeId: TosTimeframeId;
@@ -135,11 +131,7 @@ const LINK_GROUP_STYLES: Record<number, { label: string; title: string; cls: str
 };
 
 function isHigherTimeframe(timeframeId: TosTimeframeId, interval: ChartInterval): boolean {
-  if (timeframeId === 'D' || timeframeId === 'Wk' || timeframeId === 'Mo') {
-    return true;
-  }
-  const raw = interval as string;
-  return raw === 'day' || raw === 'week' || raw === 'month';
+  return TIMEFRAME_SPEC_BY_ID[timeframeId].isHigherTimeframe || isHigherTimeframeInterval(interval);
 }
 
 function formatVolCompact(vol: number): string {
@@ -1159,7 +1151,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
 
     const palette = getOpenMarketChartPalette(isPaperRef.current);
     const renderNowMs = Date.now();
-    const stepSecOverride = timeframeId === '12h' ? 12 * 3_600 : undefined;
+    const stepSecOverride = undefined;
     const allowLiveMutation = canMutateLiveCandle(symbol, interval, bounds, renderNowMs);
 
     const candleData: CandlestickData<UTCTimestamp>[] = new Array(sanitizedBars.length);
@@ -1542,7 +1534,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
 
     const curTf = timeframeIdRef.current;
     const curInterval = intervalRef.current;
-    const stepSecOverride = curTf === '12h' ? 12 * 3_600 : undefined;
+    const stepSecOverride = undefined;
     const inBucket = isTickInCandleBucket(lastBarCur.timeSec, curInterval, nowMs, stepSecOverride);
     let updated: CandleBar;
     let isRollover = false;
@@ -1970,13 +1962,14 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
             >
               {ALL_TOS_TIMEFRAMES.map((tf) => {
                 const active = tf === timeframeId;
+                const spec = TIMEFRAME_SPEC_BY_ID[tf];
                 return (
                   <button
                     key={tf}
                     type="button"
                     aria-pressed={active}
                     onClick={() => onChangeTimeframe(tf)}
-                    title={`Switch chart to ${tf}`}
+                    title={`Switch chart to ${tf} (${spec.hotkey})`}
                     className={`h-[16px] px-1 rounded-[2px] font-mono-num text-[10px] font-semibold leading-none whitespace-nowrap shrink-0 transition-colors ${
                       active
                         ? isPaper

@@ -246,6 +246,12 @@ export function mergeFresherQuotesIntoIncomingSnapshot(
     curQuotesFresher && cur.underlyingQuotes && Object.keys(cur.underlyingQuotes).length > 0
       ? { ...incoming.underlyingQuotes, ...cur.underlyingQuotes }
       : incoming.underlyingQuotes;
+  const nextUnderlyingQuoteDetails =
+    curQuotesFresher &&
+    cur.underlyingQuoteDetails &&
+    Object.keys(cur.underlyingQuoteDetails).length > 0
+      ? { ...(incoming.underlyingQuoteDetails ?? {}), ...cur.underlyingQuoteDetails }
+      : incoming.underlyingQuoteDetails;
   const nextMarketPulse =
     curQuotesFresher && cur.marketPulse && cur.marketPulse.length > 0
       ? cur.marketPulse
@@ -256,6 +262,7 @@ export function mergeFresherQuotesIntoIncomingSnapshot(
     nextOptionPositions === incoming.optionPositions &&
     nextEquityPositions === incoming.equityPositions &&
     nextUnderlyingQuotes === incoming.underlyingQuotes &&
+    nextUnderlyingQuoteDetails === incoming.underlyingQuoteDetails &&
     nextMarketPulse === incoming.marketPulse &&
     nextLastQuotePollMs === incoming.lastQuotePollSuccessMs
   ) {
@@ -268,6 +275,9 @@ export function mergeFresherQuotesIntoIncomingSnapshot(
     optionPositions: nextOptionPositions,
     equityPositions: nextEquityPositions,
     underlyingQuotes: nextUnderlyingQuotes,
+    ...(nextUnderlyingQuoteDetails !== undefined
+      ? { underlyingQuoteDetails: nextUnderlyingQuoteDetails }
+      : {}),
     marketPulse: nextMarketPulse,
     lastQuotePollSuccessMs: nextLastQuotePollMs,
   };

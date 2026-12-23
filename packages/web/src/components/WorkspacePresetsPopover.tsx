@@ -41,7 +41,7 @@ export interface WorkspacePresetsPopoverProps {
 function summarizePresetBadge(preset: WorkspacePreset): string {
   if (preset.layout.workspaceView === 'tos') {
     const pods = preset.layout.tos.podCount;
-    return pods === 4 ? 'ToS 2×2' : pods === 6 ? 'ToS 2×3' : 'ToS 1×2';
+    return pods === 1 ? 'ToS 1×1' : pods === 4 ? 'ToS 2×2' : pods === 6 ? 'ToS 2×3' : 'ToS 1×2';
   }
   return preset.layout.desk.leftPaneView === 'ladder' ? 'DESK · DOM' : 'DESK';
 }

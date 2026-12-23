@@ -10,6 +10,23 @@ import {
   type QuoteDeltaPayload,
 } from '@better-robinhood/shared';
 
+export function isUnderlyingQuoteDetailEqual(
+  a: NonNullable<CockpitSnapshot['underlyingQuoteDetails']>[string] | undefined,
+  b: NonNullable<CockpitSnapshot['underlyingQuoteDetails']>[string] | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.priceSubCents === b.priceSubCents &&
+    a.regPriceSubCents === b.regPriceSubCents &&
+    a.prevCloseSubCents === b.prevCloseSubCents &&
+    a.changePct === b.changePct &&
+    a.extPriceSubCents === b.extPriceSubCents &&
+    a.extChangePct === b.extChangePct &&
+    a.sessionLabel === b.sessionLabel
+  );
+}
+
 function normalizeSymbolKey(symbol: string): string {
   return resolveIndexQuoteSymbol(symbol.trim().toUpperCase());
 }
@@ -278,6 +295,21 @@ export function applyQuoteDeltaToSnapshot(
     ? { ...cur.underlyingQuotes, ...delta.underlyingQuotes }
     : cur.underlyingQuotes;
 
+  let underlyingDetailsChanged = false;
+  if (delta.underlyingQuoteDetails) {
+    const curDetails = cur.underlyingQuoteDetails ?? {};
+    for (const [sym, nextDet] of Object.entries(delta.underlyingQuoteDetails)) {
+      if (!isUnderlyingQuoteDetailEqual(curDetails[sym], nextDet)) {
+        underlyingDetailsChanged = true;
+        break;
+      }
+    }
+  }
+  const nextUnderlyingQuoteDetails =
+    underlyingDetailsChanged && delta.underlyingQuoteDetails
+      ? { ...(cur.underlyingQuoteDetails ?? {}), ...delta.underlyingQuoteDetails }
+      : cur.underlyingQuoteDetails;
+
   const accountMatches =
     delta.activeAccountNumber === undefined ||
     delta.activeAccountNumber === cur.activeAccountNumber;
@@ -306,6 +338,7 @@ export function applyQuoteDeltaToSnapshot(
   if (
     nextActiveChain === cur.activeChain &&
     nextUnderlyingQuotes === cur.underlyingQuotes &&
+    nextUnderlyingQuoteDetails === cur.underlyingQuoteDetails &&
     nextOptionPositions === cur.optionPositions &&
     nextEquityPositions === cur.equityPositions &&
     nextPriceTriggers === cur.priceTriggers &&
@@ -322,6 +355,9 @@ export function applyQuoteDeltaToSnapshot(
     lastQuotePollSuccessMs: nextLastQuotePollMs,
     activeChain: nextActiveChain,
     underlyingQuotes: nextUnderlyingQuotes,
+    ...(nextUnderlyingQuoteDetails !== undefined
+      ? { underlyingQuoteDetails: nextUnderlyingQuoteDetails }
+      : {}),
     optionPositions: nextOptionPositions,
     equityPositions: nextEquityPositions,
     priceTriggers: nextPriceTriggers,

@@ -19,6 +19,7 @@ import { CornerDownRight, Layers, X } from 'lucide-react';
 import { cockpitApi } from '../api/client';
 import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
 import { PRIVACY_MASK_QTY, usePrivacyMode } from '../state/privacyMode';
+import { isUnderlyingQuoteDetailEqual } from '../state/quoteDelta';
 import {
   formatContractLabel,
   formatStrikeCompact,
@@ -93,6 +94,33 @@ export function useStableArray<T extends readonly unknown[] | undefined>(next: T
   return ref.current;
 }
 
+function underlyingQuoteDetailsEqual(
+  a: CockpitSnapshot['underlyingQuoteDetails'],
+  b: CockpitSnapshot['underlyingQuoteDetails'],
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const k of aKeys) {
+    if (!isUnderlyingQuoteDetailEqual(a[k], b[k])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function useStableUnderlyingQuoteDetails(
+  next: CockpitSnapshot['underlyingQuoteDetails'],
+): CockpitSnapshot['underlyingQuoteDetails'] {
+  const ref = useRef<CockpitSnapshot['underlyingQuoteDetails']>(next);
+  if (!underlyingQuoteDetailsEqual(ref.current, next)) {
+    ref.current = next;
+  }
+  return ref.current;
+}
+
 function marketPulseEqual(
   a: CockpitSnapshot['marketPulse'],
   b: CockpitSnapshot['marketPulse'],
@@ -100,7 +128,11 @@ function marketPulseEqual(
   if (a === b) return true;
   if (!a || !b || a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
-    if (a[i]!.symbol !== b[i]!.symbol || a[i]!.priceSubCents !== b[i]!.priceSubCents) {
+    if (
+      a[i]!.symbol !== b[i]!.symbol ||
+      a[i]!.priceSubCents !== b[i]!.priceSubCents ||
+      a[i]!.changePct !== b[i]!.changePct
+    ) {
       return false;
     }
   }
@@ -156,7 +188,7 @@ export function computeBuyPrice(pos: OptionPosition, peg: ExitPeg): number {
 }
 
 export const WATCHLIST_WIDTH_STORAGE_KEY = 'rh_cockpit_watchlist_width_px_v1';
-export const DEFAULT_WATCHLIST_WIDTH_PX = 216;
+export const DEFAULT_WATCHLIST_WIDTH_PX = 244;
 export const MIN_WATCHLIST_WIDTH_PX = 160;
 export const MAX_WATCHLIST_WIDTH_PX = 360;
 

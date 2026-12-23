@@ -29,7 +29,6 @@ import {
 } from './lib/chainSyncHelpers';
 import { ChainPanel } from './components/ChainPanel';
 import { TradeLadder } from './components/TradeLadder';
-import { getEffectiveWatchlistSymbols } from './components/WatchlistPane';
 import type { EquityTicketHandle } from './components/EquityTicket';
 import {
   HoldingsPanel,
@@ -59,6 +58,7 @@ import {
 import { useOrderActions } from './hooks/useOrderActions';
 import type { ExecutionSafetyMode } from './hooks/useHoldAction';
 import { useHotkeys } from './hooks/useHotkeys';
+import type { NormalizedTimeframeId } from './lib/chartTimeframes';
 import { loadHotkeyOverrides, type HotkeyOverrides } from './lib/hotkeyConfig';
 import {
   captureCurrentWorkspaceLayout,
@@ -2774,6 +2774,16 @@ export const App: React.FC = () => {
     activeChartTriggerPos !== null ||
     rollTargetPosition !== null;
 
+  const timeframeSeqRef = useRef<number>(0);
+  const [timeframeHotkeyRequest, setTimeframeHotkeyRequest] = useState<{
+    timeframeId: NormalizedTimeframeId;
+    targetView: WorkspaceView;
+    seq: number;
+  } | null>(null);
+  const handleConsumeTimeframeRequest = useCallback(() => {
+    setTimeframeHotkeyRequest(null);
+  }, []);
+
   useHotkeys({
     modalOpen: anyModalOpen,
     customBindings: hotkeyOverrides,
@@ -2785,12 +2795,14 @@ export const App: React.FC = () => {
       soundEngine.playGlassyTick();
       setCommandPaletteOpen(true);
     },
-    onSelectWatchlistIndex: (idx) => {
-      const effectiveWatchlist = getEffectiveWatchlistSymbols(
-        snapshotRef.current?.watchlistSymbols,
-      );
-      const sym = effectiveWatchlist[idx];
-      if (sym) handleSelectSymbol(sym);
+    onSelectTimeframe: (timeframeId) => {
+      soundEngine.playGlassyTick();
+      timeframeSeqRef.current += 1;
+      setTimeframeHotkeyRequest({
+        timeframeId,
+        targetView: workspaceViewRef.current,
+        seq: timeframeSeqRef.current,
+      });
     },
     onSelect0Dte: () => {
       const firstExp = snapshotRef.current?.activeChain?.expirations[0];
@@ -3372,7 +3384,7 @@ export const App: React.FC = () => {
           /* 3-Column Active Desk Workstation: Left Full-Height Chain | Center Chart + Holdings | Right Order Blade */
           <main
             ref={deskMainRef}
-            className="relative z-10 flex-1 min-h-0 p-1.5 flex overflow-hidden"
+            className="relative z-10 flex-1 min-h-0 p-0 flex overflow-hidden"
           >
             {/* Column 1 (Left Full Height): Option Chain OR TOS Active Trader Price Ladder with Smooth Draggable Resize */}
             <div
@@ -3471,7 +3483,7 @@ export const App: React.FC = () => {
               onDoubleClick={handleResetDeskChainWidth}
               onKeyDown={handleDeskChainWidthKeyDown}
               title="Drag to resize option chain width · Double-click to reset"
-              className="split-resize-handle hidden min-[1100px]:flex shrink-0 mx-0.5"
+              className="split-resize-handle hidden min-[1100px]:flex shrink-0"
             />
 
             {/* Column 2 & 3 Right Work Area: Stacked vertically (Charts+Holdings above Order Blade) on 1100–1379px; side-by-side on >=1380px */}
@@ -3521,6 +3533,13 @@ export const App: React.FC = () => {
                         workingOrders={snapshot?.brokerOrders ?? EMPTY_BROKER_ORDERS}
                         focusSymbolRequest={chartFocusRequest}
                         onConsumeFocusRequest={handleConsumeChartFocusRequest}
+                        timeframeRequest={
+                          workspaceView === 'desk' &&
+                          timeframeHotkeyRequest?.targetView === 'desk'
+                            ? timeframeHotkeyRequest
+                            : null
+                        }
+                        onConsumeTimeframeRequest={handleConsumeTimeframeRequest}
                         onLinkToChain={handleLinkChartToChain}
                         onPickChartTrigger={handlePickChartTrigger}
                         serverPreferences={serverPreferences}
@@ -3607,7 +3626,7 @@ export const App: React.FC = () => {
                 onDoubleClick={handleResetDeskTicketWidth}
                 onKeyDown={handleDeskTicketWidthKeyDown}
                 title="Drag to resize order ticket width · Double-click to reset"
-                className="split-resize-handle hidden min-[1380px]:flex shrink-0 mx-0.5"
+                className="split-resize-handle hidden min-[1380px]:flex shrink-0"
               />
 
               {/* Order Blade: full-width stacked below Charts+Holdings on 1100–1379px; resizable right column on >=1380px */}
@@ -3618,7 +3637,7 @@ export const App: React.FC = () => {
                     ? ({ '--desk-ticket-w': `${deskTicketWidthPx}px` } as React.CSSProperties)
                     : undefined
                 }
-                className={`min-h-0 w-full shrink-0 min-[1100px]:h-[540px] min-[1380px]:h-full flex flex-col ${
+                className={`min-h-0 w-full shrink-0 overflow-hidden min-[1100px]:h-[540px] min-[1380px]:h-full flex flex-col ${
                   deskTicketWidthPx !== null
                     ? 'min-[1380px]:w-[clamp(280px,var(--desk-ticket-w),calc(100%-420px))]'
                     : 'min-[1380px]:w-[312px] min-[1440px]:w-[328px]'
@@ -3667,7 +3686,13 @@ export const App: React.FC = () => {
                     E
                   </kbd>
                 </div>
-                <div className="flex-1 min-h-0 overflow-y-auto">
+                <div
+                  className={
+                    deskTicketMode === 'option'
+                      ? 'flex-1 min-h-0 overflow-hidden'
+                      : 'flex-1 min-h-0 overflow-y-auto cockpit-scroll'
+                  }
+                >
                   {deskTicketMode === 'option' ? (
                     <QuickTicket
                       ref={ticketRef}
@@ -3760,6 +3785,12 @@ export const App: React.FC = () => {
                 onFlattenEquityPosition={handleFlattenEquityPosition}
                 onCreatePriceTrigger={handleCreatePriceTrigger}
                 onVisibleOptionIdsChange={handleTosVisibleOptionIdsChange}
+                timeframeRequest={
+                  workspaceView === 'tos' && timeframeHotkeyRequest?.targetView === 'tos'
+                    ? timeframeHotkeyRequest
+                    : null
+                }
+                onConsumeTimeframeRequest={handleConsumeTimeframeRequest}
               />
             </Suspense>
           </LazyBladeErrorBoundary>

@@ -197,10 +197,15 @@ export { resolveIndexQuoteSymbol };
 export interface EquityQuoteInfo {
   symbol: string;
   lastPriceSubCents: number;
+  regPriceSubCents?: number;
   bidSubCents: number;
   askSubCents: number;
   priorCloseSubCents: number;
   changePct: number;
+  regChangePct?: number;
+  extPriceSubCents?: number;
+  extChangePct?: number;
+  sessionLabel?: 'RTH' | 'PM' | 'AH' | '24H';
   sparkline: number[];
   quoteAsOfMs: number;
   lastTradeAtMs?: number;
@@ -2500,10 +2505,13 @@ export class OfficialRobinhoodMcpClient {
         const info: EquityQuoteInfo = {
           symbol: reqSym,
           lastPriceSubCents: pulse.priceSubCents,
+          regPriceSubCents: pulse.priceSubCents,
           bidSubCents: pulse.priceSubCents,
           askSubCents: pulse.priceSubCents,
           priorCloseSubCents: pulse.prevCloseSubCents > 0 ? pulse.prevCloseSubCents : pulse.priceSubCents,
           changePct: pulse.changePct,
+          regChangePct: pulse.changePct,
+          sessionLabel: 'RTH',
           sparkline: [],
           quoteAsOfMs: nowMs,
           lastTradeAtMs: pulse.updatedAtMs ?? 0,
@@ -2669,6 +2677,42 @@ export class OfficialRobinhoodMcpClient {
           priorCloseSubCents > 0
             ? Number((((lastPriceSubCents - priorCloseSubCents) / priorCloseSubCents) * 100).toFixed(2))
             : 0;
+        const resolvedRegSubCents = regPriceSubCents > 0 ? regPriceSubCents : lastPriceSubCents;
+        const regChangePct =
+          priorCloseSubCents > 0
+            ? Number((((resolvedRegSubCents - priorCloseSubCents) / priorCloseSubCents) * 100).toFixed(2))
+            : 0;
+        const eqSessionState = getEquityMarketSessionStatus(nowMs).state;
+        const isEqRth =
+          eqSessionState === 'REGULAR_OPEN' || eqSessionState === 'EARLY_CLOSE_SOON';
+        const sessionLabel: 'RTH' | 'PM' | 'AH' | '24H' =
+          eqSessionState === 'PRE_MARKET'
+            ? 'PM'
+            : eqSessionState === 'AFTER_HOURS'
+              ? 'AH'
+              : eqSessionState === 'OVERNIGHT_24H'
+                ? '24H'
+                : eqSessionState === 'CLOSED' &&
+                    nonRegPriceSubCents > 0 &&
+                    nonRegPriceSubCents !== resolvedRegSubCents
+                  ? 'AH'
+                  : 'RTH';
+        const hasExtMove =
+          !isEqRth &&
+          nonRegPriceSubCents > 0 &&
+          (useNonReg ||
+            (regTsMs === 0 && nonRegTsMs === 0 && nonRegPriceSubCents !== resolvedRegSubCents));
+        const extBaseSubCents =
+          sessionLabel === 'PM'
+            ? priorCloseSubCents
+            : resolvedRegSubCents > 0
+              ? resolvedRegSubCents
+              : priorCloseSubCents;
+        const extPriceSubCents = hasExtMove ? nonRegPriceSubCents : undefined;
+        const extChangePct =
+          hasExtMove && extBaseSubCents > 0
+            ? Number((((nonRegPriceSubCents - extBaseSubCents) / extBaseSubCents) * 100).toFixed(2))
+            : undefined;
         const rawSpark = r['sparkline'];
         const sparkline = Array.isArray(rawSpark)
           ? rawSpark.map((n) => Number(n)).filter((n) => Number.isFinite(n))
@@ -2676,10 +2720,15 @@ export class OfficialRobinhoodMcpClient {
         out.set(symbol, {
           symbol,
           lastPriceSubCents,
+          regPriceSubCents: resolvedRegSubCents,
           bidSubCents,
           askSubCents,
           priorCloseSubCents,
           changePct,
+          regChangePct,
+          ...(extPriceSubCents !== undefined ? { extPriceSubCents } : {}),
+          ...(extChangePct !== undefined ? { extChangePct } : {}),
+          sessionLabel,
           sparkline,
           quoteAsOfMs: nowMs,
           lastTradeAtMs,

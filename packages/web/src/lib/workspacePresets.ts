@@ -1,5 +1,11 @@
 import { z } from 'zod';
 import {
+  normalizeChartInterval,
+  normalizeTimeframeId,
+  type NormalizedChartInterval,
+  type NormalizedTimeframeId,
+} from './chartTimeframes';
+import {
   HOTKEY_ACTION_BY_ID,
   isValidHotkeyActionId,
   normalizeCombo,
@@ -14,22 +20,14 @@ export const WORKSPACE_PRESETS_UPDATED_EVENT = 'brh:workspace-presets-updated';
 
 export type PresetWorkspaceMode = 'desk' | 'tos';
 export type PresetLeftPaneView = 'chain' | 'ladder';
-export type PresetPodCount = 2 | 4 | 6;
+export type PresetPodCount = 1 | 2 | 4 | 6;
 export type PresetChartBounds = 'regular' | 'extended' | '24_5';
 export type PresetStrikeRadius = 6 | 12 | 20 | 50;
 export type PresetOrderType = 'smart_chase' | 'limit' | 'market';
 export type PresetThemeMode = 'dark' | 'paper';
 export type PresetDeskChartLayout = 1 | 2 | 4;
-export type PresetTosTimeframeId = '5m' | '15m' | '30m' | '1h' | '4h' | '12h' | 'D' | 'Wk' | 'Mo';
-export type PresetChartInterval =
-  | '5minute'
-  | '15minute'
-  | '30minute'
-  | 'hour'
-  | '4hour'
-  | 'day'
-  | 'week'
-  | 'month';
+export type PresetTosTimeframeId = NormalizedTimeframeId;
+export type PresetChartInterval = NormalizedChartInterval;
 
 export interface TosLayoutPresetConfig {
   leftRailOpen: boolean;
@@ -92,7 +90,7 @@ const DEFAULT_TOS_LAYOUT: TosLayoutPresetConfig = {
   row2Pcts: [50, 50],
   row3Pcts: [33.33, 33.33, 33.34],
   podSplits: [54, 54, 54, 54, 54, 54],
-  podTimeframes: ['5m', '15m', '1h', 'D', '4h', 'Wk'],
+  podTimeframes: ['5m', '15m', '1h', '1d', '4h', '1w'],
   showStudies: true,
   showMovingAverages: true,
   bounds: '24_5',
@@ -144,7 +142,7 @@ export const BUILTIN_WORKSPACE_PRESETS: readonly WorkspacePreset[] = [
   {
     id: 'builtin-scalper-tos-2x2',
     name: 'Scalper ToS 2x2',
-    description: '4-pod ToS Flexible Grid (5m / 15m / 1h / D) with fast Smart Chase pacing',
+    description: '4-pod ToS Flexible Grid (5m / 15m / 1h / 1d) with fast Smart Chase pacing',
     builtIn: true,
     createdAtMs: 0,
     updatedAtMs: 0,
@@ -163,7 +161,7 @@ export const BUILTIN_WORKSPACE_PRESETS: readonly WorkspacePreset[] = [
         row2Pcts: [50, 50],
         row3Pcts: [33.33, 33.33, 33.34],
         podSplits: [54, 54, 54, 54, 54, 54],
-        podTimeframes: ['5m', '15m', '1h', 'D', '4h', 'Wk'],
+        podTimeframes: ['5m', '15m', '1h', '1d', '4h', '1w'],
         showStudies: true,
         showMovingAverages: true,
         bounds: 'extended',
@@ -203,7 +201,7 @@ export const BUILTIN_WORKSPACE_PRESETS: readonly WorkspacePreset[] = [
         row2Pcts: [50, 50],
         row3Pcts: [33.33, 33.33, 33.34],
         podSplits: [54, 54, 54, 54, 54, 54],
-        podTimeframes: ['5m', '15m', '1h', 'D', '4h', 'Wk'],
+        podTimeframes: ['5m', '15m', '1h', '1d', '4h', '1w'],
         showStudies: true,
         showMovingAverages: true,
         bounds: '24_5',
@@ -243,7 +241,7 @@ export const BUILTIN_WORKSPACE_PRESETS: readonly WorkspacePreset[] = [
         row2Pcts: [50, 50],
         row3Pcts: [33.33, 33.33, 33.34],
         podSplits: [54, 54, 54, 54, 54, 54],
-        podTimeframes: ['5m', '15m', '1h', 'D', '4h', 'Wk'],
+        podTimeframes: ['5m', '15m', '1h', '1d', '4h', '1w'],
       },
       preferences: {
         strikeRadius: 6,
@@ -256,20 +254,6 @@ export const BUILTIN_WORKSPACE_PRESETS: readonly WorkspacePreset[] = [
 ];
 
 const BUILTIN_IDS = new Set(BUILTIN_WORKSPACE_PRESETS.map((p) => p.id));
-
-const VALID_TIMEFRAMES: readonly PresetTosTimeframeId[] = [
-  '5m',
-  '15m',
-  '30m',
-  '1h',
-  '4h',
-  '12h',
-  'D',
-  'Wk',
-  'Mo',
-];
-
-const VALID_TIMEFRAME_SET = new Set<string>(VALID_TIMEFRAMES);
 
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -329,9 +313,9 @@ function normalizePodTimeframes(raw: unknown): PresetTosTimeframeId[] {
   if (!Array.isArray(raw) || raw.length === 0) return [...DEFAULT_TOS_LAYOUT.podTimeframes];
   const out: PresetTosTimeframeId[] = [];
   for (let i = 0; i < 6; i++) {
-    const v = raw[i];
-    if (typeof v === 'string' && VALID_TIMEFRAME_SET.has(v)) {
-      out.push(v as PresetTosTimeframeId);
+    const normalized = normalizeTimeframeId(raw[i]);
+    if (normalized) {
+      out.push(normalized);
     } else {
       out.push(DEFAULT_TOS_LAYOUT.podTimeframes[i]!);
     }
@@ -365,7 +349,11 @@ const ChartBoundsSchema = z.enum(['regular', 'extended', '24_5']);
 const OrderTypeSchema = z.enum(['smart_chase', 'limit', 'market']);
 const ThemeModeSchema = z.enum(['dark', 'paper']);
 const ChartIntervalSchema = z.enum([
+  '15second',
+  '30second',
+  'minute',
   '5minute',
+  '10minute',
   '15minute',
   '30minute',
   'hour',
@@ -391,7 +379,7 @@ const RawTosLayoutSchema = z
   .object({
     leftRailOpen: z.boolean().optional(),
     leftRailWidthPx: z.number().finite().optional(),
-    podCount: z.union([z.literal(2), z.literal(4), z.literal(6)]).optional(),
+    podCount: z.union([z.literal(1), z.literal(2), z.literal(4), z.literal(6)]).optional(),
     col2Pcts: z.array(z.number().finite()).length(2).optional(),
     row2Pcts: z.array(z.number().finite()).length(2).optional(),
     row3Pcts: z.array(z.number().finite()).length(3).optional(),
@@ -486,7 +474,7 @@ export function sanitizeWorkspaceLayout(
     leftRailOpen: Boolean(t?.leftRailOpen ?? base.tos.leftRailOpen),
     leftRailWidthPx: Math.round(clamp(t?.leftRailWidthPx ?? base.tos.leftRailWidthPx, 196, 380)),
     podCount:
-      t?.podCount === 2 || t?.podCount === 4 || t?.podCount === 6
+      t?.podCount === 1 || t?.podCount === 2 || t?.podCount === 4 || t?.podCount === 6
         ? t.podCount
         : base.tos.podCount,
     col2Pcts: normalizePairPcts(t?.col2Pcts, 24, base.tos.col2Pcts),
@@ -503,6 +491,7 @@ export function sanitizeWorkspaceLayout(
   };
 
   const p = raw.preferences;
+  const normalizedInterval = normalizeChartInterval(p?.chartInterval);
   const preferences: WorkspacePreferencesPresetConfig = {
     strikeRadius:
       p?.strikeRadius === 6 ||
@@ -520,7 +509,7 @@ export function sanitizeWorkspaceLayout(
       p?.smartFallbackToMarket ?? base.preferences.smartFallbackToMarket,
     ),
     ...(p?.themeMode === 'dark' || p?.themeMode === 'paper' ? { themeMode: p.themeMode } : {}),
-    ...(p?.chartInterval ? { chartInterval: p.chartInterval } : {}),
+    ...(normalizedInterval ? { chartInterval: normalizedInterval } : {}),
     ...(p?.chartBounds === 'regular' ||
     p?.chartBounds === 'extended' ||
     p?.chartBounds === '24_5'
@@ -818,7 +807,9 @@ export function captureCurrentWorkspaceLayout(
       podSplits:
         readJson<number[]>(store, 'rh_cockpit_tos_pod_splits_v1') ??
         base.tos.podSplits,
-      podTimeframes: base.tos.podTimeframes,
+      podTimeframes:
+        readJson<PresetTosTimeframeId[]>(store, 'rh_cockpit_tos_pod_timeframes_v1') ??
+        base.tos.podTimeframes,
       showStudies:
         readBool(store, 'rh_cockpit_tos_show_studies_v1') ?? base.tos.showStudies,
       showMovingAverages:
@@ -887,6 +878,7 @@ export function applyWorkspacePresetToStorage(
       store.setItem('rh_cockpit_tos_row2_pcts_v1', JSON.stringify(tos.row2Pcts));
       store.setItem('rh_cockpit_tos_row3_pcts_v1', JSON.stringify(tos.row3Pcts));
       store.setItem('rh_cockpit_tos_pod_splits_v1', JSON.stringify(tos.podSplits));
+      store.setItem('rh_cockpit_tos_pod_timeframes_v1', JSON.stringify(tos.podTimeframes));
       store.setItem('rh_cockpit_tos_show_studies_v1', tos.showStudies ? 'true' : 'false');
       store.setItem('rh_cockpit_tos_show_mas_v1', tos.showMovingAverages ? 'true' : 'false');
       store.setItem('rh_cockpit_tos_bounds_v1', tos.bounds);

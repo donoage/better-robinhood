@@ -2658,7 +2658,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         <section
           aria-label="Active Trader Price Ladder"
           data-trade-ladder="true"
-          className="h-full w-full flex flex-col rounded-[6px] cockpit-panel bg-[#141517] border border-white/[0.075] overflow-hidden"
+          className="h-full w-full flex flex-col cockpit-panel !border-0 !rounded-none !shadow-none bg-[#141517] overflow-hidden"
         >
           <div className="shrink-0 px-2 min-h-[36px] py-1.5 bg-[#141517] border-b border-white/[0.075] flex items-center justify-between gap-1.5">
             <div className="flex items-center gap-1.5 min-w-0">
@@ -2795,7 +2795,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         ref={ladderSectionRef}
         aria-label="Active Trader Price Ladder"
         data-trade-ladder="true"
-        className="h-full w-full flex flex-col rounded-[6px] cockpit-panel bg-[#141517] border border-white/[0.075] overflow-hidden select-none"
+        className="h-full w-full flex flex-col cockpit-panel !border-0 !rounded-none !shadow-none bg-[#141517] overflow-hidden select-none"
       >
         {/* 1. HEADER BAR (Row 1 shares exact px-2 py-1.5 min-h-[36px] geometry with ChainPanel for 0px shift) */}
         <div className="shrink-0 px-2 pt-1.5 pb-2 border-b border-white/[0.075] bg-[#141517]">

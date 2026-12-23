@@ -696,6 +696,12 @@ test.describe('Better Robinhood E2E Suite', () => {
     await blade.getByRole('button', { name: 'Curve', exact: true }).click();
     await expect(blade.locator('svg[role="img"][aria-label*="Payoff profile"]')).toBeVisible();
 
+    // Verify normalized timeframes (30s, 1m, 5m, 15m, 30m, 1h, 4h, 1d, 1w) are ALL directly available on Desk
+    const deskTfGroup = heroChart.getByRole('group', { name: 'Chart timeframe' });
+    for (const label of ['30s', '1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w']) {
+      await expect(deskTfGroup.getByRole('button', { name: label, exact: true })).toBeVisible();
+    }
+
     // Switch Desk hero chart timeframe to 15m -> fetches 15minute interval cleanly
     const tf15RespPromise = page.waitForResponse(
       (res) =>
@@ -703,8 +709,42 @@ test.describe('Better Robinhood E2E Suite', () => {
         res.url().includes('interval=15minute') &&
         res.request().method() === 'GET',
     );
-    await heroChart.getByRole('group', { name: 'Chart timeframe' }).getByRole('button', { name: '15m' }).click();
+    await deskTfGroup.getByRole('button', { name: '15m', exact: true }).click();
     expect((await tf15RespPromise).status()).toBe(200);
+
+    // Number keys 1..9 switch active chart timeframe (NOT watchlist ticker!)
+    const activeSymBeforeKeys = (await chain.locator('.atm-laser-bar').textContent()) ?? '';
+    const tf30sRespPromise = page.waitForResponse(
+      (res) =>
+        res.url().includes('/api/v1/charts/candles') &&
+        res.url().includes('interval=30second') &&
+        res.request().method() === 'GET',
+    );
+    await page.keyboard.press('1');
+    expect((await tf30sRespPromise).status()).toBe(200);
+    await expect(deskTfGroup.getByRole('button', { name: '30s', exact: true })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    const tf1wRespPromise = page.waitForResponse(
+      (res) =>
+        res.url().includes('/api/v1/charts/candles') &&
+        res.url().includes('interval=week') &&
+        res.request().method() === 'GET',
+    );
+    await page.keyboard.press('9');
+    expect((await tf1wRespPromise).status()).toBe(200);
+    await expect(deskTfGroup.getByRole('button', { name: '1w', exact: true })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    await page.keyboard.press('3');
+    await expect(deskTfGroup.getByRole('button', { name: '5m', exact: true })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    // Active chain symbol stayed unchanged (number keys did NOT switch watchlist tickers!)
+    await expect(chain.locator('.atm-laser-bar')).toHaveText(activeSymBeforeKeys);
 
     // Verify two-finger horizontal wheel pan + vertical zoom + drag-pan + Fit on Hero Live Chart
     const firstCanvas = heroChart.locator('canvas').first();
@@ -801,13 +841,26 @@ test.describe('Better Robinhood E2E Suite', () => {
     await expect(iwmBtn).toBeVisible();
     await expect(iwmBtn.locator('[data-ticker-logo="IWM"]')).toBeVisible();
 
-    // Sort watchlist A-Z and verify AAPL precedes SPY
+    // Verify stale [1]..[6] watchlist hotkey badges are removed & live 1-Day % change pills render
+    await expect(holdings.locator('[data-testid^="watchlist-hotkey-"]')).toHaveCount(0);
+    await expect(holdings.getByTestId('watchlist-chg-SPY')).toBeVisible();
+
+    // Sort watchlist A-Z and verify AAPL precedes SPY, then cycle through Z-A and % Chg Gainers/Losers
     await holdings.getByTestId('watchlist-sort-btn').click();
     await expect(holdings.getByTestId('watchlist-sort-btn')).toContainText('A–Z');
     const sortedSyms = await holdings
       .locator('button[title^="Switch chart & option chain to "]')
       .evaluateAll((els) => els.map((el) => el.getAttribute('title')?.replace('Switch chart & option chain to ', '')));
     expect(sortedSyms.indexOf('AAPL')).toBeLessThan(sortedSyms.indexOf('SPY'));
+
+    await holdings.getByTestId('watchlist-sort-btn').click();
+    await expect(holdings.getByTestId('watchlist-sort-btn')).toContainText('Z–A');
+    await holdings.getByTestId('watchlist-sort-btn').click();
+    await expect(holdings.getByTestId('watchlist-sort-btn')).toContainText('% ↓');
+    await holdings.getByTestId('watchlist-sort-btn').click();
+    await expect(holdings.getByTestId('watchlist-sort-btn')).toContainText('% ↑');
+    await holdings.getByTestId('watchlist-sort-btn').click();
+    await expect(holdings.getByTestId('watchlist-sort-btn')).toContainText('Sort');
 
     const qqqChainSelectPromise = page.waitForResponse(
       (res) => res.url().includes('/api/v1/chain/select') && res.request().method() === 'POST',
@@ -1145,7 +1198,47 @@ test.describe('Better Robinhood E2E Suite', () => {
     await themeBtn.click();
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
 
-    // Switch pod counts: 6 pods -> 2 pods -> back to 4 pods
+    // Switch pod counts: 1 pod (full-size 1x1) -> 6 pods -> 2 pods -> back to 4 pods
+    await page.getByTestId('tos-layout-1').click();
+    await expect(page.getByTestId('tos-layout-1')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByTestId('tos-pod-0')).toBeVisible();
+    await expect(page.getByTestId('tos-pod-1')).toHaveCount(0);
+    await expect(page.getByTestId('tos-col-resize-0')).toHaveCount(0);
+    await expect(page.getByTestId('tos-pod-split-0')).toBeVisible();
+    const gridBox1 = await page.getByTestId('tos-flexible-grid').boundingBox();
+    const pod0OneBox = await page.getByTestId('tos-pod-0').boundingBox();
+    expect(gridBox1 && pod0OneBox).toBeTruthy();
+    expect(Math.abs((pod0OneBox?.width ?? 0) - (gridBox1?.width ?? 0))).toBeLessThanOrEqual(4);
+    expect(Math.abs((pod0OneBox?.height ?? 0) - (gridBox1?.height ?? 0))).toBeLessThanOrEqual(4);
+
+    // Verify normalized inline timeframe pills (30s, 1m, 5m, 1h, 4h, 1d, 1w) & number-key timeframe hotkeys on ToS Grid
+    const pod0TfGroup = page.getByTestId('tos-pod-chart-0').getByRole('group', { name: 'Chart timeframe' });
+    for (const label of ['30s', '1m', '5m', '15m', '30m', '1h', '4h', '1d', '1w']) {
+      await expect(pod0TfGroup.getByRole('button', { name: label, exact: true })).toBeVisible();
+    }
+    const tos30sRespPromise = page.waitForResponse(
+      (res) =>
+        res.url().includes('/api/v1/charts/candles') &&
+        res.url().includes('interval=30second') &&
+        res.request().method() === 'GET',
+    );
+    await page.keyboard.press('1');
+    expect((await tos30sRespPromise).status()).toBe(200);
+    await expect(pod0TfGroup.getByRole('button', { name: '30s', exact: true })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    await page.keyboard.press('8');
+    await expect(pod0TfGroup.getByRole('button', { name: '1d', exact: true })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    await page.keyboard.press('3');
+    await expect(pod0TfGroup.getByRole('button', { name: '5m', exact: true })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+
     await page.getByTestId('tos-layout-6').click();
     await expect(page.getByTestId('tos-pod-5')).toBeVisible();
     await page.getByTestId('tos-layout-2').click();
@@ -1523,6 +1616,7 @@ test.describe('Better Robinhood E2E Suite', () => {
     const qtyInput = ticket.locator('input[aria-label="Contract quantity"]');
     await qtyInput.fill('500');
     await qtyInput.press('Enter');
+    await expect(qtyInput).toHaveValue('500');
     await expect(ticket.getByText(/exceeds (?:options buying power|order cap|max contracts)/i)).toBeVisible();
     await expect(submitBtn).toBeDisabled();
 

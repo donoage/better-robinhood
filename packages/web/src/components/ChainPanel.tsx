@@ -412,7 +412,7 @@ export const ChainPanel = React.memo<ChainPanelProps>(
     return (
       <section
         aria-label="Option Chain Ladder"
-        className="@container relative h-full w-full flex flex-col rounded-[6px] cockpit-panel bg-[#141517] overflow-hidden"
+        className="@container relative h-full w-full flex flex-col cockpit-panel !border-0 !rounded-none !shadow-none bg-[#141517] overflow-hidden"
       >
         {/* Thin Monochrome Top Shimmer Line during SWR Chain Refresh */}
         {isChainLoading && (

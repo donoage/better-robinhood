@@ -362,7 +362,7 @@ describe('UI modal & ticket audit regressions (Findings #24, #25, #29)', () => {
     expect(cardIdx).toBeGreaterThan(dialogIdx);
   });
 
-  it('resolves user watchlist order consistently for WatchlistPane, hotkeys 1-6, and CommandPalette', () => {
+  it('resolves user watchlist order consistently for WatchlistPane (name + % change sort) and CommandPalette', () => {
     expect(
       getEffectiveWatchlistSymbols(['PLTR', 'AAPL', 'NVDA'], { sortMode: 'default' }),
     ).toEqual(['PLTR', 'AAPL', 'NVDA']);
@@ -372,6 +372,23 @@ describe('UI modal & ticket audit regressions (Findings #24, #25, #29)', () => {
     expect(
       getEffectiveWatchlistSymbols(['PLTR', 'AAPL', 'NVDA'], { sortMode: 'desc' }),
     ).toEqual(['PLTR', 'NVDA', 'AAPL']);
+    const chgMap = new Map([
+      ['PLTR', 3.5],
+      ['AAPL', -1.2],
+      ['NVDA', 0.8],
+    ]);
+    expect(
+      getEffectiveWatchlistSymbols(['PLTR', 'AAPL', 'NVDA'], {
+        sortMode: 'chg_desc',
+        changePctBySymbol: chgMap,
+      }),
+    ).toEqual(['PLTR', 'NVDA', 'AAPL']);
+    expect(
+      getEffectiveWatchlistSymbols(['PLTR', 'AAPL', 'NVDA'], {
+        sortMode: 'chg_asc',
+        changePctBySymbol: chgMap,
+      }),
+    ).toEqual(['AAPL', 'NVDA', 'PLTR']);
   });
 
   it('keeps SpreadBuilderModal and RollPositionModal focus effects free of unstable onClose deps', () => {

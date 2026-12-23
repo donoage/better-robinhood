@@ -2,6 +2,14 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.23] — 2026-12-23
+
+- Rebind keyboard number keys `1`–`9` to switch the active chart timeframe across Desk and ToS Grid (replacing `1`–`6` watchlist ticker switching, with automatic `brh:hotkeys:v1` migration for existing overrides) and normalize the timeframe catalog to `30s`, `1m`, `5m`, `15m`, `30m`, `1h`, `4h`, `1d`, and `1w` with backwards-compatible layout hydration and per-interval refresh gating.
+- Add `1`-pane (`1×1`) mode to ToS Grid (`1 | 2 | 4 | 6` paired `[Chart | Active Trader]` pods) with local persistence and `ToS 1×1` workspace preset support.
+- Simplify Desk 3-column layout seams into flush `1px` hairline dividers (with invisible `7px` drag hit targets), remove redundant outer pane frames/gutters, and eliminate header edge clipping across `MultiChartGrid`, `WatchlistPane`, and `QuickTicket`.
+- Enrich `WatchlistPane` rows with live `1D %` change, extended-hours (`PM`/`AH`/`24H`) `%` badges outside RTH, compact held-position/P&L pills (with full Privacy Mode masking), working-order/trigger indicators, and `% Chg` gainers/losers sorting from existing quote fetches with zero extra API calls.
+- Fix `QuickTicket` manual quantity and limit-price flush race (`flushManualQty` / `flushManualPrice`) by reading live input values and synchronous refs on `Enter`/`Blur` so rapid edits never revert to stale render-closure state.
+
 ## [0.2.22] — 2026-12-23
 
 - Eliminate TopBar center portfolio telemetry (`NET LIQ`, `Day P&L`, `OPT BP`) mid-number clipping across desktop viewports (`1280px–2200px+`) by staggering secondary chrome labels (`Tools`, `Light`/`Dark`, brand caption, `Agentic`/`Primary`, `Presets`, `Margin · PDT`) and adding safe headroom to Group 2 CSS `@container` thresholds so `OPT BP` stays continuously visible from `1440px` upward.

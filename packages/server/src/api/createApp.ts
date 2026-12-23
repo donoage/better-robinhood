@@ -1265,6 +1265,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       dailyOpenNotionalUsedCents,
       priceTriggers: triggerEngine.listTriggers(100, activeAccountNumber),
       underlyingQuotes: buildActiveUnderlyingQuotes(),
+      underlyingQuoteDetails: buildActiveUnderlyingQuoteDetails(),
       marketPulse,
       watchlistSymbols: getMergedWatchlistSymbols(),
       optionWatchlistIds: [...optionWatchlistIds],
@@ -1300,6 +1301,79 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     for (const sym of activeSyms) {
       const val = underlyingQuotesCache.get(sym);
       if (val !== undefined) out[sym] = val;
+    }
+    return out;
+  }
+
+  function toUnderlyingQuoteDetail(
+    sym: string,
+    eq: EquityQuoteInfo | undefined,
+  ): NonNullable<CockpitSnapshot['underlyingQuoteDetails']>[string] | null {
+    if (eq && eq.lastPriceSubCents > 0) {
+      const regPriceSubCents =
+        eq.regPriceSubCents && eq.regPriceSubCents > 0 ? eq.regPriceSubCents : eq.lastPriceSubCents;
+      const prevCloseSubCents =
+        eq.priorCloseSubCents > 0 ? eq.priorCloseSubCents : regPriceSubCents;
+      const dayChangePct =
+        eq.extPriceSubCents !== undefined && eq.regChangePct !== undefined
+          ? eq.regChangePct
+          : eq.changePct;
+      return {
+        priceSubCents: eq.lastPriceSubCents,
+        regPriceSubCents,
+        prevCloseSubCents,
+        changePct: dayChangePct,
+        ...(eq.extPriceSubCents !== undefined ? { extPriceSubCents: eq.extPriceSubCents } : {}),
+        ...(eq.extChangePct !== undefined ? { extChangePct: eq.extChangePct } : {}),
+        ...(eq.sessionLabel ? { sessionLabel: eq.sessionLabel } : {}),
+        ...(eq.quoteAsOfMs > 0 ? { quoteAsOfMs: eq.quoteAsOfMs } : {}),
+      };
+    }
+    const pulse = marketPulse.find(
+      (m) => m.symbol.toUpperCase() === sym || resolveIndexQuoteSymbol(m.symbol) === sym,
+    );
+    if (pulse && pulse.priceSubCents > 0) {
+      return {
+        priceSubCents: pulse.priceSubCents,
+        regPriceSubCents: pulse.priceSubCents,
+        prevCloseSubCents:
+          pulse.prevCloseSubCents > 0 ? pulse.prevCloseSubCents : pulse.priceSubCents,
+        changePct: pulse.changePct,
+        sessionLabel: 'RTH',
+        ...(pulse.updatedAtMs && pulse.updatedAtMs > 0 ? { quoteAsOfMs: pulse.updatedAtMs } : {}),
+      };
+    }
+    return null;
+  }
+
+  function buildActiveUnderlyingQuoteDetails(
+    explicitSymbols?: Iterable<string>,
+  ): NonNullable<CockpitSnapshot['underlyingQuoteDetails']> {
+    const activeSyms = new Set<string>();
+    const addSym = (raw: string | null | undefined) => {
+      if (!raw) return;
+      const upper = raw.trim().toUpperCase();
+      if (!upper) return;
+      activeSyms.add(upper);
+      const norm = resolveIndexQuoteSymbol(upper);
+      if (norm) activeSyms.add(norm);
+    };
+    if (explicitSymbols) {
+      for (const s of explicitSymbols) addSym(s);
+    } else {
+      addSym(activeChain?.symbol);
+      addSym(selectedChainSymbol);
+      for (const s of getMergedWatchlistSymbols()) addSym(s);
+      for (const p of optionPositions) addSym(p.symbol);
+      for (const p of equityPositions) addSym(p.symbol);
+      for (const s of triggerEngine.getArmedUnderlyingSymbols(activeAccountNumber)) addSym(s);
+      for (const m of marketPulse) addSym(m.symbol);
+    }
+
+    const out: NonNullable<CockpitSnapshot['underlyingQuoteDetails']> = {};
+    for (const sym of activeSyms) {
+      const detail = toUnderlyingQuoteDetail(sym, equityQuoteCache.get(sym));
+      if (detail) out[sym] = detail;
     }
     return out;
   }
@@ -1366,11 +1440,16 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       }
     }
     const latestUnderlyingQuotes: Record<string, number> = {};
+    const latestUnderlyingQuoteDetails: NonNullable<QuoteDeltaPayload['underlyingQuoteDetails']> = {};
     for (const rawSym of params.underlyingSymbols) {
       const sym = rawSym.toUpperCase();
       const px = underlyingQuotesCache.get(sym);
       if (px !== undefined && px > 0) {
         latestUnderlyingQuotes[sym] = px;
+      }
+      const detail = toUnderlyingQuoteDetail(sym, equityQuoteCache.get(sym));
+      if (detail) {
+        latestUnderlyingQuoteDetails[sym] = detail;
       }
     }
     const chainMeta: QuoteDeltaPayload['activeChainUpdate'] | undefined =
@@ -1412,6 +1491,9 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       activeAccountNumber,
       optionQuotes: latestOptionQuotes,
       underlyingQuotes: latestUnderlyingQuotes,
+      ...(Object.keys(latestUnderlyingQuoteDetails).length > 0
+        ? { underlyingQuoteDetails: latestUnderlyingQuoteDetails }
+        : {}),
       ...(chainMeta ? { activeChainUpdate: chainMeta } : {}),
       ...(sendOptionPositions ? { optionPositions } : {}),
       ...(sendEquityPositions ? { equityPositions } : {}),

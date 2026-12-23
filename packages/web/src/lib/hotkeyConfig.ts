@@ -7,7 +7,7 @@ export type HotkeyCategory = 'workspace' | 'chain' | 'order' | 'safety';
 
 export const HOTKEY_CATEGORY_LABELS: Record<HotkeyCategory, string> = {
   workspace: 'Panes & Workspaces',
-  chain: 'Chain & Watchlist',
+  chain: 'Charts & Chain',
   order: 'Order Execution',
   safety: 'Safety & Tools',
 };
@@ -32,12 +32,15 @@ export type HotkeyActionId =
   | 'holdings_tab_activity'
   | 'toggle_audit_drawer'
   | 'toggle_theme'
-  | 'watchlist_1'
-  | 'watchlist_2'
-  | 'watchlist_3'
-  | 'watchlist_4'
-  | 'watchlist_5'
-  | 'watchlist_6'
+  | 'timeframe_1'
+  | 'timeframe_2'
+  | 'timeframe_3'
+  | 'timeframe_4'
+  | 'timeframe_5'
+  | 'timeframe_6'
+  | 'timeframe_7'
+  | 'timeframe_8'
+  | 'timeframe_9'
   | 'select_0dte'
   | 'strike_up'
   | 'strike_down'
@@ -159,48 +162,69 @@ export const HOTKEY_ACTIONS: readonly HotkeyActionSpec[] = [
     description: 'Toggle between Dark charcoal and Paper Light theme',
   },
 
-  // Chain & Watchlist
+  // Charts & Chain
   {
-    id: 'watchlist_1',
-    label: 'Watchlist Slot #1',
+    id: 'timeframe_1',
+    label: 'Chart Timeframe: 30s',
     category: 'chain',
     defaultCombo: '1',
-    description: 'Select pinned watchlist ticker #1 (SPY)',
+    description: 'Switch active chart timeframe to 30s',
   },
   {
-    id: 'watchlist_2',
-    label: 'Watchlist Slot #2',
+    id: 'timeframe_2',
+    label: 'Chart Timeframe: 1m',
     category: 'chain',
     defaultCombo: '2',
-    description: 'Select pinned watchlist ticker #2 (QQQ)',
+    description: 'Switch active chart timeframe to 1m',
   },
   {
-    id: 'watchlist_3',
-    label: 'Watchlist Slot #3',
+    id: 'timeframe_3',
+    label: 'Chart Timeframe: 5m',
     category: 'chain',
     defaultCombo: '3',
-    description: 'Select pinned watchlist ticker #3 (NVDA)',
+    description: 'Switch active chart timeframe to 5m',
   },
   {
-    id: 'watchlist_4',
-    label: 'Watchlist Slot #4',
+    id: 'timeframe_4',
+    label: 'Chart Timeframe: 15m',
     category: 'chain',
     defaultCombo: '4',
-    description: 'Select pinned watchlist ticker #4 (TSLA)',
+    description: 'Switch active chart timeframe to 15m',
   },
   {
-    id: 'watchlist_5',
-    label: 'Watchlist Slot #5',
+    id: 'timeframe_5',
+    label: 'Chart Timeframe: 30m',
     category: 'chain',
     defaultCombo: '5',
-    description: 'Select pinned watchlist ticker #5 (AAPL)',
+    description: 'Switch active chart timeframe to 30m',
   },
   {
-    id: 'watchlist_6',
-    label: 'Watchlist Slot #6',
+    id: 'timeframe_6',
+    label: 'Chart Timeframe: 1h',
     category: 'chain',
     defaultCombo: '6',
-    description: 'Select pinned watchlist ticker #6 (IWM)',
+    description: 'Switch active chart timeframe to 1h',
+  },
+  {
+    id: 'timeframe_7',
+    label: 'Chart Timeframe: 4h',
+    category: 'chain',
+    defaultCombo: '7',
+    description: 'Switch active chart timeframe to 4h',
+  },
+  {
+    id: 'timeframe_8',
+    label: 'Chart Timeframe: 1d',
+    category: 'chain',
+    defaultCombo: '8',
+    description: 'Switch active chart timeframe to 1d',
+  },
+  {
+    id: 'timeframe_9',
+    label: 'Chart Timeframe: 1w',
+    category: 'chain',
+    defaultCombo: '9',
+    description: 'Switch active chart timeframe to 1w',
   },
   {
     id: 'select_0dte',
@@ -936,10 +960,31 @@ export function loadHotkeyOverrides(storage?: StorageLike | null): HotkeyOverrid
     const raw = store.getItem(HOTKEYS_STORAGE_KEY);
     if (!raw) return {};
     const parsed: unknown = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object' && 'overrides' in parsed) {
-      return sanitizeHotkeyOverrides((parsed as { overrides: unknown }).overrides);
+    const rawMap =
+      parsed && typeof parsed === 'object' && 'overrides' in parsed
+        ? (parsed as { overrides: unknown }).overrides
+        : parsed;
+    const clean = sanitizeHotkeyOverrides(rawMap);
+    // Migrate legacy persisted keys (e.g. removed watchlist_1..6 overrides) cleanly in-place
+    if (rawMap && typeof rawMap === 'object' && !Array.isArray(rawMap)) {
+      const rawKeys = Object.keys(rawMap as Record<string, unknown>);
+      const hadUnknownKey = rawKeys.some((k) => !isValidHotkeyActionId(k));
+      if (hadUnknownKey) {
+        try {
+          if (Object.keys(clean).length === 0) {
+            store.removeItem(HOTKEYS_STORAGE_KEY);
+          } else {
+            store.setItem(
+              HOTKEYS_STORAGE_KEY,
+              JSON.stringify({ version: 1, overrides: clean }),
+            );
+          }
+        } catch {
+          // ignore storage quota errors
+        }
+      }
     }
-    return sanitizeHotkeyOverrides(parsed);
+    return clean;
   } catch {
     return {};
   }

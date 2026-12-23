@@ -130,13 +130,28 @@ export function formatCountdownSec(totalSec: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
 }
 
+const EASTERN_CLOCK_FMT = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/New_York',
+  hour: 'numeric',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: true,
+});
+
 export function formatClockTime(tsMs: number): string {
   const d = new Date(tsMs);
   if (Number.isNaN(d.getTime())) return '--:--:--';
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mm = String(d.getMinutes()).padStart(2, '0');
-  const ss = String(d.getSeconds()).padStart(2, '0');
-  return `${hh}:${mm}:${ss}`;
+  let hh = '12';
+  let mm = '00';
+  let ss = '00';
+  let period = 'AM';
+  for (const part of EASTERN_CLOCK_FMT.formatToParts(d)) {
+    if (part.type === 'hour') hh = part.value === '0' ? '12' : part.value;
+    else if (part.type === 'minute') mm = part.value.padStart(2, '0');
+    else if (part.type === 'second') ss = part.value.padStart(2, '0');
+    else if (part.type === 'dayPeriod') period = part.value.toUpperCase();
+  }
+  return `${hh}:${mm}:${ss} ${period}`;
 }
 
 export type FreshnessLevel = 'LIVE' | 'STALE' | 'FROZEN';

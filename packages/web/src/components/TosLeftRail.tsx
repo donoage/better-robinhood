@@ -305,7 +305,7 @@ const MiniTapeMonitor: React.FC<MiniTapeMonitorProps> = React.memo(
         {/* Mini-widget Body */}
         {!collapsed && (
           <div className="min-w-0">
-            <div className="grid grid-cols-[54px_minmax(0,1fr)_48px] h-[18px] px-2.5 items-center bg-[#141517] border-b border-white/[0.05] font-mono-num text-2xs font-semibold uppercase text-[#686F7B]">
+            <div className="grid grid-cols-[70px_minmax(0,1fr)_44px] h-[18px] px-2.5 items-center bg-[#141517] border-b border-white/[0.05] font-mono-num text-2xs font-semibold uppercase text-[#686F7B]">
               <span className="whitespace-nowrap">Time</span>
               <span className="text-right whitespace-nowrap">Price</span>
               <span className="text-right whitespace-nowrap">Size</span>
@@ -321,7 +321,7 @@ const MiniTapeMonitor: React.FC<MiniTapeMonitorProps> = React.memo(
                 {filteredPrints.map((print) => (
                   <div
                     key={print.id}
-                    className={`grid grid-cols-[54px_minmax(0,1fr)_48px] h-[18px] px-2.5 items-center font-mono-num text-2xs tabular-nums ${
+                    className={`grid grid-cols-[70px_minmax(0,1fr)_44px] h-[18px] px-2.5 items-center font-mono-num text-2xs tabular-nums ${
                       print.side === 'up'
                         ? 'text-[#33B8AB]'
                         : print.side === 'down'

@@ -1,4 +1,11 @@
-import type { IChartApi, IRange, LogicalRange, Time } from 'lightweight-charts';
+import type {
+  IChartApi,
+  IRange,
+  LogicalRange,
+  TickMarkFormatter,
+  TickMarkType,
+  Time,
+} from 'lightweight-charts';
 import {
   getEasternParts,
   getEquityMarketSessionStatus,
@@ -134,6 +141,313 @@ const OPENMARKET_PAPER_PALETTE: OpenMarketChartPalette = {
 
 export function getOpenMarketChartPalette(isPaper: boolean): OpenMarketChartPalette {
   return isPaper ? OPENMARKET_PAPER_PALETTE : OPENMARKET_DARK_PALETTE;
+}
+
+export const EASTERN_TIMEZONE = 'America/New_York';
+
+interface EasternFormattedParts {
+  year: string;
+  month: string;
+  monthNum: number;
+  day: string;
+  dayNum: number;
+  hour12: string;
+  minute: string;
+  second: string;
+  dayPeriod: string;
+  tzName: string;
+  isUtcAheadOfEt: boolean;
+  isEtMidnight: boolean;
+}
+
+const MONTH_SHORT_TO_NUM: Readonly<Record<string, number>> = {
+  Jan: 1,
+  Feb: 2,
+  Mar: 3,
+  Apr: 4,
+  May: 5,
+  Jun: 6,
+  Jul: 7,
+  Aug: 8,
+  Sep: 9,
+  Oct: 10,
+  Nov: 11,
+  Dec: 12,
+};
+
+interface UtcCalendarParts {
+  year: string;
+  month: string;
+  day: string;
+}
+
+const ET_DATETIME_PARTS_FMT = new Intl.DateTimeFormat('en-US', {
+  timeZone: EASTERN_TIMEZONE,
+  year: 'numeric',
+  month: 'short',
+  day: 'numeric',
+  hour: 'numeric',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: true,
+  timeZoneName: 'short',
+});
+
+const UTC_DATE_PARTS_FMT = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'UTC',
+  year: 'numeric',
+  month: 'short',
+  day: 'numeric',
+});
+
+const MAX_ET_FORMAT_CACHE = 2_048;
+const etFormatCache = new Map<number, EasternFormattedParts>();
+
+function getEasternFormattedParts(timeSec: number): EasternFormattedParts | null {
+  if (!Number.isFinite(timeSec)) return null;
+  const sec = Math.floor(timeSec);
+  const cached = etFormatCache.get(sec);
+  if (cached !== undefined) return cached;
+
+  const d = new Date(sec * 1000);
+  if (Number.isNaN(d.getTime())) return null;
+
+  let year = '';
+  let month = '';
+  let day = '';
+  let hour12 = '12';
+  let minute = '00';
+  let second = '00';
+  let dayPeriod = 'AM';
+  let tzName = 'ET';
+
+  for (const part of ET_DATETIME_PARTS_FMT.formatToParts(d)) {
+    switch (part.type) {
+      case 'year':
+        year = part.value;
+        break;
+      case 'month':
+        month = part.value;
+        break;
+      case 'day':
+        day = part.value;
+        break;
+      case 'hour':
+        hour12 = part.value === '0' ? '12' : part.value;
+        break;
+      case 'minute':
+        minute = part.value.padStart(2, '0');
+        break;
+      case 'second':
+        second = part.value.padStart(2, '0');
+        break;
+      case 'dayPeriod':
+        dayPeriod = part.value.toUpperCase();
+        break;
+      case 'timeZoneName':
+        tzName = part.value || 'ET';
+        break;
+    }
+  }
+
+  const yearNum = Number.parseInt(year, 10) || d.getUTCFullYear();
+  const monthNum = MONTH_SHORT_TO_NUM[month] ?? d.getUTCMonth() + 1;
+  const dayNum = Number.parseInt(day, 10) || d.getUTCDate();
+  const utcDateKey =
+    d.getUTCFullYear() * 10_000 + (d.getUTCMonth() + 1) * 100 + d.getUTCDate();
+  const etDateKey = yearNum * 10_000 + monthNum * 100 + dayNum;
+  const isUtcAheadOfEt = utcDateKey > etDateKey;
+  const isEtMidnight =
+    hour12 === '12' && dayPeriod === 'AM' && minute === '00' && second === '00';
+
+  const result: EasternFormattedParts = {
+    year,
+    month,
+    monthNum,
+    day,
+    dayNum,
+    hour12,
+    minute,
+    second,
+    dayPeriod,
+    tzName,
+    isUtcAheadOfEt,
+    isEtMidnight,
+  };
+  if (etFormatCache.size >= MAX_ET_FORMAT_CACHE) {
+    const oldest = etFormatCache.keys().next().value;
+    if (oldest !== undefined) etFormatCache.delete(oldest);
+  }
+  etFormatCache.set(sec, result);
+  return result;
+}
+
+function getUtcCalendarParts(time: Time): UtcCalendarParts | null {
+  let ms: number;
+  if (typeof time === 'number') {
+    if (!Number.isFinite(time)) return null;
+    ms = Math.floor(time) * 1000;
+  } else if (typeof time === 'string') {
+    const m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(time.trim());
+    if (!m) return null;
+    ms = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  } else if (time && typeof time === 'object' && 'year' in time && 'month' in time && 'day' in time) {
+    ms = Date.UTC(time.year, time.month - 1, time.day);
+  } else {
+    return null;
+  }
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return null;
+
+  let year = '';
+  let month = '';
+  let day = '';
+  for (const part of UTC_DATE_PARTS_FMT.formatToParts(d)) {
+    if (part.type === 'year') year = part.value;
+    else if (part.type === 'month') month = part.value;
+    else if (part.type === 'day') day = part.value;
+  }
+  return { year, month, day };
+}
+
+/**
+ * Returns the active US Eastern timezone abbreviation (`EST` or `EDT`) for `nowMs`.
+ */
+export function getEasternTzAbbrev(nowMs: number = Date.now()): string {
+  const parts = getEasternFormattedParts(Math.floor(nowMs / 1000));
+  return parts?.tzName || 'ET';
+}
+
+/**
+ * Crosshair time pill formatter for lightweight-charts v5.
+ * - Intraday bars (`!isInterday`): formats true UTC epoch seconds in US Eastern Time (`America/New_York`, EST/EDT).
+ * - Interday bars (`day`/`week`/`month`): preserves Robinhood's `00:00:00Z` UTC-midnight trading date without shifting back 1 day.
+ */
+export function createEasternChartTimeFormatter(params: {
+  isInterday: boolean;
+  secondsVisible: boolean;
+}): (time: Time) => string {
+  const { isInterday, secondsVisible } = params;
+  return (time: Time): string => {
+    if (isInterday || typeof time !== 'number') {
+      const utc = getUtcCalendarParts(time);
+      return utc ? `${utc.month} ${utc.day}, ${utc.year}` : '';
+    }
+    const et = getEasternFormattedParts(time);
+    if (!et) return '';
+    const yy = et.year.slice(-2);
+    const clock = secondsVisible
+      ? `${et.hour12}:${et.minute}:${et.second} ${et.dayPeriod}`
+      : `${et.hour12}:${et.minute} ${et.dayPeriod}`;
+    return `${et.month} ${et.day} '${yy} ${clock} ${et.tzName}`;
+  };
+}
+
+/**
+ * Computes the YTD start UTC epoch second for `lastBarTimeSec`.
+ * - Interday (`day`/`week`/`month`): uses UTC calendar year Jan 1 `00:00:00Z` so Robinhood
+ *   `00:00:00Z` Jan-1 weekly/monthly bars never regress by a full year.
+ * - Intraday: uses US Eastern year Jan 1 `12:00:00 AM EST` (`05:00:00Z`) so prior-year
+ *   Dec 31 evening bars (`7:00 PM–11:59 PM EST`) are excluded from the new year's YTD range.
+ */
+export function getYtdStartTimeSec(lastBarTimeSec: number, isInterday: boolean): number {
+  const safeSec = Number.isFinite(lastBarTimeSec) ? Math.floor(lastBarTimeSec) : 0;
+  if (isInterday) {
+    const utcYear = new Date(safeSec * 1000).getUTCFullYear();
+    return Math.floor(Date.UTC(utcYear, 0, 1) / 1000);
+  }
+  const etYear = Number.parseInt(getEasternParts(safeSec * 1000).dateStr.slice(0, 4), 10);
+  const year = Number.isFinite(etYear) ? etYear : new Date(safeSec * 1000).getUTCFullYear();
+  return Math.floor(Date.UTC(year, 0, 1, 5, 0, 0) / 1000);
+}
+
+/**
+ * Bottom time-axis tick mark formatter for lightweight-charts v5.
+ * Formats intraday ticks in US Eastern Time (`America/New_York`, 12-hour AM/PM)
+ * and preserves UTC-midnight trading dates for daily/weekly/monthly bars.
+ *
+ * Because `lightweight-charts` assigns `Year`/`Month`/`DayOfMonth` weights on UTC date rollovers
+ * (`00:00:00Z` = 7:00 PM EST / 8:00 PM EDT of the ending ET day), evening UTC rollovers render
+ * their ET date + clock hour (e.g. `Dec 23 7PM`) instead of a misleading bare ending-day/month/year
+ * divider, while true ET midnight (`12:00 AM` ET) renders the new ET date/month/year.
+ */
+export function createEasternTickMarkFormatter(params: {
+  isInterday: boolean;
+  secondsVisible: boolean;
+}): TickMarkFormatter {
+  const { isInterday, secondsVisible } = params;
+  return (time: Time, tickMarkType: TickMarkType): string => {
+    const tType = tickMarkType as number;
+    if (isInterday || typeof time !== 'number') {
+      const utc = getUtcCalendarParts(time);
+      if (!utc) return '';
+      switch (tType) {
+        case 0: // TickMarkType.Year
+          return utc.year;
+        case 1: // TickMarkType.Month
+          return utc.month;
+        case 2: // TickMarkType.DayOfMonth
+          return utc.day;
+        default:
+          return `${utc.month} ${utc.day}`;
+      }
+    }
+    const et = getEasternFormattedParts(time);
+    if (!et) return '';
+    switch (tType) {
+      case 0: // TickMarkType.Year
+      case 1: // TickMarkType.Month
+      case 2: // TickMarkType.DayOfMonth
+        if (et.isUtcAheadOfEt) {
+          return et.minute === '00'
+            ? `${et.month} ${et.day} ${et.hour12}${et.dayPeriod}`
+            : `${et.hour12}:${et.minute} ${et.dayPeriod}`;
+        }
+        if (tType === 0) return et.year;
+        if (tType === 1) return et.month;
+        return `${et.month} ${et.day}`;
+      case 4: // TickMarkType.TimeWithSeconds
+        return `${et.hour12}:${et.minute}:${et.second} ${et.dayPeriod}`;
+      case 3: // TickMarkType.Time
+      default:
+        if (et.isEtMidnight) {
+          if (et.monthNum === 1 && et.dayNum === 1) return et.year;
+          if (et.dayNum === 1) return `${et.month} 1`;
+          return `${et.month} ${et.day}`;
+        }
+        return secondsVisible && et.second !== '00'
+          ? `${et.hour12}:${et.minute}:${et.second} ${et.dayPeriod}`
+          : `${et.hour12}:${et.minute} ${et.dayPeriod}`;
+    }
+  };
+}
+
+/**
+ * Shared lightweight-charts `localization` + `timeScale` options enforcing US Eastern Time (`America/New_York`).
+ */
+export function getEasternChartTimeOptions(params: {
+  isInterday: boolean;
+  secondsVisible: boolean;
+}): {
+  localization: { timeFormatter: (time: Time) => string };
+  timeScale: {
+    timeVisible: boolean;
+    secondsVisible: boolean;
+    tickMarkMaxCharacterLength: number;
+    tickMarkFormatter: TickMarkFormatter;
+  };
+} {
+  return {
+    localization: {
+      timeFormatter: createEasternChartTimeFormatter(params),
+    },
+    timeScale: {
+      timeVisible: !params.isInterday,
+      secondsVisible: params.secondsVisible,
+      tickMarkMaxCharacterLength: params.isInterday ? 8 : 11,
+      tickMarkFormatter: createEasternTickMarkFormatter(params),
+    },
+  };
 }
 
 const CASH_INDEX_SYMBOLS = new Set<string>([

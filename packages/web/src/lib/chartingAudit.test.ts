@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import type { IRange, LogicalRange, Time } from 'lightweight-charts';
+import type { IRange, LogicalRange, TickMarkType, Time } from 'lightweight-charts';
 import {
   computeEma,
   computeEmaWithTailState,
@@ -26,11 +26,17 @@ import {
   canMutateLiveCandle,
   computePreservedLogicalRangeAfterSetData,
   computeSyncedLogicalRange,
+  createEasternChartTimeFormatter,
+  createEasternTickMarkFormatter,
   EXCLUDE_FROM_PRICE_AUTOSCALE,
+  getEasternChartTimeOptions,
+  getEasternTzAbbrev,
   getLiveRolloverBucketSec,
+  getYtdStartTimeSec,
   isTickInCandleBucket,
   sanitizeTickerSymbol,
 } from './chartUtils';
+import { formatClockTime } from '../utils/format';
 
 /** Helper to construct a UTC epoch ms from an ISO-8601 timestamp with explicit offset (e.g. `-04:00` EDT). */
 function tsMs(iso: string): number {
@@ -517,5 +523,104 @@ describe('Round-2 P1 #5: computePreservedLogicalRangeAfterSetData (TosChartTile 
       { timeSec: 1_700_000_060, open: 100, high: 103, low: 99, close: 102, volume: 300 },
       { timeSec: 1_700_000_120, open: 102, high: 102, low: 101, close: 101, volume: 0 },
     ]);
+  });
+});
+
+describe('Eastern Time (America/New_York) chart axis, crosshair & clock formatting', () => {
+  it('formats intraday timestamps in 12-hour AM/PM EST (winter) and EDT (summer), including midnight & noon', () => {
+    const timeFmt = createEasternChartTimeFormatter({ isInterday: false, secondsVisible: false });
+    const timeSecFmt = createEasternChartTimeFormatter({ isInterday: false, secondsVisible: true });
+    const tickFmt = createEasternTickMarkFormatter({ isInterday: false, secondsVisible: false });
+    const tickSecFmt = createEasternTickMarkFormatter({ isInterday: false, secondsVisible: true });
+
+    // Winter EST (UTC-5): 2026-12-23 14:30:00Z = 9:30:00 AM EST
+    const estOpen = tsSec('2026-12-23T14:30:00Z') as Time;
+    expect(timeFmt(estOpen)).toBe("Dec 23 '26 9:30 AM EST");
+    expect(timeSecFmt(estOpen)).toBe("Dec 23 '26 9:30:00 AM EST");
+    expect(tickFmt(estOpen, 3 as TickMarkType, 'en-US')).toBe('9:30 AM');
+    expect(tickFmt(estOpen, 2 as TickMarkType, 'en-US')).toBe('Dec 23');
+    expect(tickFmt(estOpen, 1 as TickMarkType, 'en-US')).toBe('Dec');
+    expect(tickFmt(estOpen, 0 as TickMarkType, 'en-US')).toBe('2026');
+    expect(getEasternTzAbbrev(tsMs('2026-12-23T14:30:00Z'))).toBe('EST');
+
+    // Noon EST: 2026-12-23 17:00:00Z = 12:00:00 PM EST
+    const estNoon = tsSec('2026-12-23T17:00:00Z') as Time;
+    expect(timeFmt(estNoon)).toBe("Dec 23 '26 12:00 PM EST");
+    expect(tickFmt(estNoon, 3 as TickMarkType, 'en-US')).toBe('12:00 PM');
+
+    // Winter EST 15s tick: 2026-12-23 20:55:15Z = 3:55:15 PM EST
+    const estClose15s = tsSec('2026-12-23T20:55:15Z') as Time;
+    expect(timeSecFmt(estClose15s)).toBe("Dec 23 '26 3:55:15 PM EST");
+    expect(tickSecFmt(estClose15s, 4 as TickMarkType, 'en-US')).toBe('3:55:15 PM');
+    expect(tickSecFmt(estClose15s, 3 as TickMarkType, 'en-US')).toBe('3:55:15 PM');
+
+    // Midnight EST: 2026-12-24 05:00:00Z = 12:00:00 AM EST -> true ET day boundary on Time tick!
+    const estMidnight = tsSec('2026-12-24T05:00:00Z') as Time;
+    expect(timeFmt(estMidnight)).toBe("Dec 24 '26 12:00 AM EST");
+    expect(tickFmt(estMidnight, 3 as TickMarkType, 'en-US')).toBe('Dec 24');
+    expect(formatClockTime(tsMs('2026-12-24T05:00:05Z'))).toBe('12:00:05 AM');
+
+    // True ET month & year midnights render the new ET month/year
+    expect(tickFmt(tsSec('2026-12-01T05:00:00Z') as Time, 3 as TickMarkType, 'en-US')).toBe('Dec 1');
+    expect(tickFmt(tsSec('2027-01-01T05:00:00Z') as Time, 3 as TickMarkType, 'en-US')).toBe('2027');
+
+    // UTC midnight during winter EST: 2026-12-24 00:00:00Z = Dec 23 7:00 PM EST
+    // Must NOT render bare ending day/month/year divider — keeps date + evening clock hour!
+    const utcMidnightEst = tsSec('2026-12-24T00:00:00Z') as Time;
+    expect(timeFmt(utcMidnightEst)).toBe("Dec 23 '26 7:00 PM EST");
+    expect(tickFmt(utcMidnightEst, 2 as TickMarkType, 'en-US')).toBe('Dec 23 7PM');
+    expect(tickFmt(utcMidnightEst, 3 as TickMarkType, 'en-US')).toBe('7:00 PM');
+    expect(tickFmt(tsSec('2026-12-01T00:00:00Z') as Time, 1 as TickMarkType, 'en-US')).toBe('Nov 30 7PM');
+    expect(tickFmt(tsSec('2027-01-01T00:00:00Z') as Time, 0 as TickMarkType, 'en-US')).toBe('Dec 31 7PM');
+
+    // Summer EDT (UTC-4): 2026-06-08 13:30:00Z = 9:30:00 AM EDT
+    const edtOpen = tsSec('2026-06-08T13:30:00Z') as Time;
+    expect(timeFmt(edtOpen)).toBe("Jun 8 '26 9:30 AM EDT");
+    expect(tickFmt(edtOpen, 3 as TickMarkType, 'en-US')).toBe('9:30 AM');
+    expect(getEasternTzAbbrev(tsMs('2026-06-08T13:30:00Z'))).toBe('EDT');
+    expect(formatClockTime(tsMs('2026-06-08T13:30:45Z'))).toBe('9:30:45 AM');
+
+    // Intraday tickMarkMaxCharacterLength reserves space for AM/PM + evening labels
+    expect(
+      getEasternChartTimeOptions({ isInterday: false, secondsVisible: false }).timeScale
+        .tickMarkMaxCharacterLength,
+    ).toBe(11);
+  });
+
+  it('getYtdStartTimeSec preserves Jan-1 UTC-midnight interday bars and excludes Dec 31 prior-year evening intraday bars', () => {
+    // Interday weekly/monthly bar on Jan 1 00:00:00Z stays in the SAME year (never shifts back to prior year)
+    expect(getYtdStartTimeSec(tsSec('2029-01-01T00:00:00Z'), true)).toBe(
+      tsSec('2029-01-01T00:00:00Z'),
+    );
+    // Intraday bar in 2026 starts YTD at Jan 1 12:00:00 AM EST (05:00:00Z), excluding Dec 31 7:00 PM EST (00:00:00Z)
+    const ytd2026Intraday = getYtdStartTimeSec(tsSec('2026-12-23T14:30:00Z'), false);
+    expect(ytd2026Intraday).toBe(tsSec('2026-01-01T05:00:00Z'));
+    expect(tsSec('2026-01-01T00:00:00Z')).toBeLessThan(ytd2026Intraday); // Dec 31 2025 7:00 PM EST excluded
+    expect(tsSec('2026-01-01T05:00:00Z')).toBe(ytd2026Intraday); // Jan 1 2026 12:00 AM EST included
+  });
+
+  it('preserves UTC-midnight daily/weekly/monthly bar dates without shifting back 1 day in Eastern Time', () => {
+    const opts = getEasternChartTimeOptions({ isInterday: true, secondsVisible: false });
+    expect(opts.timeScale.timeVisible).toBe(false);
+
+    // Robinhood daily bar for Dec 23, 2026 arrives at 2026-12-23T00:00:00Z -> MUST remain Dec 23, NOT Dec 22!
+    const dailyBar = tsSec('2026-12-23T00:00:00Z') as Time;
+    expect(opts.localization.timeFormatter(dailyBar)).toBe('Dec 23, 2026');
+    expect(opts.timeScale.tickMarkFormatter(dailyBar, 2 as TickMarkType, 'en-US')).toBe('23');
+    expect(opts.timeScale.tickMarkFormatter(dailyBar, 1 as TickMarkType, 'en-US')).toBe('Dec');
+    expect(opts.timeScale.tickMarkFormatter(dailyBar, 0 as TickMarkType, 'en-US')).toBe('2026');
+
+    // BusinessDay and ISO string fallbacks
+    expect(opts.localization.timeFormatter({ year: 2026, month: 12, day: 23 })).toBe('Dec 23, 2026');
+    expect(opts.localization.timeFormatter('2026-12-23')).toBe('Dec 23, 2026');
+  });
+
+  it('wires getEasternChartTimeOptions into all three chart components (MultiChartTile, TosChartTile, ChartCanvas)', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    for (const file of ['MultiChartTile.tsx', 'TosChartTile.tsx', 'ChartCanvas.tsx']) {
+      const src = readFileSync(resolve(here, '../components', file), 'utf8');
+      expect(src).toContain('getEasternChartTimeOptions');
+      expect(src).toContain('localization:');
+    }
   });
 });

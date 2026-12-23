@@ -70,9 +70,13 @@ import {
   canMutateLiveCandle,
   computePreservedLogicalRangeAfterSetData,
   EXCLUDE_FROM_PRICE_AUTOSCALE,
+  getEasternChartTimeOptions,
+  getEasternTzAbbrev,
   getOpenMarketChartPalette,
+  getYtdStartTimeSec,
   isTickInCandleBucket,
 } from '../lib/chartUtils';
+import { isHigherTimeframeInterval } from '../lib/chartTimeframes';
 import { formatCompactDollars, formatPct, formatSubCentsPlain } from '../utils/format';
 import { TickerLogo } from './TickerLogo';
 
@@ -446,9 +450,14 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
       if (!container) return;
 
       const palette = getOpenMarketChartPalette(isPaper);
+      const easternTimeOpts = getEasternChartTimeOptions({
+        isInterday: isHigherTimeframeInterval(interval),
+        secondsVisible: interval === '15second' || interval === '30second',
+      });
       const chart = createChart(container, {
         width: Math.max(300, container.clientWidth),
         height: Math.max(240, container.clientHeight),
+        localization: easternTimeOpts.localization,
         layout: {
           background: { type: ColorType.Solid, color: palette.canvasBg },
           textColor: palette.axisText,
@@ -479,8 +488,7 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
         },
         timeScale: {
           borderColor: palette.scaleBorder,
-          timeVisible: true,
-          secondsVisible: interval === '15second' || interval === '30second',
+          ...easternTimeOpts.timeScale,
           rightOffset: 10,
         },
         handleScroll: {
@@ -1374,8 +1382,7 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
       const lastSec = allBars[allBars.length - 1]!.timeSec;
       let targetFromSec: number;
       if (preset === 'YTD') {
-        const d = new Date(lastSec * 1000);
-        targetFromSec = Math.floor(Date.UTC(d.getUTCFullYear(), 0, 1) / 1000);
+        targetFromSec = getYtdStartTimeSec(lastSec, isHigherTimeframeInterval(interval));
       } else {
         const def = RANGE_PRESETS.find((r) => r.id === preset);
         targetFromSec = lastSec - (def?.seconds ?? 86_400);
@@ -1386,7 +1393,7 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
         from: Math.max(0, fromIdx - 1),
         to: allBars.length + 8,
       });
-    }, []);
+    }, [interval]);
 
     // Latest bar fallback when crosshair isn't hovering
     const latestBar = displayBars.length > 0 ? displayBars[displayBars.length - 1]! : null;
@@ -1688,6 +1695,13 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
                 Net GEX {formatCompactDollars(Math.round(gexProfile.netGexDollars * 100), true)}
               </span>
             )}
+            <span
+              data-testid="chart-tz-badge"
+              title="All chart timestamps are in US Eastern Time (America/New_York)"
+              className="px-1.5 py-0.5 rounded bg-white/[0.04] border border-white/[0.08] text-[10px] text-[#9BA1AE] mr-1"
+            >
+              {getEasternTzAbbrev()}
+            </span>
             <button
               type="button"
               onClick={() => setAutoScale((v) => !v)}

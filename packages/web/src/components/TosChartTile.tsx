@@ -56,6 +56,7 @@ import {
   computePreservedLogicalRangeAfterSetData,
   computeSessionReferenceOpen,
   EXCLUDE_FROM_PRICE_AUTOSCALE,
+  getEasternChartTimeOptions,
   getLiveRolloverBucketSec,
   getOpenMarketChartPalette,
   isTickInCandleBucket,
@@ -340,9 +341,14 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
 
     const higherTf = isHigherTimeframe(timeframeIdRef.current, intervalRef.current);
     const palette = getOpenMarketChartPalette(isPaperRef.current);
+    const initialEasternTimeOpts = getEasternChartTimeOptions({
+      isInterday: higherTf,
+      secondsVisible: intervalRef.current === '15second' || intervalRef.current === '30second',
+    });
 
     const chart = createChart(el, {
       autoSize: true,
+      localization: initialEasternTimeOpts.localization,
       layout: {
         background: { type: ColorType.Solid, color: palette.canvasBg },
         textColor: palette.axisText,
@@ -382,8 +388,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       },
       timeScale: {
         borderColor: palette.scaleBorder,
-        timeVisible: !higherTf,
-        secondsVisible: intervalRef.current === '15second' || intervalRef.current === '30second',
+        ...initialEasternTimeOpts.timeScale,
         rightOffset: RIGHT_OFFSET_BARS,
         fixLeftEdge: false,
         fixRightEdge: false,
@@ -1103,12 +1108,12 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
     } catch {
       // ignore if chart not mounted
     }
-    chartRef.current?.applyOptions({
-      timeScale: {
-        timeVisible: !higherTf,
+    chartRef.current?.applyOptions(
+      getEasternChartTimeOptions({
+        isInterday: higherTf,
         secondsVisible: interval === '15second' || interval === '30second',
-      },
-    });
+      }),
+    );
   }, [timeframeId, interval, showStudies]);
 
   // Hydrate candles, volume, RSI 14, and MACD (12, 26, 9) when bars or study visibility change

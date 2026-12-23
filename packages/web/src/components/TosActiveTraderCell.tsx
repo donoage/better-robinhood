@@ -3824,7 +3824,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                 data-testid={`tos-at-ts-${slotId}`}
                 className="flex-1 min-w-0 flex flex-col overflow-hidden bg-[#111214]"
               >
-                <div className="shrink-0 grid grid-cols-[50px_minmax(0,1fr)_minmax(0,0.75fr)] h-[19px] px-1 items-center bg-[#181A1E] border-b border-white/[0.075] font-mono-num text-2xs font-semibold uppercase text-[#858C98]">
+                <div className="shrink-0 grid grid-cols-[68px_minmax(0,1fr)_minmax(0,0.75fr)] h-[19px] px-1 items-center bg-[#181A1E] border-b border-white/[0.075] font-mono-num text-2xs font-semibold uppercase text-[#858C98]">
                   <span className="whitespace-nowrap">Time</span>
                   <span className="text-right truncate">Price</span>
                   <span className="text-right truncate">Size</span>
@@ -3838,7 +3838,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                     newestTapePrints.slice(0, 60).map((print) => (
                       <div
                         key={print.id}
-                        className={`grid grid-cols-[50px_minmax(0,1fr)_minmax(0,0.75fr)] h-[18px] px-1 items-center font-mono-num text-2xs tabular-nums ${
+                        className={`grid grid-cols-[68px_minmax(0,1fr)_minmax(0,0.75fr)] h-[18px] px-1 items-center font-mono-num text-2xs tabular-nums ${
                           print.side === 'up'
                             ? 'text-[#33B8AB]'
                             : print.side === 'down'

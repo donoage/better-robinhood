@@ -44,6 +44,7 @@ import {
   computeSessionReferenceOpen,
   computeSyncedLogicalRange,
   EXCLUDE_FROM_PRICE_AUTOSCALE,
+  getEasternChartTimeOptions,
   getLiveRolloverBucketSec,
   getOpenMarketChartPalette,
   isTickInCandleBucket,
@@ -380,9 +381,18 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     if (!el) return;
 
     const palette = getOpenMarketChartPalette(isPaperRef.current);
+    const initialEasternTimeOpts = getEasternChartTimeOptions({
+      isInterday:
+        intervalRef.current === 'day' ||
+        intervalRef.current === 'week' ||
+        intervalRef.current === 'month',
+      secondsVisible:
+        intervalRef.current === '15second' || intervalRef.current === '30second',
+    });
 
     const chart = createChart(el, {
       autoSize: true,
+      localization: initialEasternTimeOpts.localization,
       layout: {
         background: { type: ColorType.Solid, color: palette.canvasBg },
         textColor: palette.axisText,
@@ -417,12 +427,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       },
       timeScale: {
         borderColor: palette.scaleBorder,
-        timeVisible:
-          intervalRef.current !== 'day' &&
-          intervalRef.current !== 'week' &&
-          intervalRef.current !== 'month',
-        secondsVisible:
-          intervalRef.current === '15second' || intervalRef.current === '30second',
+        ...initialEasternTimeOpts.timeScale,
         rightOffset: RIGHT_OFFSET_BARS,
         fixLeftEdge: false,
         fixRightEdge: false,
@@ -1355,12 +1360,12 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     } catch {
       // ignore if chart not mounted
     }
-    chartRef.current?.applyOptions({
-      timeScale: {
-        timeVisible: interval !== 'day' && interval !== 'week' && interval !== 'month',
+    chartRef.current?.applyOptions(
+      getEasternChartTimeOptions({
+        isInterday: interval === 'day' || interval === 'week' || interval === 'month',
         secondsVisible: interval === '15second' || interval === '30second',
-      },
-    });
+      }),
+    );
   }, [interval]);
 
   // Hydrate candles, area & volume when backend candle batch arrives

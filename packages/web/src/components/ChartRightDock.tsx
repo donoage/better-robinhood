@@ -1150,7 +1150,7 @@ export const ChartRightDock: React.FC<ChartRightDockProps> = React.memo(
           {/* TRADES TAB */}
           {tapeTab === 'trades' && (
             <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-              <div className="shrink-0 grid grid-cols-[64px_1fr_64px] px-2.5 py-1 text-[9px] font-semibold uppercase tracking-wider text-[#646A75] border-b border-white/[0.05]">
+              <div className="shrink-0 grid grid-cols-[78px_1fr_60px] px-2.5 py-1 text-[9px] font-semibold uppercase tracking-wider text-[#646A75] border-b border-white/[0.05]">
                 <span>TIME</span>
                 <span className="text-right">PRICE</span>
                 <span className="text-right">CHG</span>
@@ -1182,7 +1182,7 @@ export const ChartRightDock: React.FC<ChartRightDockProps> = React.memo(
                         key={print.id}
                         type="button"
                         onClick={() => onOpenTradeDrawer?.('equity', print.priceDollars)}
-                        className={`w-full grid grid-cols-[64px_1fr_64px] items-center px-2.5 py-[3px] text-[10px] font-mono-num text-left transition-colors hover:bg-white/[0.05] ${
+                        className={`w-full grid grid-cols-[78px_1fr_60px] items-center px-2.5 py-[3px] text-[10px] font-mono-num text-left transition-colors hover:bg-white/[0.05] ${
                           isUp
                             ? isNewest
                               ? 'bg-[#26A69A]/18'
@@ -1194,7 +1194,7 @@ export const ChartRightDock: React.FC<ChartRightDockProps> = React.memo(
                               : ''
                         }`}
                       >
-                        <span className="text-[#646A75]">{formatClockTime(print.timeMs)}</span>
+                        <span className="text-[#646A75] whitespace-nowrap">{formatClockTime(print.timeMs)}</span>
                         <span
                           className={`text-right font-semibold ${
                             isUp

@@ -2054,6 +2054,7 @@ test.describe('Better Robinhood E2E Suite', () => {
     const chartWs = page.getByTestId('chart-workspace');
     await expect(chartWs).toBeVisible();
     await expect(page.getByTestId('chart-workspace-canvas')).toBeVisible();
+    await expect(page.getByTestId('chart-tz-badge')).toContainText(/^(EST|EDT)$/);
     await assertZeroTopBarOverlap(page, 'charts-1440x900');
 
     // 3. Verify GEX Profile HUD hydrates from /api/v1/charts/gex-profile

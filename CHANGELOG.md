@@ -2,6 +2,13 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.29] — 2026-12-23
+
+- **US Eastern Time (12-Hour AM/PM) Across All Charts & Clocks:**
+  - Format intraday X-axis ticks and crosshair time pills in **US Eastern Time** (`America/New_York`, 12-hour AM/PM with `EST`/`EDT`, e.g. `9:30 AM`, `Dec 23 '26 3:55 PM EST`) across Desk (`MultiChartTile`), ToS Grid (`TosChartTile`), and Dedicated Charts (`ChartCanvas`, with a live `EST`/`EDT` footer badge).
+  - Handle evening `00:00Z` UTC rollovers on `24_5` and extended-hours charts cleanly (rendering `Dec 23 7PM` instead of a misleading ending-day/month/year divider, while true ET midnight `12:00 AM` marks the new day/month/year with `tickMarkMaxCharacterLength: 11`), preserve UTC-midnight dates on daily/weekly/monthly bars without shifting back a day, and align Dedicated Charts `YTD` jumps (`getYtdStartTimeSec`) to Jan 1 `12:00 AM EST` for intraday and Jan 1 `00:00Z` for interday bars.
+  - Format Tape and Activity clocks (`formatClockTime`) in 12-hour AM/PM Eastern Time and widen Tape time columns in `ChartRightDock`, `TosActiveTraderCell`, and `TosLeftRail` so AM/PM timestamps never clip.
+
 ## [0.2.28] — 2026-12-23
 
 - **Harden Charts Bottom Dock `Flatten` Execution Guard:**

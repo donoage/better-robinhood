@@ -2427,6 +2427,11 @@ export const QuickTicket = React.memo(
 
               {/* Bold Monochrome Quantity Presets (deduplicated by computed qty in Close mode) */}
               {isCloseAction ? (
+                availableCloseQty <= 0 ? (
+                  <div className="h-6 rounded-[4px] bg-[#1E2025]/60 border border-white/[0.05] px-2 flex items-center justify-center font-mono-num text-compact text-[#7D8492]">
+                    0 contracts available to close
+                  </div>
+                ) : (
                 (() => {
                   const allVal = Math.max(1, availableCloseQty);
                   const allLabel = `All ${privacyMode ? PRIVACY_MASK_QTY : availableCloseQty}`;
@@ -2472,6 +2477,7 @@ export const QuickTicket = React.memo(
                     </div>
                   );
                 })()
+                )
               ) : (
                 <div className="grid grid-cols-5 gap-1">
                   {[1, 2, 5, 10, 25].map((n) => (

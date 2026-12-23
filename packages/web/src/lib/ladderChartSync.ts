@@ -80,6 +80,16 @@ export function publishChartHover(event: ChartHoverEvent | null): void {
   }
 }
 
+export function clearLadderHover(instrumentKey?: string): void {
+  if (instrumentKey && lastLadderHover?.instrumentKey !== instrumentKey) return;
+  publishLadderHover(null);
+}
+
+export function clearChartHover(instrumentKey?: string): void {
+  if (instrumentKey && lastChartHover?.instrumentKey !== instrumentKey) return;
+  publishChartHover(null);
+}
+
 export function subscribeChartHover(listener: ChartHoverListener): () => void {
   chartHoverListeners.add(listener);
   return () => {

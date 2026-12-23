@@ -23,7 +23,7 @@ export const ToastStack: React.FC<{
     <div
       data-testid="toast-stack"
       data-toast-stack="true"
-      className="fixed top-14 right-4 z-[60] flex flex-col gap-2 w-[340px] max-w-[calc(100vw-2rem)] pointer-events-none"
+      className="absolute top-2 right-4 z-[60] flex flex-col gap-2 w-[340px] max-w-[calc(100vw-2rem)] pointer-events-none"
       aria-live="polite"
     >
       {visibleToasts.map((t) => {

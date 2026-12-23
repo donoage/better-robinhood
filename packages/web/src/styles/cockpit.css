@@ -131,16 +131,8 @@ html[data-theme="paper"] {
   color: var(--text-primary);
 }
 
-html[data-theme="paper"] * {
+html[data-theme="paper"] {
   scrollbar-color: rgba(24, 26, 30, 0.15) transparent;
-}
-
-html[data-theme="paper"] *::-webkit-scrollbar-thumb {
-  background-color: rgba(24, 26, 30, 0.15);
-}
-
-html[data-theme="paper"] *::-webkit-scrollbar-thumb:hover {
-  background-color: rgba(24, 26, 30, 0.32);
 }
 
 html[data-theme="paper"] ::selection {
@@ -158,14 +150,6 @@ body,
   background-color: var(--bg-void);
   font-family: var(--font-sans);
   color: var(--text-primary);
-  transition: background-color 180ms ease, color 180ms ease;
-}
-
-header,
-main,
-.cockpit-panel,
-.cockpit-elevated {
-  transition: background-color 180ms ease, border-color 180ms ease, color 180ms ease;
 }
 
 @layer base {

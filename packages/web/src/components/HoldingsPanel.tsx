@@ -2186,7 +2186,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
           ? 'ARM execution in top bar to Close All (300ms hold)'
           : isFrozenQuotes
             ? 'Quotes FROZEN — refresh before closing'
-            : 'No tradable open option positions to close';
+            : 'No tradable open option or stock positions to close';
 
     const realizedPnlDayCents = snapshot?.realizedPnl?.dayCents ?? null;
     const realizedPnlYtdCents = snapshot?.realizedPnl?.ytdCents ?? null;

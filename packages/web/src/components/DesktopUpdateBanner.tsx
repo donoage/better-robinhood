@@ -13,7 +13,7 @@ export interface DesktopUpdateBannerProps {
   onDismiss: () => void;
 }
 
-export const DesktopUpdateBanner: React.FC<DesktopUpdateBannerProps> = ({
+export const DesktopUpdateBanner: React.FC<DesktopUpdateBannerProps> = React.memo(({
   state,
   visible,
   armedTriggerCount,
@@ -107,4 +107,5 @@ export const DesktopUpdateBanner: React.FC<DesktopUpdateBannerProps> = ({
       </div>
     </div>
   );
-};
+});
+DesktopUpdateBanner.displayName = 'DesktopUpdateBanner';

@@ -1791,8 +1791,35 @@ export class SqliteLedger {
     });
   }
 
+  pruneAuditEvents(opts?: {
+    maxRows?: number;
+    maxAgeMs?: number;
+    batchSize?: number;
+    nowMs?: number;
+  }): number {
+    const maxRows = opts?.maxRows ?? 50_000;
+    const maxAgeMs = opts?.maxAgeMs ?? 30 * 86_400_000;
+    const batchSize = opts?.batchSize ?? 5_000;
+    const cutoffMs = (opts?.nowMs ?? Date.now()) - maxAgeMs;
+    const info = this.db
+      .prepare(
+        `DELETE FROM audit_events
+         WHERE seq IN (
+           SELECT seq FROM audit_events
+           WHERE ts_ms < ?
+              OR seq <= COALESCE((SELECT seq FROM audit_events ORDER BY seq DESC LIMIT 1 OFFSET ?), 0)
+           ORDER BY seq ASC
+           LIMIT ?
+         )`,
+      )
+      .run(cutoffMs, maxRows, batchSize);
+    return Number(info.changes);
+  }
+
   close(): void {
     try {
+      this.pruneAuditEvents();
+      this.db.exec('PRAGMA optimize');
       this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
     } catch {
       // ignore checkpoint failures on in-memory or already-closed DB

@@ -168,7 +168,7 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
     const totalTradableCount = metrics.tradableCount + tradableEquityCount;
 
     // Slim h-9 collapsed status bar when BOTH options and stocks books are flat
-    if (activeOptionPositions.length === 0 && tradableEquityCount === 0) {
+    if (activeOptionPositions.length === 0 && activeEquityPositions.length === 0) {
       return (
         <div className="h-9 shrink-0 border-t border-white/[0.075] bg-[#141517] px-3 flex items-center justify-between gap-2 text-compact font-mono-num text-[#646A75] select-none">
           <div className="flex items-center gap-1.5 min-w-0">
@@ -191,9 +191,13 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
       );
     }
 
-    if (activeOptionPositions.length === 0 && tradableEquityCount > 0) {
+    if (activeOptionPositions.length === 0 && activeEquityPositions.length > 0) {
       const stockOnlyFlatDisabled =
-        !isLiveMode || safetyMode === 'SAFE' || isFrozenQuotes || isFlatteningAll;
+        tradableEquityCount === 0 ||
+        !isLiveMode ||
+        safetyMode === 'SAFE' ||
+        isFrozenQuotes ||
+        isFlatteningAll;
       return (
         <div className="h-9 shrink-0 border-t border-white/[0.075] bg-[#141517] px-2.5 flex items-center justify-between gap-2 text-compact font-mono-num text-[#8F95A0] select-none">
           <span
@@ -204,7 +208,7 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
                 : `Net Share-Equivalent Delta: ${formatSignedNumber(metrics.netDelta, 1)} Δ (Options 0.0 Δ + Shares ${formatSignedNumber(metrics.sharesDelta, 1)} Δ)`
             }
           >
-            {tradableEquityCount} Stock Position{tradableEquityCount === 1 ? '' : 's'}
+            {activeEquityPositions.length} Stock Position{activeEquityPositions.length === 1 ? '' : 's'}
             {!privacyMode && metrics.sharesDelta !== 0 ? ` · ${formatSignedDelta(metrics.sharesDelta)}` : ''}
           </span>
           <HoldConfirmButton
@@ -215,13 +219,15 @@ export const PortfolioGreeksFooter: React.FC<PortfolioGreeksFooterProps> = React
             requireHoldEvenWhenOneClick={true}
             disabled={stockOnlyFlatDisabled}
             disabledTitle={
-              isFlatteningAll
-                ? 'Closing open stock positions…'
-                : !isLiveMode
-                  ? 'Switch from READ-ONLY to LIVE to Close All'
-                  : safetyMode === 'SAFE'
-                    ? 'ARM execution in top bar to Close All (300ms hold)'
-                    : 'Quotes FROZEN — refresh before closing'
+              tradableEquityCount === 0
+                ? 'Read-Only account — switch to Agentic account to close'
+                : isFlatteningAll
+                  ? 'Closing open stock positions…'
+                  : !isLiveMode
+                    ? 'Switch from READ-ONLY to LIVE to Close All'
+                    : safetyMode === 'SAFE'
+                      ? 'ARM execution in top bar to Close All (300ms hold)'
+                      : 'Quotes FROZEN — refresh before closing'
             }
             holdHint={`Hold 300ms to review & close all ${tradableEquityCount} stock position${tradableEquityCount === 1 ? '' : 's'}`}
             label={

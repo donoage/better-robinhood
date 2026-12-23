@@ -71,6 +71,10 @@ export const WorkspacePresetsPopover: React.FC<WorkspacePresetsPopoverProps> = (
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const renamingIdRef = useRef<string | null>(null);
+  renamingIdRef.current = renamingId;
+  const importOpenRef = useRef<boolean>(false);
+  importOpenRef.current = importOpen;
 
   useEffect(() => {
     const prevFocus =
@@ -80,12 +84,20 @@ export const WorkspacePresetsPopover: React.FC<WorkspacePresetsPopoverProps> = (
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        if (renamingIdRef.current !== null) {
+          setRenamingId(null);
+          return;
+        }
+        if (importOpenRef.current) {
+          setImportOpen(false);
+          return;
+        }
         onCloseRef.current();
       }
     };
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
     return () => {
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKey, true);
       if (prevFocus && document.contains(prevFocus)) {
         prevFocus.focus();
       }

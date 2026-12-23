@@ -66,6 +66,8 @@ interface WsSocketLike {
   readonly bufferedAmount?: number;
   send(data: string): void;
   close(code?: number, reason?: string): void;
+  ping?(): void;
+  terminate?(): void;
   on(event: string, listener: (...args: unknown[]) => void): void;
 }
 import { z } from 'zod';
@@ -1262,7 +1264,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       activeChain,
       dailyOpenNotionalUsedCents,
       priceTriggers: triggerEngine.listTriggers(100, activeAccountNumber),
-      underlyingQuotes: Object.fromEntries(underlyingQuotesCache.entries()),
+      underlyingQuotes: buildActiveUnderlyingQuotes(),
       marketPulse,
       watchlistSymbols: getMergedWatchlistSymbols(),
       optionWatchlistIds: [...optionWatchlistIds],
@@ -1272,6 +1274,34 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       serverWatchdogGap,
       executionScorecard: getCachedExecutionScorecard(),
     };
+  }
+
+  const wsAlive = new WeakMap<WsSocketLike, boolean>();
+
+  function buildActiveUnderlyingQuotes(): Record<string, number> {
+    const activeSyms = new Set<string>();
+    const addSym = (raw: string | null | undefined) => {
+      if (!raw) return;
+      const upper = raw.trim().toUpperCase();
+      if (!upper) return;
+      activeSyms.add(upper);
+      const norm = resolveIndexQuoteSymbol(upper);
+      if (norm) activeSyms.add(norm);
+    };
+    addSym(activeChain?.symbol);
+    addSym(selectedChainSymbol);
+    for (const s of getMergedWatchlistSymbols()) addSym(s);
+    for (const p of optionPositions) addSym(p.symbol);
+    for (const p of equityPositions) addSym(p.symbol);
+    for (const s of triggerEngine.getArmedUnderlyingSymbols(activeAccountNumber)) addSym(s);
+    for (const m of marketPulse) addSym(m.symbol);
+
+    const out: Record<string, number> = {};
+    for (const sym of activeSyms) {
+      const val = underlyingQuotesCache.get(sym);
+      if (val !== undefined) out[sym] = val;
+    }
+    return out;
   }
 
   let hasEverHadWsClient = false;
@@ -4610,7 +4640,11 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       return;
     }
     wsClients.add(socket);
+    wsAlive.set(socket, true);
     hasEverHadWsClient = true;
+    socket.on('pong', () => {
+      wsAlive.set(socket, true);
+    });
     // Send immediate snapshot on connect & reset delta refs so existing clients never miss pending updates
     resetBroadcastDeltaRefs();
     try {
@@ -4730,6 +4764,30 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     }, 500);
 
     heartbeatTimer = clock.setInterval(() => {
+      for (const sock of [...wsClients]) {
+        if (sock.readyState !== 1) {
+          wsClients.delete(sock);
+          continue;
+        }
+        if (wsAlive.get(sock) === false) {
+          wsClients.delete(sock);
+          try {
+            if (typeof sock.terminate === 'function') sock.terminate();
+            else sock.close(1001, 'Heartbeat timeout');
+          } catch {
+            // ignore
+          }
+          continue;
+        }
+        if (typeof sock.ping === 'function') {
+          wsAlive.set(sock, false);
+          try {
+            sock.ping();
+          } catch {
+            wsClients.delete(sock);
+          }
+        }
+      }
       broadcastWs({ type: 'HEARTBEAT', serverNowMs: clock.now() });
     }, 15_000);
   }

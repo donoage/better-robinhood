@@ -1163,9 +1163,10 @@ export const App: React.FC = () => {
     [selectedOptionId, snapshot?.optionPositions],
   );
 
+  const hasSelectedChainQuote = selectedChainQuote !== null;
   const selectedPositionQuote: OptionContractQuote | null = useMemo(() => {
+    if (hasSelectedChainQuote || !selectedPosMatch) return null;
     const pos = selectedPosMatch;
-    if (!pos) return null;
     return {
       optionId: pos.optionId,
       chainId: pos.chainId,
@@ -1191,7 +1192,7 @@ export const App: React.FC = () => {
       ...(pos.overnightMarkOnly ? { overnightMarkOnly: true } : {}),
       ...(pos.overnightStaleRth ? { overnightStaleRth: true } : {}),
     };
-  }, [selectedPosMatch]);
+  }, [hasSelectedChainQuote, selectedPosMatch]);
 
   const liveSelectedQuote: OptionContractQuote | null =
     selectedChainQuote ??
@@ -2992,13 +2993,26 @@ export const App: React.FC = () => {
     [persistPreferences, pushToast],
   );
 
+  const selectedContractLevelsRef = useRef<{
+    label: string;
+    strikePrice: number;
+    breakevenPrice: number | null;
+    isCall: boolean;
+  } | null>(null);
+
   // Project currently selected contract Strike & Breakeven LIVE onto the Hero Chart!
   const selectedContractLevels = useMemo(() => {
     const q = liveSelectedQuote;
     const activeSym = normalizeIndexSymbol(snapshot?.activeChain?.symbol);
-    if (!q || !activeSym || normalizeIndexSymbol(q.symbol) !== activeSym) return null;
+    if (!q || !activeSym || normalizeIndexSymbol(q.symbol) !== activeSym) {
+      selectedContractLevelsRef.current = null;
+      return null;
+    }
     const strikePrice = q.strikeSubCents / SUBCENTS_PER_DOLLAR;
-    if (!Number.isFinite(strikePrice) || strikePrice <= 0) return null;
+    if (!Number.isFinite(strikePrice) || strikePrice <= 0) {
+      selectedContractLevelsRef.current = null;
+      return null;
+    }
     const isBuySide = ticketAction === 'BTO' || ticketAction === 'BTC';
     const safeBid = q.bidSubCents > 0 ? roundToTick(q.bidSubCents, q.minTicks, 'down') : 0;
     const safeAsk = q.askSubCents > 0 ? roundToTick(q.askSubCents, q.minTicks, 'up') : 0;
@@ -3034,12 +3048,20 @@ export const App: React.FC = () => {
     const isCall = q.optionType === 'call';
     const rawBe = isCall ? strikePrice + premDollars : strikePrice - premDollars;
     const breakevenPrice = premDollars > 0 && rawBe > 0 ? rawBe : null;
-    return {
-      label: `${formatStrikeCompact(q.strikeSubCents)}${isCall ? 'C' : 'P'}`,
-      strikePrice,
-      breakevenPrice,
-      isCall,
-    };
+    const label = `${formatStrikeCompact(q.strikeSubCents)}${isCall ? 'C' : 'P'}`;
+    const prev = selectedContractLevelsRef.current;
+    if (
+      prev &&
+      prev.label === label &&
+      prev.strikePrice === strikePrice &&
+      prev.breakevenPrice === breakevenPrice &&
+      prev.isCall === isCall
+    ) {
+      return prev;
+    }
+    const next = { label, strikePrice, breakevenPrice, isCall };
+    selectedContractLevelsRef.current = next;
+    return next;
   }, [liveSelectedQuote, snapshot?.activeChain?.symbol, orderType, ticketAction, ticketLimitSubCents]);
 
   const ticketUnderlyingPriceSubCents = useMemo(() => {

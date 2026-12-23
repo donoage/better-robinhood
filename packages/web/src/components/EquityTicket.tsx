@@ -148,6 +148,7 @@ export const EquityTicket = React.memo(
   const [previewEval, setPreviewEval] = useState<GuardEvaluation | null>(null);
   const [showL2, setShowL2] = useState(false);
   const [l2Book, setL2Book] = useState<EquityPriceBookSnapshot | null>(null);
+  const [l2Loading, setL2Loading] = useState<boolean>(false);
   const userEditedMarketHoursRef = useRef<boolean>(false);
   const lastSessionSymRef = useRef<string | null>(null);
   const qtyBeforeEditRef = useRef<string>('10');
@@ -267,13 +268,17 @@ export const EquityTicket = React.memo(
     }
   }, [sym, spotSubCents, side, updateLimitPrice, updateStopPrice]);
 
-  // Fetch L2 book when expanded (pauses automatically when window/tab is hidden)
+  // Fetch L2 book when expanded (pauses automatically when window/tab is hidden or quotes frozen)
   useEffect(() => {
     setL2Book((prev) => (prev && prev.symbol.trim().toUpperCase() === sym ? prev : null));
-    if (!showL2 || !sym) return;
+    if (!showL2 || !sym || isFrozenQuotes) {
+      setL2Loading(false);
+      return;
+    }
     let alive = true;
     let inFlight = false;
     let activeController: AbortController | null = null;
+    setL2Loading(true);
 
     const load = async () => {
       if (!alive || inFlight) return;
@@ -286,11 +291,13 @@ export const EquityTicket = React.memo(
         const book = await cockpitApi.getEquityPriceBook(sym, controller.signal);
         if (alive && !controller.signal.aborted) {
           setL2Book(book);
+          setL2Loading(false);
         }
       } catch {
         // Non-fatal: L2 book may be unavailable for some tickers or aborted on symbol switch/unmount
         if (alive && !controller.signal.aborted) {
           setL2Book(null);
+          setL2Loading(false);
         }
       } finally {
         if (activeController === controller) {
@@ -314,7 +321,7 @@ export const EquityTicket = React.memo(
       document.removeEventListener('visibilitychange', onVis);
       activeController?.abort();
     };
-  }, [showL2, sym]);
+  }, [showL2, sym, isFrozenQuotes]);
 
   const activeAccountNumber = snapshot?.activeAccountNumber ?? '';
   const activeAccount = useMemo(
@@ -339,10 +346,12 @@ export const EquityTicket = React.memo(
     return Number.isFinite(n) && n > 0 ? Math.round(n * 100) : 0;
   }, [dollarText]);
 
+  const effectiveOrderType: EquityOrderType = sizingMode === 'dollars' ? 'market' : orderType;
+
   const effectiveRefPriceSub =
-    orderType === 'limit' || orderType === 'stop_limit'
+    effectiveOrderType === 'limit' || effectiveOrderType === 'stop_limit'
       ? limitPriceSubCents || spotSubCents
-      : orderType === 'stop'
+      : effectiveOrderType === 'stop'
         ? stopPriceSubCents || spotSubCents
         : side === 'buy'
           ? askSub || spotSubCents
@@ -364,7 +373,6 @@ export const EquityTicket = React.memo(
 
   const bpPct = eqBpCents > 0 && estNotionalCents > 0 ? (estNotionalCents / eqBpCents) * 100 : 0;
 
-  const effectiveOrderType: EquityOrderType = sizingMode === 'dollars' ? 'market' : orderType;
   const requiresLimitPrice = effectiveOrderType === 'limit' || effectiveOrderType === 'stop_limit';
   const requiresStopPrice = effectiveOrderType === 'stop' || effectiveOrderType === 'stop_limit';
   const missingRequiredPrice =
@@ -745,7 +753,7 @@ export const EquityTicket = React.memo(
               disabled={disabledByDollars}
               onClick={() => setOrderType(val)}
               className={`py-1 rounded text-2xs font-semibold transition-colors flex items-center justify-center gap-0.5 ${
-                orderType === val && !disabledByDollars
+                effectiveOrderType === val && !disabledByDollars
                   ? 'bg-[#202328] text-[#E8EAEE] border border-white/[0.14]'
                   : disabledByDollars
                     ? 'text-[#4B515C] cursor-not-allowed'
@@ -774,10 +782,7 @@ export const EquityTicket = React.memo(
             </button>
             <button
               type="button"
-              onClick={() => {
-                setSizingMode('dollars');
-                setOrderType('market');
-              }}
+              onClick={() => setSizingMode('dollars')}
               className={`px-2 py-0.5 rounded text-2xs font-semibold ${
                 sizingMode === 'dollars' ? 'bg-[#202328] text-[#E8EAEE]' : 'text-[#8F95A0]'
               }`}
@@ -1206,43 +1211,54 @@ export const EquityTicket = React.memo(
           {showL2 ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
         </button>
         {showL2 && (
-          <div className="px-2 pb-2 grid grid-cols-2 gap-2 font-mono-num text-2xs border-t border-white/[0.06] pt-1.5">
-            <div className="space-y-0.5">
-              <div className="text-[#26A69A] font-semibold">BIDS</div>
-              {(activeL2Book?.bids ?? []).slice(0, 5).map((lvl, idx) => (
-                <button
-                  key={`b-${idx}`}
-                  type="button"
-                  onClick={() => {
-                    setSizingMode('shares');
-                    setOrderType('limit');
-                    updateLimitPrice(lvl.priceSubCents);
-                  }}
-                  className="w-full flex justify-between hover:bg-white/[0.05] px-1 rounded"
-                >
-                  <span className="text-[#33B8AB]">{formatSubCentsDisplay(lvl.priceSubCents)}</span>
-                  <span className="text-[#8F95A0]">{lvl.quantity}</span>
-                </button>
-              ))}
-            </div>
-            <div className="space-y-0.5">
-              <div className="text-[#D1594D] font-semibold">ASKS</div>
-              {(activeL2Book?.asks ?? []).slice(0, 5).map((lvl, idx) => (
-                <button
-                  key={`a-${idx}`}
-                  type="button"
-                  onClick={() => {
-                    setSizingMode('shares');
-                    setOrderType('limit');
-                    updateLimitPrice(lvl.priceSubCents);
-                  }}
-                  className="w-full flex justify-between hover:bg-white/[0.05] px-1 rounded"
-                >
-                  <span className="text-[#E06D61]">{formatSubCentsDisplay(lvl.priceSubCents)}</span>
-                  <span className="text-[#8F95A0]">{lvl.quantity}</span>
-                </button>
-              ))}
-            </div>
+          <div className="px-2 pb-2 font-mono-num text-2xs border-t border-white/[0.06] pt-1.5">
+            {l2Loading && !activeL2Book ? (
+              <div className="text-center py-2 text-[#8F95A0]">Loading {sym} L2 book…</div>
+            ) : !activeL2Book ||
+              (activeL2Book.bids.length === 0 && activeL2Book.asks.length === 0) ? (
+              <div className="text-center py-2 text-[#8F95A0]">
+                No Level 2 depth available for {sym}
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-2">
+                <div className="space-y-0.5">
+                  <div className="text-[#26A69A] font-semibold">BIDS</div>
+                  {activeL2Book.bids.slice(0, 5).map((lvl, idx) => (
+                    <button
+                      key={`b-${idx}`}
+                      type="button"
+                      onClick={() => {
+                        setSizingMode('shares');
+                        setOrderType('limit');
+                        updateLimitPrice(lvl.priceSubCents);
+                      }}
+                      className="w-full flex justify-between hover:bg-white/[0.05] px-1 rounded"
+                    >
+                      <span className="text-[#33B8AB]">{formatSubCentsDisplay(lvl.priceSubCents)}</span>
+                      <span className="text-[#8F95A0]">{lvl.quantity}</span>
+                    </button>
+                  ))}
+                </div>
+                <div className="space-y-0.5">
+                  <div className="text-[#D1594D] font-semibold">ASKS</div>
+                  {activeL2Book.asks.slice(0, 5).map((lvl, idx) => (
+                    <button
+                      key={`a-${idx}`}
+                      type="button"
+                      onClick={() => {
+                        setSizingMode('shares');
+                        setOrderType('limit');
+                        updateLimitPrice(lvl.priceSubCents);
+                      }}
+                      className="w-full flex justify-between hover:bg-white/[0.05] px-1 rounded"
+                    >
+                      <span className="text-[#E06D61]">{formatSubCentsDisplay(lvl.priceSubCents)}</span>
+                      <span className="text-[#8F95A0]">{lvl.quantity}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

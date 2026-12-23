@@ -355,7 +355,9 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
     const chartSyncAboveTick = quote?.minTicks.aboveTickSubCents ?? 100;
     const chartSyncCutoff = quote?.minTicks.cutoffPriceSubCents ?? 0;
     useEffect(() => {
+      let lastSnappedPrice = -1;
       const clearHighlight = () => {
+        lastSnappedPrice = -1;
         if (domChartHoverRowRef.current) {
           domChartHoverRowRef.current.removeAttribute('data-chart-hover');
           domChartHoverRowRef.current = null;
@@ -410,6 +412,8 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
             targetRowPrice = roundToTick(ev.priceSubCents, EQUITY_MIN_TICKS, 'nearest');
           }
         }
+        if (targetRowPrice === lastSnappedPrice) return;
+        lastSnappedPrice = targetRowPrice;
         const rowEl = scroller.querySelector<HTMLElement>(`[data-dom-row-price="${targetRowPrice}"]`);
         if (rowEl === domChartHoverRowRef.current) return;
         clearHighlight();
@@ -839,7 +843,8 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       .trim()
       .toUpperCase();
 
-    // Sorted L2 book & imbalance telemetry (available in BOTH option L2 Book tab and equity Depth tab)
+    // Sorted L2 book & imbalance telemetry (gated so option-mode AT/Greeks pods skip sorting)
+    const needsEquityBook = mode === 'equity' || mainView === 'L2';
     const {
       sortedEquityBids,
       sortedEquityAsks,
@@ -848,8 +853,18 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       l2TotalAskQty,
       l2BidImbalancePct,
     } = useMemo(() => {
-      const rawBids = (matchedEquityBook?.bids ?? []).filter((b) => b.priceSubCents > 0);
-      const rawAsks = (matchedEquityBook?.asks ?? []).filter((a) => a.priceSubCents > 0);
+      if (!needsEquityBook || !matchedEquityBook) {
+        return {
+          sortedEquityBids: [] as EquityPriceBookSnapshot['bids'],
+          sortedEquityAsks: [] as EquityPriceBookSnapshot['asks'],
+          l2MaxDepthQty: 1,
+          l2TotalBidQty: 0,
+          l2TotalAskQty: 0,
+          l2BidImbalancePct: 50,
+        };
+      }
+      const rawBids = (matchedEquityBook.bids ?? []).filter((b) => b.priceSubCents > 0);
+      const rawAsks = (matchedEquityBook.asks ?? []).filter((a) => a.priceSubCents > 0);
       const descBids = [...rawBids]
         .sort((a, b) => b.priceSubCents - a.priceSubCents)
         .slice(0, EQUITY_L2_MAX_LEVELS);
@@ -877,7 +892,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         l2TotalAskQty: totalAsk,
         l2BidImbalancePct: bidPct,
       };
-    }, [matchedEquityBook]);
+    }, [needsEquityBook, matchedEquityBook]);
 
     // Equity L2 best bid/ask and ladder rows
     const equityBestBid = useMemo(() => {
@@ -1945,6 +1960,23 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
             return;
           }
           const condition = position.positionType === 'long' ? 'LTE' : 'GTE';
+          const liveMarkSub = roundedMarkSubCents > 0 ? roundedMarkSubCents : quote.markSubCents;
+          if (liveMarkSub > 0) {
+            if (condition === 'LTE' && rowPriceSubCents >= liveMarkSub) {
+              flashStatus(
+                'warn',
+                `Stop must be below mark ($${formatSubCentsPlain(liveMarkSub)})`,
+              );
+              return;
+            }
+            if (condition === 'GTE' && rowPriceSubCents <= liveMarkSub) {
+              flashStatus(
+                'warn',
+                `Stop must be above mark ($${formatSubCentsPlain(liveMarkSub)})`,
+              );
+              return;
+            }
+          }
           const req: CreatePriceTriggerRequest = {
             accountNumber: activeAccountNumber,
             optionId: quote.optionId,

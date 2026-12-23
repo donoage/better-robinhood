@@ -312,7 +312,9 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     const chartSyncAboveTick = quote?.minTicks.aboveTickSubCents ?? 100;
     const chartSyncCutoff = quote?.minTicks.cutoffPriceSubCents ?? 0;
     useEffect(() => {
+      let lastSnappedPrice = -1;
       const clearHighlight = () => {
+        lastSnappedPrice = -1;
         if (chartHighlightedRowRef.current) {
           chartHighlightedRowRef.current.removeAttribute('data-chart-hover');
           chartHighlightedRowRef.current = null;
@@ -334,6 +336,8 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
           return;
         }
         const snapped = roundToTick(ev.priceSubCents, tickSpec, 'nearest');
+        if (snapped === lastSnappedPrice) return;
+        lastSnappedPrice = snapped;
         const scroller = ladderScrollRef.current;
         if (!scroller) {
           clearHighlight();

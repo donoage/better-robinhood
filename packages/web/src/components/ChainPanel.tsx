@@ -754,22 +754,6 @@ export const ChainPanel = React.memo<ChainPanelProps>(
           )}
         </div>
 
-        {/* Subtle Progress Shimmer Rail Directly Under Toolbar Header During Chain Fetch */}
-        {isChainLoading && (
-          <div
-            aria-hidden="true"
-            className="shrink-0 h-[2px] w-full overflow-hidden bg-white/[0.06]"
-          >
-            <div
-              className={`h-full w-full animate-pulse ${
-                isStaleTransition
-                  ? 'bg-gradient-to-r from-transparent via-[#D4A14B]/85 to-transparent'
-                  : 'bg-gradient-to-r from-transparent via-[#E8EAEE]/70 to-transparent'
-              }`}
-            />
-          </div>
-        )}
-
         {/* Thin Gold DIRECT LADDER FIRE Warning Rail when Active */}
         {effectiveDirectFire && (
           <div className="shrink-0 h-5 px-3 bg-[#D4A14B]/[0.12] border-b border-[#D4A14B]/35 flex items-center justify-between gap-2 text-compact font-mono-num text-[#D4A14B]">

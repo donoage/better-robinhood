@@ -2,6 +2,11 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.18] — 2026-12-23
+
+- Polish UI/UX and execution ergonomics across Desk and ToS Grid: validate `Shift+Click` DOM stop triggers against live mark before staging, guard Close-mode `All 0` quantity chip when zero contracts are available, prevent `Escape` during Workspace Preset inline rename from closing the popover, fix `PortfolioGreeksFooter` false empty state on non-tradable equities, remove duplicate in-flow Chain shimmer CLS, add `EquityTicket` L2 loading/empty states + freeze-aware polling + `Dollars ($)` ref-price/button sync, and anchor `ToastStack` below TopBar/banners while staying above modals (`z-[60]`).
+- Improve 60–120Hz UI smoothness and backend efficiency: deduplicate Chart ↔ Ladder hover `querySelector` per price tick, add scoped `clearChartHover`/`clearLadderHover` helpers, gate `TosActiveTraderCell` L2 sorting when hidden, stabilize `selectedContractLevels` & `selectedPositionQuote` memoization, wrap `DesktopUpdateBanner` in `React.memo`, remove universal Paper scrollbar selector & always-on root transitions, gate production sourcemaps behind `VITE_SOURCEMAP=true`, filter `buildSnapshot()` `underlyingQuotes` to active symbols, add WebSocket `ping`/`pong` dead-client reaping, and add bounded `audit_events` retention pruning + `PRAGMA optimize` in SQLite.
+
 ## [0.2.17] — 2026-12-23
 
 - Fix desktop auto-updater crash (`Cannot set properties of undefined (setting 'autoDownload')`) by resolving `electron-updater`'s CommonJS default export under ESM dynamic import, parallelize local BFF boot with window creation, defer background update checks, add window crash/reopen recovery, and remove artificial BootSplash lockout.

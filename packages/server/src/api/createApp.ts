@@ -571,13 +571,30 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       (prev?.quoteUpdatedAtMs ?? 0) > 0 &&
       (incoming.quoteUpdatedAtMs ?? 0) > 0 &&
       prev?.quoteUpdatedAtMs! > incoming.quoteUpdatedAtMs!;
+    const isOlderOvernightBarRegression =
+      Boolean(prev?.overnightMarkOnly) &&
+      !prev?.overnightStaleRth &&
+      Boolean(incoming.overnightMarkOnly) &&
+      !incoming.overnightStaleRth &&
+      (prev?.quoteUpdatedAtMs ?? 0) > 0 &&
+      (incoming.quoteUpdatedAtMs ?? 0) > 0 &&
+      prev?.quoteUpdatedAtMs! > incoming.quoteUpdatedAtMs!;
 
-    if (isStaleRthRegression && prev) {
-      // Never clobber a fresher 24/5 overnight mark with a 7-hour-old RTH close quote on transient
-      // historicals failure or >10-ID batch overflow; do not advance prev.quoteAsOfMs so staleness
+    const isNewerOvernightBar =
+      Boolean(prev?.overnightMarkOnly) &&
+      !prev?.overnightStaleRth &&
+      Boolean(incoming.overnightMarkOnly) &&
+      !incoming.overnightStaleRth &&
+      (prev?.quoteUpdatedAtMs ?? 0) > 0 &&
+      (incoming.quoteUpdatedAtMs ?? 0) > 0 &&
+      incoming.quoteUpdatedAtMs! > prev?.quoteUpdatedAtMs!;
+
+    if ((isStaleRthRegression || isOlderOvernightBarRegression) && prev) {
+      // Never clobber a fresher 24/5 overnight mark with a 7-hour-old RTH close quote or an older
+      // overnight bar on transient historicals failure; do not advance prev.quoteAsOfMs so staleness
       // guards still trip if overnight marks stop updating.
       result = prev;
-    } else if (prev && prev.quoteAsOfMs > incoming.quoteAsOfMs) {
+    } else if (prev && prev.quoteAsOfMs > incoming.quoteAsOfMs && !isNewerOvernightBar) {
       const sameEtDay =
         getEasternParts(prev.quoteAsOfMs).dateStr === getEasternParts(incoming.quoteAsOfMs).dateStr;
       result =
@@ -3423,7 +3440,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       const hasWorking = brokerOrders.some((o) =>
         WORKING_ORDER_STATE_SET.has(o.state.toLowerCase()),
       );
-      const ordersCadenceMs = hasWorking ? 2_500 : 5_000;
+      const ordersCadenceMs = hasWorking ? 2_500 : 8_000;
       const acct = activeAccountNumber;
       if (acct && !accountOrdersPollInFlight && now - lastOrdersPositionsPollMs >= ordersCadenceMs) {
         lastOrdersPositionsPollMs = now;
@@ -3554,6 +3571,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
    * - In-flight guarded and skipped whenever an urgent trading saga or rate-limit cooldown is active.
    */
   let triggerTickInFlight = false;
+  const lastFastUiOptionAttemptMs = new Map<string, number>();
   async function runFastTriggerQuoteTick(): Promise<void> {
     if (
       triggerTickInFlight ||
@@ -3653,8 +3671,6 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         }
       }
     }
-    const rthSymbols = [...liveSymbolSet];
-
     const rthOptionIdSet = new Set<string>();
     for (const optId of armedWarmOptionIds) {
       if (rthOptionIdSet.size >= 50) break;
@@ -3675,34 +3691,95 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     if (
       wsClients.size > 0 &&
       !rateGovernor.isUrgentSagaActive() &&
-      focusedOptionIds.length > 0 &&
       rateGovernor.getAvailableTotalTokens() >= 3.5
     ) {
+      // Pin focused contracts + ALL live held option positions (up to 25 held) into the 500ms
+      // interactive fast tick so Holdings P&L / Market Value & Order Blade update sub-second in RTH
+      // (and every ~1.5s in Cboe GTH) without waiting behind the background chain/account lane.
+      const uiPriorityOptionIds: string[] = [];
+      const seenUiPriority = new Set<string>();
       for (const fId of focusedOptionIds) {
+        if (!seenUiPriority.has(fId)) {
+          seenUiPriority.add(fId);
+          uiPriorityOptionIds.push(fId);
+        }
+      }
+      let addedHeld = 0;
+      if (accountLoaded) {
+        for (const pos of optionPositions) {
+          if (!pos.optionId || seenUiPriority.has(pos.optionId)) continue;
+          if (addedHeld >= 25) break;
+          seenUiPriority.add(pos.optionId);
+          uiPriorityOptionIds.push(pos.optionId);
+          addedHeld += 1;
+        }
+      }
+
+      for (const optId of uiPriorityOptionIds) {
         if (rthOptionIdSet.size >= 50) break;
-        const { q, sym, exp, settle } = resolveContractMeta(fId);
+        const { q, sym, exp, settle } = resolveContractMeta(optId);
         const st = getMarketSessionStatus(nowMs, sym, exp, settle).state;
-        const minFocusedAgeMs = st === 'EXTENDED_CURB' || q?.overnightMarkOnly ? 4_500 : 350;
-        if (!q || nowMs - q.quoteAsOfMs >= minFocusedAgeMs) {
-          const isFocusedLive =
+        const isLiveGth = st === 'EXTENDED_CURB' && isGthCurbEligibleSymbol(sym);
+        const minUiAgeMs = st === 'EXTENDED_CURB' || q?.overnightMarkOnly ? 1_500 : 350;
+        const lastFreshOrAttemptMs = Math.max(
+          q?.quoteAsOfMs ?? 0,
+          lastFastUiOptionAttemptMs.get(optId) ?? 0,
+        );
+        if (nowMs - lastFreshOrAttemptMs >= minUiAgeMs) {
+          const isContractLive =
             ignoreClosed ||
             st === 'REGULAR_OPEN' ||
             st === 'EARLY_CLOSE_SOON' ||
-            (st === 'EXTENDED_CURB' && isGthCurbEligibleSymbol(sym));
-          if (isFocusedLive) {
-            rthOptionIdSet.add(fId);
+            isLiveGth;
+          if (isContractLive) {
+            rthOptionIdSet.add(optId);
+            lastFastUiOptionAttemptMs.delete(optId);
+            if (lastFastUiOptionAttemptMs.size >= 128) {
+              const oldest = lastFastUiOptionAttemptMs.keys().next().value;
+              if (oldest !== undefined) lastFastUiOptionAttemptMs.delete(oldest);
+            }
+            lastFastUiOptionAttemptMs.set(optId, nowMs);
           }
         }
       }
     }
 
+    const rthSymbols = [...liveSymbolSet];
     const rthOptionIds = [...rthOptionIdSet];
     if (rthSymbols.length === 0 && rthOptionIds.length === 0) return;
+
+    // Fast 1-RTT GTH path: contracts already confirmed as live `overnightMarkOnly` during EXTENDED_CURB
+    // refresh straight from `get_option_historicals` without wasting a frozen `get_option_quotes` RTT.
+    // Standard background ticks continue polling `get_option_quotes` to pick up live NBBO at 09:30 ET open.
+    const directOvernightQuotes: OptionContractQuote[] = [];
+    const standardOptionIds: string[] = [];
+    const canDirectOvernight =
+      !ignoreClosed &&
+      typeof mcpClient.hasTool === 'function' &&
+      mcpClient.hasTool('get_option_historicals') &&
+      typeof mcpClient.refreshOvernightIndexOptionMarks === 'function';
+    for (const optId of rthOptionIds.slice(0, 50)) {
+      const { q, sym, exp, settle } = resolveContractMeta(optId);
+      const st = getMarketSessionStatus(nowMs, sym, exp, settle).state;
+      if (
+        canDirectOvernight &&
+        q &&
+        q.overnightMarkOnly === true &&
+        !q.overnightStaleRth &&
+        (q.quoteUpdatedAtMs ?? 0) > 0 &&
+        st === 'EXTENDED_CURB' &&
+        isGthCurbEligibleSymbol(sym)
+      ) {
+        directOvernightQuotes.push(q);
+      } else {
+        standardOptionIds.push(optId);
+      }
+    }
 
     triggerTickInFlight = true;
     const startEpoch = authSessionEpoch;
     try {
-      const [eqQuotesRes, optQuotesRes] = await Promise.allSettled([
+      const [eqQuotesRes, stdOptQuotesRes, directOvernightRes] = await Promise.allSettled([
         rthSymbols.length > 0
           ? mcpClient.getEquityQuotes(
               rthSymbols.slice(0, 20),
@@ -3710,13 +3787,20 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
               shutdownAbortController.signal,
             )
           : Promise.resolve(null),
-        rthOptionIds.length > 0
+        standardOptionIds.length > 0
           ? mcpClient.getOptionQuotes(
-              rthOptionIds.slice(0, 50),
+              standardOptionIds,
               RequestLane.INTERACTIVE,
               instrumentCache,
               shutdownAbortController.signal,
               50,
+            )
+          : Promise.resolve(null),
+        directOvernightQuotes.length > 0
+          ? mcpClient.refreshOvernightIndexOptionMarks(
+              directOvernightQuotes,
+              RequestLane.INTERACTIVE,
+              shutdownAbortController.signal,
             )
           : Promise.resolve(null),
       ]);
@@ -3729,9 +3813,17 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       let deltaTouchedOptionPositions = false;
       let deltaTouchedEquityPositions = false;
 
-      if (optQuotesRes.status === 'fulfilled' && optQuotesRes.value && optQuotesRes.value.size > 0) {
+      const combinedOptQuotes = new Map<string, OptionContractQuote>();
+      if (stdOptQuotesRes.status === 'fulfilled' && stdOptQuotesRes.value) {
+        for (const [k, v] of stdOptQuotesRes.value.entries()) combinedOptQuotes.set(k, v);
+      }
+      if (directOvernightRes.status === 'fulfilled' && directOvernightRes.value) {
+        for (const [k, v] of directOvernightRes.value.entries()) combinedOptQuotes.set(k, v);
+      }
+
+      if (combinedOptQuotes.size > 0) {
         const changedFreshQuotes = new Map<string, OptionContractQuote>();
-        for (const q of optQuotesRes.value.values()) {
+        for (const q of combinedOptQuotes.values()) {
           const mergedQuote = upsertQuoteRaceSafe(q);
           const prevPublished = lastPublishedOptionQuotes.get(mergedQuote.optionId);
           if (!isOptionQuoteDataEqual(prevPublished, mergedQuote)) {

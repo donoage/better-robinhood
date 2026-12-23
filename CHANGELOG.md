@@ -2,6 +2,13 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.27] — 2026-12-23
+
+- **Sub-second Holdings & Live Pricing Updates:**
+  - Promote all live held option positions (up to 25 held contracts alongside focused contracts and armed triggers) into the 500ms interactive fast-quote tick (`runFastTriggerQuoteTick`, `RequestLane.INTERACTIVE`), so Holdings P&L, Market Value, and live marks update in ~500ms during RTH instead of queuing behind 50-contract background chain sweeps and account polls.
+  - Add a direct 1-RTT Cboe GTH overnight mark refresh (`OfficialRobinhoodMcpClient.refreshOvernightIndexOptionMarks`) with a `1.5s` interactive TTL (down from `5.0s` / `4.5s`) that skips the redundant frozen `get_option_quotes` round-trip during `EXTENDED_CURB` while preserving background NBBO polling for seamless `09:30 ET` RTH transitions, strict bar-timestamp monotonicity (`upsertQuoteRaceSafe`), cache-poisoning protection, and per-contract failure cooldowns.
+  - Relax idle (no working orders) background orders/positions/portfolio polling from `5s` to `8s` (keeping `2.5s` whenever working orders exist) to free ~38% of background token-bucket capacity for chain and watchlist quote ticks.
+
 ## [0.2.26] — 2026-12-23
 
 - Harden `confirmSafeTwoStepClick` in `tests/e2e/cockpit.spec.ts` so fast Holdings row unmounts after Flatten (once the confirmation click has been dispatched) do not trip `not.toContainText` waiting on a detached locator, while still failing fast on unclicked remounts or pointer-intercepted clicks.

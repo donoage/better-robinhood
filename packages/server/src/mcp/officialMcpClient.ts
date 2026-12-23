@@ -2140,15 +2140,254 @@ export class OfficialRobinhoodMcpClient {
     { markSubCents: number; barTsMs: number; fetchedAtMs: number }
   >();
   private static readonly OVERNIGHT_MARK_TTL_MS = 5_000;
+  private static readonly OVERNIGHT_INTERACTIVE_MARK_TTL_MS = 1_500;
   private static readonly STALE_RTH_QUOTE_AGE_MS = 5 * 60_000;
   private static readonly MAX_OVERNIGHT_MARK_CACHE = 200;
+
+  private extractOvernightMarksFromResults(
+    results: readonly unknown[],
+    minBarTsById: ReadonlyMap<string, number>,
+    nowMs: number,
+    strictGreater: boolean,
+  ): Map<string, { markSubCents: number; barTsMs: number }> {
+    const liveById = new Map<string, { markSubCents: number; barTsMs: number }>();
+    for (const item of results) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const oid = extractOptionId(rec);
+      if (!oid) continue;
+      const bars = Array.isArray(rec['bars'])
+        ? rec['bars']
+        : Array.isArray(rec['data_points'])
+          ? rec['data_points']
+          : [];
+      const floorTsMs = minBarTsById.get(oid) ?? 0;
+      let bestTsMs = 0;
+      let bestCloseSubCents = 0;
+      let fallbackTsMs = 0;
+      let fallbackCloseSubCents = 0;
+      for (const rawBar of bars) {
+        if (!rawBar || typeof rawBar !== 'object') continue;
+        const b = rawBar as Record<string, unknown>;
+        const tsMs = toTimestampMs(b['begins_at'] ?? b['timestamp'], 0);
+        const closeSubCents = Math.abs(
+          tryParseDecimalToSubCents(
+            (b['close_price'] ?? b['close'] ?? b['mark_price'] ?? 0) as string | number,
+            0,
+          ),
+        );
+        const passesFloor = strictGreater ? tsMs > floorTsMs : tsMs >= floorTsMs;
+        if (tsMs <= 0 || closeSubCents <= 0 || !passesFloor) continue;
+        if (b['interpolated'] === true) {
+          const barSession = String(b['session'] ?? '').trim().toLowerCase();
+          const isExtendedSession =
+            barSession === 'overnight' ||
+            barSession === 'extended' ||
+            barSession === 'curb' ||
+            barSession === 'extended_hours' ||
+            barSession === 'after_hours' ||
+            barSession === 'pre_market';
+          const isWithinWindow = nowMs - tsMs <= 30 * 60_000 && tsMs <= nowMs + 60_000;
+          if (isExtendedSession && isWithinWindow && tsMs >= fallbackTsMs) {
+            fallbackTsMs = tsMs;
+            fallbackCloseSubCents = closeSubCents;
+          }
+          continue;
+        }
+        if (tsMs >= bestTsMs) {
+          bestTsMs = tsMs;
+          bestCloseSubCents = closeSubCents;
+        }
+      }
+      const chosenCloseSubCents = bestCloseSubCents > 0 ? bestCloseSubCents : fallbackCloseSubCents;
+      const chosenTsMs = bestCloseSubCents > 0 ? bestTsMs : fallbackTsMs;
+      if (chosenCloseSubCents > 0 && chosenTsMs > 0) {
+        liveById.set(oid, { markSubCents: chosenCloseSubCents, barTsMs: chosenTsMs });
+      }
+    }
+    return liveById;
+  }
+
+  private setOvernightOptionMarkCache(
+    optionId: string,
+    markSubCents: number,
+    barTsMs: number,
+    fetchedAtMs: number,
+  ): void {
+    const existing = this.overnightOptionMarkCache.get(optionId);
+    if (
+      existing &&
+      existing.markSubCents > 0 &&
+      fetchedAtMs - existing.barTsMs <= 30 * 60_000 &&
+      (markSubCents <= 0 || existing.barTsMs > barTsMs)
+    ) {
+      // Never poison or regress a still-valid cached overnight mark with an older or transient empty bar
+      this.overnightOptionMarkCache.delete(optionId);
+      this.overnightOptionMarkCache.set(optionId, { ...existing, fetchedAtMs });
+      return;
+    }
+    this.overnightOptionMarkCache.delete(optionId);
+    if (this.overnightOptionMarkCache.size >= OfficialRobinhoodMcpClient.MAX_OVERNIGHT_MARK_CACHE) {
+      const oldestKey = this.overnightOptionMarkCache.keys().next().value;
+      if (oldestKey !== undefined) this.overnightOptionMarkCache.delete(oldestKey);
+    }
+    this.overnightOptionMarkCache.set(optionId, {
+      markSubCents,
+      barTsMs,
+      fetchedAtMs,
+    });
+  }
+
+  /**
+   * Direct 1-RTT overnight mark refresh for already-identified GTH index options (`overnightMarkOnly`).
+   * Skips the redundant frozen `get_option_quotes` round-trip during `EXTENDED_CURB` so held/focused
+   * contracts refresh in 1 MCP call at ~1.5s cadence while background ticks still poll `get_option_quotes`
+   * to detect seamless transition back to live NBBO at 09:30 ET RTH open.
+   */
+  async refreshOvernightIndexOptionMarks(
+    baseQuotes: readonly OptionContractQuote[],
+    lane: RequestLane = RequestLane.INTERACTIVE,
+    signal?: AbortSignal,
+  ): Promise<Map<string, OptionContractQuote>> {
+    const out = new Map<string, OptionContractQuote>();
+    if (baseQuotes.length === 0 || signal?.aborted || !this.toolSchemasByName.has('get_option_historicals')) {
+      return out;
+    }
+
+    const startNowMs = this.clock.now();
+    const effectiveTtlMs =
+      lane === RequestLane.BACKGROUND
+        ? OfficialRobinhoodMcpClient.OVERNIGHT_MARK_TTL_MS
+        : OfficialRobinhoodMcpClient.OVERNIGHT_INTERACTIVE_MARK_TTL_MS;
+
+    const byId = new Map<string, OptionContractQuote>();
+    const toFetchIds: string[] = [];
+
+    for (const base of baseQuotes) {
+      if (!base.optionId || byId.has(base.optionId)) continue;
+      if (!isGthCurbEligibleSymbol(base.symbol)) continue;
+      const session = getMarketSessionStatus(
+        startNowMs,
+        base.symbol,
+        base.expirationDate,
+        base.settleOnOpen,
+      );
+      if (session.state !== 'EXTENDED_CURB') continue;
+      byId.set(base.optionId, base);
+
+      const cached = this.overnightOptionMarkCache.get(base.optionId);
+      if (cached && startNowMs - cached.fetchedAtMs < effectiveTtlMs) {
+        if (cached.markSubCents > 0 && cached.barTsMs >= (base.quoteUpdatedAtMs ?? 0)) {
+          const updated: OptionContractQuote = {
+            ...base,
+            markSubCents: cached.markSubCents,
+            lastTradeSubCents: cached.markSubCents,
+            bidSubCents: 0,
+            askSubCents: 0,
+            bidSize: null,
+            askSize: null,
+            highFillRateBuySubCents: null,
+            highFillRateSellSubCents: null,
+            quoteAsOfMs: startNowMs,
+            quoteUpdatedAtMs: cached.barTsMs,
+            overnightMarkOnly: true,
+          };
+          delete updated.overnightStaleRth;
+          out.set(base.optionId, updated);
+        }
+      } else if (toFetchIds.length < 50) {
+        toFetchIds.push(base.optionId);
+      }
+    }
+
+    if (toFetchIds.length === 0) return out;
+
+    const startTimeIso = new Date(startNowMs - 30 * 60_000).toISOString();
+    const chunks: string[][] = [];
+    for (let i = 0; i < toFetchIds.length; i += 25) {
+      chunks.push(toFetchIds.slice(i, i + 25));
+    }
+    const settledChunks = await Promise.allSettled(
+      chunks.map(async (chunk) => {
+        const sortedKey = [...chunk].sort().join(',');
+        const raw = await this.callToolRaw(
+          'get_option_historicals',
+          this.filterArgsBySchema('get_option_historicals', {
+            instrument_ids: chunk,
+            interval: '15second',
+            bounds: '24_5',
+            start_time: startTimeIso,
+          }),
+          {
+            lane,
+            coalesceKey: `get_option_historicals:gth:${sortedKey}`,
+            idempotent: true,
+            signal,
+          },
+        );
+        return { chunk, items: extractArray(raw, ['results', 'historicals', 'data']) };
+      }),
+    );
+    if (signal?.aborted) return out;
+
+    const succeededIds: string[] = [];
+    const rawItems: unknown[] = [];
+    for (const res of settledChunks) {
+      if (res.status === 'rejected') {
+        if (res.reason instanceof AbortError) throw res.reason;
+        continue;
+      }
+      succeededIds.push(...res.value.chunk);
+      rawItems.push(...res.value.items);
+    }
+    if (succeededIds.length === 0) return out;
+
+    const completedAtMs = this.clock.now();
+    const minBarTsById = new Map<string, number>();
+    for (const oid of succeededIds) {
+      minBarTsById.set(oid, byId.get(oid)?.quoteUpdatedAtMs ?? 0);
+    }
+    const liveById = this.extractOvernightMarksFromResults(
+      rawItems,
+      minBarTsById,
+      completedAtMs,
+      false,
+    );
+
+    for (const oid of succeededIds) {
+      const base = byId.get(oid);
+      if (!base) continue;
+      const hit = liveById.get(oid) ?? { markSubCents: 0, barTsMs: 0 };
+      this.setOvernightOptionMarkCache(oid, hit.markSubCents, hit.barTsMs, completedAtMs);
+      if (hit.markSubCents > 0 && hit.barTsMs >= (base.quoteUpdatedAtMs ?? 0)) {
+        const updated: OptionContractQuote = {
+          ...base,
+          markSubCents: hit.markSubCents,
+          lastTradeSubCents: hit.markSubCents,
+          bidSubCents: 0,
+          askSubCents: 0,
+          bidSize: null,
+          askSize: null,
+          highFillRateBuySubCents: null,
+          highFillRateSellSubCents: null,
+          quoteAsOfMs: completedAtMs,
+          quoteUpdatedAtMs: hit.barTsMs,
+          overnightMarkOnly: true,
+        };
+        delete updated.overnightStaleRth;
+        out.set(oid, updated);
+      }
+    }
+
+    return out;
+  }
 
   /**
    * Robinhood MCP's `get_option_quotes` freezes `bid_price` / `ask_price` / `mark_price` at the
    * 16:15 ET RTH close (`updated_at`) during Cboe GTH overnight (`EXTENDED_CURB`) for index options
    * like SPX / SPXW, whereas `get_option_historicals(bounds='24_5', interval='15second')` streams
    * live 15-second overnight marks. When an index quote is genuinely stale during `EXTENDED_CURB`,
-   * enrich up to 25 prioritized contracts (held/focused/armed sit at the front of the batch) with
+   * enrich up to 50 prioritized contracts (held/focused/armed sit at the front of the batch) with
    * their latest 24/5 overnight mark (preferring non-interpolated bars over a 30-minute window,
    * falling back to interpolated bars strictly newer than the frozen RTH close when quiet OTM
    * strikes have no non-interpolated prints) and clear stale RTH NBBO / high-fill anchors.
@@ -2162,6 +2401,10 @@ export class OfficialRobinhoodMcpClient {
     if (quotes.size === 0 || signal?.aborted) return;
 
     const nowMs = this.clock.now();
+    const effectiveOvernightTtlMs =
+      lane === RequestLane.BACKGROUND
+        ? OfficialRobinhoodMcpClient.OVERNIGHT_MARK_TTL_MS
+        : OfficialRobinhoodMcpClient.OVERNIGHT_INTERACTIVE_MARK_TTL_MS;
     const staleCandidates: OptionContractQuote[] = [];
     const toFetchIds: string[] = [];
 
@@ -2234,13 +2477,13 @@ export class OfficialRobinhoodMcpClient {
       if (session.state !== 'EXTENDED_CURB') continue;
 
       // Unconditionally clear stale RTH NBBO and mark as unenriched overnight stale RTH FIRST
-      // so contracts past the 25-ID cap or failed historical fetches never leak stale RTH quotes.
+      // so contracts past the 50-ID cap or failed historical fetches never leak stale RTH quotes.
       const markedStale = markUnenrichedStaleRth(quote);
       quotes.set(quote.optionId, markedStale);
       staleCandidates.push(markedStale);
 
       const cached = this.overnightOptionMarkCache.get(quote.optionId);
-      if (cached && nowMs - cached.fetchedAtMs < OfficialRobinhoodMcpClient.OVERNIGHT_MARK_TTL_MS) {
+      if (cached && nowMs - cached.fetchedAtMs < effectiveOvernightTtlMs) {
         applyOvernightMark(markedStale, cached.markSubCents, cached.barTsMs);
       } else if (canFetchHistoricals && toFetchIds.length < 50) {
         toFetchIds.push(quote.optionId);
@@ -2278,75 +2521,20 @@ export class OfficialRobinhoodMcpClient {
       );
       if (signal?.aborted) return;
 
-      const results = chunkResults.flat();
-      const liveById = new Map<string, { markSubCents: number; barTsMs: number }>();
-
-      for (const item of results) {
-        if (!item || typeof item !== 'object') continue;
-        const rec = item as Record<string, unknown>;
-        const oid = extractOptionId(rec);
-        if (!oid) continue;
-        const bars = Array.isArray(rec['bars'])
-          ? rec['bars']
-          : Array.isArray(rec['data_points'])
-            ? rec['data_points']
-            : [];
-        const origQuoteUpdatedAtMs = quotes.get(oid)?.quoteUpdatedAtMs ?? 0;
-        let bestTsMs = 0;
-        let bestCloseSubCents = 0;
-        let fallbackTsMs = 0;
-        let fallbackCloseSubCents = 0;
-        for (const rawBar of bars) {
-          if (!rawBar || typeof rawBar !== 'object') continue;
-          const b = rawBar as Record<string, unknown>;
-          const tsMs = toTimestampMs(b['begins_at'] ?? b['timestamp'], 0);
-          const closeSubCents = Math.abs(
-            tryParseDecimalToSubCents(
-              (b['close_price'] ?? b['close'] ?? b['mark_price'] ?? 0) as string | number,
-              0,
-            ),
-          );
-          if (tsMs <= 0 || closeSubCents <= 0 || tsMs <= origQuoteUpdatedAtMs) continue;
-          if (b['interpolated'] === true) {
-            const barSession = String(b['session'] ?? '').trim().toLowerCase();
-            const isExtendedSession =
-              barSession === 'overnight' ||
-              barSession === 'extended' ||
-              barSession === 'curb' ||
-              barSession === 'extended_hours' ||
-              barSession === 'after_hours' ||
-              barSession === 'pre_market';
-            const isWithinWindow = nowMs - tsMs <= 30 * 60_000 && tsMs <= nowMs + 60_000;
-            if (isExtendedSession && isWithinWindow && tsMs >= fallbackTsMs) {
-              fallbackTsMs = tsMs;
-              fallbackCloseSubCents = closeSubCents;
-            }
-            continue;
-          }
-          if (tsMs >= bestTsMs) {
-            bestTsMs = tsMs;
-            bestCloseSubCents = closeSubCents;
-          }
-        }
-        const chosenCloseSubCents = bestCloseSubCents > 0 ? bestCloseSubCents : fallbackCloseSubCents;
-        const chosenTsMs = bestCloseSubCents > 0 ? bestTsMs : fallbackTsMs;
-        if (chosenCloseSubCents > 0 && chosenTsMs > 0) {
-          liveById.set(oid, { markSubCents: chosenCloseSubCents, barTsMs: chosenTsMs });
-        }
+      const minBarTsById = new Map<string, number>();
+      for (const oid of toFetchIds) {
+        minBarTsById.set(oid, quotes.get(oid)?.quoteUpdatedAtMs ?? 0);
       }
+      const liveById = this.extractOvernightMarksFromResults(
+        chunkResults.flat(),
+        minBarTsById,
+        nowMs,
+        true,
+      );
 
       for (const oid of toFetchIds) {
         const hit = liveById.get(oid) ?? { markSubCents: 0, barTsMs: 0 };
-        this.overnightOptionMarkCache.delete(oid);
-        if (this.overnightOptionMarkCache.size >= OfficialRobinhoodMcpClient.MAX_OVERNIGHT_MARK_CACHE) {
-          const oldestKey = this.overnightOptionMarkCache.keys().next().value;
-          if (oldestKey !== undefined) this.overnightOptionMarkCache.delete(oldestKey);
-        }
-        this.overnightOptionMarkCache.set(oid, {
-          markSubCents: hit.markSubCents,
-          barTsMs: hit.barTsMs,
-          fetchedAtMs: nowMs,
-        });
+        this.setOvernightOptionMarkCache(oid, hit.markSubCents, hit.barTsMs, nowMs);
         const quote = quotes.get(oid);
         if (quote && hit.markSubCents > 0) {
           applyOvernightMark(quote, hit.markSubCents, hit.barTsMs);

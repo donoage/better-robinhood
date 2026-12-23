@@ -8969,4 +8969,292 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     expect(changedRes.nextChain.asOfMs).toBe(30_000);
     expect(changedRes.nextChain.strikes[0]?.call?.bidSubCents).toBe(21_100);
   });
+
+  it('OfficialRobinhoodMcpClient uses 1.5s interactive GTH TTL and direct 1-RTT refreshOvernightIndexOptionMarks without redundant get_option_quotes', async () => {
+    // Thu 2026-12-17 23:33:25 ET (live Cboe GTH overnight EXTENDED_CURB)
+    const gthNowMs = Date.UTC(2026, 11, 18, 4, 33, 25);
+    const clock = new FakeClock(gthNowMs);
+    const tokenStore = new InMemoryTokenStore();
+    const oauthManager = new OAuthManager({
+      mcpUrl: 'https://agent.robinhood.com/mcp/trading',
+      redirectUri: 'http://127.0.0.1:41973/oauth/callback',
+      tokenStore,
+      clock,
+    });
+    const rateGovernor = new RateGovernor({ clock, totalRatePerSec: 100, totalBurst: 100 });
+    stopCallbacks.push(async () => rateGovernor.dispose());
+
+    const client = new OfficialRobinhoodMcpClient({
+      mcpUrl: 'https://agent.robinhood.com/mcp/trading',
+      oauthManager,
+      rateGovernor,
+      clock,
+    });
+    const internal = client as unknown as {
+      availableToolNames: Set<string>;
+      toolSchemasByName: Map<string, Record<string, unknown>>;
+      client: object;
+      callToolRaw: (toolName: string, args: Record<string, unknown>, opts: unknown) => Promise<unknown>;
+    };
+    internal.client = {};
+    internal.availableToolNames.add('get_option_quotes');
+    internal.toolSchemasByName.set('get_option_quotes', { instrument_ids: { type: 'array' } });
+    internal.availableToolNames.add('get_option_historicals');
+    internal.toolSchemasByName.set('get_option_historicals', {
+      instrument_ids: { type: 'array' },
+      start_time: { type: 'string' },
+      end_time: { type: 'string' },
+      interval: { type: 'string' },
+      bounds: { type: 'string' },
+    });
+
+    const xspOptId = 'opt-xsp-728p-gth-fast';
+    let barClose = '0.680000';
+    let barBeginsAt = '2026-12-18T04:33:15Z';
+    const calls: string[] = [];
+
+    internal.callToolRaw = async (toolName) => {
+      calls.push(toolName);
+      if (toolName === 'get_option_quotes') {
+        return {
+          data: {
+            results: [
+              {
+                quote: {
+                  instrument_id: xspOptId,
+                  ask_price: '0.900000',
+                  bid_price: '0.850000',
+                  adjusted_mark_price: '0.875000',
+                  updated_at: '2026-12-17T21:14:59.903Z',
+                },
+                close: { instrument_id: xspOptId, symbol: 'XSP', date: '2026-12-16', price: '0.875' },
+              },
+            ],
+          },
+        };
+      }
+      if (toolName === 'get_option_historicals') {
+        return {
+          data: {
+            results: [
+              {
+                instrument_id: xspOptId,
+                symbol: 'XSP',
+                interval: '15second',
+                bounds: '24_5',
+                bars: [{ begins_at: barBeginsAt, close_price: barClose, session: 'overnight' }],
+              },
+            ],
+          },
+        };
+      }
+      throw new Error(`Unexpected tool ${toolName}`);
+    };
+
+    const hints = new Map([
+      [
+        xspOptId,
+        {
+          optionId: xspOptId,
+          chainId: 'chain-xsp',
+          symbol: 'XSP',
+          strikeSubCents: 7_280_000,
+          expirationDate: '2026-12-18',
+          optionType: 'put' as const,
+          multiplier: 100,
+          minTicks: { belowTickSubCents: 100, aboveTickSubCents: 500, cutoffPriceSubCents: 30_000 },
+          settleOnOpen: false,
+          state: 'active',
+          tradable: true,
+        },
+      ],
+    ]);
+
+    // Initial discovery via getOptionQuotes enriches $0.68 overnightMarkOnly
+    const first = await client.getOptionQuotes([xspOptId], RequestLane.INTERACTIVE, hints);
+    const baseQuote = first.get(xspOptId)!;
+    expect(baseQuote.markSubCents).toBe(6_800);
+    expect(baseQuote.overnightMarkOnly).toBe(true);
+    expect(calls).toEqual(['get_option_quotes', 'get_option_historicals']);
+
+    // Direct 1-RTT refresh within 1.5s TTL hits cache with 0 MCP calls
+    calls.length = 0;
+    await clock.advance(1_000);
+    const cachedRes = await client.refreshOvernightIndexOptionMarks([baseQuote], RequestLane.INTERACTIVE);
+    expect(calls).toEqual([]);
+    expect(cachedRes.get(xspOptId)?.markSubCents).toBe(6_800);
+
+    // After 1.5s interactive TTL expires (still < 5s background TTL!), direct refresh calls ONLY get_option_historicals (0 get_option_quotes!)
+    await clock.advance(600);
+    barClose = '0.670000';
+    barBeginsAt = '2026-12-18T04:33:30Z';
+    const liveRes = await client.refreshOvernightIndexOptionMarks([baseQuote], RequestLane.INTERACTIVE);
+    expect(calls).toEqual(['get_option_historicals']);
+    expect(liveRes.get(xspOptId)?.markSubCents).toBe(6_700);
+    expect(liveRes.get(xspOptId)?.quoteUpdatedAtMs).toBe(Date.parse('2026-12-18T04:33:30Z'));
+
+    // Never regresses to an older bar timestamp AND never poisons cached GTH mark to {0, 0} / overnightStaleRth
+    calls.length = 0;
+    await clock.advance(1_600);
+    barClose = '0.990000';
+    barBeginsAt = '2026-12-18T04:33:15Z'; // older than 04:33:30Z!
+    const regRes = await client.refreshOvernightIndexOptionMarks([liveRes.get(xspOptId)!], RequestLane.INTERACTIVE);
+    expect(calls).toEqual(['get_option_historicals']);
+    expect(regRes.has(xspOptId)).toBe(false);
+
+    // Subsequent getOptionQuotes within TTL MUST still receive the valid $0.67 mark (NOT overnightStaleRth!)
+    calls.length = 0;
+    const afterRegQuote = await client.getOptionQuotes([xspOptId], RequestLane.URGENT_TRADING, hints);
+    expect(calls).toEqual(['get_option_quotes']);
+    expect(afterRegQuote.get(xspOptId)?.markSubCents).toBe(6_700);
+    expect(afterRegQuote.get(xspOptId)?.overnightMarkOnly).toBe(true);
+    expect(afterRegQuote.get(xspOptId)?.overnightStaleRth).toBeUndefined();
+
+    // Post-await timestamp check: if clock advances during in-flight get_option_historicals,
+    // quoteAsOfMs MUST equal the completion timestamp (not pre-await startNowMs)
+    await clock.advance(1_600);
+    barClose = '0.660000';
+    barBeginsAt = '2026-12-18T04:33:45Z';
+    const prevCallTool = internal.callToolRaw;
+    internal.callToolRaw = async (toolName, args, opts) => {
+      await clock.advance(250); // simulate 250ms MCP RTT
+      return prevCallTool(toolName, args, opts);
+    };
+    const rttStartMs = clock.now();
+    const rttRes = await client.refreshOvernightIndexOptionMarks([liveRes.get(xspOptId)!], RequestLane.INTERACTIVE);
+    expect(rttRes.get(xspOptId)?.markSubCents).toBe(6_600);
+    expect(rttRes.get(xspOptId)?.quoteAsOfMs).toBe(rttStartMs + 250);
+  });
+
+  it('runFastTriggerQuoteTick polls all live held option positions (even unfocused, no armed triggers) when a WS client is connected and pushes updated Holdings P&L in 500ms', async () => {
+    const rthMs = Date.UTC(2026, 11, 17, 15, 30, 0); // Thu 10:30 ET RTH
+    const sim = new FakeRobinhoodMcpServer({ port: 0, nowMs: rthMs, devBypassToken: 'fast-held-tok' });
+    const addr = await sim.start();
+    stopCallbacks.push(() => sim.stop());
+
+    const tokenStore = new InMemoryTokenStore({
+      accessToken: 'fast-held-tok',
+      refreshToken: null,
+      expiresAtMs: rthMs + 86_400_000,
+      clientId: 'sim-client',
+      redirectUri: 'http://127.0.0.1:41973/oauth/callback',
+      issuer: addr.baseUrl,
+    });
+    const clock = new FakeClock(rthMs);
+    const ctx = createApp({
+      port: 0,
+      mcpUrl: addr.mcpUrl,
+      isSimServer: true,
+      dbPath: ':memory:',
+      tokenStore,
+      clock,
+      staticDir: null,
+      disableBackgroundPolling: false,
+      pollIntervalMs: 30_000, // Isolate 500ms runFastTriggerQuoteTick
+      ignoreMarketClosed: false,
+      logLevel: 'silent',
+    });
+    stopCallbacks.push(() => ctx.close());
+
+    const settleClock = async <T>(promise: Promise<T>): Promise<T> => {
+      let done = false;
+      let val!: T;
+      let err: unknown;
+      let failed = false;
+      promise.then(
+        (v) => {
+          val = v;
+          done = true;
+        },
+        (e) => {
+          err = e;
+          failed = true;
+          done = true;
+        },
+      );
+      while (!done) {
+        await new Promise<void>((r) => setImmediate(r));
+        if (!done && clock.pendingCount() > 0) {
+          await clock.advance(50);
+        }
+      }
+      if (failed) throw err;
+      return val;
+    };
+
+    await settleClock(ctx.initializeConnection());
+    await clock.advance(500);
+
+    // Connect a live WebSocket client to receive QUOTE_DELTA frames without focusing any contract or arming any trigger
+    await ctx.app.listen({ host: '127.0.0.1', port: 0 });
+    const listenAddr = ctx.app.server.address();
+    const port = typeof listenAddr === 'object' && listenAddr ? listenAddr.port : 0;
+
+    const bootRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/bootstrap',
+      headers: { host: `127.0.0.1:${port}` },
+      payload: { code: ctx.getInitialBootCode() },
+    });
+    const bootJson = bootRes.json() as { snapshot: CockpitSnapshot };
+    const setCookie = bootRes.headers['set-cookie'];
+    const sessionCookie = (Array.isArray(setCookie) ? setCookie[0]! : String(setCookie)).split(';')[0]!;
+    const heldPos = bootJson.snapshot.optionPositions[0]!;
+    expect(heldPos).toBeDefined();
+
+    const { WebSocket } = await import('ws');
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
+      headers: { cookie: sessionCookie, origin: `http://127.0.0.1:${port}` },
+    });
+    stopCallbacks.push(async () => {
+      ws.terminate();
+    });
+
+    const receivedDeltas: Array<{ type: string; data: { optionPositions?: Array<{ optionId: string; markSubCents: number }> } }> = [];
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+    ws.on('message', (raw) => {
+      const parsed = JSON.parse(String(raw)) as {
+        type: string;
+        data: { optionPositions?: Array<{ optionId: string; markSubCents: number }> };
+      };
+      if (parsed.type === 'QUOTE_DELTA') receivedDeltas.push(parsed);
+    });
+
+    // Bump the held position's quote in the sim broker and advance only 500ms (background poll is 30s!)
+    const seedQuote = sim.getSeedBrokerState().quotes.get(heldPos.optionId)!;
+    const bumpedMark = seedQuote.markSubCents + 15_000;
+    seedQuote.bidSubCents = bumpedMark - 500;
+    seedQuote.askSubCents = bumpedMark + 500;
+    seedQuote.markSubCents = bumpedMark;
+    seedQuote.lastTradeSubCents = bumpedMark;
+    seedQuote.updatedAtMs = clock.now() + 500;
+
+    sim.clearCallLog();
+    await clock.advance(500);
+    for (
+      let i = 0;
+      i < 80 &&
+      !receivedDeltas.some((d) =>
+        d.data.optionPositions?.some(
+          (p) => p.optionId === heldPos.optionId && p.markSubCents === bumpedMark,
+        ),
+      );
+      i++
+    ) {
+      await new Promise<void>((r) => setImmediate(r));
+      await clock.advance(50);
+    }
+
+    const optCalls = sim.getCallLog().filter((c) => c.toolName === 'get_option_quotes');
+    expect(optCalls.length).toBeGreaterThanOrEqual(1);
+    const matchingDelta = receivedDeltas.find((d) =>
+      d.data.optionPositions?.some(
+        (p) => p.optionId === heldPos.optionId && p.markSubCents === bumpedMark,
+      ),
+    );
+    expect(matchingDelta).toBeDefined();
+  });
 });

@@ -229,7 +229,11 @@ export function getLiveRolloverBucketSec(
   }
   const stepSec = stepSecOverride ?? CHART_INTERVAL_STEP_SEC[interval];
   if (!stepSec || !Number.isFinite(stepSec) || stepSec <= 0) return null;
-  const bucketSec = Math.floor(Math.floor(nowMs / 1000) / stepSec) * stepSec;
+  const nowSec = Math.floor(nowMs / 1000);
+  if (nowSec < lastBarTimeSec + stepSec) return null;
+  // Preserve lastBarTimeSec's phase offset (e.g., RTH hour bars anchored at :30 ET instead of :00)
+  const stepsElapsed = Math.floor((nowSec - lastBarTimeSec) / stepSec);
+  const bucketSec = lastBarTimeSec + stepsElapsed * stepSec;
   return bucketSec > lastBarTimeSec ? bucketSec : null;
 }
 

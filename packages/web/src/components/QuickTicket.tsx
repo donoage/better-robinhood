@@ -2852,20 +2852,26 @@ export const QuickTicket = React.memo(
               <div className="px-2.5 py-1.5 rounded-[4px] bg-[#141517] border border-white/[0.09] flex items-center justify-between gap-2 text-data">
                 <div className="flex items-center gap-1.5 min-w-0 text-[#C6CCD5]">
                   <ShieldAlert className="w-3.5 h-3.5 text-[#9AA1AC] shrink-0" />
-                  <span className="truncate">READ-ONLY mode active</span>
+                  <span className="truncate">
+                    {isAccountTradable
+                      ? 'READ-ONLY mode active'
+                      : 'Primary account is read-only — switch to Agentic'}
+                  </span>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleInlineEnableLive}
-                  className={`h-6 px-2.5 rounded-[4px] font-mono-num text-compact font-bold inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors ${
-                    confirmEnableLive
-                      ? 'bg-[#D4A14B] text-[#141517] hover:bg-[#DFB162]'
-                      : 'bg-[#1E7E74] text-[#F0FAF9] border border-[#26A69A]/50 hover:bg-[#249186]'
-                  }`}
-                >
-                  <Zap className="w-3 h-3" />
-                  <span>{confirmEnableLive ? 'Confirm LIVE' : 'Enable LIVE'}</span>
-                </button>
+                {isAccountTradable && (
+                  <button
+                    type="button"
+                    onClick={handleInlineEnableLive}
+                    className={`h-6 px-2.5 rounded-[4px] font-mono-num text-compact font-bold inline-flex items-center gap-1 whitespace-nowrap shrink-0 transition-colors ${
+                      confirmEnableLive
+                        ? 'bg-[#D4A14B] text-[#141517] hover:bg-[#DFB162]'
+                        : 'bg-[#1E7E74] text-[#F0FAF9] border border-[#26A69A]/50 hover:bg-[#249186]'
+                    }`}
+                  >
+                    <Zap className="w-3 h-3" />
+                    <span>{confirmEnableLive ? 'Confirm LIVE' : 'Enable LIVE'}</span>
+                  </button>
+                )}
               </div>
             )}
 

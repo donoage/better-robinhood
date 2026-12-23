@@ -108,7 +108,7 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
     }
   }, [open, controlledOverrides]);
 
-  // Modal Escape & focus management (paused while recording so Escape cancels recording first)
+  // Modal focus management ([open]-only so recording/conflict state transitions never steal focus)
   useEffect(() => {
     if (!open) return;
     const prevFocus =
@@ -116,6 +116,17 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
     const frame = requestAnimationFrame(() => {
       dialogRef.current?.focus();
     });
+    return () => {
+      cancelAnimationFrame(frame);
+      if (prevFocus && document.contains(prevFocus)) {
+        prevFocus.focus();
+      }
+    };
+  }, [open]);
+
+  // Modal Escape handling (paused while recording so Escape cancels recording first)
+  useEffect(() => {
+    if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (recordingActionId !== null) return;
       if (e.key === 'Escape') {
@@ -131,11 +142,7 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => {
-      cancelAnimationFrame(frame);
       window.removeEventListener('keydown', onKeyDown, true);
-      if (prevFocus && document.contains(prevFocus)) {
-        prevFocus.focus();
-      }
     };
   }, [open, recordingActionId, pendingConflict]);
 

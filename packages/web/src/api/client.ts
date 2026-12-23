@@ -1195,7 +1195,8 @@ export class CockpitApiClient {
               handleAuthLost(err.message);
               return;
             }
-            openSocket();
+            // Avoid hammering /ws immediately when /api/v1/session already failed with a network error
+            scheduleReconnect();
           });
       } else {
         openSocket();
@@ -1205,7 +1206,10 @@ export class CockpitApiClient {
     const scheduleReconnect = () => {
       if (disposed) return;
       handlers.onStatusChange('reconnecting');
-      const delayMs = Math.min(8_000, 500 * 2 ** reconnectAttempt);
+      const baseDelayMs = Math.min(8_000, 500 * 2 ** reconnectAttempt);
+      // Add ±25% jitter to avoid multi-tab thundering herd on BFF restart
+      const jitter = 0.75 + Math.random() * 0.5;
+      const delayMs = Math.round(baseDelayMs * jitter);
       reconnectAttempt += 1;
       if (reconnectTimer) clearTimeout(reconnectTimer);
       reconnectTimer = setTimeout(() => {

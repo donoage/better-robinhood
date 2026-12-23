@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   computeDte,
+  resolveIndexQuoteSymbol,
   resolveOptionSessionRouting,
   roundToTick,
   SPREAD_STRATEGY_TEMPLATES,
@@ -178,13 +179,13 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        onCloseRef.current();
+        if (!submittingRef.current) onCloseRef.current();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
     return () => {
       cancelAnimationFrame(frame);
-      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, true);
       if (prevFocus && document.contains(prevFocus)) prevFocus.focus();
     };
   }, []);
@@ -539,6 +540,10 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
     [liveLegs, quoteById],
   );
 
+  const normTargetSymbol = resolveIndexQuoteSymbol(symbol);
+  const allLegsMatchSymbol = liveLegs.every(
+    (l) => resolveIndexQuoteSymbol(l.symbol) === normTargetSymbol && quoteById.has(l.optionId),
+  );
   const canSubmit =
     !submitting &&
     !isFrozenQuotes &&
@@ -548,6 +553,7 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
     Boolean(accountNumber) &&
     liveLegs.length >= 2 &&
     liveLegs.length <= 4 &&
+    allLegsMatchSymbol &&
     !hasDuplicateContracts &&
     quantity >= 1 &&
     limitPriceSubCents > 0;

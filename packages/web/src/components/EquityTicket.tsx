@@ -804,8 +804,9 @@ export const EquityTicket = React.memo(
               <button
                 type="button"
                 aria-label="Decrease shares"
-                onClick={() => setQtyText(String(Math.max(1, Math.floor(parsedShares - 1))))}
-                className="p-1.5 rounded bg-[#181A1E] border border-white/[0.08] text-[#9BA1AE] hover:text-white"
+                disabled={parsedShares <= 1}
+                onClick={() => setQtyText(String(Math.max(1, Math.ceil(parsedShares) - 1)))}
+                className="p-1.5 rounded bg-[#181A1E] border border-white/[0.08] text-[#9BA1AE] hover:text-white disabled:opacity-40"
               >
                 <Minus className="w-3 h-3" />
               </button>
@@ -1281,24 +1282,28 @@ export const EquityTicket = React.memo(
         </div>
       )}
 
-      {/* READ-ONLY Banner */}
-      {!isLiveMode && (
+      {/* READ-ONLY / Primary Account Banner */}
+      {(!isAccountTradable || !isLiveMode) && (
         <div className="flex items-center justify-between gap-2 rounded border border-white/[0.08] bg-[#141517] px-2.5 py-1.5">
           <span className="text-compact text-[#8F95A0] inline-flex items-center gap-1.5">
             <AlertTriangle className="w-3.5 h-3.5 text-[#D4A14B]" />
-            READ-ONLY mode active
+            {!isAccountTradable
+              ? 'Primary account is read-only — switch to Agentic account'
+              : 'READ-ONLY mode active'}
           </span>
-          <button
-            type="button"
-            onClick={handleEnableLiveClick}
-            className={`px-2.5 py-1 rounded font-semibold text-2xs transition-colors ${
-              confirmEnableLive
-                ? 'bg-[#D4A14B] text-[#111214] font-bold'
-                : 'bg-[#26A69A] text-[#0B1211] hover:bg-[#33B8AB]'
-            }`}
-          >
-            {confirmEnableLive ? 'Confirm LIVE?' : 'Enable LIVE'}
-          </button>
+          {isAccountTradable && !isLiveMode && (
+            <button
+              type="button"
+              onClick={handleEnableLiveClick}
+              className={`px-2.5 py-1 rounded font-semibold text-2xs transition-colors ${
+                confirmEnableLive
+                  ? 'bg-[#D4A14B] text-[#111214] font-bold'
+                  : 'bg-[#26A69A] text-[#0B1211] hover:bg-[#33B8AB]'
+              }`}
+            >
+              {confirmEnableLive ? 'Confirm LIVE?' : 'Enable LIVE'}
+            </button>
+          )}
         </div>
       )}
 

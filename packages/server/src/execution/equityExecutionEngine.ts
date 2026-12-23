@@ -617,6 +617,8 @@ export class EquityExecutionEngine {
     }
   }
 
+  private readonly lastReconcileAttemptMs = new Map<string, number>();
+
   /**
    * Periodic sweep for equity orders stuck in `RECONCILING` for >= minAgeMs.
    */
@@ -632,10 +634,15 @@ export class EquityExecutionEngine {
           o.state === 'RECONCILING' &&
           (o.assetClass === 'equity' || o.optionId.startsWith('eq:')) &&
           !this.activeReconciles.has(o.id) &&
-          now - o.updatedAtMs >= minAgeMs,
+          now - o.updatedAtMs >= minAgeMs &&
+          now - (this.lastReconcileAttemptMs.get(o.id) ?? 0) >= 5_000,
       );
     for (const order of stuck) {
-      await this.reconcileEquityOrder(order.id, { maxAttempts: 1 });
+      this.lastReconcileAttemptMs.set(order.id, now);
+      const updated = await this.reconcileEquityOrder(order.id, { maxAttempts: 1 });
+      if (!updated || updated.state !== 'RECONCILING') {
+        this.lastReconcileAttemptMs.delete(order.id);
+      }
     }
   }
 
@@ -2616,6 +2623,7 @@ export class EquityExecutionEngine {
     brokerOrderId: string,
     accountNumber?: string,
     enforceAccountMatch = false,
+    opts?: { suppressStateMutated?: boolean },
   ): Promise<{ cancelled: boolean; brokerOrderId: string; brokerOrder: EquityBrokerOrder | null }> {
     const local = this.ledger.findOrderByBrokerOrderId(brokerOrderId);
     const lookupAccount = accountNumber ?? local?.accountNumber;
@@ -2729,7 +2737,9 @@ export class EquityExecutionEngine {
         this.clearOrderSubmitEpochIfTerminal(updated);
       }
     }
-    this.onStateMutated?.(accountNumber ?? ownerAccount);
+    if (!opts?.suppressStateMutated) {
+      this.onStateMutated?.(accountNumber ?? ownerAccount);
+    }
     return { cancelled: wasCancelled, brokerOrderId, brokerOrder: resolvedOrder };
   }
 
@@ -2741,41 +2751,51 @@ export class EquityExecutionEngine {
       for (const c of ctrls) c.abort();
       ctrls.clear();
     }
-    const openById = new Map<string, EquityBrokerOrder>();
+    const cachedOpenById = new Map<string, EquityBrokerOrder>();
     for (const o of this.getEquityOrders(accountNumber)) {
       if ((!accountNumber || o.accountNumber === accountNumber) && isEquityBrokerOrderOpen(o)) {
-        openById.set(o.brokerOrderId, o);
+        cachedOpenById.set(o.brokerOrderId, o);
       }
     }
-    if (accountNumber && this.mcpClient.getCapabilities()?.hasGetEquityOrders) {
-      try {
-        const fresh = await this.mcpClient.getEquityOrders(
-          accountNumber,
-          RequestLane.URGENT_TRADING,
-          { maxPages: 2, status: 'open' },
-        );
-        for (const o of fresh) {
-          if (isEquityBrokerOrderOpen(o)) {
-            openById.set(o.brokerOrderId, o);
-          }
-        }
-      } catch {
-        // Proceed with cached open orders
-      }
-    }
-    const openOrders = [...openById.values()];
     const cancelledIds: string[] = [];
     const failedIds: string[] = [];
-    await Promise.allSettled(
-      openOrders.map(async (ord) => {
-        try {
-          await this.cancelEquityOrder(ord.brokerOrderId, ord.accountNumber);
-          cancelledIds.push(ord.brokerOrderId);
-        } catch {
-          failedIds.push(ord.brokerOrderId);
-        }
-      }),
+    const cancelOne = async (ord: EquityBrokerOrder) => {
+      try {
+        await this.cancelEquityOrder(ord.brokerOrderId, ord.accountNumber, false, {
+          suppressStateMutated: true,
+        });
+        cancelledIds.push(ord.brokerOrderId);
+      } catch {
+        failedIds.push(ord.brokerOrderId);
+      }
+    };
+
+    // Fire cached open cancels IMMEDIATELY in parallel with fetching fresh open equity orders
+    const cachedCancelPromise = Promise.allSettled([...cachedOpenById.values()].map(cancelOne));
+    const freshFetchPromise: Promise<EquityBrokerOrder[]> =
+      accountNumber &&
+      this.mcpClient.getCapabilities()?.hasGetEquityOrders &&
+      typeof this.mcpClient.getEquityOrders === 'function'
+        ? Promise.resolve()
+            .then(() =>
+              this.mcpClient.getEquityOrders(accountNumber, RequestLane.URGENT_TRADING, {
+                maxPages: 2,
+                status: 'open',
+              }),
+            )
+            .catch(() => [])
+        : Promise.resolve([]);
+
+    const [, freshOrders] = await Promise.all([cachedCancelPromise, freshFetchPromise]);
+    const extraOpen = freshOrders.filter(
+      (o) => isEquityBrokerOrderOpen(o) && !cachedOpenById.has(o.brokerOrderId),
     );
+    if (extraOpen.length > 0) {
+      await Promise.allSettled(extraOpen.map(cancelOne));
+    }
+    if (cancelledIds.length > 0 || failedIds.length > 0) {
+      this.onStateMutated?.(accountNumber);
+    }
     return { cancelledIds, failedIds };
   }
 

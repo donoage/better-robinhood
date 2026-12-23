@@ -673,24 +673,11 @@ describe('UI modal & ticket audit regressions (Findings #24, #25, #29)', () => {
     ).toEqual({ kind: 'trigger_now' });
   });
 
-  it('keeps TosWorkspace prevChainSymRef unmutated during pendingLocalSymbolRef ignore and reconciles via cleanup-managed timeout', () => {
+  it('keeps TosWorkspace pods independent when Unlinked (linkGroup === 0) and scopes option defaults to each pod symbol', () => {
     const tosSrc = readFileSync(resolve(srcDir, 'components', 'TosWorkspace.tsx'), 'utf8');
-    const ignoreIdx = tosSrc.indexOf('Date.now() < pending.expiresAtMs');
-    const pendingIdx = tosSrc.lastIndexOf('const pending = pendingLocalSymbolRef.current;', ignoreIdx);
-    const activeRefIdx = tosSrc.indexOf('activeChainNormRef');
-    const timerIdx = tosSrc.indexOf('pendingLocalTimerRef');
-    expect(activeRefIdx).toBeGreaterThan(-1);
-    expect(timerIdx).toBeGreaterThan(-1);
-    expect(ignoreIdx).toBeGreaterThan(-1);
-    expect(pendingIdx).toBeGreaterThan(-1);
-    // Ensure prevChainSymRef.current = activeChainNorm is NOT mutated before checking pendingLocalSymbolRef
-    const effectStart = tosSrc.lastIndexOf('useEffect(() => {', pendingIdx);
-    const beforePendingCheck = tosSrc.slice(effectStart, pendingIdx);
-    expect(beforePendingCheck).not.toContain('prevChainSymRef.current = activeChainNorm');
-    // Ensure timer expiry reconciles linkedSymbol + prevChainSymRef from activeChainNormRef
-    expect(tosSrc).toContain('const latestChain = activeChainNormRef.current;');
-    expect(tosSrc).toContain('prevChainSymRef.current = latestChain;');
-    expect(tosSrc).toContain('setLinkedSymbol(latestChain);');
+    expect(tosSrc).toContain('handlePodChangeSymbol');
+    expect(tosSrc).toContain('const shouldUpdate = i === idx || (targetGroup > 0 && p.linkGroup === targetGroup);');
+    expect(tosSrc).toContain('normalizeSymbol(q.symbol) === podSym');
   });
 
   it('Round-2 P1 #1: dispatchUnlockReconciling routes eq:<SYMBOL> to unlockEquitySymbol and optionIds to unlockReconciling', async () => {

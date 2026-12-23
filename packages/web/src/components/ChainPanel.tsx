@@ -55,6 +55,7 @@ export interface ChainPanelProps {
   onFlattenContract?: (quote: OptionContractQuote, heldQty: number) => Promise<void>;
   onSwitchToLadder?: () => void;
   onPreloadLadder?: () => void;
+  isActive?: boolean;
 }
 
 export const ChainPanel = React.memo<ChainPanelProps>(
@@ -88,6 +89,7 @@ export const ChainPanel = React.memo<ChainPanelProps>(
     onFlattenContract,
     onSwitchToLadder,
     onPreloadLadder,
+    isActive = true,
   }) => {
     const [viewMode, setViewMode] = useState<ChainViewMode>(() => {
       try {
@@ -439,7 +441,7 @@ export const ChainPanel = React.memo<ChainPanelProps>(
                 >
                   <button
                     type="button"
-                    data-testid="left-pane-chain"
+                    data-testid={isActive ? 'left-pane-chain' : undefined}
                     aria-pressed={true}
                     className="h-5 w-[52px] rounded inline-flex items-center justify-center bg-[#E8EAEE] text-[#111214] font-semibold"
                   >
@@ -447,7 +449,7 @@ export const ChainPanel = React.memo<ChainPanelProps>(
                   </button>
                   <button
                     type="button"
-                    data-testid="left-pane-ladder"
+                    data-testid={isActive ? 'left-pane-ladder' : undefined}
                     aria-pressed={false}
                     onMouseEnter={onPreloadLadder}
                     onFocus={onPreloadLadder}
@@ -827,6 +829,10 @@ export const ChainPanel = React.memo<ChainPanelProps>(
     );
   },
   (prev, next) => {
+    const prevActive = prev.isActive ?? true;
+    const nextActive = next.isActive ?? true;
+    if (!prevActive && !nextActive) return true;
+    if (prevActive !== nextActive) return false;
     for (const k of Object.keys(prev) as Array<keyof ChainPanelProps>) {
       if (k === 'snapshot') continue;
       if (!Object.is(prev[k], next[k])) return false;

@@ -2,6 +2,14 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.17] — 2026-12-23
+
+- Fix desktop auto-updater crash (`Cannot set properties of undefined (setting 'autoDownload')`) by resolving `electron-updater`'s CommonJS default export under ESM dynamic import, parallelize local BFF boot with window creation, defer background update checks, add window crash/reopen recovery, and remove artificial BootSplash lockout.
+- Overhaul ToS Grid with independent per-pod symbols and real Link Groups (`—`, `1`–`4`), laid-out inline timeframe pills (replacing the dropdown), multi-symbol candle fetching with periodic/manual refresh, container-queried chart headers with `EXT` extended-hours badges, strict per-pod option scoping (preventing cross-ticker Active Trader desync), Stock-mode outside-RTH `LMT` labels/fallbacks, and a Positions-first Left Rail (with opt-in Tape tab).
+- Eliminate Chain ↔ Price Ladder switching delay via eager keep-alive mounting with `isActive` render-skipping and pre-paint centering, and add a collapsible live underlying Level 2 Book drawer inside the Price Ladder.
+- Prevent TopBar telemetry (`VIX`/`SPX`/`CASH`) mid-number clipping with CSS container queries and 1s-bucketed `FreshnessTicker` memoization.
+- Harden execution and UI safety across Desk, Modals, WebSocket, and Backend: synchronize `EquityTicket` symbol across all position/order/roll/chain switches, normalize weekly index roots in Spread Builder, guard in-flight modal `Escape` dismissal, elevate `ToastStack` above modals, preserve fresher quotes/chain targets across forced refreshes, align RTH `:30` rollover buckets, add 15s single-attempt option reconciliation grace window, parallelize equity Cancel-All, pace Lane 0 rate-limit retries through the token bucket, and add WebSocket `bufferedAmount` backpressure.
+
 ## [0.2.16] — 2026-12-22
 
 - Prevent partial single-contract option position updates on unloaded non-active accounts from marking the account loaded and cancelling sibling option exit triggers as flat.

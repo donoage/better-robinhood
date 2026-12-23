@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useRef } from 'react';
 import {
   formatCentsDisplay,
   getEquityMarketSessionStatus,
@@ -33,17 +33,30 @@ export const FlattenAllModal: React.FC<FlattenAllModalProps> = ({
   onConfirm,
 }) => {
   const privacyMode = usePrivacyMode();
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const prevFocus = document.activeElement as HTMLElement | null;
+    dialogRef.current?.focus();
+    return () => {
+      if (prevFocus && typeof prevFocus.focus === 'function') {
+        prevFocus.focus();
+      }
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !isFlattening) {
+      if (e.key === 'Escape') {
         e.preventDefault();
-        onCancel();
+        e.stopPropagation();
+        if (!isFlattening) onCancel();
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [open, isFlattening, onCancel]);
 
   if (!open) return null;
@@ -65,11 +78,13 @@ export const FlattenAllModal: React.FC<FlattenAllModalProps> = ({
       }}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-label="Confirm Flatten All Options and Stocks"
         data-testid="flatten-all-modal"
-        className="w-full max-w-lg rounded-lg border border-[#D1594D]/45 bg-[#141517] shadow-2xl overflow-hidden"
+        className="w-full max-w-lg rounded-lg border border-[#D1594D]/45 bg-[#141517] shadow-2xl overflow-hidden outline-none"
       >
         {/* Header */}
         <div className="flex items-center justify-between px-4 py-3 border-b border-white/[0.08] bg-[#D1594D]/12">

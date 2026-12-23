@@ -114,13 +114,11 @@ const FreshnessTicker: React.FC<{
   className?: string;
 }> = React.memo(({ lastPollSuccessMs, staleMs, frozenMs, variant = 'compact', className = '' }) => {
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const hasPoll = lastPollSuccessMs > 0;
 
   useEffect(() => {
+    if (!hasPoll) return;
     setNowMs(Date.now());
-  }, [lastPollSuccessMs]);
-
-  useEffect(() => {
-    if (lastPollSuccessMs <= 0) return;
     let id: ReturnType<typeof setInterval> | null = null;
     const tick = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
@@ -156,7 +154,7 @@ const FreshnessTicker: React.FC<{
         document.removeEventListener('visibilitychange', onVisibility);
       }
     };
-  }, [lastPollSuccessMs]);
+  }, [hasPoll]);
 
   const freshness = computeFreshness(lastPollSuccessMs, nowMs, staleMs, frozenMs);
 
@@ -376,6 +374,9 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
       return () => clearTimeout(timer);
     }, [rateLimitedUntilMs]);
 
+    const confirmLiveStepRef = useRef<boolean>(confirmLiveStep);
+    confirmLiveStepRef.current = confirmLiveStep;
+
     useEffect(() => {
       if (openMenu === null) return;
       const onDocClick = (e: MouseEvent) => {
@@ -391,18 +392,22 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
         }
       };
       const onEsc = (e: KeyboardEvent) => {
-        if (e.key === 'Escape') {
+        if (e.key === 'Escape' && !e.defaultPrevented) {
+          e.preventDefault();
           e.stopPropagation();
-          setOpenMenu(null);
-          setConfirmLiveStep(false);
           setConfirmCancelReadOnly(false);
+          if (confirmLiveStepRef.current) {
+            setConfirmLiveStep(false);
+          } else {
+            setOpenMenu(null);
+          }
         }
       };
       document.addEventListener('mousedown', onDocClick);
-      window.addEventListener('keydown', onEsc);
+      window.addEventListener('keydown', onEsc, true);
       return () => {
         document.removeEventListener('mousedown', onDocClick);
-        window.removeEventListener('keydown', onEsc);
+        window.removeEventListener('keydown', onEsc, true);
       };
     }, [openMenu]);
 
@@ -438,10 +443,11 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
     }, [confirmCancelReadOnly]);
 
     const handleCancelAllClick = async () => {
-      if (cancelling) return;
+      if (cancelling || !isAccountTradable) return;
       // In READ-ONLY mode, require an explicit 2-click inline confirmation (4s window) so 1 accidental click
       // while browsing cannot dispatch live cancellations; in LIVE (SAFE/ARMED), keep 1-click instant Kill Switch!
       if (!isLivePolicy && !confirmCancelReadOnly) {
+        if (workingOrderCount === 0) return;
         setConfirmCancelReadOnly(true);
         return;
       }
@@ -568,7 +574,10 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                 <span className="text-[#26A69A]">Better</span>
                 <span>Robinhood</span>
               </div>
-              <div className="text-2xs font-mono-num text-[#7A8190] tracking-wider uppercase whitespace-nowrap mt-0.5">
+              <div
+                title={snapshot?.marketSessionLabel ?? 'TELEMETRY'}
+                className="text-2xs font-mono-num text-[#7A8190] tracking-wider uppercase whitespace-nowrap mt-0.5 max-w-[164px] min-[1840px]:max-w-[260px] truncate"
+              >
                 {snapshot?.marketSessionLabel ?? 'TELEMETRY'}
               </div>
             </div>
@@ -855,9 +864,9 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             </button>
           )}
 
-          {/* Quiet Account Type Caption (visible on >=1560px) */}
+          {/* Quiet Account Type Caption (visible on >=1720px so it never squeezes VIX/SPX at 1560-1700px) */}
           {activeAccount && (
-            <div className="hidden min-[1560px]:inline-flex items-center gap-1 text-data text-[#7A8190] font-mono-num pl-1 shrink-0 whitespace-nowrap">
+            <div className="hidden min-[1720px]:inline-flex items-center gap-1 text-data text-[#7A8190] font-mono-num pl-1 shrink-0 whitespace-nowrap">
               <span className="capitalize">{activeAccount.type.replace(/_/g, ' ')}</span>
               {activeAccount.type !== 'cash' && activeAccount.dayTradeCount != null && (
                 <>
@@ -878,8 +887,11 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
           )}
         </div>
 
-        {/* Group 2 (Center): Hero Portfolio Telemetry (NET LIQ + Glowing Sparkline + Day P&L | OPT BP) */}
-        <div className="flex items-center gap-1.5 min-[920px]:gap-2 min-[1120px]:gap-3.5 min-[1400px]:gap-4 min-w-0 overflow-hidden">
+        {/* Group 2 (Center): Hero Portfolio Telemetry (NET LIQ + Day P&L | OPT BP | VIX / SPX | CASH)
+            Uses a CSS @container so optional telemetry (VIX, SPX, CASH) only renders when Group 2
+            actually has room — preventing mid-number clipping regardless of left/right pill widths. */}
+        <div className="@container flex-1 min-w-0 overflow-hidden">
+          <div className="flex items-center justify-center gap-1.5 min-[920px]:gap-2 min-[1120px]:gap-3 min-[1400px]:gap-3.5 min-w-0">
           {/* Open Hero NET LIQ + Glowing Sparkline + Day P&L */}
           <div
             className="flex items-center gap-1.5 min-[920px]:gap-2 min-[1200px]:gap-2.5 shrink-0"
@@ -999,13 +1011,13 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             </div>
           </div>
 
-          {/* Live VIX / SPX Index Pulse from Robinhood MCP (shown on >=1520px so TRIG/Cooldown pills never clip VIX at 1440px) */}
+          {/* Live VIX / SPX Index Pulse from Robinhood MCP (container-queried so it never clips mid-number) */}
           {snapshot?.marketPulse && snapshot.marketPulse.length > 0 && (() => {
             const vix = snapshot.marketPulse.find((p) => p.symbol === 'VIX');
             const spx = snapshot.marketPulse.find((p) => p.symbol === 'SPX');
             if (!vix && !spx) return null;
             return (
-              <div className="hidden min-[1520px]:flex items-center gap-3 shrink-0 whitespace-nowrap">
+              <div className="hidden @min-[415px]:flex items-center gap-3 shrink-0 whitespace-nowrap">
                 <div className="w-px h-6 bg-white/[0.08] shrink-0" aria-hidden="true" />
                 {vix && (
                   <button
@@ -1038,7 +1050,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                     type="button"
                     data-testid="topbar-pulse-spx"
                     onClick={() => onSelectSymbol?.('SPX')}
-                    className="hidden min-[1620px]:block leading-none text-left rounded px-1.5 py-0.5 -mx-1.5 hover:bg-white/[0.06] transition-colors cursor-pointer"
+                    className="hidden @min-[535px]:block leading-none text-left rounded px-1.5 py-0.5 -mx-1.5 hover:bg-white/[0.06] transition-colors cursor-pointer"
                     title={`S&P 500 Index: ${(spx.priceSubCents / SUBCENTS_PER_DOLLAR).toFixed(2)} (${formatPct(spx.changePct, true, 2)}) — click to load SPX`}
                   >
                     <div className="flex items-center gap-1 text-2xs uppercase tracking-[0.08em] text-[#7A8190] font-semibold mb-0.5">
@@ -1063,8 +1075,8 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             );
           })()}
 
-          {/* Open CASH (shown on >=1740px) */}
-          <div className="hidden min-[1740px]:flex items-center gap-4 shrink-0 whitespace-nowrap">
+          {/* Open CASH (container-queried so it only renders when there is room) */}
+          <div className="hidden @min-[650px]:flex items-center gap-3.5 shrink-0 whitespace-nowrap">
             <div className="w-px h-6 bg-white/[0.08] shrink-0" aria-hidden="true" />
             <div className="leading-none">
               <div className="text-2xs uppercase tracking-[0.08em] text-[#7A8190] font-semibold mb-0.5">
@@ -1078,6 +1090,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   : '—'}
               </div>
             </div>
+          </div>
           </div>
         </div>
 
@@ -1951,8 +1964,10 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
       ps.activeAccountNumber === ns.activeAccountNumber &&
       ps.effectiveCaps === ns.effectiveCaps &&
       ps.isSimServer === ns.isSimServer &&
-      ps.lastPollSuccessMs === ns.lastPollSuccessMs &&
-      ps.lastQuotePollSuccessMs === ns.lastQuotePollSuccessMs &&
+      Math.floor((ps.lastPollSuccessMs ?? 0) / 1_000) ===
+        Math.floor((ns.lastPollSuccessMs ?? 0) / 1_000) &&
+      Math.floor((ps.lastQuotePollSuccessMs ?? 0) / 1_000) ===
+        Math.floor((ns.lastQuotePollSuccessMs ?? 0) / 1_000) &&
       ps.marketPulse === ns.marketPulse &&
       ps.marketSessionLabel === ns.marketSessionLabel &&
       ps.pendingApprovalsCount === ns.pendingApprovalsCount &&

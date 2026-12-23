@@ -44,6 +44,9 @@ export const BootSplash: React.FC<BootSplashProps> = ({ ready, transportState })
 
   useEffect(() => {
     if (bypassed) return;
+    const isDesktop =
+      typeof window !== 'undefined' &&
+      Boolean((window as unknown as { betterRobinhoodDesktop?: { isDesktop?: boolean } }).betterRobinhoodDesktop?.isDesktop);
     let isRepeatReload = false;
     try {
       isRepeatReload = window.sessionStorage.getItem('brh_boot_splash_played') === '1';
@@ -51,9 +54,13 @@ export const BootSplash: React.FC<BootSplashProps> = ({ ready, transportState })
     } catch {
       // ignore storage restrictions
     }
-    const t1 = window.setTimeout(() => setStageIdx(1), isRepeatReload ? 180 : 360);
-    const t2 = window.setTimeout(() => setStageIdx(2), isRepeatReload ? 400 : 780);
-    const tMin = window.setTimeout(() => setMinShowcaseDone(true), isRepeatReload ? 650 : 1280);
+    if (isDesktop || isRepeatReload) {
+      // Electron already showed the native splash; don't add an artificial showcase lockout
+      setMinShowcaseDone(true);
+    }
+    const t1 = window.setTimeout(() => setStageIdx(1), isDesktop || isRepeatReload ? 100 : 220);
+    const t2 = window.setTimeout(() => setStageIdx(2), isDesktop || isRepeatReload ? 200 : 480);
+    const tMin = window.setTimeout(() => setMinShowcaseDone(true), isDesktop || isRepeatReload ? 0 : 280);
     // Hard safety cap so even an offline/auth-required launch never traps the user on the splash
     const tMax = window.setTimeout(() => setExiting(true), 2400);
     return () => {
@@ -74,7 +81,7 @@ export const BootSplash: React.FC<BootSplashProps> = ({ ready, transportState })
 
   useEffect(() => {
     if (!exiting) return;
-    const t = window.setTimeout(() => setUnmounted(true), 420);
+    const t = window.setTimeout(() => setUnmounted(true), 220);
     return () => window.clearTimeout(t);
   }, [exiting]);
 

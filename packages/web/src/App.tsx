@@ -28,6 +28,7 @@ import {
   isIncomingChainRadiusSatisfied,
 } from './lib/chainSyncHelpers';
 import { ChainPanel } from './components/ChainPanel';
+import { TradeLadder } from './components/TradeLadder';
 import { getEffectiveWatchlistSymbols } from './components/WatchlistPane';
 import type { EquityTicketHandle } from './components/EquityTicket';
 import {
@@ -114,8 +115,6 @@ const EquityTicket = React.lazy(() =>
 const FlattenAllModal = React.lazy(() =>
   import('./components/FlattenAllModal').then((m) => ({ default: m.FlattenAllModal })),
 );
-const loadTradeLadder = () =>
-  import('./components/TradeLadder').then((m) => ({ default: m.TradeLadder }));
 
 class LazyBladeErrorBoundary extends React.Component<
   {
@@ -359,13 +358,6 @@ export const App: React.FC = () => {
     }
     return 'chain';
   });
-  const [TradeLadderLazy, setTradeLadderLazy] = useState(() => React.lazy(loadTradeLadder));
-  const preloadTradeLadder = useCallback(() => {
-    void loadTradeLadder().catch(() => {});
-  }, []);
-  const handleRetryTradeLadder = useCallback(() => {
-    setTradeLadderLazy(() => React.lazy(loadTradeLadder));
-  }, []);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState<boolean>(false);
   const [deskChartPct, setDeskChartPct] = useState<number>(() => {
     try {
@@ -918,7 +910,7 @@ export const App: React.FC = () => {
 
       const inFlight = inFlightChainTargetRef.current;
       let preserveCurrentActiveChain = false;
-      if (inFlight && opts.source === 'ws') {
+      if (inFlight && (opts.source === 'ws' || opts.source === 'http')) {
         const incChain = next.activeChain;
         const symMatches =
           Boolean(incChain) &&
@@ -1456,6 +1448,8 @@ export const App: React.FC = () => {
       const curLoadedChain = snapshotRef.current?.activeChain ?? null;
       const curLoadedSym = curLoadedChain ? normalizeIndexSymbol(curLoadedChain.symbol) : null;
       const curLoadedExp = curLoadedChain?.selectedExpiration ?? null;
+      const switchingSym = Boolean(curLoadedSym && curLoadedSym !== normUpper);
+      if (upper) setSelectedEquitySymbol(upper);
 
       if (cached) {
         setPendingSymbol(null);
@@ -1468,7 +1462,6 @@ export const App: React.FC = () => {
           pendingChainRetargetRef.current = null;
         }
       } else {
-        const switchingSym = Boolean(curLoadedSym && curLoadedSym !== normUpper);
         setPendingSymbol(switchingSym ? upper : null);
         setPendingExpiration(
           !switchingSym && params.expiration && params.expiration !== curLoadedExp
@@ -1867,6 +1860,7 @@ export const App: React.FC = () => {
     (symbol: string) => {
       const upper = symbol.trim().toUpperCase();
       if (!upper) return;
+      setSelectedEquitySymbol(upper);
       clearPendingHydratedSymbol();
       soundEngine.playGlassyTick();
       setPendingExpiration(null);
@@ -1960,23 +1954,37 @@ export const App: React.FC = () => {
       activeDragCleanupRef.current?.();
       setIsDraggingSplit(true);
       const rect = container.getBoundingClientRect();
+      let latestPct: number | null = null;
+      let dragRafId: number | null = null;
       const updateFromClientY = (clientY: number) => {
         if (rect.height <= 0) return;
-        const pct = Math.max(
+        latestPct = Math.max(
           24,
           Math.min(76, Math.round(((clientY - rect.top) / rect.height) * 100)),
         );
-        setDeskChartPct(pct);
-        try {
-          window.localStorage.setItem(DESK_CHART_SPLIT_STORAGE_KEY, String(pct));
-        } catch {
-          // ignore storage errors
+        if (dragRafId === null) {
+          dragRafId = window.requestAnimationFrame(() => {
+            dragRafId = null;
+            if (latestPct !== null) setDeskChartPct(latestPct);
+          });
         }
-        persistPreferences({ deskChartPct: pct });
       };
       updateFromClientY(e.clientY);
       const onMove = (ev: PointerEvent) => updateFromClientY(ev.clientY);
       const cleanup = () => {
+        if (dragRafId !== null) {
+          window.cancelAnimationFrame(dragRafId);
+          dragRafId = null;
+        }
+        if (latestPct !== null) {
+          setDeskChartPct(latestPct);
+          try {
+            window.localStorage.setItem(DESK_CHART_SPLIT_STORAGE_KEY, String(latestPct));
+          } catch {
+            // ignore storage errors
+          }
+          persistPreferences({ deskChartPct: latestPct });
+        }
         setIsDraggingSplit(false);
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', cleanup);
@@ -2047,21 +2055,35 @@ export const App: React.FC = () => {
       setIsDraggingChainWidth(true);
       const rect = container.getBoundingClientRect();
       const maxWidth = Math.max(452, Math.min(760, Math.round(rect.width - 640)));
+      let latestWidth: number | null = null;
+      let dragRafId: number | null = null;
       const updateFromClientX = (clientX: number) => {
         if (rect.width <= 0) return;
         const raw = Math.round(clientX - rect.left - 8);
-        const clamped = Math.max(452, Math.min(maxWidth, raw));
-        setDeskChainWidthPx(clamped);
-        try {
-          window.localStorage.setItem(DESK_CHAIN_WIDTH_STORAGE_KEY, String(clamped));
-        } catch {
-          // ignore storage errors
+        latestWidth = Math.max(452, Math.min(maxWidth, raw));
+        if (dragRafId === null) {
+          dragRafId = window.requestAnimationFrame(() => {
+            dragRafId = null;
+            if (latestWidth !== null) setDeskChainWidthPx(latestWidth);
+          });
         }
-        persistPreferences({ deskChainWidthPx: clamped });
       };
       updateFromClientX(e.clientX);
       const onMove = (ev: PointerEvent) => updateFromClientX(ev.clientX);
       const cleanup = () => {
+        if (dragRafId !== null) {
+          window.cancelAnimationFrame(dragRafId);
+          dragRafId = null;
+        }
+        if (latestWidth !== null) {
+          setDeskChainWidthPx(latestWidth);
+          try {
+            window.localStorage.setItem(DESK_CHAIN_WIDTH_STORAGE_KEY, String(latestWidth));
+          } catch {
+            // ignore storage errors
+          }
+          persistPreferences({ deskChainWidthPx: latestWidth });
+        }
         setIsDraggingChainWidth(false);
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', cleanup);
@@ -2128,20 +2150,34 @@ export const App: React.FC = () => {
       setIsDraggingTicketWidth(true);
       const rect = container.getBoundingClientRect();
       const maxWidth = Math.max(280, Math.min(520, Math.round(rect.width - 420)));
+      let latestWidth: number | null = null;
+      let dragRafId: number | null = null;
       const updateFromClientX = (clientX: number) => {
         if (rect.width <= 0) return;
         const raw = Math.round(rect.right - clientX - 5);
-        const clamped = Math.max(280, Math.min(maxWidth, raw));
-        setDeskTicketWidthPx(clamped);
-        try {
-          window.localStorage.setItem(DESK_TICKET_WIDTH_STORAGE_KEY, String(clamped));
-        } catch {
-          // ignore storage errors
+        latestWidth = Math.max(280, Math.min(maxWidth, raw));
+        if (dragRafId === null) {
+          dragRafId = window.requestAnimationFrame(() => {
+            dragRafId = null;
+            if (latestWidth !== null) setDeskTicketWidthPx(latestWidth);
+          });
         }
-        persistPreferences({ deskTicketWidthPx: clamped });
       };
       const onMove = (ev: PointerEvent) => updateFromClientX(ev.clientX);
       const cleanup = () => {
+        if (dragRafId !== null) {
+          window.cancelAnimationFrame(dragRafId);
+          dragRafId = null;
+        }
+        if (latestWidth !== null) {
+          setDeskTicketWidthPx(latestWidth);
+          try {
+            window.localStorage.setItem(DESK_TICKET_WIDTH_STORAGE_KEY, String(latestWidth));
+          } catch {
+            // ignore storage errors
+          }
+          persistPreferences({ deskTicketWidthPx: latestWidth });
+        }
         setIsDraggingTicketWidth(false);
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', cleanup);
@@ -2326,6 +2362,7 @@ export const App: React.FC = () => {
       setCompactTab('order');
       const curChain = snapshotRef.current?.activeChain;
       const targetSym = normalizeIndexSymbol(pos.symbol);
+      if (targetSym) setSelectedEquitySymbol(targetSym);
       if (
         normalizeIndexSymbol(curChain?.symbol) !== targetSym ||
         curChain?.selectedExpiration !== pos.expirationDate
@@ -2405,6 +2442,7 @@ export const App: React.FC = () => {
       setCompactTab('order');
 
       const sym = normalizeIndexSymbol(leg.symbol ?? order.chainSymbol);
+      if (sym) setSelectedEquitySymbol(sym);
       const exp = leg.expirationDate;
       if (
         normalizeIndexSymbol(curSnap?.activeChain?.symbol) !== sym ||
@@ -2579,8 +2617,12 @@ export const App: React.FC = () => {
     }
   }, [handleFlattenAllPositions]);
 
+  const [selectedEquitySymbol, setSelectedEquitySymbol] = useState<string | null>(null);
+
   const handleTradeSharesForSymbol = useCallback(
     (sym: string) => {
+      const norm = sym.trim().toUpperCase();
+      if (norm) setSelectedEquitySymbol(norm);
       handleSelectSymbol(sym);
       setDeskTicketMode('equity');
       setCompactTab('order');
@@ -2612,6 +2654,7 @@ export const App: React.FC = () => {
       setTicketLimitSubCents(mid > 0 ? mid : target.markSubCents);
       setCompactTab('order');
       const normSym = normalizeIndexSymbol(target.symbol);
+      if (normSym) setSelectedEquitySymbol(normSym);
       if (
         normalizeIndexSymbol(snapshotRef.current?.activeChain?.symbol) !== normSym ||
         snapshotRef.current?.activeChain?.selectedExpiration !== target.expirationDate
@@ -2882,13 +2925,14 @@ export const App: React.FC = () => {
   }, [handleRefresh]);
 
   const activeChainQuotes = useMemo(() => {
+    if (!spreadBuilderOpen || !liveActiveChain) return [];
     const quotes: OptionContractQuote[] = [];
-    for (const row of liveActiveChain?.strikes ?? []) {
+    for (const row of liveActiveChain.strikes) {
       if (row.call) quotes.push(row.call);
       if (row.put) quotes.push(row.put);
     }
     return quotes;
-  }, [liveActiveChain]);
+  }, [spreadBuilderOpen, liveActiveChain]);
 
   const getCurrentWorkspaceLayout = useCallback(
     () =>
@@ -3020,7 +3064,8 @@ export const App: React.FC = () => {
     return fromPulse ?? 0;
   }, [liveSelectedQuote, snapshot?.activeChain, snapshot?.underlyingQuotes, snapshot?.marketPulse]);
 
-  const equityTicketSymbol = (snapshot?.activeChain?.symbol ?? 'SPY').trim().toUpperCase();
+  const activeChainSymbolUpper = snapshot?.activeChain?.symbol?.trim().toUpperCase() ?? null;
+  const equityTicketSymbol = (selectedEquitySymbol ?? activeChainSymbolUpper ?? 'SPY').trim().toUpperCase();
   const equityTicketPosition = useMemo(
     () =>
       snapshot?.equityPositions.find(
@@ -3319,45 +3364,42 @@ export const App: React.FC = () => {
                   : 'min-[1100px]:w-[456px] min-[1280px]:w-[480px] min-[1440px]:w-[508px] min-[1800px]:w-[544px]'
               } ${compactTab === 'chain' ? 'block' : 'hidden min-[1100px]:block'}`}
             >
-              {leftPaneView === 'ladder' ? (
-                <LazyBladeErrorBoundary
-                  onRetry={handleRetryTradeLadder}
-                  onFallbackToChain={() => handleChangeLeftPaneView('chain')}
-                >
-                  <Suspense
-                    fallback={
-                      <div className="h-full w-full rounded-xl cockpit-panel flex items-center justify-center text-xs font-mono-num text-[#9BA1AE]">
-                        Loading Price Ladder…
-                      </div>
-                    }
-                  >
-                    <TradeLadderLazy
-                      snapshot={snapshot}
-                      quote={liveSelectedQuote}
-                      siblingQuote={siblingQuote}
-                      position={selectedPosition}
-                      quantity={ticketQty}
-                      safetyMode={safetyMode}
-                      isFrozenQuotes={isFrozenQuotes}
-                      isLiveMode={isLiveMode}
-                      smartFastPace={smartFastPace}
-                      smartFallbackToMarket={smartFallbackToMarket}
-                      onChangeQuantity={setTicketQty}
-                      onFlipCallPut={handleFlipCallPut}
-                      onSubmitOrder={handleSubmitOrder}
-                      onWalkOrder={handleWalkOrder}
-                      onCancelOrder={handleCancelOrder}
-                      onFlattenPosition={handleFlattenPosition}
-                      onCreatePriceTrigger={handleCreatePriceTrigger}
-                      onCancelPriceTrigger={handleCancelPriceTrigger}
-                      onMovePriceTrigger={handleMovePriceTrigger}
-                      onToggleTradingMode={handleToggleTradingMode}
-                      onSwitchToChain={handleSwitchLeftPaneToChain}
-                    />
-                  </Suspense>
-                </LazyBladeErrorBoundary>
-              ) : (
+              {/* Keep both ChainPanel and TradeLadder mounted so Chain <-> Ladder switching is instant (zero lazy-load/remount delay); inactive pane skips re-renders via isActive */}
+              <div
+                className={leftPaneView === 'ladder' ? 'h-full w-full' : 'hidden'}
+                aria-hidden={leftPaneView !== 'ladder'}
+              >
+                <TradeLadder
+                  isActive={leftPaneView === 'ladder'}
+                  snapshot={snapshot}
+                  quote={liveSelectedQuote}
+                  siblingQuote={siblingQuote}
+                  position={selectedPosition}
+                  quantity={ticketQty}
+                  safetyMode={safetyMode}
+                  isFrozenQuotes={isFrozenQuotes}
+                  isLiveMode={isLiveMode}
+                  smartFastPace={smartFastPace}
+                  smartFallbackToMarket={smartFallbackToMarket}
+                  onChangeQuantity={setTicketQty}
+                  onFlipCallPut={handleFlipCallPut}
+                  onSubmitOrder={handleSubmitOrder}
+                  onWalkOrder={handleWalkOrder}
+                  onCancelOrder={handleCancelOrder}
+                  onFlattenPosition={handleFlattenPosition}
+                  onCreatePriceTrigger={handleCreatePriceTrigger}
+                  onCancelPriceTrigger={handleCancelPriceTrigger}
+                  onMovePriceTrigger={handleMovePriceTrigger}
+                  onToggleTradingMode={handleToggleTradingMode}
+                  onSwitchToChain={handleSwitchLeftPaneToChain}
+                />
+              </div>
+              <div
+                className={leftPaneView === 'chain' ? 'h-full w-full' : 'hidden'}
+                aria-hidden={leftPaneView !== 'chain'}
+              >
                 <ChainPanel
+                  isActive={leftPaneView === 'chain'}
                   snapshot={snapshot}
                   activeChain={liveActiveChain}
                   heldQtyByOptionId={heldQtyByOptionId}
@@ -3386,9 +3428,8 @@ export const App: React.FC = () => {
                   onFlattenAllPositions={handleRequestFlattenAll}
                   onFlattenContract={handleFlattenContract}
                   onSwitchToLadder={handleSwitchLeftPaneToLadder}
-                  onPreloadLadder={preloadTradeLadder}
                 />
-              )}
+              </div>
             </div>
 
             {/* Draggable Vertical Resize Handle between Left Option Chain and Center Stage */}
@@ -3774,6 +3815,7 @@ export const App: React.FC = () => {
       {rollTargetPosition && (
         <Suspense fallback={null}>
           <RollPositionModal
+            key={`${rollTargetPosition.accountNumber}:${rollTargetPosition.optionId}`}
             position={rollTargetPosition}
             safetyMode={safetyMode}
             isLiveMode={isLiveMode}
@@ -3798,6 +3840,7 @@ export const App: React.FC = () => {
       {spreadBuilderOpen && (
         <Suspense fallback={null}>
           <SpreadBuilderModal
+            key={`${liveActiveChain?.symbol ?? 'SPY'}:${snapshot?.activeAccountNumber ?? ''}`}
             symbol={liveActiveChain?.symbol ?? 'SPY'}
             underlyingPriceSubCents={liveActiveChain?.underlyingPriceSubCents ?? 0}
             quotes={activeChainQuotes}

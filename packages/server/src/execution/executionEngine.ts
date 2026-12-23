@@ -2834,6 +2834,11 @@ export class ExecutionEngine {
         // 0 matches
         if (attempt < maxAttempts - 1) {
           await this.clock.sleep(this.reconcilePollDelayMs);
+        } else if (maxAttempts === 1 && now - order.createdAtMs < 15_000) {
+          // Guard single-attempt background reconciliation with a 15s grace window from order creation
+          // so broker eventual-consistency lag never prematurely expires an order and unlocks duplicate fills.
+          this.lastReconcileAttemptMs.set(order.id, now);
+          return order;
         } else {
           OrderFSM.assertTransition(order.state, 'NOT_FOUND_EXPIRED');
           const expired = this.ledger.updateOrderWithAudit(
@@ -2852,6 +2857,7 @@ export class ExecutionEngine {
               payload: { optionId: order.optionId },
             },
           ).order!;
+          this.lastReconcileAttemptMs.delete(order.id);
           this.onOrderUpdate?.(expired);
           this.clearOrderSubmitEpochIfTerminal(expired);
           this.onStateMutated?.(order.accountNumber);
@@ -2864,6 +2870,8 @@ export class ExecutionEngine {
       this.activeReconciles.delete(orderId);
     }
   }
+
+  private readonly lastReconcileAttemptMs = new Map<string, number>();
 
   /**
    * Periodic sweep for any orders stuck in RECONCILING for >= minAgeMs (default 10s).
@@ -2882,9 +2890,11 @@ export class ExecutionEngine {
           o.assetClass !== 'equity' &&
           !o.optionId.startsWith('eq:') &&
           !this.activeReconciles.has(o.id) &&
-          now - o.updatedAtMs >= minAgeMs,
+          now - o.updatedAtMs >= minAgeMs &&
+          now - (this.lastReconcileAttemptMs.get(o.id) ?? 0) >= 5_000,
       );
     for (const order of stuck) {
+      this.lastReconcileAttemptMs.set(order.id, now);
       await this.reconcileOrder(order.id, { maxAttempts: 1 });
     }
   }

@@ -62,7 +62,6 @@ import {
   subscribeLadderHover,
 } from '../lib/ladderChartSync';
 import { TickerLogo } from './TickerLogo';
-import { CockpitSelect } from './CockpitSelect';
 
 export type TosTimeframeId = '5m' | '15m' | '30m' | '1h' | '4h' | '12h' | 'D' | 'Wk' | 'Mo';
 
@@ -95,15 +94,45 @@ export interface TosChartTileProps {
   showMovingAverages?: boolean;
   isMaximized: boolean;
   linkGroup?: number;
+  isFocused?: boolean;
   onToggleMaximize: (tf: TosTimeframeId) => void;
   onChangeSymbol?: (nextSymbol: string) => void;
   onChangeTimeframe?: (nextTf: TosTimeframeId) => void;
+  onCycleLinkGroup?: () => void;
   onRefresh?: () => void;
   testId?: string;
 }
 
 const RIGHT_OFFSET_BARS = 6;
 const DEFAULT_MAX_VISIBLE_BARS = 110;
+
+const LINK_GROUP_STYLES: Record<number, { label: string; title: string; cls: string }> = {
+  0: {
+    label: '—',
+    title: 'Unlinked (independent symbol) — click to assign Link Group 1',
+    cls: 'bg-white/[0.04] text-[#7E8591] border-white/[0.1] hover:text-[#E8EAEE]',
+  },
+  1: {
+    label: '1',
+    title: 'Link Group 1 (synced with Group 1 panes) — click to cycle group',
+    cls: 'bg-[#6E2B2B]/75 text-[#F2BCB6] border-[#D1594D]/45',
+  },
+  2: {
+    label: '2',
+    title: 'Link Group 2 (synced with Group 2 panes) — click to cycle group',
+    cls: 'bg-[#163834] text-[#7FE0D6] border-[#26A69A]/50',
+  },
+  3: {
+    label: '3',
+    title: 'Link Group 3 (synced with Group 3 panes) — click to cycle group',
+    cls: 'bg-[#3A2E14] text-[#F0CE86] border-[#D4A14B]/50',
+  },
+  4: {
+    label: '4',
+    title: 'Link Group 4 (synced with Group 4 panes) — click to cycle group',
+    cls: 'bg-[#1A2B45] text-[#93C5FD] border-[#4A90E2]/50',
+  },
+};
 
 function isHigherTimeframe(timeframeId: TosTimeframeId, interval: ChartInterval): boolean {
   if (timeframeId === 'D' || timeframeId === 'Wk' || timeframeId === 'Mo') {
@@ -162,9 +191,12 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
   showStudies,
   showMovingAverages = true,
   isMaximized,
+  linkGroup = 0,
+  isFocused = false,
   onToggleMaximize,
   onChangeSymbol,
   onChangeTimeframe,
+  onCycleLinkGroup,
   onRefresh,
   testId,
 }) => {
@@ -727,7 +759,18 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       publishChartHover(null);
     };
 
-    window.addEventListener('pointerup', handlePointerUp, { passive: true });
+    let pointerStartedInside = false;
+    const handlePointerDownInside = () => {
+      pointerStartedInside = true;
+    };
+    const handleScopedPointerUp = () => {
+      if (!pointerStartedInside) return;
+      pointerStartedInside = false;
+      handlePointerUp();
+    };
+
+    el.addEventListener('pointerdown', handlePointerDownInside, { passive: true });
+    window.addEventListener('pointerup', handleScopedPointerUp, { passive: true });
     el.addEventListener('pointerleave', handlePointerLeave, { passive: true });
     el.addEventListener('dblclick', handleDoubleClick);
 
@@ -802,7 +845,8 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       syncStudyOverlayPositionsRef.current = null;
       resizeObs?.disconnect();
       detachWheelInteractions();
-      window.removeEventListener('pointerup', handlePointerUp);
+      el.removeEventListener('pointerdown', handlePointerDownInside);
+      window.removeEventListener('pointerup', handleScopedPointerUp);
       el.removeEventListener('pointerleave', handlePointerLeave);
       el.removeEventListener('dblclick', handleDoubleClick);
       chart.unsubscribeCrosshairMove(handleCrosshairMove);
@@ -1743,29 +1787,50 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
     }
   };
 
-  const showBidAsk = tileWidth >= 440 && (bidDollars !== null || askDollars !== null);
-  const showMaLegend = showMovingAverages && tileWidth >= 450;
   const isIntraday = !isHigherTimeframe(timeframeId, interval);
+  const liveBarActive = canMutateLiveCandle(symbol, interval, bounds, Date.now());
+  const showExtSpotBadge =
+    !liveBarActive &&
+    displaySpot !== null &&
+    lastBar !== null &&
+    Number.isFinite(lastBar.close) &&
+    Math.abs(displaySpot - lastBar.close) >= 0.01;
+  const linkMeta = LINK_GROUP_STYLES[linkGroup] ?? LINK_GROUP_STYLES[0]!;
 
   return (
     <div
       data-testid={testId ?? `tos-chart-tile-${timeframeId}`}
-      className={`relative h-full w-full min-h-0 min-w-0 flex flex-col rounded-[4px] border overflow-hidden [contain:style] transition-colors ${
+      className={`@container relative h-full w-full min-h-0 min-w-0 flex flex-col rounded-[4px] border overflow-hidden [contain:style] transition-colors ${
         isPaper
-          ? 'border-[#181A1E]/[0.10] hover:border-[#181A1E]/[0.18] bg-[#F6F3EB]'
-          : 'border-white/[0.075] hover:border-white/[0.14] bg-[#141517]'
+          ? isFocused
+            ? 'border-[#1E8A7E]/55 bg-[#F6F3EB]'
+            : 'border-[#181A1E]/[0.10] hover:border-[#181A1E]/[0.18] bg-[#F6F3EB]'
+          : isFocused
+            ? 'border-[#26A69A]/45 bg-[#141517]'
+            : 'border-white/[0.075] hover:border-white/[0.14] bg-[#141517]'
       }`}
     >
       {/* Exact 28px OpenMarket Editorial Chart Header Bar (aligned with Active Trader header) */}
       <div
-        className={`shrink-0 h-[28px] px-2 border-b flex items-center justify-between gap-2 select-none ${
+        className={`shrink-0 h-[28px] px-2 border-b flex items-center justify-between gap-1.5 select-none ${
           isPaper
             ? 'border-[#181A1E]/[0.10] bg-[#EFECE4]'
             : 'border-white/[0.075] bg-[#181A1E]'
         }`}
       >
-        {/* Left: Symbol + Live Price / %Chg + Bid/Ask */}
+        {/* Left: Link Group Badge + Symbol + Live Price / %Chg + Bid/Ask */}
         <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
+          {onCycleLinkGroup && (
+            <button
+              type="button"
+              onClick={onCycleLinkGroup}
+              title={linkMeta.title}
+              aria-label={linkMeta.title}
+              className={`h-[18px] w-[18px] shrink-0 rounded-[3px] border font-mono-num text-2xs font-bold inline-flex items-center justify-center leading-none transition-colors ${linkMeta.cls}`}
+            >
+              {linkMeta.label}
+            </button>
+          )}
           {editingSymbol && onChangeSymbol ? (
             <form
               onSubmit={(e) => {
@@ -1824,7 +1889,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
           {/* Live Price (OpenMarket Teal-Jade / Terracotta-Coral) */}
           {displaySpot !== null && (
             <span
-              className={`font-mono-num text-data font-semibold shrink-0 whitespace-nowrap ${
+              className={`font-mono-num text-data font-semibold shrink-0 whitespace-nowrap inline-flex items-center gap-1 ${
                 resolvedChangePct === null
                   ? isPaper
                     ? 'text-[#181A1E]'
@@ -1838,7 +1903,15 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
                       : 'text-[#D1594D]'
               }`}
             >
-              {displaySpot.toFixed(2)}
+              <span>{displaySpot.toFixed(2)}</span>
+              {showExtSpotBadge && (
+                <span
+                  title={`Extended/24H live quote (${displaySpot.toFixed(2)}) — ${timeframeLabel} candle shows last RTH close (${lastBar?.close.toFixed(2)})`}
+                  className="px-1 py-px rounded-[3px] bg-[#D4A14B]/15 border border-[#D4A14B]/35 text-[#E6C27D] text-[9px] font-bold leading-none"
+                >
+                  EXT
+                </span>
+              )}
             </span>
           )}
 
@@ -1860,10 +1933,10 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
             </span>
           )}
 
-          {/* Clear Bid / Ask */}
-          {showBidAsk && (
+          {/* Clear Bid / Ask (container-queried so it never clips on narrow splits) */}
+          {(bidDollars !== null || askDollars !== null) && (
             <span
-              className={`font-mono-num text-compact shrink-0 whitespace-nowrap inline-flex items-center gap-1.5 ml-0.5 ${
+              className={`hidden @[520px]:inline-flex font-mono-num text-compact shrink-0 whitespace-nowrap items-center gap-1.5 ml-0.5 ${
                 isPaper ? 'text-[#646A75]' : 'text-[#7E8591]'
               }`}
             >
@@ -1887,21 +1960,42 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
           )}
         </div>
 
-        {/* Right: Timeframe Selector / Badge + Thin Icon & Label Maximize/Restore */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        {/* Right: Laid-out Inline Timeframe Pills (zero dropdown) + Maximize/Restore */}
+        <div className="flex items-center gap-1 shrink-0 min-w-0">
           {onChangeTimeframe ? (
-            <CockpitSelect
+            <div
+              role="group"
               aria-label="Chart timeframe"
-              value={timeframeId}
-              options={ALL_TOS_TIMEFRAMES.map((tf) => ({ value: tf, label: tf }))}
-              onChange={onChangeTimeframe}
-              title="Change chart timeframe"
-              size="xs"
-              mono
-              align="right"
-              minMenuWidth={72}
-              triggerClassName="font-bold leading-none whitespace-nowrap shrink-0"
-            />
+              className={`inline-flex items-center gap-0.5 p-0.5 rounded-[4px] border overflow-x-auto no-scrollbar max-w-[232px] @[520px]:max-w-none ${
+                isPaper
+                  ? 'bg-[#E7E3D9] border-[#181A1E]/[0.10]'
+                  : 'bg-[#141517] border-white/[0.08]'
+              }`}
+            >
+              {ALL_TOS_TIMEFRAMES.map((tf) => {
+                const active = tf === timeframeId;
+                return (
+                  <button
+                    key={tf}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => onChangeTimeframe(tf)}
+                    title={`Switch chart to ${tf}`}
+                    className={`h-[16px] px-1 rounded-[2px] font-mono-num text-[10px] font-semibold leading-none whitespace-nowrap shrink-0 transition-colors ${
+                      active
+                        ? isPaper
+                          ? 'bg-[#181A1E] text-[#F6F3EB]'
+                          : 'bg-[#E8EAEE] text-[#141517]'
+                        : isPaper
+                          ? 'text-[#646A75] hover:text-[#181A1E] hover:bg-[#181A1E]/[0.07]'
+                          : 'text-[#858C98] hover:text-[#E8EAEE] hover:bg-white/[0.08]'
+                    }`}
+                  >
+                    {tf}
+                  </button>
+                );
+              })}
+            </div>
           ) : (
             <span
               className={`px-1.5 h-[20px] inline-flex items-center rounded-[3px] border font-mono-num text-compact font-bold leading-none whitespace-nowrap shrink-0 ${
@@ -1938,7 +2032,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
             ) : (
               <Maximize2 className="w-3 h-3 shrink-0" strokeWidth={1.6} aria-hidden="true" />
             )}
-            <span>{isMaximized ? 'Restore' : 'Expand'}</span>
+            <span className="hidden @[360px]:inline">{isMaximized ? 'Restore' : 'Expand'}</span>
           </button>
         </div>
       </div>
@@ -1953,13 +2047,13 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       >
         <span
           ref={ohlcvRef}
-          className={`font-mono-num text-2xs whitespace-nowrap min-w-0 truncate ${
+          className={`flex-1 font-mono-num text-2xs whitespace-nowrap min-w-0 truncate ${
             isPaper ? 'text-[#646A75]' : 'text-[#7E8591]'
           }`}
         />
 
-        {showMaLegend && (
-          <div className="flex items-center gap-2 shrink-0 font-mono-num text-2xs leading-none whitespace-nowrap">
+        {showMovingAverages && (
+          <div className="hidden @[520px]:flex items-center gap-2 shrink-0 font-mono-num text-2xs leading-none whitespace-nowrap">
             <span className={isPaper ? 'text-[#A88132]/90' : 'text-[#C9A255]/85'}>EMA9</span>
             <span className={isPaper ? 'text-[#4B78A3]/90' : 'text-[#6A96BF]/85'}>EMA20</span>
             <span className={isPaper ? 'text-[#7A639E]/90' : 'text-[#957FB8]/85'}>SMA50</span>
@@ -2106,9 +2200,11 @@ export const TosChartTile: React.FC<TosChartTileProps> = React.memo(
       prev.showMovingAverages === next.showMovingAverages &&
       prev.isMaximized === next.isMaximized &&
       prev.linkGroup === next.linkGroup &&
+      prev.isFocused === next.isFocused &&
       prev.onToggleMaximize === next.onToggleMaximize &&
       prev.onChangeSymbol === next.onChangeSymbol &&
       prev.onChangeTimeframe === next.onChangeTimeframe &&
+      prev.onCycleLinkGroup === next.onCycleLinkGroup &&
       prev.onRefresh === next.onRefresh &&
       prev.testId === next.testId
     );

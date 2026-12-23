@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { OrderExecutionType } from '@better-robinhood/shared';
 import {
   HOTKEYS_STORAGE_KEY,
@@ -264,8 +264,11 @@ export function useHotkeys(actions: CockpitHotkeyActions): void {
     };
   }, []);
 
-  const effectiveBindings: HotkeyBindingsMap = resolveHotkeyBindings(
-    actions.customBindings !== undefined ? actions.customBindings : storedOverrides,
+  const activeOverrides =
+    actions.customBindings !== undefined ? actions.customBindings : storedOverrides;
+  const effectiveBindings: HotkeyBindingsMap = useMemo(
+    () => resolveHotkeyBindings(activeOverrides),
+    [activeOverrides],
   );
   const bindingsRef = useRef<HotkeyBindingsMap>(effectiveBindings);
   bindingsRef.current = effectiveBindings;

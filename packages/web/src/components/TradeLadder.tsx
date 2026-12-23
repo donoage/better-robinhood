@@ -12,6 +12,7 @@ import {
   type BrokerOrder,
   type CockpitSnapshot,
   type CreatePriceTriggerRequest,
+  type EquityPriceBookSnapshot,
   type OptionAction,
   type OptionContractQuote,
   type OptionPosition,
@@ -22,7 +23,10 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  ChevronDown,
+  ChevronUp,
   Crosshair,
+  Layers,
   Minus,
   MoveVertical,
   Plus,
@@ -46,6 +50,7 @@ import {
   formatSubCentsPlain,
   generateUuidV4,
 } from '../utils/format';
+import { isCashIndexSymbol } from '../lib/chartUtils';
 import {
   makeOptionInstrumentKey,
   publishLadderHover,
@@ -107,6 +112,7 @@ export interface TradeLadderProps {
   onToggleTradingMode: (nextMode: 'READ_ONLY' | 'LIVE') => Promise<void>;
   onSwitchToChain?: () => void;
   onCloseBlade?: () => void;
+  isActive?: boolean;
 }
 
 const LADDER_CONFIRM_TIMEOUT_MS = 10_000;
@@ -149,6 +155,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     onToggleTradingMode,
     onSwitchToChain,
     onCloseBlade,
+    isActive = true,
   }) => {
     const policy = snapshot?.policy ?? null;
     const activeAccountNumber = snapshot?.activeAccountNumber ?? position?.accountNumber ?? '';
@@ -174,6 +181,9 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     const [qtyInputText, setQtyInputText] = useState<string>(() => String(quantity));
     const [isEditingQty, setIsEditingQty] = useState<boolean>(false);
     const [confirmEnableLive, setConfirmEnableLive] = useState<boolean>(false);
+    const [l2Expanded, setL2Expanded] = useState<boolean>(false);
+    const [l2Book, setL2Book] = useState<EquityPriceBookSnapshot | null>(null);
+    const [l2Loading, setL2Loading] = useState<boolean>(false);
 
     // Anchor price & dynamic top/bottom expansion for the vertical ladder; never auto-centers while/after user scrolls
     const [anchorSubCents, setAnchorSubCents] = useState<number>(0);
@@ -243,6 +253,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     const chartHighlightedRowRef = useRef<HTMLElement | null>(null);
     const manualAnchorRef = useRef<boolean>(false);
     const pendingScrollBehaviorRef = useRef<ScrollBehavior | null>(null);
+    const hasCenteredActiveContractRef = useRef<boolean>(false);
     const pendingPrependScrollHeightRef = useRef<number | null>(null);
     const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -539,6 +550,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       const nextOptionId = quote?.optionId ?? null;
       if (nextOptionId !== lastOptionIdRef.current) {
         lastOptionIdRef.current = nextOptionId;
+        hasCenteredActiveContractRef.current = false;
         manualAnchorRef.current = false;
         userScrolledAwayRef.current = false;
         setUserScrolledAway(false);
@@ -559,22 +571,82 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
         return;
       }
       if (anchorSubCents <= 0 && roundedMarkSubCents > 0 && !manualAnchorRef.current) {
+        hasCenteredActiveContractRef.current = false;
         setAnchorSubCents(roundedMarkSubCents);
         pendingScrollBehaviorRef.current = 'auto';
       }
     }, [quote?.optionId, roundedMarkSubCents, anchorSubCents]);
 
-    // Execute queued scroll-to-center right after contract switch, anchor, or range changes render
+    // Clear transient interaction state when kept mounted in background
     useEffect(() => {
-      if (!pendingScrollBehaviorRef.current || anchorSubCents <= 0) return;
-      const raf = window.requestAnimationFrame(() => {
-        const queued = pendingScrollBehaviorRef.current;
-        if (!queued) return;
-        pendingScrollBehaviorRef.current = null;
-        scrollToCenterRow(queued);
-      });
-      return () => window.cancelAnimationFrame(raf);
-    }, [quote?.optionId, anchorSubCents, extraTicksAbove, extraTicksBelow, scrollToCenterRow]);
+      if (isActive) return;
+      clearCellHold();
+      setPendingConfirm(null);
+      setMovingItem(null);
+      setDraggingItem(null);
+      setDragOverPrice(null);
+      setConfirmEnableLive(false);
+      setIsHoveringLadder(false);
+      publishLadderHover(null);
+    }, [isActive, clearCellHold]);
+
+    // On-demand underlying Level 2 Order Book polling (ONLY when ladder is active & L2 drawer is expanded; skipped for cash indexes)
+    const activeL2Symbol = quote?.symbol ?? null;
+    useEffect(() => {
+      if (!isActive || !l2Expanded || !activeL2Symbol || isCashIndexSymbol(activeL2Symbol)) {
+        setL2Loading(false);
+        if (activeL2Symbol && isCashIndexSymbol(activeL2Symbol)) setL2Book(null);
+        return;
+      }
+      let active = true;
+      let controller: AbortController | null = null;
+      const sym = activeL2Symbol.trim().toUpperCase();
+      setL2Book((prev) => (prev && prev.symbol.trim().toUpperCase() === sym ? prev : null));
+      setL2Loading(true);
+
+      const fetchBook = () => {
+        if (!active || document.hidden) return;
+        controller?.abort();
+        const nextCtrl = new AbortController();
+        controller = nextCtrl;
+        cockpitApi
+          .getEquityPriceBook(sym, nextCtrl.signal)
+          .then((book) => {
+            if (active && !nextCtrl.signal.aborted) {
+              setL2Book(book);
+              setL2Loading(false);
+            }
+          })
+          .catch(() => {
+            if (active && !nextCtrl.signal.aborted) {
+              setL2Loading(false);
+            }
+          });
+      };
+
+      fetchBook();
+      const timer = window.setInterval(fetchBook, 3_000);
+      return () => {
+        active = false;
+        window.clearInterval(timer);
+        controller?.abort();
+      };
+    }, [isActive, l2Expanded, activeL2Symbol]);
+
+    // Execute queued scroll-to-center synchronously before paint so Chain <-> Ladder switches are instant
+    useLayoutEffect(() => {
+      if (!isActive || anchorSubCents <= 0) return;
+      const queued =
+        pendingScrollBehaviorRef.current ??
+        (!hasCenteredActiveContractRef.current && !userScrolledAwayRef.current ? 'auto' : null);
+      if (!queued) return;
+      const container = ladderScrollRef.current;
+      const row = centerRowRef.current;
+      if (!container || !row || container.clientHeight <= 0) return;
+      pendingScrollBehaviorRef.current = null;
+      hasCenteredActiveContractRef.current = true;
+      scrollToCenterRow(queued);
+    }, [isActive, quote?.optionId, anchorSubCents, extraTicksAbove, extraTicksBelow, scrollToCenterRow]);
 
     // Preserve visible viewport position when prepending more ticks at the top of the ladder
     useLayoutEffect(() => {
@@ -1013,6 +1085,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
 
     // Spacebar quick-recenter when hovering or focused inside the ladder (never steals from inputs/buttons or open modals)
     useEffect(() => {
+      if (!isActive) return;
       const onKeyDown = (e: KeyboardEvent) => {
         if (e.defaultPrevented) return;
         if (e.code !== 'Space' || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
@@ -1044,7 +1117,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       };
       window.addEventListener('keydown', onKeyDown);
       return () => window.removeEventListener('keydown', onKeyDown);
-    }, [handleCenterLadder]);
+    }, [isActive, handleCenterLadder]);
 
     // Build a SingleLegOrderIntent with consistent cockpit defaults
     const buildOrderIntent = useCallback(
@@ -2594,7 +2667,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                 >
                   <button
                     type="button"
-                    data-testid="left-pane-chain"
+                    data-testid={isActive ? 'left-pane-chain' : undefined}
                     aria-pressed={false}
                     onClick={onSwitchToChain}
                     title="Switch to Option Chain (V)"
@@ -2604,7 +2677,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                   </button>
                   <button
                     type="button"
-                    data-testid="left-pane-ladder"
+                    data-testid={isActive ? 'left-pane-ladder' : undefined}
                     aria-pressed={true}
                     className="h-5 w-[56px] rounded inline-flex items-center justify-center bg-[#E8EAEE] text-[#111214] font-semibold"
                   >
@@ -2734,7 +2807,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                 >
                   <button
                     type="button"
-                    data-testid="left-pane-chain"
+                    data-testid={isActive ? 'left-pane-chain' : undefined}
                     aria-pressed={false}
                     onClick={onSwitchToChain}
                     title="Switch to Option Chain (V)"
@@ -2744,7 +2817,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                   </button>
                   <button
                     type="button"
-                    data-testid="left-pane-ladder"
+                    data-testid={isActive ? 'left-pane-ladder' : undefined}
                     aria-pressed={true}
                     className="h-5 w-[56px] rounded inline-flex items-center justify-center bg-[#E8EAEE] text-[#111214] font-semibold"
                   >
@@ -3912,6 +3985,127 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
           )}
         </div>
 
+        {/* COLLAPSIBLE UNDERLYING LEVEL 2 ORDER BOOK DRAWER (on-demand — zero overhead when collapsed) */}
+        <div className="shrink-0 border-t border-white/[0.075] bg-[#141517]">
+          <button
+            type="button"
+            data-testid="ladder-l2-toggle-btn"
+            aria-expanded={l2Expanded}
+            onClick={() => setL2Expanded((v) => !v)}
+            className="w-full px-2.5 py-1 flex items-center justify-between gap-2 text-compact hover:bg-white/[0.03] transition-colors"
+          >
+            <span className="inline-flex items-center gap-1.5 font-sans uppercase tracking-wider text-[#9AA1AC] font-semibold">
+              <Layers className="w-3 h-3 text-[#26A69A]" />
+              <span>{quote.symbol} Level 2 Book</span>
+              {l2Expanded && l2Book && (l2Book.bids.length > 0 || l2Book.asks.length > 0) && (() => {
+                const totalBid = l2Book.bids.slice(0, 5).reduce((s, b) => s + b.quantity, 0);
+                const totalAsk = l2Book.asks.slice(0, 5).reduce((s, a) => s + a.quantity, 0);
+                const denom = totalBid + totalAsk;
+                if (denom <= 0) return null;
+                const bidPct = Math.round((totalBid / denom) * 100);
+                return (
+                  <span
+                    className={`font-mono-num normal-case tracking-normal px-1 py-px rounded text-2xs font-semibold ${
+                      bidPct >= 55
+                        ? 'bg-[#26A69A]/15 text-[#4DC4B8]'
+                        : bidPct <= 45
+                          ? 'bg-[#D1594D]/15 text-[#E88A80]'
+                          : 'bg-white/[0.06] text-[#9AA1AC]'
+                    }`}
+                  >
+                    Bid {bidPct}% / Ask {100 - bidPct}%
+                  </span>
+                );
+              })()}
+            </span>
+            {l2Expanded ? (
+              <ChevronDown className="w-3.5 h-3.5 text-[#858C98] shrink-0" />
+            ) : (
+              <ChevronUp className="w-3.5 h-3.5 text-[#858C98] shrink-0" />
+            )}
+          </button>
+
+          {l2Expanded && (
+            <div
+              data-testid="ladder-l2-book-panel"
+              className="border-t border-white/[0.06] px-2.5 py-1.5 font-mono-num text-compact bg-[#121316]"
+            >
+              {l2Loading && !l2Book ? (
+                <div className="text-center py-2 text-[#858C98]">Loading {quote.symbol} Level 2…</div>
+              ) : !l2Book || (l2Book.bids.length === 0 && l2Book.asks.length === 0) ? (
+                <div className="text-center py-2 text-[#858C98]">No Level 2 depth available</div>
+              ) : (() => {
+                const bids = l2Book.bids.slice(0, 6);
+                const asks = l2Book.asks.slice(0, 6);
+                const maxQty = Math.max(
+                  1,
+                  ...bids.map((b) => b.quantity),
+                  ...asks.map((a) => a.quantity),
+                );
+                const rows = Math.max(bids.length, asks.length);
+                return (
+                  <div className="space-y-0.5">
+                    <div className="grid grid-cols-2 gap-2 text-2xs uppercase text-[#7D8492] pb-0.5">
+                      <div className="flex justify-between">
+                        <span>Bid Sz</span>
+                        <span>Bid</span>
+                      </div>
+                      <div className="flex justify-between">
+                        <span>Ask</span>
+                        <span>Ask Sz</span>
+                      </div>
+                    </div>
+                    {Array.from({ length: rows }).map((_, i) => {
+                      const b = bids[i];
+                      const a = asks[i];
+                      return (
+                        <div key={i} className="grid grid-cols-2 gap-2 tabular-nums">
+                          <div className="relative flex justify-between px-1 py-px rounded-[3px] overflow-hidden">
+                            {b && (
+                              <span
+                                aria-hidden="true"
+                                style={{
+                                  width: `${Math.min(100, (b.quantity / maxQty) * 100)}%`,
+                                  backgroundColor: 'rgba(38, 166, 154, 0.22)',
+                                }}
+                                className="pointer-events-none absolute inset-y-0 right-0"
+                              />
+                            )}
+                            <span className="relative text-[#9AA1AC]">
+                              {b ? b.quantity.toLocaleString('en-US') : '—'}
+                            </span>
+                            <span className="relative text-[#33B8AB] font-semibold">
+                              {b ? `$${formatSubCentsPlain(b.priceSubCents)}` : '—'}
+                            </span>
+                          </div>
+                          <div className="relative flex justify-between px-1 py-px rounded-[3px] overflow-hidden">
+                            {a && (
+                              <span
+                                aria-hidden="true"
+                                style={{
+                                  width: `${Math.min(100, (a.quantity / maxQty) * 100)}%`,
+                                  backgroundColor: 'rgba(209, 89, 77, 0.22)',
+                                }}
+                                className="pointer-events-none absolute inset-y-0 left-0"
+                              />
+                            )}
+                            <span className="relative text-[#DE6E62] font-semibold">
+                              {a ? `$${formatSubCentsPlain(a.priceSubCents)}` : '—'}
+                            </span>
+                            <span className="relative text-[#9AA1AC]">
+                              {a ? a.quantity.toLocaleString('en-US') : '—'}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })()}
+            </div>
+          )}
+        </div>
+
         {/* COMPACT FOOTER STATUS LINE + ALWAYS-ACCESSIBLE RANGE EXPAND CONTROLS */}
         <div className="shrink-0 px-2.5 py-1 border-t border-white/[0.075] bg-[#181A1E] flex items-center justify-between gap-1.5 text-compact font-mono-num text-[#858C98]">
           <span className="inline-flex items-center gap-1 min-w-0 truncate">
@@ -3958,6 +4152,10 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
     );
   },
   (prev, next) => {
+    const prevActive = prev.isActive ?? true;
+    const nextActive = next.isActive ?? true;
+    if (!prevActive && !nextActive) return true;
+    if (prevActive !== nextActive) return false;
     if (
       prev.quote !== next.quote ||
       prev.siblingQuote !== next.siblingQuote ||

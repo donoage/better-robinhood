@@ -69,8 +69,11 @@ type FetchInterval =
 
 type PodCount = 2 | 4 | 6;
 type PodMode = 'option' | 'equity';
+type PodLinkGroup = 0 | 1 | 2 | 3 | 4;
 
 interface PodConfig {
+  symbol: string;
+  linkGroup: PodLinkGroup;
   timeframeId: TosTimeframeId;
   mode: PodMode;
   pickedOptionId: string | null;
@@ -190,6 +193,7 @@ const TILE_SPEC_BY_ID: Record<TosTimeframeId, TileSpec> = {
 };
 
 const EMPTY_BARS: CandleBar[] = [];
+const EMPTY_OPTIONS: OptionContractQuote[] = [];
 const EMPTY_TAPE: TosTapePrint[] = [];
 
 interface CachedBarsEntry {
@@ -420,9 +424,11 @@ function positionToQuote(
   };
 }
 
-function buildInitialPods(): PodConfig[] {
+function buildInitialPods(initialSymbol: string): PodConfig[] {
   const storedSplits = readStoredJson(STORAGE_KEYS.podSplits, parsePodSplits);
   return DEFAULT_POD_TIMEFRAMES.map((tf, idx) => ({
+    symbol: initialSymbol,
+    linkGroup: 0,
     timeframeId: tf,
     mode: 'option',
     pickedOptionId: null,
@@ -496,6 +502,16 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
       }
       prevChainSymRef.current = activeChainNorm;
       setLinkedSymbol(activeChainNorm);
+      // External symbol switch (TopBar / CommandPalette / Watchlist hotkey): update focused pod (and its link group if linked)
+      const targetIdx = focusedPodIdxRef.current;
+      setPods((prev) => {
+        const targetGroup = prev[targetIdx]?.linkGroup ?? 0;
+        return prev.map((p, i) => {
+          const shouldUpdate = i === targetIdx || (targetGroup > 0 && p.linkGroup === targetGroup);
+          if (!shouldUpdate) return p;
+          return { ...p, symbol: activeChainNorm, pickedOptionId: null };
+        });
+      });
     }, [activeChainNorm]);
 
     // Preferences state with server + localStorage hydration and dirty-key guard
@@ -622,19 +638,10 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
     // Viewport-conditional mount prevents mounting duplicate chart canvases (ensures unique data-testids)
     const isDesktop = useIsDesktopViewport();
 
-    // 6-pod state array (visible subset is 0..podCount-1)
-    const [pods, setPods] = useState<PodConfig[]>(buildInitialPods);
+    // 6-pod state array (visible subset is 0..podCount-1) — each pod owns its own symbol & linkGroup (0=Unlinked)
+    const [pods, setPods] = useState<PodConfig[]>(() => buildInitialPods(activeChainNorm));
     const podsRef = useRef<PodConfig[]>(pods);
     podsRef.current = pods;
-
-    // Reset per-pod picked option overrides whenever linkedSymbol changes so smart defaults load cleanly
-    useEffect(() => {
-      setPods((prev) =>
-        prev.some((p) => p.pickedOptionId !== null)
-          ? prev.map((p) => (p.pickedOptionId === null ? p : { ...p, pickedOptionId: null }))
-          : prev,
-      );
-    }, [linkedSymbol]);
 
     // Refs for side-effect-free handlers & drag interactions
     const [draggingHandle, setDraggingHandle] = useState<string | null>(null);
@@ -670,12 +677,48 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
     const [editingSymbol, setEditingSymbol] = useState<boolean>(false);
     const [tapeSymbols, setTapeSymbols] = useState<string[]>(() => [...DEFAULT_TAPE_SYMBOLS]);
 
+    // Active focused pod (0..podCount-1) — Left Rail & Sub-Toolbar target this pod (and its link group if linked)
+    const [focusedPodIdx, setFocusedPodIdx] = useState<number>(0);
+    const focusedPodIdxRef = useRef<number>(0);
+    focusedPodIdxRef.current = focusedPodIdx;
+
+    // Extra multi-symbol candle state for pods whose symbol differs from linkedSymbol
+    const [extraBarsByKey, setExtraBarsByKey] = useState<Record<string, CandleBar[]>>({});
+    const [extraLoadingByKey, setExtraLoadingByKey] = useState<Record<string, boolean>>({});
+    const [extraErrorsByKey, setExtraErrorsByKey] = useState<Record<string, string | null>>({});
+
+    // Escape key restores maximized chart back to grid (bubble phase so modals/CommandPalette/inputs win first)
+    useEffect(() => {
+      if (maximizedPodIdx === null) return;
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key !== 'Escape' || e.defaultPrevented) return;
+        if (document.querySelector('[role="dialog"], [aria-modal="true"]')) return;
+        const t = e.target as HTMLElement | null;
+        if (
+          t &&
+          (t.tagName === 'INPUT' ||
+            t.tagName === 'TEXTAREA' ||
+            t.tagName === 'SELECT' ||
+            t.isContentEditable)
+        ) {
+          return;
+        }
+        e.preventDefault();
+        setMaximizedPodIdx(null);
+      };
+      window.addEventListener('keydown', onKeyDown);
+      return () => window.removeEventListener('keydown', onKeyDown);
+    }, [maximizedPodIdx]);
+
     // Clear maximize if podCount shrinks below maximized pod
     useEffect(() => {
       if (maximizedPodIdx !== null && maximizedPodIdx >= podCount) {
         setMaximizedPodIdx(null);
       }
-    }, [maximizedPodIdx, podCount]);
+      if (focusedPodIdx >= podCount) {
+        setFocusedPodIdx(0);
+      }
+    }, [maximizedPodIdx, podCount, focusedPodIdx]);
 
     // Compute distinct required backend intervals strictly from visible pods (0..podCount-1)
     const requiredIntervals: FetchInterval[] = useMemo(() => {
@@ -1445,6 +1488,8 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
         }
       }
 
+      // Resolve distinct smart default contracts across pods 0..5, strictly scoped to each pod's own symbol
+      // (never silently pulling an unrelated ticker's held option into a pod showing a different chart)
       const results: Array<{
         quote: OptionContractQuote | null;
         position: OptionPosition | null;
@@ -1452,50 +1497,59 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
 
       for (let idx = 0; idx < pods.length; idx++) {
         const pod = pods[idx]!;
+        const podSym = normalizeSymbol(pod.symbol) || linkedSymbol;
+        const podHeld = activeAccountPositions.filter(
+          (p) => normalizeSymbol(p.symbol) === podSym,
+        );
+        const podOptions = availableOptions.filter(
+          (q) => normalizeSymbol(q.symbol) === podSym,
+        );
+        const pickedQuote = pod.pickedOptionId ? optionById.get(pod.pickedOptionId) : undefined;
         let resolved: OptionContractQuote | null =
-          (pod.pickedOptionId ? optionById.get(pod.pickedOptionId) : undefined) ?? null;
+          pickedQuote && normalizeSymbol(pickedQuote.symbol) === podSym ? pickedQuote : null;
 
         if (!resolved) {
+          const isLinkedChain = chainMatchesLinked && podSym === linkedSymbol;
           if (idx === 0) {
-            const heldCall = heldLinked.find(
+            const heldCall = podHeld.find(
               (p) => p.optionType === 'call' && !usedIds.has(p.optionId),
             );
-            const fallbackHeld = heldLinked.find((p) => !usedIds.has(p.optionId));
+            const fallbackHeld = podHeld.find((p) => !usedIds.has(p.optionId));
             const pickedHeld = heldCall ?? fallbackHeld ?? null;
             if (pickedHeld) {
               resolved = optionById.get(pickedHeld.optionId) ?? null;
             }
-            if (!resolved && atmCall && !usedIds.has(atmCall.optionId)) {
+            if (!resolved && isLinkedChain && atmCall && !usedIds.has(atmCall.optionId)) {
               resolved = atmCall;
             }
           } else if (idx === 1) {
             const pod0Type = results[0]?.quote?.optionType;
             const preferredType = pod0Type === 'call' ? 'put' : 'call';
-            const heldPref = heldLinked.find(
+            const heldPref = podHeld.find(
               (p) => p.optionType === preferredType && !usedIds.has(p.optionId),
             );
-            const fallbackHeld = heldLinked.find((p) => !usedIds.has(p.optionId));
+            const fallbackHeld = podHeld.find((p) => !usedIds.has(p.optionId));
             const pickedHeld = heldPref ?? fallbackHeld ?? null;
             if (pickedHeld) {
               resolved = optionById.get(pickedHeld.optionId) ?? null;
             }
-            if (!resolved && atmPut && !usedIds.has(atmPut.optionId)) {
+            if (!resolved && isLinkedChain && atmPut && !usedIds.has(atmPut.optionId)) {
               resolved = atmPut;
-            } else if (!resolved && atmCall && !usedIds.has(atmCall.optionId)) {
+            } else if (!resolved && isLinkedChain && atmCall && !usedIds.has(atmCall.optionId)) {
               resolved = atmCall;
             }
           } else {
-            const heldUnused = heldLinked.find((p) => !usedIds.has(p.optionId));
+            const heldUnused = podHeld.find((p) => !usedIds.has(p.optionId));
             if (heldUnused) {
               resolved = optionById.get(heldUnused.optionId) ?? null;
             }
           }
 
           if (!resolved) {
-            resolved = availableOptions.find((q) => !usedIds.has(q.optionId)) ?? null;
+            resolved = podOptions.find((q) => !usedIds.has(q.optionId)) ?? null;
           }
-          if (!resolved && availableOptions.length > 0) {
-            resolved = availableOptions[idx % availableOptions.length] ?? null;
+          if (!resolved && podOptions.length > 0) {
+            resolved = podOptions[idx % podOptions.length] ?? null;
           }
         }
 
@@ -1872,11 +1926,21 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
       }
     }, [resolvedPods, podCount]);
 
-    // Handlers (strictly zero side effects inside setState updaters!)
-    const handleSelectSymbolLocal = useCallback(
-      (rawSym: string) => {
+    // Per-pod symbol change: updates ONLY the target pod when Unlinked (linkGroup === 0),
+    // or all pods sharing the same linkGroup when linked (1..4).
+    const handlePodChangeSymbol = useCallback(
+      (idx: number, rawSym: string) => {
         const norm = normalizeSymbol(rawSym);
         if (!norm) return;
+        setFocusedPodIdx(idx);
+        setPods((prev) => {
+          const targetGroup = prev[idx]?.linkGroup ?? 0;
+          return prev.map((p, i) => {
+            const shouldUpdate = i === idx || (targetGroup > 0 && p.linkGroup === targetGroup);
+            if (!shouldUpdate) return p;
+            return { ...p, symbol: norm, pickedOptionId: null };
+          });
+        });
         if (pendingLocalTimerRef.current !== null) {
           clearTimeout(pendingLocalTimerRef.current);
           pendingLocalTimerRef.current = null;
@@ -1887,18 +1951,32 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
           pendingLocalTimerRef.current = null;
           if (pendingLocalSymbolRef.current !== pendingEntry) return;
           pendingLocalSymbolRef.current = null;
-          const latestChain = activeChainNormRef.current;
-          if (latestChain && latestChain !== pendingEntry.symbol) {
-            prevChainSymRef.current = latestChain;
-            setLinkedSymbol(latestChain);
-          }
         }, 8_000);
-        setLinkedSymbol(norm);
         setEditingSymbol(false);
         setSymbolInput('');
+        // Sync active chain / quotes for the newly selected ticker without mutating unlinked sibling pods
+        setLinkedSymbol(norm);
         onSelectSymbol(norm);
       },
       [onSelectSymbol],
+    );
+
+    const handleCyclePodLinkGroup = useCallback((idx: number) => {
+      setFocusedPodIdx(idx);
+      setPods((prev) =>
+        prev.map((p, i) =>
+          i === idx ? { ...p, linkGroup: (((p.linkGroup + 1) % 5) as PodLinkGroup) } : p,
+        ),
+      );
+    }, []);
+
+    // Handlers (strictly zero side effects inside setState updaters!)
+    // Sub-Toolbar & Left Rail symbol selection targets the focused pod (and its link group if linked)
+    const handleSelectSymbolLocal = useCallback(
+      (rawSym: string) => {
+        handlePodChangeSymbol(focusedPodIdxRef.current, rawSym);
+      },
+      [handlePodChangeSymbol],
     );
 
     const handleToggleLeftRail = useCallback(() => {
@@ -1982,11 +2060,192 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
       setMaximizedPodIdx((cur) => (cur === idx ? null : idx));
     }, []);
 
+    // Multi-symbol candle loader for pods displaying an independent symbol != linkedSymbol
+    const extraPodTargetsKey = useMemo(() => {
+      const pairs = new Set<string>();
+      for (let i = 0; i < podCount; i++) {
+        const pod = pods[i];
+        if (!pod) continue;
+        const sym = normalizeSymbol(pod.symbol) || linkedSymbol;
+        if (sym === linkedSymbol) continue;
+        const iv = TILE_SPEC_BY_ID[pod.timeframeId].sourceInterval;
+        pairs.add(`${sym}|${iv}`);
+      }
+      return Array.from(pairs).sort().join(',');
+    }, [pods, podCount, linkedSymbol]);
+
+    const extraFetchAbortRef = useRef<AbortController | null>(null);
+    const refreshExtraPods = useCallback(
+      (forceRefresh: boolean) => {
+        if (!isAuthenticated || !extraPodTargetsKey) return;
+        if (rateLimitedUntilRef.current > Date.now()) return;
+        const byInterval = new Map<FetchInterval, string[]>();
+        for (const token of extraPodTargetsKey.split(',')) {
+          const [sym, iv] = token.split('|') as [string, FetchInterval];
+          if (!sym || !iv) continue;
+          const arr = byInterval.get(iv) ?? [];
+          arr.push(sym);
+          byInterval.set(iv, arr);
+        }
+        if (byInterval.size === 0) return;
+
+        extraFetchAbortRef.current?.abort();
+        const controller = new AbortController();
+        extraFetchAbortRef.current = controller;
+
+        const hydrated: Record<string, CandleBar[]> = {};
+        const loadingUpdates: Record<string, boolean> = {};
+        const toFetch: Array<[FetchInterval, string[]]> = [];
+
+        for (const [iv, syms] of byInterval.entries()) {
+          const missing: string[] = [];
+          for (const sym of syms) {
+            const cacheKey = `${sym}|${iv}|${bounds}`;
+            const fresh = forceRefresh ? null : readCachedBars(sym, iv, bounds, false);
+            if (fresh !== null) {
+              hydrated[cacheKey] = fresh;
+              loadingUpdates[cacheKey] = false;
+            } else {
+              const stale = readCachedBars(sym, iv, bounds, true);
+              if (stale) hydrated[cacheKey] = stale;
+              loadingUpdates[cacheKey] = true;
+              missing.push(sym);
+            }
+          }
+          if (missing.length > 0) toFetch.push([iv, missing]);
+        }
+
+        if (Object.keys(hydrated).length > 0) {
+          setExtraBarsByKey((prev) => ({ ...prev, ...hydrated }));
+        }
+        if (Object.keys(loadingUpdates).length > 0) {
+          setExtraLoadingByKey((prev) => ({ ...prev, ...loadingUpdates }));
+        }
+        if (toFetch.length === 0) return;
+
+        void Promise.allSettled(
+          toFetch.map(async ([iv, syms]) => {
+            const res = await cockpitApi.getChartCandles(syms, iv, bounds, controller.signal);
+            return { iv, syms, charts: res.charts };
+          }),
+        ).then((settled) => {
+          if (controller.signal.aborted) return;
+          const nextBars: Record<string, CandleBar[]> = {};
+          const nextLoading: Record<string, boolean> = {};
+          const nextErrors: Record<string, string | null> = {};
+          for (let i = 0; i < settled.length; i++) {
+            const item = settled[i]!;
+            const [iv, syms] = toFetch[i]!;
+            if (item.status === 'fulfilled') {
+              for (const sym of syms) {
+                const cacheKey = `${sym}|${iv}|${bounds}`;
+                const bars = item.value.charts[sym]?.bars ?? [];
+                nextLoading[cacheKey] = false;
+                nextErrors[cacheKey] = null;
+                if (bars.length > 0) {
+                  writeCachedBars(sym, iv, bounds, bars);
+                  nextBars[cacheKey] = bars;
+                }
+              }
+            } else {
+              const reason = item.reason;
+              const msg =
+                reason instanceof Error && reason.message ? reason.message : 'Candle fetch failed';
+              for (const sym of syms) {
+                const cacheKey = `${sym}|${iv}|${bounds}`;
+                nextLoading[cacheKey] = false;
+                if (!(reason instanceof DOMException && reason.name === 'AbortError')) {
+                  nextErrors[cacheKey] = msg;
+                }
+              }
+            }
+          }
+          if (Object.keys(nextBars).length > 0) {
+            setExtraBarsByKey((prev) => ({ ...prev, ...nextBars }));
+          }
+          if (Object.keys(nextLoading).length > 0) {
+            setExtraLoadingByKey((prev) => ({ ...prev, ...nextLoading }));
+          }
+          if (Object.keys(nextErrors).length > 0) {
+            setExtraErrorsByKey((prev) => ({ ...prev, ...nextErrors }));
+          }
+        });
+      },
+      [isAuthenticated, extraPodTargetsKey, bounds, readCachedBars, writeCachedBars],
+    );
+
+    useEffect(() => {
+      refreshExtraPods(false);
+      if (!isAuthenticated || !extraPodTargetsKey) {
+        return () => {
+          extraFetchAbortRef.current?.abort();
+        };
+      }
+      const intervalId = window.setInterval(() => {
+        if (typeof document !== 'undefined' && document.hidden) return;
+        refreshExtraPods(false);
+      }, INTRADAY_REFRESH_MS);
+      const onVisibility = () => {
+        if (document.visibilityState === 'visible') {
+          refreshExtraPods(false);
+        }
+      };
+      document.addEventListener('visibilitychange', onVisibility);
+      return () => {
+        window.clearInterval(intervalId);
+        document.removeEventListener('visibilitychange', onVisibility);
+        extraFetchAbortRef.current?.abort();
+      };
+    }, [isAuthenticated, extraPodTargetsKey, refreshExtraPods]);
+
+    const handleManualRefreshAll = useCallback(() => {
+      handleManualRefresh();
+      refreshExtraPods(true);
+    }, [handleManualRefresh, refreshExtraPods]);
+
+    // Pre-memoize per-symbol availableOptions & derived 12h bars so React.memo on TosActiveTraderCell/TosChartTile holds
+    const availableOptionsBySymbol = useMemo(() => {
+      const map = new Map<string, OptionContractQuote[]>();
+      for (const q of availableOptions) {
+        const sym = normalizeSymbol(q.symbol);
+        if (!sym) continue;
+        let list = map.get(sym);
+        if (!list) {
+          list = [];
+          map.set(sym, list);
+        }
+        list.push(q);
+      }
+      return map;
+    }, [availableOptions]);
+
+    const extraBars12hByKey = useMemo(() => {
+      const out: Record<string, CandleBar[]> = {};
+      for (const [k, raw] of Object.entries(extraBarsByKey)) {
+        if (k.includes('|4hour|') && raw.length > 0) {
+          out[k] = aggregateTo12HourBars(raw);
+        }
+      }
+      return out;
+    }, [extraBarsByKey]);
+
     // Pre-memoized per-pod callback arrays (indices 0..5) so React.memo on TosChartTile
     // and TosActiveTraderCell is preserved across 1.5s WebSocket quote ticks
     const podToggleMaximizeHandlers = useMemo(
       () => Array.from({ length: 6 }, (_, idx) => () => handleToggleMaximizePod(idx)),
       [handleToggleMaximizePod],
+    );
+    const podChangeSymbolHandlers = useMemo(
+      () =>
+        Array.from(
+          { length: 6 },
+          (_, idx) => (sym: string) => handlePodChangeSymbol(idx, sym),
+        ),
+      [handlePodChangeSymbol],
+    );
+    const podCycleLinkGroupHandlers = useMemo(
+      () => Array.from({ length: 6 }, (_, idx) => () => handleCyclePodLinkGroup(idx)),
+      [handleCyclePodLinkGroup],
     );
     const podChangeTimeframeHandlers = useMemo(
       () =>
@@ -2412,10 +2671,28 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
       [handleSelectSymbolLocal, symbolInput],
     );
 
-    // Quick ticker tape items: canonical quick list + any extra marketPulse symbols
+    const focusedPod = pods[focusedPodIdx] ?? pods[0]!;
+    const focusedSymbol = normalizeSymbol(focusedPod?.symbol) || linkedSymbol;
+    const focusedMeta = useMemo(
+      () =>
+        getSymbolQuoteMeta(
+          snapshot,
+          focusedSymbol,
+          focusedSymbol === linkedSymbol ? matchedEquityBook : null,
+        ),
+      [snapshot, focusedSymbol, linkedSymbol, matchedEquityBook],
+    );
+
+    // Quick ticker tape items: canonical quick list + extra marketPulse symbols, excluding the focused symbol (no duplicate pill!)
     const tickerTapeItems = useMemo(() => {
-      const syms: string[] = [...QUICK_TICKER_SYMBOLS];
-      const seen = new Set<string>(syms);
+      const syms: string[] = [];
+      const seen = new Set<string>([focusedSymbol]);
+      for (const sym of QUICK_TICKER_SYMBOLS) {
+        if (!seen.has(sym)) {
+          seen.add(sym);
+          syms.push(sym);
+        }
+      }
       for (const pulse of snapshot?.marketPulse ?? []) {
         const norm = normalizeSymbol(pulse.symbol);
         if (norm && !seen.has(norm) && norm !== 'VIX') {
@@ -2435,23 +2712,35 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
           changePct: meta.changePct,
         };
       });
-    }, [snapshot, linkedSymbol, matchedEquityBook]);
+    }, [snapshot, focusedSymbol, linkedSymbol, matchedEquityBook]);
 
-    const linkedMeta = useMemo(
-      () => getSymbolQuoteMeta(snapshot, linkedSymbol, matchedEquityBook),
-      [snapshot, linkedSymbol, matchedEquityBook],
-    );
+    const linkedMeta = focusedMeta;
 
     const equityTape = tapeBySymbol[linkedSymbol] ?? EMPTY_TAPE;
 
     const renderPodChart = (idx: number, isMaximized: boolean) => {
       const pod = pods[idx]!;
+      const podSym = normalizeSymbol(pod.symbol) || linkedSymbol;
       const spec = TILE_SPEC_BY_ID[pod.timeframeId];
+      const isPrimarySym = podSym === linkedSymbol;
+      const extraKey = `${podSym}|${spec.sourceInterval}|${bounds}`;
+      const rawPodBars = isPrimarySym
+        ? (activeBarsByInterval[spec.sourceInterval] ?? EMPTY_BARS)
+        : (extraBarsByKey[extraKey] ?? EMPTY_BARS);
       const bars = spec.isDerived12h
-        ? bars12h
-        : (activeBarsByInterval[spec.sourceInterval] ?? EMPTY_BARS);
-      const isLoading = Boolean(activeLoadingByInterval[spec.sourceInterval]);
-      const errorMessage = activeErrorsByInterval[spec.sourceInterval] ?? null;
+        ? isPrimarySym
+          ? bars12h
+          : (extraBars12hByKey[extraKey] ?? EMPTY_BARS)
+        : rawPodBars;
+      const isLoading = isPrimarySym
+        ? Boolean(activeLoadingByInterval[spec.sourceInterval])
+        : Boolean(extraLoadingByKey[extraKey]);
+      const errorMessage = isPrimarySym
+        ? (activeErrorsByInterval[spec.sourceInterval] ?? null)
+        : (extraErrorsByKey[extraKey] ?? null);
+      const podMeta = isPrimarySym
+        ? getSymbolQuoteMeta(snapshot, podSym, matchedEquityBook)
+        : getSymbolQuoteMeta(snapshot, podSym, null);
 
       return (
         <TosChartTile
@@ -2460,31 +2749,47 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
           timeframeLabel={spec.label}
           interval={spec.interval}
           bounds={bounds}
-          symbol={linkedSymbol}
+          symbol={podSym}
           bars={bars}
-          liveSpotSubCents={linkedMeta.priceSubCents > 0 ? linkedMeta.priceSubCents : null}
-          bidSubCents={linkedMeta.bidSubCents > 0 ? linkedMeta.bidSubCents : undefined}
-          askSubCents={linkedMeta.askSubCents > 0 ? linkedMeta.askSubCents : undefined}
-          changePct={linkedMeta.changePct ?? undefined}
+          liveSpotSubCents={podMeta.priceSubCents > 0 ? podMeta.priceSubCents : null}
+          bidSubCents={podMeta.bidSubCents > 0 ? podMeta.bidSubCents : undefined}
+          askSubCents={podMeta.askSubCents > 0 ? podMeta.askSubCents : undefined}
+          changePct={podMeta.changePct ?? undefined}
           isLoading={isLoading}
           errorMessage={errorMessage}
           showStudies={showStudies}
           showMovingAverages={showMovingAverages}
           isMaximized={isMaximized}
-          linkGroup={1}
+          linkGroup={pod.linkGroup}
+          isFocused={idx === focusedPodIdx}
           onToggleMaximize={podToggleMaximizeHandlers[idx]!}
           onChangeTimeframe={podChangeTimeframeHandlers[idx]!}
-          onChangeSymbol={handleSelectSymbolLocal}
-          onRefresh={handleManualRefresh}
+          onChangeSymbol={podChangeSymbolHandlers[idx]!}
+          onCycleLinkGroup={podCycleLinkGroupHandlers[idx]!}
+          onRefresh={handleManualRefreshAll}
         />
       );
     };
 
     const renderPodActiveTrader = (idx: number) => {
       const pod = pods[idx]!;
+      const podSym = normalizeSymbol(pod.symbol) || linkedSymbol;
       const resolved = resolvedPods[idx];
       const quote = resolved?.quote ?? null;
       const position = resolved?.position ?? null;
+      const podAvailableOptions = availableOptionsBySymbol.get(podSym) ?? EMPTY_OPTIONS;
+      const podMeta =
+        podSym === linkedSymbol
+          ? getSymbolQuoteMeta(snapshot, podSym, matchedEquityBook)
+          : getSymbolQuoteMeta(snapshot, podSym, null);
+      const activeAcct = snapshot?.activeAccountNumber ?? null;
+      const podEqPos =
+        (snapshot?.equityPositions ?? []).find(
+          (p) =>
+            normalizeSymbol(p.symbol) === podSym &&
+            (!activeAcct || p.accountNumber === activeAcct),
+        ) ?? null;
+      const podEqTape = tapeBySymbol[podSym] ?? EMPTY_TAPE;
       const optTape = quote ? (optionTapeById[quote.optionId] ?? EMPTY_TAPE) : EMPTY_TAPE;
 
       return (
@@ -2495,15 +2800,15 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
           snapshot={snapshot}
           quote={quote ?? undefined}
           position={position ?? undefined}
-          availableOptions={availableOptions}
+          availableOptions={podAvailableOptions}
           onSelectOptionId={podSelectOptionIdHandlers[idx]!}
-          equitySymbol={linkedSymbol}
-          equityPriceSubCents={linkedMeta.priceSubCents}
-          equityChangePct={linkedMeta.changePct ?? undefined}
-          equityPosition={linkedEquityPosition ?? undefined}
-          equityBook={matchedEquityBook ?? undefined}
-          onChangeEquitySymbol={handleSelectSymbolLocal}
-          tapePrints={pod.mode === 'equity' ? equityTape : optTape}
+          equitySymbol={podSym}
+          equityPriceSubCents={podMeta.priceSubCents}
+          equityChangePct={podMeta.changePct ?? undefined}
+          equityPosition={podEqPos ?? undefined}
+          equityBook={podSym === linkedSymbol ? (matchedEquityBook ?? undefined) : undefined}
+          onChangeEquitySymbol={podChangeSymbolHandlers[idx]!}
+          tapePrints={pod.mode === 'equity' ? podEqTape : optTape}
           safetyMode={safetyMode}
           isLiveMode={isLiveMode}
           isFrozenQuotes={isFrozenQuotes}
@@ -2516,7 +2821,9 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
           onCancelEquityOrder={onCancelEquityOrder}
           onFlattenEquityPosition={onFlattenEquityPosition}
           onCreatePriceTrigger={onCreatePriceTrigger}
-          onLinkSymbol={handleSelectSymbolLocal}
+          linkGroup={pod.linkGroup}
+          onCycleLinkGroup={podCycleLinkGroupHandlers[idx]!}
+          onLinkSymbol={podChangeSymbolHandlers[idx]!}
         />
       );
     };
@@ -2531,8 +2838,11 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
             podContainerRefs.current[idx] = el;
           }}
           data-testid={`tos-pod-${idx}`}
+          onPointerDown={() => setFocusedPodIdx(idx)}
           style={{ gridColumn, gridRow }}
-          className="min-w-0 min-h-0 h-full w-full flex overflow-hidden rounded-[6px] border border-white/[0.08] bg-[#141517]"
+          className={`min-w-0 min-h-0 h-full w-full flex overflow-hidden rounded-[6px] border bg-[#141517] transition-colors ${
+            idx === focusedPodIdx ? 'border-[#26A69A]/40' : 'border-white/[0.08]'
+          }`}
         >
           {/* Left: Chart */}
           <div
@@ -2645,18 +2955,22 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
                 type="button"
                 data-testid="tos-linked-symbol-btn"
                 onClick={() => {
-                  setSymbolInput(linkedSymbol);
+                  setSymbolInput(focusedSymbol);
                   setEditingSymbol(true);
                 }}
-                title="Linked Symbol (Group 1) — Click to type any ticker"
+                title={
+                  focusedPod.linkGroup > 0
+                    ? `Pod ${focusedPodIdx + 1} (Link Group ${focusedPod.linkGroup}) — Click to change ticker`
+                    : `Pod ${focusedPodIdx + 1} (Unlinked) — Click to change ticker`
+                }
                 className="h-6 pl-1 pr-2 rounded bg-[#1B1D21] border border-white/[0.1] hover:border-white/[0.2] inline-flex items-center gap-1.5 shrink-0 transition-colors"
               >
-                <span className="w-4 h-4 rounded-sm bg-[#6E2B2B]/75 text-[#E5B4B4] border border-[#9E4242]/35 font-mono-num text-compact font-bold inline-flex items-center justify-center leading-none">
-                  1
+                <span className="px-1 h-4 rounded-sm bg-[#26A69A]/18 text-[#7FE0D6] border border-[#26A69A]/35 font-mono-num text-compact font-bold inline-flex items-center justify-center leading-none">
+                  {focusedPod.linkGroup > 0 ? `G${focusedPod.linkGroup}` : `P${focusedPodIdx + 1}`}
                 </span>
-                <TickerLogo symbol={linkedSymbol} size={14} />
+                <TickerLogo symbol={focusedSymbol} size={14} />
                 <span className="font-display font-bold text-xs text-[#F4F5F7] tracking-wide">
-                  {linkedSymbol}
+                  {focusedSymbol}
                 </span>
                 {linkedMeta.priceSubCents > 0 && (
                   <span className="font-mono-num text-data font-semibold text-[#C6CBD6]">
@@ -2707,7 +3021,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
                           pos ? 'text-[#26A69A]' : 'text-[#D1594D]'
                         }`}
                       >
-                        {formatPct(item.changePct, true, 1)}
+                        {formatPct(item.changePct, true, 2)}
                       </span>
                     )}
                   </button>
@@ -2839,7 +3153,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
               <button
                 type="button"
                 data-testid="tos-chart-error-btn"
-                onClick={handleManualRefresh}
+                onClick={handleManualRefreshAll}
                 title={`${firstVisibleError} — Click to retry`}
                 className="h-6 px-1.5 rounded bg-[#D1594D]/14 border border-[#D1594D]/40 hover:bg-[#D1594D]/22 text-[#EDA199] text-compact font-mono-num font-semibold max-w-[170px] truncate shrink-0 active:scale-[0.98] transition-all duration-150"
               >
@@ -2852,7 +3166,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
             {/* Refresh Button */}
             <button
               type="button"
-              onClick={handleManualRefresh}
+              onClick={handleManualRefreshAll}
               title="Refresh visible timeframes & L2 depth"
               aria-label="Refresh charts and depth"
               className="h-6 px-2 rounded bg-[#1B1D21] border border-white/[0.075] hover:bg-white/[0.08] text-[#9BA1AE] hover:text-[#F4F5F7] text-compact font-display font-medium inline-flex items-center gap-1 shrink-0 whitespace-nowrap active:scale-[0.98] transition-all duration-150"
@@ -3104,6 +3418,43 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
           </div>
         )}
       </div>
+    );
+  },
+  (prev, next) => {
+    for (const k of Object.keys(prev) as Array<keyof TosWorkspaceProps>) {
+      if (k === 'snapshot') continue;
+      if (!Object.is(prev[k], next[k])) return false;
+    }
+    for (const k of Object.keys(next) as Array<keyof TosWorkspaceProps>) {
+      if (k === 'snapshot' || k in prev) continue;
+      if (!Object.is(prev[k], next[k])) return false;
+    }
+    if (prev.snapshot === next.snapshot) return true;
+    if (!prev.snapshot || !next.snapshot) return false;
+    const ps = prev.snapshot;
+    const ns = next.snapshot;
+    return (
+      ps.accounts === ns.accounts &&
+      ps.activeAccountNumber === ns.activeAccountNumber &&
+      ps.activeChain === ns.activeChain &&
+      ps.activeEarnings === ns.activeEarnings &&
+      ps.brokerOrders === ns.brokerOrders &&
+      ps.equityCapabilities === ns.equityCapabilities &&
+      ps.equityOrders === ns.equityOrders &&
+      ps.equityPositions === ns.equityPositions &&
+      ps.isSimServer === ns.isSimServer &&
+      ps.localOrders === ns.localOrders &&
+      ps.marketPulse === ns.marketPulse &&
+      ps.marketSession === ns.marketSession &&
+      ps.marketSessionLabel === ns.marketSessionLabel &&
+      ps.optionPositions === ns.optionPositions &&
+      ps.policy === ns.policy &&
+      ps.priceTriggers === ns.priceTriggers &&
+      ps.rateLimitedUntilMs === ns.rateLimitedUntilMs &&
+      ps.transportState === ns.transportState &&
+      ps.underlyingQuotes === ns.underlyingQuotes &&
+      ps.watchlistSymbols === ns.watchlistSymbols &&
+      Math.floor((ps.serverNowMs ?? 0) / 60_000) === Math.floor((ns.serverNowMs ?? 0) / 60_000)
     );
   },
 );

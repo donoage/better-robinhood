@@ -77,8 +77,12 @@ export function formatCompactDollars(cents: number, signed = false): string {
 }
 
 export function formatPct(pct: number, signed = true, decimals = 2): string {
-  const prefix = pct < 0 ? '-' : signed && pct > 0 ? '+' : '';
-  return `${prefix}${Math.abs(pct).toFixed(decimals)}%`;
+  const safe = Number.isFinite(pct) ? pct : 0;
+  const fixed = Math.abs(safe).toFixed(decimals);
+  // Prevent "-0.0%" / "-0.00%" when a tiny negative value rounds to zero at the chosen precision
+  const isZero = Number(fixed) === 0;
+  const prefix = isZero ? '' : safe < 0 ? '-' : signed && safe > 0 ? '+' : '';
+  return `${prefix}${fixed}%`;
 }
 
 export function formatExpShort(expirationDate: string): string {

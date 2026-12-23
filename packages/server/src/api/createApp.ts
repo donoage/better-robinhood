@@ -63,6 +63,7 @@ import {
 } from './loopbackSecurity.js';
 interface WsSocketLike {
   readonly readyState: number;
+  readonly bufferedAmount?: number;
   send(data: string): void;
   close(code?: number, reason?: string): void;
   on(event: string, listener: (...args: unknown[]) => void): void;
@@ -724,12 +725,28 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     };
   }
 
+  const WS_BACKPRESSURE_DROP_BYTES = 256 * 1024;
+  const WS_BACKPRESSURE_CLOSE_BYTES = 2 * 1024 * 1024;
   const broadcastWs = (msg: WsServerMessage): void => {
     if (wsClients.size === 0) return;
+    const isNonCritical = msg.type === 'QUOTE_DELTA' || msg.type === 'HEARTBEAT';
     const serialized = JSON.stringify(msg);
     for (const sock of [...wsClients]) {
       if (sock.readyState !== 1) {
         wsClients.delete(sock);
+        continue;
+      }
+      const buffered = sock.bufferedAmount ?? 0;
+      if (buffered > WS_BACKPRESSURE_CLOSE_BYTES) {
+        wsClients.delete(sock);
+        try {
+          sock.close(1008, 'Slow consumer');
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      if (isNonCritical && buffered > WS_BACKPRESSURE_DROP_BYTES) {
         continue;
       }
       try {

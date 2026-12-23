@@ -116,6 +116,8 @@ export interface TosActiveTraderCellProps {
   onFlattenEquityPosition?: (pos: EquityPosition, maxQuantity?: number) => Promise<boolean | void>;
   onCreatePriceTrigger?: (req: CreatePriceTriggerRequest) => Promise<void>;
   onLinkSymbol?: (symbol: string) => void;
+  linkGroup?: number;
+  onCycleLinkGroup?: () => void;
 }
 
 type OrderTemplate = 'Single' | 'SMART';
@@ -237,6 +239,8 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
     onFlattenEquityPosition,
     onCreatePriceTrigger,
     onLinkSymbol,
+    linkGroup = 0,
+    onCycleLinkGroup,
   }) => {
     const policy = snapshot?.policy ?? null;
     const privacyMode = usePrivacyMode();
@@ -1385,7 +1389,8 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           return;
         }
         const roundedLimit =
-          effectiveOrderType === 'limit'
+          (effectiveOrderType === 'limit' || effectiveOrderType === 'smart_chase') &&
+          params.limitPriceSubCents > 0
             ? roundToTick(
                 params.limitPriceSubCents,
                 EQUITY_MIN_TICKS,
@@ -1415,8 +1420,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
               : `@ $${formatSubCentsPlain(roundedLimit)}`;
         const label = `${params.side.toUpperCase()} ${intent.quantity} ${sym} ${typeTag}`;
         const mustConfirm =
-          params.side === 'buy' &&
-          (params.orderType === 'market' || effectiveOrderType === 'market');
+          params.orderType === 'market' || effectiveOrderType === 'market';
         if (canDirectFire && !mustConfirm) {
           void executeEquityIntentNow(intent, label);
         } else {
@@ -1598,7 +1602,15 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           return;
         }
         if (mode === 'equity') {
-          const refPx = equityPriceSubCents ?? equityPosition?.lastPriceSubCents ?? 0;
+          const fallbackPx = equityPriceSubCents ?? equityPosition?.lastPriceSubCents ?? 0;
+          const refPx =
+            side === 'buy'
+              ? equityBestAsk > 0
+                ? equityBestAsk
+                : fallbackPx
+              : equityBestBid > 0
+                ? equityBestBid
+                : fallbackPx;
           stageOrSendEquityOrder({
             side,
             orderType: template === 'SMART' ? 'smart_chase' : 'market',
@@ -1721,10 +1733,18 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         busyRef.current = true;
         setBusy(true);
         try {
-          await Promise.allSettled(
+          const results = await Promise.allSettled(
             equityWorkingOrders.map((order) => onCancelEquityOrder(order.brokerOrderId)),
           );
-          flashStatus('ok', `Cancel sent (${equityWorkingOrders.length})`);
+          const okCount = results.filter((r) => r.status === 'fulfilled').length;
+          const failCount = results.length - okCount;
+          if (failCount === 0) {
+            flashStatus('ok', `Cancel sent (${okCount})`);
+          } else if (okCount > 0) {
+            flashStatus('warn', `Cancelled ${okCount}/${results.length} (${failCount} failed)`);
+          } else {
+            flashStatus('error', `Cancel failed (${failCount})`);
+          }
         } finally {
           busyRef.current = false;
           setBusy(false);
@@ -1739,12 +1759,19 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       busyRef.current = true;
       setBusy(true);
       try {
-        await Promise.allSettled([
+        const results = await Promise.allSettled([
           ...contractWorkingOrders.map((order) => onCancelOrder(order.brokerOrderId)),
           ...armedOptionTriggers.map((t) => cockpitApi.cancelPriceTrigger(t.id, false)),
         ]);
-        const totalCancelled = contractWorkingOrders.length + armedOptionTriggers.length;
-        flashStatus('ok', `Cancel sent (${totalCancelled})`);
+        const okCount = results.filter((r) => r.status === 'fulfilled').length;
+        const failCount = results.length - okCount;
+        if (failCount === 0) {
+          flashStatus('ok', `Cancel sent (${okCount})`);
+        } else if (okCount > 0) {
+          flashStatus('warn', `Cancelled ${okCount}/${results.length} (${failCount} failed)`);
+        } else {
+          flashStatus('error', `Cancel failed (${failCount})`);
+        }
       } finally {
         busyRef.current = false;
         setBusy(false);
@@ -2179,18 +2206,41 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         {/* 1. Top Header Bar — locked to exact h-[28px] px-2 matching TosChartTile */}
         <div className="shrink-0 h-[28px] px-2 flex items-center justify-between gap-1.5 bg-[#181A1E] border-b border-white/[0.075] min-w-0 overflow-hidden">
           <div className="flex items-center gap-1 flex-1 min-w-0 overflow-hidden">
-            {/* Link Workspace Button */}
-            {onLinkSymbol && linkedSym && (
+            {/* Compact Link Group Badge (replaces misleading sell-red "Link" button) */}
+            {onCycleLinkGroup ? (
               <button
                 type="button"
-                title={`Link workspace to ${linkedSym}`}
+                title={
+                  linkGroup === 0
+                    ? 'Unlinked pod — click to assign Link Group 1'
+                    : `Link Group ${linkGroup} — click to cycle group`
+                }
+                onClick={onCycleLinkGroup}
+                className={`h-[20px] w-[20px] shrink-0 rounded-[4px] border font-mono-num text-2xs font-bold inline-flex items-center justify-center leading-none transition-colors ${
+                  linkGroup === 1
+                    ? 'bg-[#6E2B2B]/75 text-[#F2BCB6] border-[#D1594D]/45'
+                    : linkGroup === 2
+                      ? 'bg-[#163834] text-[#7FE0D6] border-[#26A69A]/50'
+                      : linkGroup === 3
+                        ? 'bg-[#3A2E14] text-[#F0CE86] border-[#D4A14B]/50'
+                        : linkGroup === 4
+                          ? 'bg-[#1A2B45] text-[#93C5FD] border-[#4A90E2]/50'
+                          : 'bg-white/[0.04] text-[#7E8591] border-white/[0.1] hover:text-[#E8EAEE]'
+                }`}
+              >
+                {linkGroup === 0 ? '—' : linkGroup}
+              </button>
+            ) : onLinkSymbol && linkedSym && linkedSym !== equitySymbol ? (
+              <button
+                type="button"
+                title={`Sync chart to ${linkedSym}`}
                 onClick={() => onLinkSymbol(linkedSym)}
-                className="h-[20px] px-1.5 shrink-0 rounded-[4px] bg-[#3B1E1C] hover:bg-[#4C2623] text-[#F2BCB6] border border-[#D1594D]/35 font-mono-num text-2xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                className="h-[20px] px-1.5 shrink-0 rounded-[4px] bg-white/[0.06] hover:bg-white/[0.11] text-[#CFD4DC] border border-white/[0.12] font-mono-num text-2xs font-semibold inline-flex items-center gap-1 whitespace-nowrap transition-colors"
               >
                 <Link2 className="w-2.5 h-2.5 shrink-0" strokeWidth={1.6} />
-                <span>Link</span>
+                <span>Sync</span>
               </button>
-            )}
+            ) : null}
 
             {mode === 'option' ? (
               <div className="flex items-center gap-1 flex-1 min-w-0 overflow-hidden">
@@ -2392,7 +2442,8 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
             >
               {template === 'SMART'
                 ? 'Buy SMART'
-                : mode === 'option' && isMarketDisabledOutsideRth
+                : (mode === 'option' && isMarketDisabledOutsideRth) ||
+                    (mode === 'equity' && !getEquityMarketSessionStatus(nowMs).isRegularHours)
                   ? 'Buy LMT'
                   : 'Buy MKT'}
             </button>
@@ -2410,13 +2461,16 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                       : 'Sell via SMART Auto-Walk (starts at MID and walks to Bid)'
                     : mode === 'option' && isMarketDisabledOutsideRth
                       ? 'GTH / Curb Limit Sell at Bid/Mark (Market orders disabled outside RTH)'
-                      : 'Sell at Market price'
+                      : mode === 'equity' && !getEquityMarketSessionStatus(nowMs).isRegularHours
+                        ? 'Extended / 24H Limit Sell at Bid (Market orders disabled outside RTH)'
+                        : 'Sell at Market price'
               }
               className="h-[22px] min-w-0 px-1 rounded-[4px] bg-[#3B1E1C] hover:bg-[#4C2623] active:bg-[#2F1715] border border-[#D1594D]/45 text-[#F2BCB6] font-display text-compact font-semibold tracking-tight whitespace-nowrap overflow-hidden truncate disabled:opacity-45 transition-colors"
             >
               {template === 'SMART'
                 ? 'Sell SMART'
-                : mode === 'option' && isMarketDisabledOutsideRth
+                : (mode === 'option' && isMarketDisabledOutsideRth) ||
+                    (mode === 'equity' && !getEquityMarketSessionStatus(nowMs).isRegularHours)
                   ? 'Sell LMT'
                   : 'Sell MKT'}
             </button>
@@ -3789,10 +3843,13 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       prev.availableOptions !== next.availableOptions ||
       prev.onSelectOptionId !== next.onSelectOptionId ||
       prev.equitySymbol !== next.equitySymbol ||
-      prev.equityPriceSubCents !== next.equityPriceSubCents ||
-      prev.equityChangePct !== next.equityChangePct ||
+      (prev.mode === 'equity' &&
+        (prev.equityPriceSubCents !== next.equityPriceSubCents ||
+          prev.equityChangePct !== next.equityChangePct)) ||
       prev.equityPosition !== next.equityPosition ||
       prev.equityBook !== next.equityBook ||
+      prev.linkGroup !== next.linkGroup ||
+      prev.onCycleLinkGroup !== next.onCycleLinkGroup ||
       prev.onChangeEquitySymbol !== next.onChangeEquitySymbol ||
       prev.onChangeMode !== next.onChangeMode ||
       prev.tapePrints !== next.tapePrints ||

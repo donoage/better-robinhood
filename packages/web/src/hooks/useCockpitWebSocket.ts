@@ -237,15 +237,26 @@ export function mergeFresherQuotesIntoIncomingSnapshot(
     if (eqChanged) nextEquityPositions = mergedEq;
   }
 
-  const nextLastQuotePollMs =
-    (cur.lastQuotePollSuccessMs ?? 0) > (incoming.lastQuotePollSuccessMs ?? 0)
-      ? cur.lastQuotePollSuccessMs
-      : incoming.lastQuotePollSuccessMs;
+  const curQuotesFresher =
+    (cur.lastQuotePollSuccessMs ?? 0) > (incoming.lastQuotePollSuccessMs ?? 0);
+  const nextLastQuotePollMs = curQuotesFresher
+    ? cur.lastQuotePollSuccessMs
+    : incoming.lastQuotePollSuccessMs;
+  const nextUnderlyingQuotes =
+    curQuotesFresher && cur.underlyingQuotes && Object.keys(cur.underlyingQuotes).length > 0
+      ? { ...incoming.underlyingQuotes, ...cur.underlyingQuotes }
+      : incoming.underlyingQuotes;
+  const nextMarketPulse =
+    curQuotesFresher && cur.marketPulse && cur.marketPulse.length > 0
+      ? cur.marketPulse
+      : incoming.marketPulse;
 
   if (
     nextActiveChain === incoming.activeChain &&
     nextOptionPositions === incoming.optionPositions &&
     nextEquityPositions === incoming.equityPositions &&
+    nextUnderlyingQuotes === incoming.underlyingQuotes &&
+    nextMarketPulse === incoming.marketPulse &&
     nextLastQuotePollMs === incoming.lastQuotePollSuccessMs
   ) {
     return incoming;
@@ -256,6 +267,8 @@ export function mergeFresherQuotesIntoIncomingSnapshot(
     activeChain: nextActiveChain,
     optionPositions: nextOptionPositions,
     equityPositions: nextEquityPositions,
+    underlyingQuotes: nextUnderlyingQuotes,
+    marketPulse: nextMarketPulse,
     lastQuotePollSuccessMs: nextLastQuotePollMs,
   };
 }
@@ -296,6 +309,7 @@ export function useCockpitWebSocket(
   const pendingHiddenWatchdogAlertRef = useRef<WatchdogAlert | null>(null);
   const lastSeenServerWatchdogMsRef = useRef<number>(0);
   const autoSyncInFlightRef = useRef<Promise<void> | null>(null);
+  const inFlightForceRefreshRef = useRef<boolean>(false);
   const pendingForceSyncRef = useRef<{
     reason: string;
     gapSec?: number;
@@ -372,8 +386,8 @@ export function useCockpitWebSocket(
       opts?: { forceRefresh?: boolean; gapSec?: number; source?: 'client' | 'server' },
     ): Promise<void> => {
       if (autoSyncInFlightRef.current) {
-        // Never drop a forceRefresh / server-gap sync behind an earlier lightweight snapshot fetch
-        if (opts?.forceRefresh) {
+        // Never drop a forceRefresh behind a lightweight snapshot fetch, but coalesce duplicate forceRefresh calls
+        if (opts?.forceRefresh && !inFlightForceRefreshRef.current) {
           pendingForceSyncRef.current = {
             reason,
             gapSec: opts.gapSec,
@@ -384,6 +398,7 @@ export function useCockpitWebSocket(
       }
       const startSeq = fullSnapshotSeqRef.current;
       const forceRefresh = Boolean(opts?.forceRefresh);
+      inFlightForceRefreshRef.current = forceRefresh;
       const task = (async () => {
         try {
           let fresh: CockpitSnapshot | null = null;
@@ -397,10 +412,7 @@ export function useCockpitWebSocket(
           if (!fresh) {
             fresh = await cockpitApi.getSnapshot();
           }
-          applyIncomingSnapshot(
-            fresh,
-            forceRefresh ? { source: 'http' } : { source: 'http', startSeq },
-          );
+          applyIncomingSnapshot(fresh, { source: 'http', startSeq });
           reconcileWatchdogAlertWithSnapshot(fresh);
           const isHealthyFreshSync =
             !refreshFailed &&
@@ -424,6 +436,7 @@ export function useCockpitWebSocket(
           alertArmedTriggersAfterGap(reason, opts?.gapSec, opts?.source ?? 'client');
         } finally {
           autoSyncInFlightRef.current = null;
+          inFlightForceRefreshRef.current = false;
           const queued = pendingForceSyncRef.current;
           if (queued) {
             pendingForceSyncRef.current = null;

@@ -716,6 +716,18 @@ export class RateGovernor {
             if (this.disposed) {
               throw new Error('RateGovernor disposed');
             }
+            // Re-consume from the token bucket so Lane 0 retries still respect AIMD pacing
+            if (!this.totalBucket.tryConsume(this.clock.now())) {
+              const waitMs = Math.min(
+                1_000,
+                Math.max(50, this.totalBucket.msUntilAvailable(this.clock.now())),
+              );
+              await this.clock.sleep(waitMs, sleepSignal);
+              if (this.disposed) {
+                throw new Error('RateGovernor disposed');
+              }
+              this.totalBucket.tryConsume(this.clock.now());
+            }
             continue;
           }
         }

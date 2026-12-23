@@ -104,13 +104,13 @@ export const RollPositionModal: React.FC<RollPositionModalProps> = ({
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        onCloseRef.current();
+        if (!executingRef.current) onCloseRef.current();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
     return () => {
       cancelAnimationFrame(frame);
-      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, true);
       if (prevFocus && document.contains(prevFocus)) prevFocus.focus();
     };
   }, []);

@@ -663,26 +663,30 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             },
           ]
         : []),
-      {
-        id: 'act-cancel-all',
-        section: 'Actions',
-        label: 'Cancel All Working Orders',
-        sublabel:
-          workingOrderCount > 0
-            ? `Immediately cancel ${workingOrderCount} active working order${workingOrderCount === 1 ? '' : 's'}`
-            : 'Immediate 1-click safety sweep (0 working orders right now)',
-        badge:
-          workingOrderCount > 0
-            ? { text: `${workingOrderCount} WORKING`, tone: 'coral' }
-            : undefined,
-        shortcut: ['Shift', 'X'],
-        icon: <XCircle className="w-4 h-4 text-[#E06D61]" />,
-        keywords: 'cancel all working orders flatten panic emergency kill stop',
-        run: () => {
-          onClose();
-          void onCancelAll().catch(() => {});
-        },
-      },
+      ...(canTradeActiveAccount
+        ? [
+            {
+              id: 'act-cancel-all',
+              section: 'Actions' as const,
+              label: 'Cancel All Working Orders',
+              sublabel:
+                workingOrderCount > 0
+                  ? `Immediately cancel ${workingOrderCount} active working order${workingOrderCount === 1 ? '' : 's'}`
+                  : 'Immediate 1-click safety sweep (0 working orders right now)',
+              badge:
+                workingOrderCount > 0
+                  ? { text: `${workingOrderCount} WORKING`, tone: 'coral' as const }
+                  : undefined,
+              shortcut: ['Shift', 'X'],
+              icon: <XCircle className="w-4 h-4 text-[#E06D61]" />,
+              keywords: 'cancel all working orders flatten panic emergency kill stop',
+              run: () => {
+                onClose();
+                void onCancelAll().catch(() => {});
+              },
+            },
+          ]
+        : []),
       ...(onRequestFlattenAll && canTradeActiveAccount
         ? [
             {

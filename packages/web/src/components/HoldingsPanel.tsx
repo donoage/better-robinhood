@@ -2561,6 +2561,7 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
             return (
               <Suspense fallback={null}>
                 <PriceTriggerPopover
+                  key={`${triggerPopoverPos.accountNumber}:${triggerPopoverPos.optionId}`}
                   position={triggerPopoverPos}
                   underlyingPriceSubCents={spot > 0 ? spot : null}
                   existingTriggers={triggerPopoverTriggers}

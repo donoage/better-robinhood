@@ -301,11 +301,25 @@ export function applyQuoteDeltaToSnapshot(
       ? delta.priceTriggers
       : cur.priceTriggers;
 
+  const nextLastPollMs = delta.lastPollSuccessMs ?? cur.lastPollSuccessMs;
+  const nextLastQuotePollMs = delta.lastQuotePollSuccessMs ?? cur.lastQuotePollSuccessMs;
+  if (
+    nextActiveChain === cur.activeChain &&
+    nextUnderlyingQuotes === cur.underlyingQuotes &&
+    nextOptionPositions === cur.optionPositions &&
+    nextEquityPositions === cur.equityPositions &&
+    nextPriceTriggers === cur.priceTriggers &&
+    nextLastPollMs === cur.lastPollSuccessMs &&
+    nextLastQuotePollMs === cur.lastQuotePollSuccessMs
+  ) {
+    return cur;
+  }
+
   return {
     ...cur,
     serverNowMs: delta.serverNowMs,
-    lastPollSuccessMs: delta.lastPollSuccessMs ?? cur.lastPollSuccessMs,
-    lastQuotePollSuccessMs: delta.lastQuotePollSuccessMs ?? cur.lastQuotePollSuccessMs,
+    lastPollSuccessMs: nextLastPollMs,
+    lastQuotePollSuccessMs: nextLastQuotePollMs,
     activeChain: nextActiveChain,
     underlyingQuotes: nextUnderlyingQuotes,
     optionPositions: nextOptionPositions,
@@ -362,21 +376,30 @@ export function rehydrateChainHeldQty(
   chain: ChainSnapshot,
   heldQtyByOptionId: ReadonlyMap<string, number>,
 ): ChainSnapshot {
-  let changed = false;
+  let hasDiff = false;
+  for (let i = 0; i < chain.strikes.length; i += 1) {
+    const row = chain.strikes[i]!;
+    const nextCallQty = row.call ? (heldQtyByOptionId.get(row.call.optionId) ?? 0) : 0;
+    const nextPutQty = row.put ? (heldQtyByOptionId.get(row.put.optionId) ?? 0) : 0;
+    if (nextCallQty !== row.heldCallQty || nextPutQty !== row.heldPutQty) {
+      hasDiff = true;
+      break;
+    }
+  }
+  if (!hasDiff) return chain;
   const strikes = chain.strikes.map((row) => {
     const nextCallQty = row.call ? (heldQtyByOptionId.get(row.call.optionId) ?? 0) : 0;
     const nextPutQty = row.put ? (heldQtyByOptionId.get(row.put.optionId) ?? 0) : 0;
     if (nextCallQty === row.heldCallQty && nextPutQty === row.heldPutQty) {
       return row;
     }
-    changed = true;
     return {
       ...row,
       heldCallQty: nextCallQty,
       heldPutQty: nextPutQty,
     };
   });
-  return changed ? { ...chain, strikes } : chain;
+  return { ...chain, strikes };
 }
 
 /**

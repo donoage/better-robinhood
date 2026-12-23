@@ -5,10 +5,15 @@ import {
   type LocalOrderRecord,
   type OrderState,
 } from '@better-robinhood/shared';
-import { PanelLeftClose, Plus } from 'lucide-react';
+import { Plus } from 'lucide-react';
 import { redactSensitiveMessage, usePrivacyMode } from '../state/privacyMode';
 import { formatActionableError } from '../utils/errorCopy';
-import { formatClockTime, formatPct, formatSubCentsPlain } from '../utils/format';
+import {
+  formatClockTime,
+  formatPct,
+  formatStrikeCompact,
+  formatSubCentsPlain,
+} from '../utils/format';
 import { formatCompactSize } from './tradeLadderLogic';
 import { TickerLogo } from './TickerLogo';
 import { CockpitSelect } from './CockpitSelect';
@@ -358,6 +363,7 @@ export const TosLeftRail: React.FC<TosLeftRailProps> = React.memo(
     const privacyMode = usePrivacyMode();
     const [symbolDraft, setSymbolDraft] = useState<string>('');
     const [expandedFeedOrderId, setExpandedFeedOrderId] = useState<string | null>(null);
+    const [section3Tab, setSection3Tab] = useState<'positions' | 'tape'>('positions');
     const [addingTape, setAddingTape] = useState<boolean>(false);
     const [tapeDraft, setTapeDraft] = useState<string>('');
     const [collapsedTapeMap, setCollapsedTapeMap] = useState<Readonly<Record<string, boolean>>>({});
@@ -637,23 +643,12 @@ export const TosLeftRail: React.FC<TosLeftRailProps> = React.memo(
               type="text"
               value={symbolDraft}
               onChange={(e) => setSymbolDraft(e.target.value.toUpperCase())}
-              placeholder="Enter symbol"
+              placeholder="Load symbol into focused pod"
               aria-label="Enter symbol"
               maxLength={12}
               className="flex-1 min-w-0 bg-transparent font-mono-num text-compact font-semibold text-[#E8EAEE] placeholder:text-[#686F7B] uppercase focus:outline-none"
             />
           </form>
-          {onCollapse && (
-            <button
-              type="button"
-              onClick={onCollapse}
-              title="Hide left rail"
-              className="h-[20px] px-1.5 shrink-0 rounded-[4px] border border-white/[0.09] bg-[#1E2025] hover:bg-[#262930] font-mono-num text-2xs font-medium text-[#CFD4DC] inline-flex items-center gap-1 whitespace-nowrap transition-colors"
-            >
-              <PanelLeftClose className="w-3 h-3 shrink-0" strokeWidth={1.6} />
-              <span>Hide</span>
-            </button>
-          )}
         </div>
 
         {/* Resizable 3-Section Stack */}
@@ -926,16 +921,37 @@ export const TosLeftRail: React.FC<TosLeftRailProps> = React.memo(
             />
           </div>
 
-          {/* Section 3: Stacked Filtered Time & Sales Monitors */}
+          {/* Section 3: Live Positions (default) | Opt-in Time & Sales Monitors */}
           <section
             style={{ flex: `${sectionPcts[2]} 1 0%` }}
             className="min-h-0 flex flex-col overflow-hidden min-w-0"
           >
-            <div className="shrink-0 h-[22px] px-2.5 bg-[#181A1E] border-b border-white/[0.065] flex items-center justify-between gap-1.5 min-w-0">
-              <span className="font-mono-num text-2xs font-semibold uppercase tracking-wider text-[#858C98] whitespace-nowrap">
-                Time &amp; Sales Monitors
-              </span>
-              {onChangeTapeSymbols && (
+            <div className="shrink-0 h-[22px] px-2 bg-[#181A1E] border-b border-white/[0.065] flex items-center justify-between gap-1.5 min-w-0">
+              <div className="inline-flex items-center gap-1 min-w-0">
+                <button
+                  type="button"
+                  onClick={() => setSection3Tab('positions')}
+                  className={`h-[16px] px-1.5 rounded-[3px] font-mono-num text-2xs font-semibold uppercase tracking-wider transition-colors ${
+                    section3Tab === 'positions'
+                      ? 'bg-white/[0.11] text-[#E8EAEE]'
+                      : 'text-[#7E8591] hover:text-[#CFD4DC]'
+                  }`}
+                >
+                  Positions
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSection3Tab('tape')}
+                  className={`h-[16px] px-1.5 rounded-[3px] font-mono-num text-2xs font-semibold uppercase tracking-wider transition-colors ${
+                    section3Tab === 'tape'
+                      ? 'bg-white/[0.11] text-[#E8EAEE]'
+                      : 'text-[#7E8591] hover:text-[#CFD4DC]'
+                  }`}
+                >
+                  Tape
+                </button>
+              </div>
+              {section3Tab === 'tape' && onChangeTapeSymbols && (
                 <button
                   type="button"
                   title="Add Time & Sales symbol"
@@ -948,6 +964,102 @@ export const TosLeftRail: React.FC<TosLeftRailProps> = React.memo(
               )}
             </div>
 
+            {section3Tab === 'positions' ? (
+              <div className="flex-1 min-h-0 overflow-y-auto cockpit-scroll divide-y divide-white/[0.04] bg-[#111214]">
+                {(() => {
+                  const acct = snapshot?.activeAccountNumber ?? null;
+                  const optPos = (snapshot?.optionPositions ?? []).filter(
+                    (p) => p.quantity > 0 && (!acct || p.accountNumber === acct),
+                  );
+                  const eqPos = (snapshot?.equityPositions ?? []).filter(
+                    (p) => p.quantity > 0 && (!acct || p.accountNumber === acct),
+                  );
+                  if (optPos.length === 0 && eqPos.length === 0) {
+                    return (
+                      <div className="px-2.5 py-4 text-center font-mono-num text-2xs text-[#686F7B]">
+                        No open positions
+                      </div>
+                    );
+                  }
+                  return (
+                    <>
+                      {optPos.map((pos) => {
+                        const pnl = pos.unrealizedPnlCents ?? 0;
+                        const pnlCls = pnl >= 0 ? 'text-[#26A69A]' : 'text-[#D1594D]';
+                        return (
+                          <button
+                            key={pos.optionId}
+                            type="button"
+                            onClick={() => onSelectSymbol(pos.symbol)}
+                            title={`Load ${pos.symbol} into focused pod`}
+                            className="w-full px-2.5 py-1.5 text-left hover:bg-white/[0.04] transition-colors flex items-center justify-between gap-1.5 min-w-0"
+                          >
+                            <div className="min-w-0">
+                              <div className="font-mono-num text-2xs font-semibold text-[#E8EAEE] truncate">
+                                {pos.symbol} {formatStrikeCompact(pos.strikeSubCents)}
+                                {pos.optionType === 'call' ? 'C' : 'P'}{' '}
+                                <span className="text-[#858C98] font-normal">
+                                  {privacyMode ? '··' : `${pos.positionType === 'short' ? '-' : ''}${pos.quantity}x`}
+                                </span>
+                              </div>
+                              <div className="font-mono-num text-[10px] text-[#7A818E]">
+                                {pos.expirationDate.slice(5)} · Mk ${formatSubCentsPlain(pos.markSubCents)}
+                              </div>
+                            </div>
+                            <div className="text-right shrink-0 font-mono-num text-2xs">
+                              <div className={`font-semibold ${pnlCls}`}>
+                                {privacyMode
+                                  ? '···'
+                                  : `${pnl >= 0 ? '+' : '-'}$${(Math.abs(pnl) / 100).toFixed(0)}`}
+                              </div>
+                              <div className={`text-[10px] ${pnlCls}`}>
+                                {formatPct(pos.unrealizedPnlPct ?? 0, true, 1)}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                      {eqPos.map((pos) => {
+                        const pnl = pos.totalPnlCents ?? 0;
+                        const pnlCls = pnl >= 0 ? 'text-[#26A69A]' : 'text-[#D1594D]';
+                        return (
+                          <button
+                            key={pos.symbol}
+                            type="button"
+                            onClick={() => onSelectSymbol(pos.symbol)}
+                            title={`Load ${pos.symbol} into focused pod`}
+                            className="w-full px-2.5 py-1.5 text-left hover:bg-white/[0.04] transition-colors flex items-center justify-between gap-1.5 min-w-0"
+                          >
+                            <div className="min-w-0">
+                              <div className="font-mono-num text-2xs font-semibold text-[#E8EAEE] truncate">
+                                {pos.symbol}{' '}
+                                <span className="text-[#858C98] font-normal">
+                                  {privacyMode ? '··' : `${pos.quantity} sh`}
+                                </span>
+                              </div>
+                              <div className="font-mono-num text-[10px] text-[#7A818E]">
+                                Last ${formatSubCentsPlain(pos.lastPriceSubCents)}
+                              </div>
+                            </div>
+                            <div className="text-right shrink-0 font-mono-num text-2xs">
+                              <div className={`font-semibold ${pnlCls}`}>
+                                {privacyMode
+                                  ? '···'
+                                  : `${pnl >= 0 ? '+' : '-'}$${(Math.abs(pnl) / 100).toFixed(0)}`}
+                              </div>
+                              <div className={`text-[10px] ${pnlCls}`}>
+                                {formatPct(pos.totalPnlPct ?? 0, true, 1)}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </>
+                  );
+                })()}
+              </div>
+            ) : (
+              <>
             {addingTape && onChangeTapeSymbols && (
               <form
                 onSubmit={handleAddTapeSymbol}
@@ -1016,6 +1128,8 @@ export const TosLeftRail: React.FC<TosLeftRailProps> = React.memo(
                 })
               )}
             </div>
+              </>
+            )}
           </section>
         </div>
       </aside>

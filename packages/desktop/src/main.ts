@@ -391,6 +391,15 @@ async function handleManualCheckForUpdates(): Promise<void> {
   }
 }
 
+function showOrRecreateMainWindow(): void {
+  if (focusWindowIfAlive(mainWindow)) return;
+  if (isQuitting) return;
+  mainWindow = createMainWindow();
+  if (bffReady && mainWindow && !mainWindow.isDestroyed()) {
+    void mainWindow.loadURL(bffReady.bootstrapUrl);
+  }
+}
+
 function refreshTrayMenu(updateState: DesktopUpdateState = { status: 'idle' }): void {
   if (!tray) return;
   const versionLabel =
@@ -407,7 +416,7 @@ function refreshTrayMenu(updateState: DesktopUpdateState = { status: 'idle' }): 
     {
       label: 'Open Better Robinhood',
       click: () => {
-        focusWindowIfAlive(mainWindow);
+        showOrRecreateMainWindow();
       },
     },
   ];
@@ -458,7 +467,7 @@ function setupTray(): void {
   tray = new Tray(buildTrayIcon());
   refreshTrayMenu(updateController?.getState());
   tray.on('double-click', () => {
-    focusWindowIfAlive(mainWindow);
+    showOrRecreateMainWindow();
   });
 }
 
@@ -467,11 +476,11 @@ if (!gotSingleInstanceLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    focusWindowIfAlive(mainWindow);
+    showOrRecreateMainWindow();
   });
 
   app.on('activate', () => {
-    focusWindowIfAlive(mainWindow);
+    showOrRecreateMainWindow();
   });
 
   app.on(
@@ -512,7 +521,17 @@ if (!gotSingleInstanceLock) {
           isQuitting = true;
         },
         stopLocalBff,
-        loadAutoUpdater: async () => (await import('electron-updater')).autoUpdater,
+        loadAutoUpdater: async () => {
+          const mod = (await import('electron-updater')) as {
+            autoUpdater?: typeof import('electron-updater').autoUpdater;
+            default?: { autoUpdater?: typeof import('electron-updater').autoUpdater };
+          };
+          const updater = mod.autoUpdater ?? mod.default?.autoUpdater;
+          if (!updater) {
+            throw new Error('electron-updater did not export autoUpdater');
+          }
+          return updater;
+        },
         nativeMacUpdater: process.platform === 'darwin' ? nativeElectronAutoUpdater : null,
         beforeQuitAndInstall: () => {
           app.releaseSingleInstanceLock();
@@ -534,15 +553,20 @@ if (!gotSingleInstanceLock) {
         },
       });
       registerDesktopUpdateIpc();
+      // Start local BFF immediately in parallel with tray & window creation to cut startup latency
+      const bffPromise = spawnLocalBff();
       setupTray();
-      // Open animated splash window immediately while local BFF boots in parallel
       mainWindow = createMainWindow();
-      bffReady = await spawnLocalBff();
+      bffReady = await bffPromise;
       if (isQuitting) return;
       if (mainWindow && !mainWindow.isDestroyed()) {
         void mainWindow.loadURL(bffReady.bootstrapUrl);
       }
-      updateController.start();
+      // Defer background auto-updater check so initial SPA paint & WebSocket connect have full priority
+      const updateStartTimer = setTimeout(() => {
+        if (!isQuitting) updateController?.start();
+      }, 15_000);
+      updateStartTimer.unref?.();
     })
     .catch((err: unknown) => {
       void handleStartupFailure({

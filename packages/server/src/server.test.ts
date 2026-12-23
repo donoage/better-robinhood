@@ -1644,6 +1644,11 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     await new Promise<void>((r) => setImmediate(r));
     await clock.advance(2_000); // make cache >750ms old
     sim.clearCallLog();
+    const isWarmQuoteCall = (c: { toolName: string; args: Record<string, unknown> }) => {
+      if (c.toolName !== 'get_option_quotes') return false;
+      const ids = (c.args.instrument_ids ?? c.args.option_ids) as string[] | undefined;
+      return Array.isArray(ids) && ids.length === 1 && ids[0] === targetOptId;
+    };
     const [warm1, warm2] = await settleClock(
       Promise.all([
         ctx.app.inject({
@@ -1663,7 +1668,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     expect(warm1.statusCode).toBe(200);
     expect(warm2.statusCode).toBe(200);
     expect((warm1.json() as { ok: boolean; quote: { optionId: string } | null }).quote?.optionId).toBe(targetOptId);
-    expect(sim.getCallLog().filter((c) => c.toolName === 'get_option_quotes')).toHaveLength(1);
+    expect(sim.getCallLog().filter(isWarmQuoteCall)).toHaveLength(1);
 
     // Within 750ms -> 0 additional MCP calls
     await clock.advance(200);
@@ -1674,7 +1679,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       payload: { optionId: targetOptId },
     });
     expect(warmCached.statusCode).toBe(200);
-    expect(sim.getCallLog().filter((c) => c.toolName === 'get_option_quotes')).toHaveLength(1);
+    expect(sim.getCallLog().filter(isWarmQuoteCall)).toHaveLength(1);
 
     // Unavailable contract never returns 500
     const warmMissing = await settleClock(

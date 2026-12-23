@@ -2,6 +2,10 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.21] — 2026-12-23
+
+- Make `/api/v1/quotes/warm` deduplication assertions in `server.test.ts` match single-contract warm calls so concurrent non-blocking background quote batches cannot cause CI races.
+
 ## [0.2.20] — 2026-12-23
 
 - Decouple background account/option/equity position & order polling from `runFastBackgroundTick` with independent in-flight guards so 1.5s quote ticks never stall behind portfolio/order fetches, and include `marketHours` in multi-leg order idempotency `payloadHash`.

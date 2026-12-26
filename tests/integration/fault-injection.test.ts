@@ -39,6 +39,7 @@ async function settleWithFakeClock<T>(
   clock: FakeClock,
   promise: Promise<T>,
   stepMs = 50,
+  maxWallMs = 15_000,
 ): Promise<T> {
   let settled = false;
   let value!: T;
@@ -57,16 +58,15 @@ async function settleWithFakeClock<T>(
     },
   );
 
-  let ticks = 0;
+  const deadlineMs = performance.now() + maxWallMs;
   while (!settled) {
     if (clock.pendingCount() > 0) {
       await clock.advance(stepMs);
     } else {
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
-    ticks += 1;
-    if (ticks > 50_000) {
-      throw new Error('settleWithFakeClock exceeded iteration limit');
+    if (!settled && performance.now() > deadlineMs) {
+      throw new Error(`settleWithFakeClock exceeded ${maxWallMs}ms wall-clock budget`);
     }
   }
 

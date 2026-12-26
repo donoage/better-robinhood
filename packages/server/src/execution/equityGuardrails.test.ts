@@ -20,7 +20,43 @@ import {
 import { FakeRobinhoodMcpServer } from '@better-robinhood/fake-mcp';
 import { createApp } from '../api/createApp.js';
 import { InMemoryTokenStore } from '../auth/tokenStore.js';
+import { FakeClock } from '../clock.js';
 import { evaluateEquityOrderGuards, isEquityBrokerOrderOpen } from './equityGuardrails.js';
+
+async function settleWithFakeClock<T>(
+  clock: FakeClock,
+  promise: Promise<T>,
+  stepMs = 50,
+  maxWallMs = 15_000,
+): Promise<T> {
+  let done = false;
+  let val!: T;
+  let err: unknown;
+  let failed = false;
+  promise.then(
+    (v) => {
+      val = v;
+      done = true;
+    },
+    (e) => {
+      err = e;
+      failed = true;
+      done = true;
+    },
+  );
+  const deadlineMs = performance.now() + maxWallMs;
+  while (!done) {
+    await new Promise<void>((r) => setImmediate(r));
+    if (!done && clock.pendingCount() > 0) {
+      await clock.advance(stepMs);
+    }
+    if (!done && performance.now() > deadlineMs) {
+      throw new Error(`settleWithFakeClock exceeded ${maxWallMs}ms wall-clock budget`);
+    }
+  }
+  if (failed) throw err;
+  return val;
+}
 
 const BASE_ACCOUNT: Account = {
   accountNumber: 'RH-AG-4821',
@@ -253,7 +289,14 @@ describe('Shares (Equities) tick math, sessions & guardrails', () => {
 
   it('executes end-to-end equity buy, fractional buy, passive limit walk/cancel, and flatten via EquityExecutionEngine', async () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'brh-eq-test-'));
-    const sim = new FakeRobinhoodMcpServer({ host: '127.0.0.1', port: 0, devBypassToken: 'eq-test-tok' });
+    const fixedNow = Date.now();
+    const clock = new FakeClock(fixedNow);
+    const sim = new FakeRobinhoodMcpServer({
+      host: '127.0.0.1',
+      port: 0,
+      nowMs: fixedNow,
+      devBypassToken: 'eq-test-tok',
+    });
     const simAddr = await sim.start();
     const ctx = createApp({
       host: '127.0.0.1',
@@ -261,10 +304,11 @@ describe('Shares (Equities) tick math, sessions & guardrails', () => {
       mcpUrl: simAddr.mcpUrl,
       isSimServer: true,
       dbPath: join(tempDir, 'eq.sqlite'),
+      clock,
       tokenStore: new InMemoryTokenStore({
         accessToken: 'eq-test-tok',
         refreshToken: null,
-        expiresAtMs: Date.now() + 3_600_000,
+        expiresAtMs: fixedNow + 3_600_000,
         clientId: 'eq-test',
         redirectUri: 'http://127.0.0.1:41973/oauth/callback',
         issuer: simAddr.baseUrl,
@@ -275,28 +319,32 @@ describe('Shares (Equities) tick math, sessions & guardrails', () => {
       logLevel: 'silent',
     });
 
+    const settle = <T>(p: Promise<T>) => settleWithFakeClock(clock, p);
+
     try {
-      await ctx.initializeConnection();
-      ctx.ledger.saveRiskPolicy({ ...ctx.ledger.getRiskPolicy(), mode: 'LIVE' }, Date.now());
+      await settle(ctx.initializeConnection());
+      ctx.ledger.saveRiskPolicy({ ...ctx.ledger.getRiskPolicy(), mode: 'LIVE' }, clock.now());
 
       // 1. Buy 2.5 fractional shares of AAPL at market
       const beforeAapl = ctx.buildSnapshot().equityPositions.find((p) => p.symbol === 'AAPL')!.quantity;
-      const buyRes = await ctx.equityExecutionEngine.submitEquityOrder({
-        refId: '11111111-1111-4111-8111-111111111111',
-        intent: {
-          accountNumber: 'RH-AG-4821',
-          symbol: 'AAPL',
-          side: 'buy',
-          orderType: 'market',
-          quantity: 2.5,
-          limitPriceSubCents: 0,
-          timeInForce: 'gfd',
-          marketHours: 'regular_hours',
-          skipBrokerReview: true,
-          ackWideSpread: false,
-          ackCollarOverride: false,
-        },
-      });
+      const buyRes = await settle(
+        ctx.equityExecutionEngine.submitEquityOrder({
+          refId: '11111111-1111-4111-8111-111111111111',
+          intent: {
+            accountNumber: 'RH-AG-4821',
+            symbol: 'AAPL',
+            side: 'buy',
+            orderType: 'market',
+            quantity: 2.5,
+            limitPriceSubCents: 0,
+            timeInForce: 'gfd',
+            marketHours: 'regular_hours',
+            skipBrokerReview: true,
+            ackWideSpread: false,
+            ackCollarOverride: false,
+          },
+        }),
+      );
       expect(buyRes.order.assetClass).toBe('equity');
       expect(buyRes.order.state).toBe('FILLED');
       expect(buyRes.order.filledQuantity).toBe(2.5);
@@ -304,25 +352,29 @@ describe('Shares (Equities) tick math, sessions & guardrails', () => {
       expect(afterAapl).toBeCloseTo(beforeAapl + 2.5, 4);
 
       // 2. Passive limit order -> rests open -> cancel cleanly
-      const passiveRes = await ctx.equityExecutionEngine.submitEquityOrder({
-        refId: '22222222-2222-4222-8222-222222222222',
-        intent: {
-          accountNumber: 'RH-AG-4821',
-          symbol: 'AAPL',
-          side: 'buy',
-          orderType: 'limit',
-          quantity: 5,
-          limitPriceSubCents: 240_0000, // below $246.50 ask
-          timeInForce: 'gfd',
-          marketHours: 'regular_hours',
-          skipBrokerReview: true,
-          ackWideSpread: false,
-          ackCollarOverride: false,
-        },
-      });
+      const passiveRes = await settle(
+        ctx.equityExecutionEngine.submitEquityOrder({
+          refId: '22222222-2222-4222-8222-222222222222',
+          intent: {
+            accountNumber: 'RH-AG-4821',
+            symbol: 'AAPL',
+            side: 'buy',
+            orderType: 'limit',
+            quantity: 5,
+            limitPriceSubCents: 240_0000, // below $246.50 ask
+            timeInForce: 'gfd',
+            marketHours: 'regular_hours',
+            skipBrokerReview: true,
+            ackWideSpread: false,
+            ackCollarOverride: false,
+          },
+        }),
+      );
       expect(passiveRes.order.state).toBe('ACCEPTED_WORKING');
       expect(passiveRes.brokerOrder?.brokerOrderId).toBeTruthy();
-      await ctx.equityExecutionEngine.cancelEquityOrder(passiveRes.brokerOrder!.brokerOrderId, 'RH-AG-4821');
+      await settle(
+        ctx.equityExecutionEngine.cancelEquityOrder(passiveRes.brokerOrder!.brokerOrderId, 'RH-AG-4821'),
+      );
       const persisted = ctx.ledger.findOrderById(passiveRes.order.id);
       expect(persisted?.state).toBe('CANCELLED');
 
@@ -365,11 +417,13 @@ describe('Shares (Equities) tick math, sessions & guardrails', () => {
       expect(reconciled?.brokerOrderId).toBe('eq-reconciled-1');
 
       // 4. Flatten AAPL shares completely
-      const flatRes = await ctx.equityExecutionEngine.flattenEquityPosition({
-        accountNumber: 'RH-AG-4821',
-        symbol: 'AAPL',
-        aggressionTicks: 1,
-      });
+      const flatRes = await settle(
+        ctx.equityExecutionEngine.flattenEquityPosition({
+          accountNumber: 'RH-AG-4821',
+          symbol: 'AAPL',
+          aggressionTicks: 1,
+        }),
+      );
       expect(flatRes.order.state).toBe('FILLED');
       expect(ctx.buildSnapshot().equityPositions.find((p) => p.symbol === 'AAPL')).toBeUndefined();
     } finally {

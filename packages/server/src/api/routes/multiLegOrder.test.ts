@@ -6,6 +6,42 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { FakeRobinhoodMcpServer, buildExpirations, buildOptionId } from '@better-robinhood/fake-mcp';
 import { createApp, SESSION_COOKIE_NAME } from '../createApp.js';
 import { InMemoryTokenStore } from '../../auth/tokenStore.js';
+import { FakeClock } from '../../clock.js';
+
+async function settleWithFakeClock<T>(
+  clock: FakeClock,
+  promise: Promise<T>,
+  stepMs = 50,
+  maxWallMs = 15_000,
+): Promise<T> {
+  let done = false;
+  let val!: T;
+  let err: unknown;
+  let failed = false;
+  promise.then(
+    (v) => {
+      val = v;
+      done = true;
+    },
+    (e) => {
+      err = e;
+      failed = true;
+      done = true;
+    },
+  );
+  const deadlineMs = performance.now() + maxWallMs;
+  while (!done) {
+    await new Promise<void>((r) => setImmediate(r));
+    if (!done && clock.pendingCount() > 0) {
+      await clock.advance(stepMs);
+    }
+    if (!done && performance.now() > deadlineMs) {
+      throw new Error(`settleWithFakeClock exceeded ${maxWallMs}ms wall-clock budget`);
+    }
+  }
+  if (failed) throw err;
+  return val;
+}
 
 const tempDirs: string[] = [];
 const stopCallbacks: Array<() => Promise<void>> = [];
@@ -42,12 +78,14 @@ async function setupConnectedApp(fixedNowMs: number) {
     issuer: simAddr.baseUrl,
   });
 
+  const clock = new FakeClock(fixedNowMs);
   const ctx = createApp({
     mcpUrl: simAddr.mcpUrl,
     isSimServer: true,
     dbPath: join(dir, 'ledger.sqlite'),
     dataDir: dir,
     tokenStore,
+    clock,
     staticDir: null,
     disableBackgroundPolling: true,
     disablePg: true,
@@ -56,8 +94,9 @@ async function setupConnectedApp(fixedNowMs: number) {
   });
   stopCallbacks.push(() => ctx.close());
 
-  await ctx.initializeConnection();
-  await ctx.refreshAll();
+  const settle = <T>(p: Promise<T>) => settleWithFakeClock(clock, p);
+  await settle(ctx.initializeConnection());
+  await settle(ctx.refreshAll());
 
   const bootCode = ctx.getInitialBootCode();
   const bootRes = await ctx.app.inject({
@@ -83,7 +122,7 @@ async function setupConnectedApp(fixedNowMs: number) {
     'x-csrf-token': bootBody.csrfToken,
   };
 
-  return { ctx, sim, authHeaders };
+  return { ctx, sim, authHeaders, clock, settle };
 }
 
 describe('POST /api/orders/multi-leg', () => {
@@ -120,7 +159,7 @@ describe('POST /api/orders/multi-leg', () => {
   });
 
   it('blocks multi-leg submission in READ_ONLY mode, warns non-blockingly on 0DTE, and enforces contract caps in LIVE mode', async () => {
-    const { ctx, authHeaders } = await setupConnectedApp(fixedNow);
+    const { ctx, authHeaders, settle } = await setupConnectedApp(fixedNow);
     const [exp0, exp1] = buildExpirations(fixedNow);
     const long0dte = buildOptionId('SPY', exp0, 598, 'call');
     const short0dte = buildOptionId('SPY', exp0, 602, 'call');
@@ -172,41 +211,43 @@ describe('POST /api/orders/multi-leg', () => {
     );
 
     // 0DTE without ack0dte -> allowed with non-blocking WARN (no checkbox gate)
-    const ackRes = await ctx.app.inject({
-      method: 'POST',
-      url: '/api/orders/multi-leg',
-      headers: authHeaders,
-      payload: {
-        refId: randomUUID(),
-        intent: {
-          accountNumber: 'RH-AG-4821',
-          symbol: 'SPY',
-          strategy: 'bull_call_spread',
-          direction: 'debit',
-          quantity: 1,
-          limitPriceSubCents: 15_000,
-          ack0dte: false,
-          legs: [
-            {
-              optionId: long0dte,
-              symbol: 'SPY',
-              strikeSubCents: 5_980_000,
-              expirationDate: exp0,
-              optionType: 'call',
-              action: 'BTO',
-            },
-            {
-              optionId: short0dte,
-              symbol: 'SPY',
-              strikeSubCents: 6_020_000,
-              expirationDate: exp0,
-              optionType: 'call',
-              action: 'STO',
-            },
-          ],
+    const ackRes = await settle(
+      ctx.app.inject({
+        method: 'POST',
+        url: '/api/orders/multi-leg',
+        headers: authHeaders,
+        payload: {
+          refId: randomUUID(),
+          intent: {
+            accountNumber: 'RH-AG-4821',
+            symbol: 'SPY',
+            strategy: 'bull_call_spread',
+            direction: 'debit',
+            quantity: 1,
+            limitPriceSubCents: 15_000,
+            ack0dte: false,
+            legs: [
+              {
+                optionId: long0dte,
+                symbol: 'SPY',
+                strikeSubCents: 5_980_000,
+                expirationDate: exp0,
+                optionType: 'call',
+                action: 'BTO',
+              },
+              {
+                optionId: short0dte,
+                symbol: 'SPY',
+                strikeSubCents: 6_020_000,
+                expirationDate: exp0,
+                optionType: 'call',
+                action: 'STO',
+              },
+            ],
+          },
         },
-      },
-    });
+      }),
+    );
     expect(ackRes.statusCode).toBe(201);
     expect(JSON.stringify(ackRes.json())).not.toContain('ZERO_DTE_ACK_REQUIRED');
 
@@ -252,7 +293,7 @@ describe('POST /api/orders/multi-leg', () => {
   });
 
   it('submits a multi-leg spread order, replays idempotently, and surfaces it in brokerOrders', async () => {
-    const { ctx, authHeaders } = await setupConnectedApp(fixedNow);
+    const { ctx, authHeaders, settle } = await setupConnectedApp(fixedNow);
     ctx.ledger.saveRiskPolicy({ ...ctx.ledger.getRiskPolicy(), mode: 'LIVE' }, Date.now());
 
     const [, exp1] = buildExpirations(fixedNow);
@@ -293,12 +334,14 @@ describe('POST /api/orders/multi-leg', () => {
       },
     };
 
-    const submitRes = await ctx.app.inject({
-      method: 'POST',
-      url: '/api/orders/multi-leg',
-      headers: authHeaders,
-      payload,
-    });
+    const submitRes = await settle(
+      ctx.app.inject({
+        method: 'POST',
+        url: '/api/orders/multi-leg',
+        headers: authHeaders,
+        payload,
+      }),
+    );
     expect(submitRes.statusCode).toBe(201);
     const body = submitRes.json() as {
       ok: boolean;
@@ -325,7 +368,7 @@ describe('POST /api/orders/multi-leg', () => {
     expect(replayBody.order.brokerOrderId).toBe(body.order.brokerOrderId);
 
     // Refresh snapshot and verify brokerOrders contains the new multi-leg order
-    const snap = await ctx.refreshAll();
+    const snap = await settle(ctx.refreshAll());
     const found = snap.brokerOrders.find((o) => o.brokerOrderId === body.brokerOrder.brokerOrderId);
     expect(found).toBeDefined();
     expect(found?.isMultiLeg).toBe(true);

@@ -871,10 +871,14 @@ describe('Execution, Triggers & Auth Audit Fixes', () => {
                 done = true;
               },
             );
+            const deadlineMs = performance.now() + 15_000;
             while (!done) {
               await new Promise<void>((r) => setImmediate(r));
               if (!done && clock.pendingCount() > 0) {
                 await clock.advance(50);
+              }
+              if (!done && performance.now() > deadlineMs) {
+                throw new Error('settleClock exceeded 15000ms wall-clock budget');
               }
             }
             if (failed) throw err;

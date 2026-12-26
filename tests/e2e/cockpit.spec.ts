@@ -1490,7 +1490,11 @@ test.describe('Better Robinhood E2E Suite', () => {
     // 3. Submit a passive resting limit buy (BID minus 2 ticks: below bid so it rests working, within price collar) and verify 1-click Cancel settles cleanly
     // Dismiss any top-right toast overlapping QuickTicket's top Buy/Limit controls before clicking
     const dismissToasts = page.locator('button[aria-label="Dismiss notification"]');
-    while ((await dismissToasts.count()) > 0 && (await dismissToasts.first().isVisible())) {
+    for (
+      let attempt = 0;
+      attempt < 20 && (await dismissToasts.count()) > 0 && (await dismissToasts.first().isVisible());
+      attempt += 1
+    ) {
       await dismissToasts.first().click({ timeout: 2_000 }).catch(() => {});
     }
     await ticket.getByRole('button', { name: 'Buy', exact: true }).click();
@@ -1584,7 +1588,11 @@ test.describe('Better Robinhood E2E Suite', () => {
     await expect(row.getByText('TRL 15%')).toBeVisible({ timeout: 10_000 });
 
     // Place a passive resting limit buy on the same contract so both a working broker order + armed trigger exist
-    while ((await dismissToasts.count()) > 0 && (await dismissToasts.first().isVisible())) {
+    for (
+      let attempt = 0;
+      attempt < 20 && (await dismissToasts.count()) > 0 && (await dismissToasts.first().isVisible());
+      attempt += 1
+    ) {
       await dismissToasts.first().click({ timeout: 2_000 }).catch(() => {});
     }
     await ticket.getByRole('button', { name: 'Buy', exact: true }).click();

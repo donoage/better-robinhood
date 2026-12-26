@@ -11,6 +11,10 @@ on:
         description: Build macOS and Windows installers (requires self-hosted macOS/Windows runners)
         type: boolean
         default: false
+      skip_ci_gate:
+        description: Emergency escape hatch to skip verifying green CI on this commit before publishing
+        type: boolean
+        default: false
   push:
     tags:
       - 'v*'
@@ -25,12 +29,17 @@ jobs:
     runs-on: [self-hosted, macOS, arm64, better-robinhood-release]
     strategy:
       fail-fast: false
+      # Keep macOS arm64/x64 serialized when runners share a macOS user account:
+      # electron-builder's createKeychain() performs a non-atomic read-modify-write on
+      # the user-domain keychain search list (`security list-keychains -d user -s`),
+      # which cannot be isolated via TMPDIR and causes concurrent signing jobs to clobber
+      # each other's temporary keychain.
       max-parallel: 1
       matrix:
         arch: [arm64, x64]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - name: Verify release tag matches package versions
@@ -103,7 +112,7 @@ jobs:
           BRH_SMOKE_TARGET: packaged-mac-${{ matrix.arch }}
         run: node packages/desktop/scripts/smoke-staged-runtime.mjs
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: better-robinhood-mac-${{ matrix.arch }}
           path: |
@@ -117,8 +126,8 @@ jobs:
     if: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '' || inputs.include_mac_win == true }}
     runs-on: [self-hosted, macOS, arm64, better-robinhood-release]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - name: Verify release tag matches package versions
@@ -216,7 +225,7 @@ jobs:
           BRH_SMOKE_TARGET: packaged-win-x64
         run: node packages/desktop/scripts/smoke-staged-runtime.mjs
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: better-robinhood-win-x64
           path: |
@@ -228,8 +237,8 @@ jobs:
     name: Package Linux (x64)
     runs-on: [self-hosted, better-robinhood]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
       - name: Verify release tag matches package versions
@@ -291,7 +300,7 @@ jobs:
           BRH_SMOKE_TARGET: packaged-linux-x64
         run: node packages/desktop/scripts/smoke-staged-runtime.mjs
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: better-robinhood-linux-x64
           path: |
@@ -300,17 +309,220 @@ jobs:
             packages/desktop/release/*.blockmap
             packages/desktop/release/latest-linux.yml
 
+  verify-ci:
+    name: Verify CI Green
+    needs: [package-mac, package-win, package-linux]
+    if: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '' }}
+    timeout-minutes: 25
+    permissions:
+      actions: read
+    runs-on: [self-hosted, better-robinhood]
+    steps:
+      - name: Verify CI workflow succeeded for commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          TARGET_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          SKIP_CI_GATE: ${{ github.event_name == 'workflow_dispatch' && inputs.skip_ci_gate == true && 'true' || 'false' }}
+        run: |
+          python3 - <<'PY'
+          import http.client
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          skip_ci_gate = os.environ.get("SKIP_CI_GATE", "false").lower() == "true"
+          if skip_ci_gate and event_name == "workflow_dispatch":
+              print("::warning::CI release gate bypassed via workflow_dispatch input skip_ci_gate=true.")
+              sys.exit(0)
+
+          token = os.environ.get("GH_TOKEN", "").strip()
+          repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+          api_url = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+          target_sha = os.environ.get("TARGET_SHA", "").strip()
+          if not token or not repo or not target_sha:
+              print("::error::Missing required environment (GH_TOKEN, GITHUB_REPOSITORY, TARGET_SHA).", file=sys.stderr)
+              sys.exit(1)
+
+          required_jobs = (
+              "Build & Vitest (Linux)",
+              "Playwright Browser E2E (Sim Mode)",
+          )
+          poll_interval_sec = 10
+          appear_timeout_sec = 120
+          queued_timeout_sec = 180
+          overall_timeout_sec = 1200
+
+          def api_get_or_retry(path: str, elapsed: float, context: str):
+              url = f"{api_url}{path}"
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {token}",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                      "User-Agent": "better-robinhood-release-ci-gate",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      return json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as exc:
+                  if exc.code in (401, 403, 404, 422):
+                      print(
+                          f"::error::GitHub API returned permanent HTTP {exc.code} while {context} for {target_sha}.",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+                  if elapsed >= overall_timeout_sec:
+                      print(
+                          f"::error::Timed out after {int(elapsed)}s due to repeated GitHub API HTTP {exc.code} while {context}.",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+                  print(f"Transient GitHub API HTTP {exc.code} while {context}; retrying in {poll_interval_sec}s...")
+                  return None
+              except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as exc:
+                  if elapsed >= overall_timeout_sec:
+                      print(
+                          f"::error::Timed out after {int(elapsed)}s while {context}: {exc}",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+                  print(f"Transient network/timeout error while {context} ({exc}); retrying in {poll_interval_sec}s...")
+                  return None
+
+          start = time.monotonic()
+          queued_since = None
+          query = urllib.parse.urlencode({
+              "head_sha": target_sha,
+              "event": "push",
+              "branch": "main",
+              "per_page": 20,
+          })
+          runs_path = f"/repos/{repo}/actions/workflows/ci.yml/runs?{query}"
+
+          while True:
+              elapsed = time.monotonic() - start
+              payload = api_get_or_retry(runs_path, elapsed, "querying CI workflow runs")
+              if payload is None:
+                  time.sleep(poll_interval_sec)
+                  continue
+
+              runs = [
+                  r for r in payload.get("workflow_runs", [])
+                  if r.get("head_sha") == target_sha
+                  and r.get("event") == "push"
+                  and r.get("head_branch") == "main"
+              ]
+              runs.sort(key=lambda r: (r.get("created_at") or "", r.get("id") or 0), reverse=True)
+
+              if not runs:
+                  if elapsed >= appear_timeout_sec:
+                      print(
+                          f"::error::Refusing to publish release: no push-to-main CI workflow (ci.yml) run found for commit {target_sha} after {int(elapsed)}s.",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+                  print(f"Waiting for push-to-main CI run to appear for {target_sha[:12]} ({int(elapsed)}s/{appear_timeout_sec}s)...")
+                  time.sleep(poll_interval_sec)
+                  continue
+
+              latest = runs[0]
+              run_id = latest["id"]
+              status = latest.get("status")
+              conclusion = latest.get("conclusion")
+              html_url = latest.get("html_url", "")
+
+              if status != "completed":
+                  if status in ("queued", "waiting", "pending", "requested"):
+                      if queued_since is None:
+                          queued_since = time.monotonic()
+                      elif time.monotonic() - queued_since >= queued_timeout_sec:
+                          print(
+                              f"::error::Refusing to publish release: CI run #{run_id} ({html_url}) remained '{status}' for {queued_timeout_sec}s; failing fast to release runner slot.",
+                              file=sys.stderr,
+                          )
+                          sys.exit(1)
+                  else:
+                      queued_since = None
+
+                  if elapsed >= overall_timeout_sec:
+                      print(
+                          f"::error::Refusing to publish release: CI run #{run_id} ({html_url}) did not complete within {overall_timeout_sec}s (status={status}).",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+                  print(f"Waiting for CI run #{run_id} (status={status}, elapsed={int(elapsed)}s): {html_url}")
+                  time.sleep(poll_interval_sec)
+                  continue
+
+              jobs_payload = api_get_or_retry(
+                  f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100",
+                  elapsed,
+                  f"querying jobs for CI run #{run_id}",
+              )
+              if jobs_payload is None:
+                  if conclusion != "success":
+                      print(
+                          f"::error::Refusing to publish release: CI run #{run_id} ({html_url}) concluded with '{conclusion}'.",
+                          file=sys.stderr,
+                      )
+                      sys.exit(1)
+                  time.sleep(poll_interval_sec)
+                  continue
+
+              jobs = jobs_payload.get("jobs", [])
+              if conclusion != "success":
+                  bad_jobs = [
+                      f"{j.get('name')}={j.get('conclusion') or j.get('status')}"
+                      for j in jobs
+                      if j.get("conclusion") != "success"
+                  ]
+                  detail = f" (jobs: {', '.join(bad_jobs)})" if bad_jobs else ""
+                  print(
+                      f"::error::Refusing to publish release: CI run #{run_id} for {target_sha[:12]} concluded with '{conclusion}'{detail}: {html_url}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+              jobs_by_name = {j.get("name"): j for j in jobs}
+              missing_or_failed = []
+              for req_name in required_jobs:
+                  job = jobs_by_name.get(req_name)
+                  if not job or job.get("status") != "completed" or job.get("conclusion") != "success":
+                      state = "missing" if not job else f"{job.get('status')}/{job.get('conclusion')}"
+                      missing_or_failed.append(f"{req_name}={state}")
+
+              if missing_or_failed:
+                  print(
+                      f"::error::Refusing to publish release: required CI jobs did not succeed in run #{run_id} ({', '.join(missing_or_failed)}): {html_url}",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+              print(f"CI gate passed: run #{run_id} ({html_url}) succeeded for {target_sha[:12]} ({', '.join(required_jobs)}).")
+              sys.exit(0)
+          PY
+
   publish-release:
     name: Publish Public GitHub Release
-    needs: [package-mac, package-win, package-linux]
+    needs: [verify-ci, package-mac, package-win, package-linux]
     if: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '' }}
     permissions:
       contents: write
     runs-on: [self-hosted, better-robinhood]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
@@ -331,7 +543,7 @@ jobs:
           print(f"Version parity OK: v{desktop_ver} (tag {tag})")
           PY
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: release-assets
           merge-multiple: true

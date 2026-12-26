@@ -19,14 +19,48 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, better-robinhood]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: false
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
-      - name: Install dependencies
-        run: npm ci --prefer-offline --no-audit --no-fund
+      - name: Clean workspace & install dependencies
+        run: |
+          set -euo pipefail
+          git reset --hard HEAD
+          LOCK_KEY=$(node -e '
+            const crypto = require("crypto");
+            const fs = require("fs");
+            const os = require("os");
+            const hash = crypto.createHash("sha256");
+            hash.update(`${process.version}\0${os.platform()}\0${os.arch()}\0`);
+            const files = [
+              "package.json",
+              "package-lock.json",
+              ...fs.readdirSync("packages").sort().map((d) => `packages/${d}/package.json`).filter((p) => fs.existsSync(p)),
+            ];
+            for (const f of files) {
+              hash.update(f + "\0");
+              hash.update(fs.readFileSync(f));
+              hash.update("\0");
+            }
+            process.stdout.write(hash.digest("hex"));
+          ')
+          STAMP_FILE="node_modules/.brh-ci-lock-key"
+          if [ -f "$STAMP_FILE" ] && [ "$(cat "$STAMP_FILE")" = "$LOCK_KEY" ] && [ -x node_modules/.bin/tsc ] && [ -x node_modules/.bin/vitest ] && [ -x node_modules/.bin/playwright ]; then
+            echo "Reusing lockfile-matched node_modules (${LOCK_KEY:0:12})"
+            git clean -ffdx -e '/node_modules/' -e '/packages/*/node_modules/'
+            rm -rf node_modules/.vite node_modules/.vite-temp node_modules/.cache packages/*/node_modules/.vite packages/*/node_modules/.vite-temp packages/*/node_modules/.cache
+          else
+            echo "Lockfile/runtime changed or cold runner (${LOCK_KEY:0:12}); running clean npm ci"
+            rm -f "$STAMP_FILE"
+            git clean -ffdx
+            npm ci --prefer-offline --no-audit --no-fund
+            printf '%s' "$LOCK_KEY" > "$STAMP_FILE"
+          fi
 
       - name: Build all workspaces
         run: npm run build
@@ -45,14 +79,48 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, better-robinhood]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: false
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
-      - name: Install dependencies
-        run: npm ci --prefer-offline --no-audit --no-fund
+      - name: Clean workspace & install dependencies
+        run: |
+          set -euo pipefail
+          git reset --hard HEAD
+          LOCK_KEY=$(node -e '
+            const crypto = require("crypto");
+            const fs = require("fs");
+            const os = require("os");
+            const hash = crypto.createHash("sha256");
+            hash.update(`${process.version}\0${os.platform()}\0${os.arch()}\0`);
+            const files = [
+              "package.json",
+              "package-lock.json",
+              ...fs.readdirSync("packages").sort().map((d) => `packages/${d}/package.json`).filter((p) => fs.existsSync(p)),
+            ];
+            for (const f of files) {
+              hash.update(f + "\0");
+              hash.update(fs.readFileSync(f));
+              hash.update("\0");
+            }
+            process.stdout.write(hash.digest("hex"));
+          ')
+          STAMP_FILE="node_modules/.brh-ci-lock-key"
+          if [ -f "$STAMP_FILE" ] && [ "$(cat "$STAMP_FILE")" = "$LOCK_KEY" ] && [ -x node_modules/.bin/tsc ] && [ -x node_modules/.bin/vitest ] && [ -x node_modules/.bin/playwright ]; then
+            echo "Reusing lockfile-matched node_modules (${LOCK_KEY:0:12})"
+            git clean -ffdx -e '/node_modules/' -e '/packages/*/node_modules/'
+            rm -rf node_modules/.vite node_modules/.vite-temp node_modules/.cache packages/*/node_modules/.vite packages/*/node_modules/.vite-temp packages/*/node_modules/.cache
+          else
+            echo "Lockfile/runtime changed or cold runner (${LOCK_KEY:0:12}); running clean npm ci"
+            rm -f "$STAMP_FILE"
+            git clean -ffdx
+            npm ci --prefer-offline --no-audit --no-fund
+            printf '%s' "$LOCK_KEY" > "$STAMP_FILE"
+          fi
 
       - name: Install Playwright Chromium
         run: npx playwright install chromium

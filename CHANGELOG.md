@@ -2,6 +2,13 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.30] — 2026-12-26
+
+- **CI Release Gating & Workflow Hardening:**
+  - Add a fail-closed `verify-ci` release gate to `release-desktop.yml` so public GitHub Releases only publish after the `CI` workflow (`Build & Vitest (Linux)` and `Playwright Browser E2E (Sim Mode)`) succeeds on the exact pushed `main` commit (`GITHUB_SHA`), with an explicit `workflow_dispatch`-only `skip_ci_gate` escape hatch defaulting to `false`.
+  - Upgrade all GitHub Actions across `ci.yml` and `release-desktop.yml` to pinned Node 24-native action SHAs (`actions/checkout@v7.0.1`, `actions/setup-node@v7.2.0`, `actions/upload-artifact@v7.0.2`, `actions/download-artifact@v8.0.2`).
+  - Speed up `ci.yml` dependency installation with lockfile- and runtime-keyed `node_modules` reuse and anchored workspace cleanup (`git clean -ffdx -e '/node_modules/' -e '/packages/*/node_modules/'`), while keeping macOS `arm64`/`x64` signing serialized to avoid user-domain keychain search-list races.
+
 ## [0.2.29] — 2026-12-23
 
 - **US Eastern Time (12-Hour AM/PM) Across All Charts & Clocks:**

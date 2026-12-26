@@ -34,6 +34,8 @@ interface WorkflowJob {
   if?: string;
   'runs-on'?: string | string[];
   needs?: string[];
+  'timeout-minutes'?: number;
+  permissions?: Record<string, string>;
   strategy?: {
     'max-parallel'?: number;
     matrix?: {
@@ -47,6 +49,11 @@ interface WorkflowJob {
 }
 
 interface ReleaseWorkflow {
+  on?: {
+    workflow_dispatch?: {
+      inputs?: Record<string, { type?: string; default?: unknown; description?: string }>;
+    };
+  };
   jobs: Record<string, WorkflowJob>;
 }
 
@@ -164,11 +171,37 @@ describe('Desktop release & packaging configuration', () => {
     expect(uploadPath).toContain('latest-linux.yml');
   });
 
-  it('wires publish-release to depend on package-linux and include Linux artifacts & notes', () => {
+  it('wires publish-release to depend on verify-ci and package jobs and include Linux artifacts & notes', () => {
+    const verifyCiJob = workflow.jobs['verify-ci'];
+    expect(verifyCiJob).toBeDefined();
+    expect(verifyCiJob['runs-on']).toEqual(['self-hosted', 'better-robinhood']);
+    expect(verifyCiJob.needs).toEqual(['package-mac', 'package-win', 'package-linux']);
+    expect(verifyCiJob.if).toContain("startsWith(github.ref, 'refs/tags/v')");
+    expect(verifyCiJob.if).toContain("inputs.release_tag != ''");
+    expect(verifyCiJob['timeout-minutes']).toBe(25);
+    expect(verifyCiJob.permissions).toEqual({ actions: 'read' });
+
+    const skipInput = workflow.on?.workflow_dispatch?.inputs?.['skip_ci_gate'];
+    expect(skipInput?.type).toBe('boolean');
+    expect(skipInput?.default).toBe(false);
+
+    const verifyStep = (verifyCiJob.steps ?? []).find((s) => s.run?.includes('workflows/ci.yml/runs'));
+    expect(verifyStep).toBeDefined();
+    expect(verifyStep?.env?.['TARGET_SHA']).toBe('${{ github.sha }}');
+    expect(verifyStep?.env?.['SKIP_CI_GATE']).toContain("github.event_name == 'workflow_dispatch'");
+    expect(verifyStep?.env?.['SKIP_CI_GATE']).toContain('inputs.skip_ci_gate == true');
+    expect(verifyStep?.run).toContain('"event": "push"');
+    expect(verifyStep?.run).toContain('"branch": "main"');
+    expect(verifyStep?.run).toContain('r.get("event") == "push"');
+    expect(verifyStep?.run).toContain('r.get("head_branch") == "main"');
+    expect(verifyStep?.run).toContain('Build & Vitest (Linux)');
+    expect(verifyStep?.run).toContain('Playwright Browser E2E (Sim Mode)');
+    expect(verifyStep?.run).toContain('Refusing to publish release');
+
     const publishJob = workflow.jobs['publish-release'];
     expect(publishJob).toBeDefined();
     expect(publishJob['runs-on']).toEqual(['self-hosted', 'better-robinhood']);
-    expect(publishJob.needs).toEqual(['package-mac', 'package-win', 'package-linux']);
+    expect(publishJob.needs).toEqual(['verify-ci', 'package-mac', 'package-win', 'package-linux']);
 
     const publishStep = (publishJob.steps ?? []).find((s) => s.run?.includes('SHA256SUMS.txt'));
     expect(publishStep?.run).toContain('Better-Robinhood-Linux-x64.AppImage');
@@ -270,7 +303,43 @@ describe('Desktop release & packaging configuration', () => {
       expect(parityStep?.run).toContain('packages/desktop/package.json');
     }
 
-    const ciRaw = readFileSync(resolve(workflowsDir, 'ci.yml'), 'utf8');
-    expect(ciRaw).toContain('name: Build & Vitest (Linux)');
+    const ciParsed = yaml.load(readFileSync(resolve(workflowsDir, 'ci.yml'), 'utf8')) as ReleaseWorkflow;
+    expect(ciParsed.jobs['build-and-test']?.name).toBe('Build & Vitest (Linux)');
+    expect(ciParsed.jobs['e2e']?.name).toBe('Playwright Browser E2E (Sim Mode)');
+    for (const ciJobName of ['build-and-test', 'e2e']) {
+      const steps = ciParsed.jobs[ciJobName]?.steps ?? [];
+      const checkoutStep = steps.find((s) => s.uses?.startsWith('actions/checkout@'));
+      expect(checkoutStep?.with?.['clean'], `ci.yml:${ciJobName} must set checkout clean: false`).toBe(false);
+      const installStep = steps.find((s) => s.name === 'Clean workspace & install dependencies');
+      expect(installStep?.run).toContain("git clean -ffdx -e '/node_modules/' -e '/packages/*/node_modules/'");
+      expect(installStep?.run).toContain('rm -f "$STAMP_FILE"\n  git clean -ffdx');
+      expect(installStep?.run).toContain('node_modules/.vite-temp');
+    }
+  });
+
+  it('pins Node 24-native GitHub Actions SHAs across all workflows without legacy Node 20 v4 pins', () => {
+    const legacyNode20Pins = [
+      '11d5960a326750d5838078e36cf38b85af677262', // actions/checkout v4
+      '49933ea5288caeca8642d1e84afbd3f7d6820020', // actions/setup-node v4
+      'ea165f8d65b6e75b540449e92b4886f43607fa02', // actions/upload-artifact v4
+      'd3f86a106a0bac45b974a628896c90dbdf5c8093', // actions/download-artifact v4
+    ];
+    const workflowFiles = readdirSync(workflowsDir).filter((f) => f.endsWith('.yml') || f.endsWith('.yaml'));
+    for (const file of workflowFiles) {
+      const raw = readFileSync(resolve(workflowsDir, file), 'utf8');
+      for (const oldSha of legacyNode20Pins) {
+        expect(raw, `${file} must not reference legacy Node 20 action SHA ${oldSha}`).not.toContain(oldSha);
+      }
+      const parsed = yaml.load(raw) as ReleaseWorkflow;
+      for (const [jobName, job] of Object.entries(parsed.jobs ?? {})) {
+        for (const step of job.steps ?? []) {
+          if (step.uses) {
+            expect(step.uses, `${file}:${jobName} action ${step.uses} must be pinned to a full 40-char SHA`).toMatch(
+              /@[0-9a-f]{40}$/,
+            );
+          }
+        }
+      }
+    }
   });
 });

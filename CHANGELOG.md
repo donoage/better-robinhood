@@ -2,6 +2,13 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.31] — 2026-12-26
+
+- **Deterministic Test Suites & Hang Prevention:**
+  - Inject `FakeClock` into `multiLegOrder.test.ts`, `equityGuardrails.test.ts`, and the remaining real-clock tests in `server.test.ts` (`POST /api/v1/chain/select` and `POST /api/v1/orders/unlock`), eliminating real wall-clock `RateGovernor` sleeps across the unit test suite.
+  - Deduplicate unbounded fake-clock settling loops in `server.test.ts` into a shared `15s` wall-clock-bounded `settleWithFakeClock` helper, add rejection handling to `initializeConnection()` settling loops, and apply the same `15s` `performance.now()` budget to `executionAudit.test.ts` and `tests/integration/fault-injection.test.ts`.
+  - Bound toast-dismissal loops in `tests/e2e/cockpit.spec.ts` to 20 attempts so persistent toasts fail fast instead of looping indefinitely.
+
 ## [0.2.30] — 2026-12-26
 
 - **CI Release Gating & Workflow Hardening:**

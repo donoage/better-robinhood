@@ -62,6 +62,41 @@ import { PgSettingsStore } from './storage/pgSettingsStore.js';
 const tempDirs: string[] = [];
 const stopCallbacks: Array<() => Promise<void>> = [];
 
+async function settleWithFakeClock<T>(
+  clock: FakeClock,
+  promise: Promise<T>,
+  stepMs = 50,
+  maxWallMs = 15_000,
+): Promise<T> {
+  let done = false;
+  let val!: T;
+  let err: unknown;
+  let failed = false;
+  promise.then(
+    (v) => {
+      val = v;
+      done = true;
+    },
+    (e) => {
+      err = e;
+      failed = true;
+      done = true;
+    },
+  );
+  const deadlineMs = performance.now() + maxWallMs;
+  while (!done) {
+    await new Promise<void>((r) => setImmediate(r));
+    if (!done && clock.pendingCount() > 0) {
+      await clock.advance(stepMs);
+    }
+    if (!done && performance.now() > deadlineMs) {
+      throw new Error(`settleWithFakeClock exceeded ${maxWallMs}ms wall-clock budget`);
+    }
+  }
+  if (failed) throw err;
+  return val;
+}
+
 afterEach(async () => {
   while (stopCallbacks.length > 0) {
     const fn = stopCallbacks.pop()!;
@@ -353,31 +388,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     });
     stopCallbacks.push(() => ctx.close());
 
-    const settleClock = async <T>(promise: Promise<T>): Promise<T> => {
-      let done = false;
-      let val!: T;
-      let err: unknown;
-      let failed = false;
-      promise.then(
-        (v) => {
-          val = v;
-          done = true;
-        },
-        (e) => {
-          err = e;
-          failed = true;
-          done = true;
-        },
-      );
-      while (!done) {
-        await new Promise<void>((r) => setImmediate(r));
-        if (!done && clock.pendingCount() > 0) {
-          await clock.advance(50);
-        }
-      }
-      if (failed) throw err;
-      return val;
-    };
+    const settleClock = <T>(promise: Promise<T>): Promise<T> => settleWithFakeClock(clock, promise);
 
     await settleClock(ctx.initializeConnection());
 
@@ -618,31 +629,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       logLevel: 'silent',
     });
     stopCallbacks.push(() => ctx.close());
-    const settleClock = async <T>(promise: Promise<T>): Promise<T> => {
-      let done = false;
-      let val!: T;
-      let err: unknown;
-      let failed = false;
-      promise.then(
-        (v) => {
-          val = v;
-          done = true;
-        },
-        (e) => {
-          err = e;
-          failed = true;
-          done = true;
-        },
-      );
-      while (!done) {
-        await new Promise<void>((r) => setImmediate(r));
-        if (!done && clock.pendingCount() > 0) {
-          await clock.advance(50);
-        }
-      }
-      if (failed) throw err;
-      return val;
-    };
+    const settleClock = <T>(promise: Promise<T>): Promise<T> => settleWithFakeClock(clock, promise);
 
     await settleClock(ctx.initializeConnection());
     await clock.advance(1_700);
@@ -816,31 +803,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     });
     stopCallbacks.push(() => ctx.close());
 
-    const settleClock = async <T>(promise: Promise<T>): Promise<T> => {
-      let done = false;
-      let val!: T;
-      let err: unknown;
-      let failed = false;
-      promise.then(
-        (v) => {
-          val = v;
-          done = true;
-        },
-        (e) => {
-          err = e;
-          failed = true;
-          done = true;
-        },
-      );
-      while (!done) {
-        await new Promise<void>((r) => setImmediate(r));
-        if (!done && clock.pendingCount() > 0) {
-          await clock.advance(50);
-        }
-      }
-      if (failed) throw err;
-      return val;
-    };
+    const settleClock = <T>(promise: Promise<T>): Promise<T> => settleWithFakeClock(clock, promise);
 
     await settleClock(ctx.initializeConnection());
     expect(ctx.mcpClient.getCapabilities()?.hasEquityHistoricals).toBe(true);
@@ -1558,31 +1521,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     });
     stopCallbacks.push(() => ctx.close());
 
-    const settleClock = async <T>(promise: Promise<T>): Promise<T> => {
-      let done = false;
-      let val!: T;
-      let err: unknown;
-      let failed = false;
-      promise.then(
-        (v) => {
-          val = v;
-          done = true;
-        },
-        (e) => {
-          err = e;
-          failed = true;
-          done = true;
-        },
-      );
-      while (!done) {
-        await new Promise<void>((r) => setImmediate(r));
-        if (!done && clock.pendingCount() > 0) {
-          await clock.advance(50);
-        }
-      }
-      if (failed) throw err;
-      return val;
-    };
+    const settleClock = <T>(promise: Promise<T>): Promise<T> => settleWithFakeClock(clock, promise);
 
     await settleClock(ctx.initializeConnection());
     await clock.advance(2_000);
@@ -1923,31 +1862,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     });
     stopCallbacks.push(() => ctx.close());
 
-    const settleClock = async <T>(promise: Promise<T>): Promise<T> => {
-      let done = false;
-      let val!: T;
-      let err: unknown;
-      let failed = false;
-      promise.then(
-        (v) => {
-          val = v;
-          done = true;
-        },
-        (e) => {
-          err = e;
-          failed = true;
-          done = true;
-        },
-      );
-      while (!done) {
-        await new Promise<void>((r) => setImmediate(r));
-        if (!done && clock.pendingCount() > 0) {
-          await clock.advance(50);
-        }
-      }
-      if (failed) throw err;
-      return val;
-    };
+    const settleClock = <T>(promise: Promise<T>): Promise<T> => settleWithFakeClock(clock, promise);
 
     await settleClock(ctx.initializeConnection());
     await clock.advance(2_000);
@@ -2627,31 +2542,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     });
     stopCallbacks.push(() => ctx.close());
 
-    const settleClock = async <T>(promise: Promise<T>): Promise<T> => {
-      let done = false;
-      let val!: T;
-      let err: unknown;
-      let failed = false;
-      promise.then(
-        (v) => {
-          val = v;
-          done = true;
-        },
-        (e) => {
-          err = e;
-          failed = true;
-          done = true;
-        },
-      );
-      while (!done) {
-        await new Promise<void>((r) => setImmediate(r));
-        if (!done && clock.pendingCount() > 0) {
-          await clock.advance(50);
-        }
-      }
-      if (failed) throw err;
-      return val;
-    };
+    const settleClock = <T>(promise: Promise<T>): Promise<T> => settleWithFakeClock(clock, promise);
 
     // Stub getIndexQuotes on mcpClient so we deterministically control VIX/SPX/NDX pulse prices and timestamps
     const mcpClientAny = ctx.mcpClient as unknown as {
@@ -3400,31 +3291,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       return base;
     };
 
-    const settleClock = async <T>(promise: Promise<T>): Promise<T> => {
-      let done = false;
-      let val!: T;
-      let err: unknown;
-      let failed = false;
-      promise.then(
-        (v) => {
-          val = v;
-          done = true;
-        },
-        (e) => {
-          err = e;
-          failed = true;
-          done = true;
-        },
-      );
-      while (!done) {
-        await new Promise<void>((r) => setImmediate(r));
-        if (!done && clock.pendingCount() > 0) {
-          await clock.advance(50);
-        }
-      }
-      if (failed) throw err;
-      return val;
-    };
+    const settleClock = <T>(promise: Promise<T>): Promise<T> => settleWithFakeClock(clock, promise);
 
     await settleClock(ctx.initializeConnection());
     const snap = ctx.buildSnapshot();
@@ -3529,31 +3396,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     });
     stopCallbacks.push(() => ctx.close());
 
-    const settleClock = async <T>(promise: Promise<T>): Promise<T> => {
-      let done = false;
-      let val!: T;
-      let err: unknown;
-      let failed = false;
-      promise.then(
-        (v) => {
-          val = v;
-          done = true;
-        },
-        (e) => {
-          err = e;
-          failed = true;
-          done = true;
-        },
-      );
-      while (!done) {
-        await new Promise<void>((r) => setImmediate(r));
-        if (!done && clock.pendingCount() > 0) {
-          await clock.advance(50);
-        }
-      }
-      if (failed) throw err;
-      return val;
-    };
+    const settleClock = <T>(promise: Promise<T>): Promise<T> => settleWithFakeClock(clock, promise);
 
     await settleClock(ctx.initializeConnection());
     const bootRes = await ctx.app.inject({
@@ -4017,31 +3860,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     });
     stopCallbacks.push(() => ctx.close());
 
-    const settleClock = async <T>(promise: Promise<T>): Promise<T> => {
-      let done = false;
-      let val!: T;
-      let err: unknown;
-      let failed = false;
-      promise.then(
-        (v) => {
-          val = v;
-          done = true;
-        },
-        (e) => {
-          err = e;
-          failed = true;
-          done = true;
-        },
-      );
-      while (!done) {
-        await new Promise<void>((r) => setImmediate(r));
-        if (!done && clock.pendingCount() > 0) {
-          await clock.advance(50);
-        }
-      }
-      if (failed) throw err;
-      return val;
-    };
+    const settleClock = <T>(promise: Promise<T>): Promise<T> => settleWithFakeClock(clock, promise);
 
     await settleClock(ctx.initializeConnection());
     await clock.advance(2_000);
@@ -4448,31 +4267,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     });
     stopCallbacks.push(() => ctx.close());
 
-    const settleClock = async <T>(promise: Promise<T>): Promise<T> => {
-      let done = false;
-      let val!: T;
-      let err: unknown;
-      let failed = false;
-      promise.then(
-        (v) => {
-          val = v;
-          done = true;
-        },
-        (e) => {
-          err = e;
-          failed = true;
-          done = true;
-        },
-      );
-      while (!done) {
-        await new Promise<void>((r) => setImmediate(r));
-        if (!done && clock.pendingCount() > 0) {
-          await clock.advance(50);
-        }
-      }
-      if (failed) throw err;
-      return val;
-    };
+    const settleClock = <T>(promise: Promise<T>): Promise<T> => settleWithFakeClock(clock, promise);
 
     await settleClock(ctx.initializeConnection());
     await clock.advance(500);
@@ -5011,31 +4806,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     });
     stopCallbacks.push(() => ctx.close());
 
-    const settleClock = async <T>(promise: Promise<T>): Promise<T> => {
-      let done = false;
-      let val!: T;
-      let err: unknown;
-      let failed = false;
-      promise.then(
-        (v) => {
-          val = v;
-          done = true;
-        },
-        (e) => {
-          err = e;
-          failed = true;
-          done = true;
-        },
-      );
-      while (!done) {
-        await new Promise<void>((r) => setImmediate(r));
-        if (!done && clock.pendingCount() > 0) {
-          await clock.advance(50);
-        }
-      }
-      if (failed) throw err;
-      return val;
-    };
+    const settleClock = <T>(promise: Promise<T>): Promise<T> => settleWithFakeClock(clock, promise);
 
     await settleClock(ctx.initializeConnection());
     expect(ctx.buildSnapshot().activeChain?.symbol).toBe('SPY');
@@ -5200,31 +4971,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     });
     stopCallbacks.push(() => ctx.close());
 
-    const settleClock = async <T,>(promise: Promise<T>): Promise<T> => {
-      let done = false;
-      let val!: T;
-      let err: unknown;
-      let failed = false;
-      promise.then(
-        (v) => {
-          done = true;
-          val = v;
-        },
-        (e) => {
-          done = true;
-          err = e;
-          failed = true;
-        },
-      );
-      while (!done) {
-        await new Promise<void>((r) => setImmediate(r));
-        if (!done && appClock.pendingCount() > 0) {
-          await appClock.advance(50);
-        }
-      }
-      if (failed) throw err;
-      return val;
-    };
+    const settleClock = <T,>(promise: Promise<T>): Promise<T> => settleWithFakeClock(appClock, promise);
 
     await settleClock(ctx.initializeConnection());
     await appClock.advance(2_000);
@@ -5539,15 +5286,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     (ctx.mcpClient as unknown as { getWatchlistSymbols: () => Promise<string[]> }).getWatchlistSymbols =
       async () => brokerTickers;
 
-    let initDone = false;
-    const initP = ctx.initializeConnection().then(() => {
-      initDone = true;
-    });
-    while (!initDone) {
-      await new Promise<void>((r) => setImmediate(r));
-      if (!initDone && clock.pendingCount() > 0) await clock.advance(50);
-    }
-    await initP;
+    await settleWithFakeClock(clock, ctx.initializeConnection());
 
     const bootRes = await ctx.app.inject({
       method: 'POST',
@@ -5737,15 +5476,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       seedQuote.updatedAtMs = fixedNow;
     }
 
-    let initDone = false;
-    const initP = ctx.initializeConnection().then(() => {
-      initDone = true;
-    });
-    while (!initDone) {
-      await new Promise<void>((r) => setImmediate(r));
-      if (!initDone && clock.pendingCount() > 0) await clock.advance(50);
-    }
-    await initP;
+    await settleWithFakeClock(clock, ctx.initializeConnection());
     const bootRes = await ctx.app.inject({
       method: 'POST',
       url: '/api/v1/bootstrap',
@@ -6053,30 +5784,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     });
     stopCallbacks.push(() => ctx.close());
 
-    const runWithClock = async <T>(promise: Promise<T>): Promise<T> => {
-      let done = false;
-      let result!: T;
-      let err: unknown;
-      let hasErr = false;
-      const tracked = promise.then(
-        (v) => {
-          result = v;
-          done = true;
-        },
-        (e) => {
-          err = e;
-          hasErr = true;
-          done = true;
-        },
-      );
-      while (!done) {
-        await new Promise<void>((r) => setImmediate(r));
-        if (!done && appClock.pendingCount() > 0) await appClock.advance(250);
-      }
-      await tracked;
-      if (hasErr) throw err;
-      return result;
-    };
+    const runWithClock = <T>(promise: Promise<T>): Promise<T> => settleWithFakeClock(appClock, promise, 250);
 
     await runWithClock(ctx.initializeConnection());
     const bootRes = await ctx.app.inject({
@@ -7090,30 +6798,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     });
     stopCallbacks.push(() => ctx.close());
 
-    const runWithClock = async <T>(promise: Promise<T>): Promise<T> => {
-      let done = false;
-      let result!: T;
-      let err: unknown;
-      let hasErr = false;
-      const tracked = promise.then(
-        (v) => {
-          result = v;
-          done = true;
-        },
-        (e) => {
-          err = e;
-          hasErr = true;
-          done = true;
-        },
-      );
-      while (!done) {
-        await new Promise<void>((r) => setImmediate(r));
-        if (!done && appClock.pendingCount() > 0) await appClock.advance(250);
-      }
-      await tracked;
-      if (hasErr) throw err;
-      return result;
-    };
+    const runWithClock = <T>(promise: Promise<T>): Promise<T> => settleWithFakeClock(appClock, promise, 250);
 
     await runWithClock(ctx.initializeConnection());
     const bootCode = ctx.getInitialBootCode();
@@ -7837,6 +7522,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       seedLedger.mergeUiPreferences({ activeSymbol: 'QQQ', strikeRadius: 6 }, nowMs);
       seedLedger.close();
 
+      const clock1 = new FakeClock(nowMs);
       const ctx1 = createApp({
         port: 0,
         mcpUrl: mcpInfo.mcpUrl,
@@ -7844,10 +7530,11 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
         isSimServer: true,
         disablePg: true,
         disableBackgroundPolling: true,
+        clock: clock1,
         tokenStore: makeTokenStore(),
       });
       try {
-        await ctx1.initializeConnection();
+        await settleWithFakeClock(clock1, ctx1.initializeConnection());
         expect(ctx1.buildSnapshot().activeChain?.symbol).toBe('QQQ');
         expect(ctx1.buildSnapshot().activeChain?.strikeRadius).toBe(6);
       } finally {
@@ -7856,6 +7543,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
 
       // 2. While MCP transport is NOT READY, POST /api/v1/chain/select returns 503 TRANSPORT_NOT_READY
       //    AND records target symbol/radius so once transport connects, initial refresh loads NVDA!
+      const clock2 = new FakeClock(nowMs);
       const ctx2 = createApp({
         port: 0,
         mcpUrl: mcpInfo.mcpUrl,
@@ -7863,6 +7551,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
         isSimServer: true,
         disablePg: true,
         disableBackgroundPolling: true,
+        clock: clock2,
         tokenStore: makeTokenStore(),
       });
       try {
@@ -7907,7 +7596,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
         expect(previewRes.statusCode).toBe(404);
 
         // Once transport connects, initial refreshAll loads the recorded NVDA target (not SPY)!
-        await ctx2.initializeConnection();
+        await settleWithFakeClock(clock2, ctx2.initializeConnection());
         expect(ctx2.buildSnapshot().activeChain?.symbol).toBe('NVDA');
       } finally {
         await ctx2.close();
@@ -7919,15 +7608,18 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
   });
 
   it('Round-2 P1: POST /api/v1/orders/unlock delegates eq:<SYMBOL> to equityExecutionEngine.unlockSymbol and rejects invalid optionIds', async () => {
-    const mcp = new FakeRobinhoodMcpServer({ port: 0, devBypassToken: 'tok-unlock-r2' });
+    const nowMs = Date.now();
+    const mcp = new FakeRobinhoodMcpServer({ port: 0, nowMs, devBypassToken: 'tok-unlock-r2' });
     const addr = await mcp.start();
+    const clock = new FakeClock(nowMs);
     const ctx = createApp({
       mcpUrl: addr.mcpUrl,
       dbPath: ':memory:',
+      clock,
       tokenStore: new InMemoryTokenStore({
         accessToken: 'tok-unlock-r2',
         refreshToken: null,
-        expiresAtMs: Date.now() + 3_600_000,
+        expiresAtMs: nowMs + 3_600_000,
         clientId: 'test-client',
         redirectUri: 'http://127.0.0.1:41973/oauth/callback',
         issuer: addr.baseUrl,
@@ -7938,7 +7630,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       ignoreMarketClosed: true,
     });
     try {
-      await ctx.initializeConnection();
+      await settleWithFakeClock(clock, ctx.initializeConnection());
       const bootRes = await ctx.app.inject({
         method: 'POST',
         url: '/api/v1/bootstrap',
@@ -8246,31 +7938,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       ignoreMarketClosed: true,
     });
 
-    const settleClock = async <T>(promise: Promise<T>): Promise<T> => {
-      let done = false;
-      let val!: T;
-      let err: unknown;
-      let failed = false;
-      promise.then(
-        (v) => {
-          val = v;
-          done = true;
-        },
-        (e) => {
-          err = e;
-          failed = true;
-          done = true;
-        },
-      );
-      while (!done) {
-        await new Promise<void>((r) => setImmediate(r));
-        if (!done && clock.pendingCount() > 0) {
-          await clock.advance(50);
-        }
-      }
-      if (failed) throw err;
-      return val;
-    };
+    const settleClock = <T>(promise: Promise<T>): Promise<T> => settleWithFakeClock(clock, promise);
 
     try {
       await settleClock(ctx.initializeConnection());
@@ -8516,31 +8184,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       ignoreMarketClosed: true,
     });
 
-    const settleClock = async <T>(promise: Promise<T>): Promise<T> => {
-      let done = false;
-      let val!: T;
-      let err: unknown;
-      let failed = false;
-      promise.then(
-        (v) => {
-          val = v;
-          done = true;
-        },
-        (e) => {
-          err = e;
-          failed = true;
-          done = true;
-        },
-      );
-      while (!done) {
-        await new Promise<void>((r) => setImmediate(r));
-        if (!done && clock.pendingCount() > 0) {
-          await clock.advance(50);
-        }
-      }
-      if (failed) throw err;
-      return val;
-    };
+    const settleClock = <T>(promise: Promise<T>): Promise<T> => settleWithFakeClock(clock, promise);
 
     try {
       await settleClock(ctx.initializeConnection());
@@ -8703,31 +8347,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       logLevel: 'silent',
     });
 
-    const settleClock = async <T>(p: Promise<T>): Promise<T> => {
-      let done = false;
-      let val!: T;
-      let err: unknown;
-      let failed = false;
-      p.then(
-        (v) => {
-          val = v;
-          done = true;
-        },
-        (e) => {
-          err = e;
-          failed = true;
-          done = true;
-        },
-      );
-      while (!done) {
-        await new Promise<void>((r) => setImmediate(r));
-        if (!done && clock.pendingCount() > 0) {
-          await clock.advance(50);
-        }
-      }
-      if (failed) throw err;
-      return val;
-    };
+    const settleClock = <T>(p: Promise<T>): Promise<T> => settleWithFakeClock(clock, p);
 
     try {
       await settleClock(ctx.initializeConnection());
@@ -9156,31 +8776,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     });
     stopCallbacks.push(() => ctx.close());
 
-    const settleClock = async <T>(promise: Promise<T>): Promise<T> => {
-      let done = false;
-      let val!: T;
-      let err: unknown;
-      let failed = false;
-      promise.then(
-        (v) => {
-          val = v;
-          done = true;
-        },
-        (e) => {
-          err = e;
-          failed = true;
-          done = true;
-        },
-      );
-      while (!done) {
-        await new Promise<void>((r) => setImmediate(r));
-        if (!done && clock.pendingCount() > 0) {
-          await clock.advance(50);
-        }
-      }
-      if (failed) throw err;
-      return val;
-    };
+    const settleClock = <T>(promise: Promise<T>): Promise<T> => settleWithFakeClock(clock, promise);
 
     await settleClock(ctx.initializeConnection());
     await clock.advance(500);

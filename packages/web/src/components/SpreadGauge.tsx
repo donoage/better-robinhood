@@ -7,6 +7,7 @@ import {
   type OrderExecutionType,
 } from '@better-robinhood/shared';
 import { useIsPaperTheme } from '../hooks/useIsPaperTheme';
+import { GTH_MARK_BADGE_LABEL, GTH_MARK_TOOLTIP_LABEL } from '../utils/format';
 
 export interface SpreadGaugeProps {
   bidSubCents: number;
@@ -269,7 +270,7 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
                 overnightStaleRth
                   ? 'Stale RTH close quote — awaiting live 24/5 overnight mark (execution blocked)'
                   : overnightMarkOnly
-                    ? 'Live 15s overnight mark from Robinhood 24/5 feed (Robinhood MCP option NBBO pauses outside RTH)'
+                    ? GTH_MARK_TOOLTIP_LABEL
                     : hasBothSides
                       ? `Bid-Ask spread: $${(spreadSubCents / SUBCENTS_PER_DOLLAR).toFixed(2)} (${(spreadBps / 100).toFixed(1)}% of mid)`
                       : undefined
@@ -320,7 +321,7 @@ export const SpreadGauge: React.FC<SpreadGaugeProps> = React.memo(
                   {overnightStaleRth
                     ? 'STALE RTH'
                     : overnightMarkOnly
-                      ? 'GTH 15s MARK'
+                      ? `${GTH_MARK_BADGE_LABEL} MARK`
                       : isBuy
                         ? 'MID → ASK'
                         : 'MID → BID'}

@@ -11,6 +11,10 @@ import {
 
 const enUsMax4Formatter = new Intl.NumberFormat('en-US', { maximumFractionDigits: 4 });
 
+export const GTH_MARK_BADGE_LABEL = 'GTH 1.5s';
+export const GTH_MARK_TOOLTIP_LABEL =
+  'Live 1.5s overnight mark via Robinhood 24/5 feed (Robinhood MCP option NBBO pauses outside RTH)';
+
 export function formatIntEnUs(value: number): string {
   return formatIntegerWithCommas(value);
 }

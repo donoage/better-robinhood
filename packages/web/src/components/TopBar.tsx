@@ -1,6 +1,7 @@
 import React, { Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { BetterRobinhoodMark } from './BrandMark';
 import {
+  DEFAULT_RISK_POLICY,
   formatCentsDisplay,
   formatIntegerWithCommas,
   SUBCENTS_PER_DOLLAR,
@@ -1359,8 +1360,8 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               <FreshnessTicker
                 lastPollSuccessMs={snapshot?.lastQuotePollSuccessMs ?? snapshot?.lastPollSuccessMs ?? 0}
                 freshnessStore={freshnessStore}
-                staleMs={policy?.staleQuoteWarningMs ?? 5_000}
-                frozenMs={policy?.frozenQuoteBlockMs ?? 15_000}
+                staleMs={policy?.staleQuoteWarningMs ?? DEFAULT_RISK_POLICY.staleQuoteWarningMs}
+                frozenMs={policy?.frozenQuoteBlockMs ?? DEFAULT_RISK_POLICY.frozenQuoteBlockMs}
                 variant="compact"
                 className="hidden min-[1024px]:inline-block min-w-[3ch] text-right"
               />
@@ -1439,8 +1440,8 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                     <FreshnessTicker
                       lastPollSuccessMs={snapshot?.lastQuotePollSuccessMs ?? snapshot?.lastPollSuccessMs ?? 0}
                       freshnessStore={freshnessStore}
-                      staleMs={policy?.staleQuoteWarningMs ?? 5_000}
-                      frozenMs={policy?.frozenQuoteBlockMs ?? 15_000}
+                      staleMs={policy?.staleQuoteWarningMs ?? DEFAULT_RISK_POLICY.staleQuoteWarningMs}
+                      frozenMs={policy?.frozenQuoteBlockMs ?? DEFAULT_RISK_POLICY.frozenQuoteBlockMs}
                       variant="detail"
                       className="shrink-0"
                     />

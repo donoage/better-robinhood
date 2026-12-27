@@ -45,13 +45,17 @@ const HOLDINGS_SORT_OPTIONS: readonly CockpitSelectOption<HoldingsSort>[] = [
   { value: 'pnl_pct', label: 'P&L %' },
 ];
 import { TickerLogo } from './TickerLogo';
+import { getOptionFlattenGuard } from '../lib/executionGuards';
 import {
+  formatClockTime,
   formatDteBadge,
   formatExpNumeric,
   formatMax4EnUs,
   formatPct,
   formatStrikeCompact,
   formatSubCentsPlain,
+  GTH_MARK_BADGE_LABEL,
+  GTH_MARK_TOOLTIP_LABEL,
 } from '../utils/format';
 import { HoldConfirmButton } from './HoldConfirmButton';
 import {
@@ -504,47 +508,26 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                   mktDisallowed || mktExtendedBlocked || zeroTouchMkt || zeroTouchSmart;
                 const isPosFlattening =
                   isFlatteningAll || Boolean(flatteningOptionIds?.has(pos.optionId));
-                const buttonsDisabled =
-                  !isLiveMode ||
-                  !pos.tradable ||
-                  isFrozenQuotes ||
-                  isStaleOvernightRth ||
-                  Boolean(lockedLocal) ||
-                  isPosFlattening ||
-                  exitPegBlocked;
-                const flatDisabled =
-                  !isLiveMode ||
-                  !pos.tradable ||
-                  isFrozenQuotes ||
-                  isStaleOvernightRth ||
-                  Boolean(flattenLockedLocal) ||
-                  isPosFlattening;
-                const baseDisabledReason = isPosFlattening
-                  ? 'Flatten already in progress…'
-                  : !pos.tradable
-                    ? 'Position held in read-only Primary account'
-                    : !isLiveMode
-                      ? 'Switch to LIVE mode to place exits'
-                      : isFrozenQuotes
-                        ? 'Quotes FROZEN — refresh before exiting'
-                        : isStaleOvernightRth
-                          ? 'Overnight GTH quote stale (awaiting live 24/5 mark)'
-                          : lockedLocal
-                            ? `Position locked (${lockedLocal.state.replace(/_/g, ' ')})`
-                            : undefined;
-                const flatDisabledReason = isPosFlattening
-                  ? 'Flatten already in progress…'
-                  : !pos.tradable
-                    ? 'Position held in read-only Primary account'
-                    : !isLiveMode
-                      ? 'Switch to LIVE mode to place exits'
-                      : isFrozenQuotes
-                        ? 'Quotes FROZEN — refresh before exiting'
-                        : isStaleOvernightRth
-                          ? 'Overnight GTH quote stale (awaiting live 24/5 mark)'
-                          : flattenLockedLocal
-                            ? `Position locked (${flattenLockedLocal.state.replace(/_/g, ' ')})`
-                            : undefined;
+                const baseExitGuard = getOptionFlattenGuard({
+                  isLiveMode,
+                  tradable: pos.tradable,
+                  isFrozenQuotes,
+                  isStaleOvernightRth,
+                  isFlattening: isPosFlattening,
+                  lockedState: lockedLocal?.state ?? null,
+                });
+                const flattenGuard = getOptionFlattenGuard({
+                  isLiveMode,
+                  tradable: pos.tradable,
+                  isFrozenQuotes,
+                  isStaleOvernightRth,
+                  isFlattening: isPosFlattening,
+                  lockedState: flattenLockedLocal?.state ?? null,
+                });
+                const buttonsDisabled = baseExitGuard.disabled || exitPegBlocked;
+                const flatDisabled = flattenGuard.disabled;
+                const baseDisabledReason = baseExitGuard.disabledTitle;
+                const flatDisabledReason = flattenGuard.disabledTitle;
                 const disabledReason =
                   baseDisabledReason ??
                   (mktDisallowed
@@ -809,7 +792,7 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                             pos.overnightStaleRth
                               ? ' · Stale RTH Close (awaiting 24/5 mark)'
                               : pos.overnightMarkOnly
-                                ? ' · GTH 15s Mark (NBBO paused)'
+                                ? ` · ${GTH_MARK_BADGE_LABEL} Mark (NBBO paused)`
                                 : ` · NBBO $${formatSubCentsPlain(pos.bidSubCents)} × $${formatSubCentsPlain(
                                     pos.askSubCents,
                                   )}`
@@ -842,10 +825,10 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                             </span>
                           ) : pos.overnightMarkOnly ? (
                             <span
-                              title="Live 15s overnight mark via Robinhood 24/5 feed (Robinhood MCP option bid/ask pauses outside RTH)"
+                              title={GTH_MARK_TOOLTIP_LABEL}
                               className="hidden @[440px]:inline-flex items-center px-1 py-px rounded-[3px] bg-[#26A69A]/12 border border-[#26A69A]/28 text-2xs font-semibold text-[#64CFC4] shrink-0"
                             >
-                              GTH 15s
+                              {GTH_MARK_BADGE_LABEL}
                             </span>
                           ) : (
                             <span className="hidden @[440px]:inline-flex items-center gap-0.5 text-compact">
@@ -1648,11 +1631,7 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                         @ ${formatSubCentsPlain(item.limitPriceSubCents)}
                       </span>
                       <span className="shrink-0">
-                        {new Date(item.updatedAtMs).toLocaleTimeString([], {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                          second: '2-digit',
-                        })}
+                        {formatClockTime(item.updatedAtMs)}
                       </span>
                     </div>
                     {item.rejectReason && (

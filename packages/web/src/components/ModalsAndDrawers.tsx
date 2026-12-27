@@ -28,6 +28,7 @@ import {
   redactSensitiveMessage,
   usePrivacyMode,
 } from '../state/privacyMode';
+import { formatClockTime } from '../utils/format';
 export { ToastStack, type ToastItem } from './ToastStack';
 
 /* ==================== Shared Modal Escape & Focus Hygiene Hook ==================== */
@@ -516,15 +517,11 @@ function extractFillPriceSummary(payload: Record<string, unknown>): string | nul
   return null;
 }
 
-function safeFormatAuditTime(tsMs: number): string {
+export function safeFormatAuditTime(tsMs: number): string {
   if (!Number.isFinite(tsMs) || tsMs <= 0) return '—';
   const dt = new Date(tsMs);
   if (Number.isNaN(dt.getTime())) return '—';
-  return dt.toLocaleTimeString([], {
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
+  return formatClockTime(tsMs);
 }
 
 function safeStringifyPayload(payload: Record<string, unknown>): string {

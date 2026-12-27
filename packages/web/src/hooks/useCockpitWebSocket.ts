@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  DEFAULT_RISK_POLICY,
   resolveIndexQuoteSymbol,
   WORKING_ORDER_STATE_SET,
   type CockpitSnapshot,
@@ -9,7 +10,7 @@ import {
   type ServerWatchdogGap,
   type WsServerMessage,
 } from '@better-robinhood/shared';
-import { cockpitApi } from '../api/client';
+import { cockpitApi, WS_HEARTBEAT_STALE_MS } from '../api/client';
 import type { RowFlashKind } from '../components/HoldingsPanel';
 import type { ToastItem } from '../components/ModalsAndDrawers';
 import {
@@ -21,8 +22,8 @@ import { PRIVACY_MASK_QTY, redactSensitiveMessage } from '../state/privacyMode';
 import { sendDesktopAlert } from '../utils/desktopNotify';
 import { soundEngine } from '../utils/soundEngine';
 
-// Exceeds 2x the server's 15s HEARTBEAT cadence (matches HEARTBEAT_STALE_MS = 35_000 in client.ts)
-export const ARMED_TRIGGER_WATCHDOG_GAP_MS = 35_000;
+// Exceeds 2x the server's 15s HEARTBEAT cadence (shared with WS_HEARTBEAT_STALE_MS in client.ts)
+export const ARMED_TRIGGER_WATCHDOG_GAP_MS = WS_HEARTBEAT_STALE_MS;
 
 const WORKING_STATES = WORKING_ORDER_STATE_SET;
 
@@ -51,7 +52,9 @@ export function shouldAutoClearWatchdogAlert(
   if (armedCount === 0) return true;
   if (snap.transportState !== 'READY') return false;
   if (snap.serverWatchdogGap) return false;
-  return snap.lastPollSuccessMs > 0 && snap.serverNowMs - snap.lastPollSuccessMs <= 15_000;
+  const frozenBlockMs =
+    snap.policy?.frozenQuoteBlockMs ?? DEFAULT_RISK_POLICY.frozenQuoteBlockMs;
+  return snap.lastPollSuccessMs > 0 && snap.serverNowMs - snap.lastPollSuccessMs <= frozenBlockMs;
 }
 
 export interface UseCockpitWebSocketOptions {
@@ -424,12 +427,14 @@ export function useCockpitWebSocket(
           }
           applyIncomingSnapshot(fresh, { source: 'http', startSeq });
           reconcileWatchdogAlertWithSnapshot(fresh);
+          const freshFrozenBlockMs =
+            fresh.policy?.frozenQuoteBlockMs ?? DEFAULT_RISK_POLICY.frozenQuoteBlockMs;
           const isHealthyFreshSync =
             !refreshFailed &&
             fresh.transportState === 'READY' &&
             !fresh.serverWatchdogGap &&
             fresh.lastPollSuccessMs > 0 &&
-            fresh.serverNowMs - fresh.lastPollSuccessMs <= 15_000;
+            fresh.serverNowMs - fresh.lastPollSuccessMs <= freshFrozenBlockMs;
           if (isHealthyFreshSync) {
             pendingHiddenWatchdogAlertRef.current = null;
             setWatchdogAlert(null);

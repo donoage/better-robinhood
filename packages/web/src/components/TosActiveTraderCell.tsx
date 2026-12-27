@@ -48,6 +48,8 @@ import {
   usePrivacyMode,
 } from '../state/privacyMode';
 import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
+import { getOptionFlattenGuard } from '../lib/executionGuards';
+import { HoldConfirmButton } from './HoldConfirmButton';
 import { TickerLogo } from './TickerLogo';
 import {
   makeEquityInstrumentKey,
@@ -76,6 +78,8 @@ import {
   formatPct,
   formatSubCentsPlain,
   generateUuidV4,
+  GTH_MARK_BADGE_LABEL,
+  GTH_MARK_TOOLTIP_LABEL,
 } from '../utils/format';
 import { formatCompactSize, isPassiveLadderPrice } from './tradeLadderLogic';
 
@@ -106,6 +110,9 @@ export interface TosActiveTraderCellProps {
   safetyMode: ExecutionSafetyMode;
   isLiveMode: boolean;
   isFrozenQuotes: boolean;
+  isFlatteningAll?: boolean;
+  flatteningOptionIds?: ReadonlySet<string>;
+  flattenLockedOptionIds?: ReadonlySet<string>;
   smartFastPace?: boolean;
   smartFallbackToMarket?: boolean;
   onSubmitOrder: (refId: string, intent: SingleLegOrderIntent) => Promise<boolean>;
@@ -229,6 +236,9 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
     safetyMode,
     isLiveMode,
     isFrozenQuotes,
+    isFlatteningAll = false,
+    flatteningOptionIds,
+    flattenLockedOptionIds,
     smartFastPace = false,
     smartFallbackToMarket = false,
     onSubmitOrder,
@@ -1893,54 +1903,63 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       [onFlattenPosition, flashStatus, privacyMode],
     );
 
-    const handleFlattenClick = useCallback(() => {
-      const gateErr = checkLiveOrderGates();
-      if (gateErr) {
-        flashStatus('warn', gateErr);
-        return;
-      }
+    const isPosFlattening =
+      busy ||
+      isFlatteningAll ||
+      Boolean(mode === 'option' && position && flatteningOptionIds?.has(position.optionId));
+
+    const flattenGuard = getOptionFlattenGuard({
+      isLiveMode,
+      hasPosition:
+        mode === 'equity'
+          ? Boolean(equityPosition && equityPosition.quantity > 0 && onFlattenEquityPosition)
+          : Boolean(position && position.quantity > 0),
+      tradable:
+        mode === 'equity'
+          ? Boolean(isAccountTradable && equityPosition?.tradable)
+          : Boolean(isAccountTradable && position?.tradable),
+      isFrozenQuotes,
+      isStaleOvernightRth:
+        mode === 'option' && Boolean(position?.overnightStaleRth || quote?.overnightStaleRth),
+      isFlattening: isPosFlattening,
+      lockedState:
+        mode === 'option' && position && flattenLockedOptionIds?.has(position.optionId)
+          ? 'LOCKED'
+          : null,
+    });
+
+    const handleExecuteFlatten = useCallback(async () => {
+      if (flattenGuard.disabled) return;
       if (mode === 'equity') {
-        if (!equityPosition || equityPosition.quantity <= 0 || !onFlattenEquityPosition) {
-          flashStatus('info', 'No open share position');
-          return;
+        if (!equityPosition || equityPosition.quantity <= 0 || !onFlattenEquityPosition) return;
+        if (busyRef.current) return;
+        busyRef.current = true;
+        setBusy(true);
+        try {
+          const ok = await onFlattenEquityPosition(equityPosition);
+          if (ok === false) {
+            flashStatus('error', 'Flatten failed');
+          } else {
+            flashStatus('ok', `Flatten sent (${equityPosition.symbol})`);
+          }
+        } catch {
+          flashStatus('error', 'Flatten failed');
+        } finally {
+          busyRef.current = false;
+          setBusy(false);
         }
-        if (!equityPosition.tradable) {
-          flashStatus('warn', 'Position is not tradable');
-          return;
-        }
-        setPendingConfirm({
-          kind: 'EQUITY_FLATTEN',
-          position: equityPosition,
-          label: `FLATTEN ${equityPosition.symbol} ${privacyMode ? PRIVACY_MASK_QTY : equityPosition.quantity} sh`,
-        });
         return;
       }
-      if (!position || position.quantity <= 0) {
-        flashStatus('info', 'No open position');
-        return;
-      }
-      if (position.overnightStaleRth || quote?.overnightStaleRth) {
-        flashStatus('warn', 'Stale RTH quote — execution blocked awaiting 24/5 mark');
-        return;
-      }
-      if (!position.tradable) {
-        flashStatus('warn', 'Position is not tradable');
-        return;
-      }
-      setPendingConfirm({
-        kind: 'FLATTEN',
-        position,
-        label: `FLATTEN ${position.positionType.toUpperCase()} ${privacyMode ? PRIVACY_MASK_QTY : position.quantity}×`,
-      });
+      if (!position || position.quantity <= 0) return;
+      await executeFlattenNow(position);
     }, [
-      checkLiveOrderGates,
-      flashStatus,
+      flattenGuard.disabled,
       mode,
       equityPosition,
       onFlattenEquityPosition,
+      flashStatus,
       position,
-      quote?.overnightStaleRth,
-      privacyMode,
+      executeFlattenNow,
     ]);
 
     const handleDomCellClick = useCallback(
@@ -2403,10 +2422,10 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
               </span>
             ) : mode === 'option' && quote?.overnightMarkOnly ? (
               <span
-                title="Overnight GTH live 15s mark only — NBBO bid/ask paused until RTH"
+                title={GTH_MARK_TOOLTIP_LABEL}
                 className="px-1 py-px rounded-[4px] bg-[#D4A14B]/14 border border-[#D4A14B]/35 text-2xs font-semibold text-[#E6C27D] whitespace-nowrap"
               >
-                GTH 15s
+                {GTH_MARK_BADGE_LABEL}
               </span>
             ) : (
               <span className="hidden @[480px]:inline text-2xs text-[#858C98] whitespace-nowrap">
@@ -2464,7 +2483,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                   ? 'Stale frozen RTH quote — waiting for live 24/5 GTH mark'
                   : template === 'SMART'
                     ? isOvernightLiveMark && mode === 'option'
-                      ? 'Buy via GTH SMART Auto-Walk anchored on live 15s Mark'
+                      ? `Buy via GTH SMART Auto-Walk anchored on live ${GTH_MARK_BADGE_LABEL} Mark`
                       : 'Buy via SMART Auto-Walk (starts at MID and walks to Ask)'
                     : mode === 'option' && isMarketDisabledOutsideRth
                       ? 'GTH / Curb Limit Buy at Ask/Mark (Market orders disabled outside RTH)'
@@ -2489,7 +2508,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                   ? 'Stale frozen RTH quote — waiting for live 24/5 GTH mark'
                   : template === 'SMART'
                     ? isOvernightLiveMark && mode === 'option'
-                      ? 'Sell via GTH SMART Auto-Walk anchored on live 15s Mark'
+                      ? `Sell via GTH SMART Auto-Walk anchored on live ${GTH_MARK_BADGE_LABEL} Mark`
                       : 'Sell via SMART Auto-Walk (starts at MID and walks to Bid)'
                     : mode === 'option' && isMarketDisabledOutsideRth
                       ? 'GTH / Curb Limit Sell at Bid/Mark (Market orders disabled outside RTH)'
@@ -2525,16 +2544,23 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                   : ''
               }
             </button>
-            <button
-              type="button"
-              disabled={busy}
-              onPointerDown={handleIntentWarmQuote}
-              onClick={handleFlattenClick}
-              title="Cancel working orders & armed TP/SL triggers on this contract, then close full position"
-              className="h-[22px] min-w-0 px-1 rounded-[4px] bg-[#332714] hover:bg-[#43331A] border border-[#D4A14B]/40 text-[#E6C27D] font-display text-compact font-semibold tracking-tight whitespace-nowrap overflow-hidden truncate disabled:opacity-45 transition-colors"
-            >
-              Flatten
-            </button>
+            <HoldConfirmButton
+              mode={safetyMode}
+              tone="amber"
+              size="xs"
+              holdDurationMs={220}
+              requireHoldEvenWhenOneClick={true}
+              disabled={flattenGuard.disabled}
+              disabledTitle={flattenGuard.disabledTitle}
+              idleTitle="Cancel working orders & armed TP/SL triggers on this contract, then close full position"
+              onWarmStart={handleIntentWarmQuote}
+              onExecute={handleExecuteFlatten}
+              label="Flatten"
+              confirmLabel="Flatten"
+              executingLabel="…"
+              dataTestId={`tos-cell-flatten-${slotId}`}
+              className="!h-[22px] min-w-0 !px-1 !rounded-[4px] font-display !text-compact font-semibold tracking-tight whitespace-nowrap overflow-hidden truncate"
+            />
           </div>
 
           {/* Qty Row + Quick Presets */}
@@ -2700,7 +2726,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                   role="status"
                   title={
                     quote?.overnightMarkOnly
-                      ? 'Overnight GTH live 15s mark only (NBBO paused) — verify limit price'
+                      ? `Overnight ${GTH_MARK_BADGE_LABEL} mark only (NBBO paused) — verify limit price`
                       : `Wide bid/ask spread (${(spreadBps / 100).toFixed(1)}%) — verify limit price`
                   }
                   className="inline-flex items-center gap-1 px-1.5 py-px rounded-[4px] bg-[#D4A14B]/12 border border-[#D4A14B]/35 text-2xs font-medium text-[#E6C27D] shrink-0 whitespace-nowrap"
@@ -3723,10 +3749,10 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
                                 </div>
                               </div>
                               <span
-                                title="Overnight GTH live 15s mark only — NBBO bid/ask paused until RTH"
+                                title={GTH_MARK_TOOLTIP_LABEL}
                                 className="px-1.5 py-0.5 rounded-[4px] bg-[#D4A14B]/14 border border-[#D4A14B]/35 text-2xs font-semibold text-[#E6C27D] whitespace-nowrap"
                               >
-                                GTH 15s
+                                {GTH_MARK_BADGE_LABEL}
                               </span>
                             </div>
                           ) : (
@@ -3888,6 +3914,9 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       prev.safetyMode !== next.safetyMode ||
       prev.isLiveMode !== next.isLiveMode ||
       prev.isFrozenQuotes !== next.isFrozenQuotes ||
+      prev.isFlatteningAll !== next.isFlatteningAll ||
+      prev.flatteningOptionIds !== next.flatteningOptionIds ||
+      prev.flattenLockedOptionIds !== next.flattenLockedOptionIds ||
       prev.smartFastPace !== next.smartFastPace ||
       prev.smartFallbackToMarket !== next.smartFallbackToMarket ||
       prev.onSubmitOrder !== next.onSubmitOrder ||

@@ -57,6 +57,7 @@ import {
   formatSubCentsPlain,
   generateUuidV4,
   getActionMeta,
+  GTH_MARK_BADGE_LABEL,
 } from '../utils/format';
 import { HoldConfirmButton, type HoldButtonTone } from './HoldConfirmButton';
 import { PayoffChart } from './PayoffChart';
@@ -1918,7 +1919,7 @@ export const QuickTicket = React.memo(
                     id: 'smart_chase',
                     label: 'SMART ⚡',
                     tip: hasGthLiveMark
-                      ? 'GTH SMART Auto-Walk: anchored on live 15s GTH mark (collar-bounded) · Hotkey: S'
+                      ? `GTH SMART Auto-Walk: anchored on live ${GTH_MARK_BADGE_LABEL} mark (collar-bounded) · Hotkey: S`
                       : 'Best-Price Auto-Walk: starts at MID and walks smoothly to touch (Hotkey: S)',
                   },
                   { id: 'limit', label: 'Limit', tip: 'Exact pinned limit price (Hotkey: L)' },
@@ -2088,7 +2089,7 @@ export const QuickTicket = React.memo(
                       </span>
                     ) : quote.overnightMarkOnly ? (
                       <span className="text-[#C6CCD5]">
-                        GTH 15s Mark · Start{' '}
+                        {GTH_MARK_BADGE_LABEL} Mark · Start{' '}
                         <strong className="text-[#E8EAEE]">
                           ${formatSubCentsPlain(effectiveDisplayPriceSubCents)}
                         </strong>

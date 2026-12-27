@@ -1,6 +1,8 @@
-import type { CockpitSnapshot, PriceTrigger } from '@better-robinhood/shared';
+import { DEFAULT_RISK_POLICY, type CockpitSnapshot, type PriceTrigger } from '@better-robinhood/shared';
 import { describe, expect, it } from 'vitest';
+import { WS_HEARTBEAT_STALE_MS } from '../api/client.js';
 import {
+  ARMED_TRIGGER_WATCHDOG_GAP_MS,
   recordBoundedFillSoundKey,
   shouldAutoClearWatchdogAlert,
 } from './useCockpitWebSocket.js';
@@ -83,5 +85,48 @@ describe('shouldAutoClearWatchdogAlert', () => {
       ),
     ).toBe(false);
     expect(shouldAutoClearWatchdogAlert(serverAlert, makeSnap({ priceTriggers: [] }))).toBe(true);
+  });
+
+  it('respects custom policy.frozenQuoteBlockMs and falls back to DEFAULT_RISK_POLICY.frozenQuoteBlockMs', () => {
+    const alert = {
+      count: 1,
+      reason: 'WebSocket reconnected',
+      gapSec: 40,
+      source: 'client' as const,
+      createdAtMs: 95_000,
+    };
+
+    // Poll age = 20_000ms: blocked under default 15_000ms, allowed under custom 30_000ms
+    expect(
+      shouldAutoClearWatchdogAlert(
+        alert,
+        makeSnap({ serverNowMs: 100_000, lastPollSuccessMs: 80_000 }),
+      ),
+    ).toBe(false);
+    expect(
+      shouldAutoClearWatchdogAlert(
+        alert,
+        makeSnap({
+          serverNowMs: 100_000,
+          lastPollSuccessMs: 80_000,
+          policy: { ...DEFAULT_RISK_POLICY, frozenQuoteBlockMs: 30_000 },
+        }),
+      ),
+    ).toBe(true);
+
+    // Poll age = 8_000ms: allowed under default 15_000ms, blocked under custom 5_000ms
+    expect(
+      shouldAutoClearWatchdogAlert(
+        alert,
+        makeSnap({
+          serverNowMs: 100_000,
+          lastPollSuccessMs: 92_000,
+          policy: { ...DEFAULT_RISK_POLICY, frozenQuoteBlockMs: 5_000 },
+        }),
+      ),
+    ).toBe(false);
+
+    // Watchdog gap constant is unified with WebSocket heartbeat stale threshold
+    expect(ARMED_TRIGGER_WATCHDOG_GAP_MS).toBe(WS_HEARTBEAT_STALE_MS);
   });
 });

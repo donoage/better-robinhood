@@ -49,6 +49,8 @@ import {
   formatStrikeCompact,
   formatSubCentsPlain,
   generateUuidV4,
+  GTH_MARK_BADGE_LABEL,
+  GTH_MARK_TOOLTIP_LABEL,
 } from '../utils/format';
 import { isCashIndexSymbol } from '../lib/chartUtils';
 import {
@@ -2923,7 +2925,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                 <span
                   title={
                     isOvernightMarkOnly
-                      ? 'Live 15s overnight mark (Robinhood MCP option NBBO pauses outside RTH)'
+                      ? GTH_MARK_TOOLTIP_LABEL
                       : `Bid/Ask spread is ${(spreadBps / 100).toFixed(1)}%`
                   }
                   className={
@@ -2932,7 +2934,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                       : 'px-1 py-px rounded-[4px] font-mono-num text-2xs font-semibold bg-[#D4A14B]/14 text-[#E8C684] border border-[#D4A14B]/35'
                   }
                 >
-                  {isOvernightMarkOnly ? 'GTH 15s' : `${(spreadBps / 100).toFixed(0)}% spread`}
+                  {isOvernightMarkOnly ? GTH_MARK_BADGE_LABEL : `${(spreadBps / 100).toFixed(0)}% spread`}
                 </span>
               ) : null}
               <span
@@ -2977,7 +2979,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                 }
                 idleTitle={
                   isOvernightMarkOnly
-                    ? `GTH SMART Buy (${buySideAction}) anchored on 15s Mark $${formatSubCentsPlain(roundedMarkSubCents)}`
+                    ? `GTH SMART Buy (${buySideAction}) anchored on ${GTH_MARK_BADGE_LABEL} Mark $${formatSubCentsPlain(roundedMarkSubCents)}`
                     : `Curb SMART Buy (${buySideAction}) — Auto-Walk Mid→Ask`
                 }
                 label="Buy SMART"
@@ -3041,7 +3043,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
                 }
                 idleTitle={
                   isOvernightMarkOnly
-                    ? `GTH SMART Sell (${sellSideAction}) anchored on 15s Mark $${formatSubCentsPlain(roundedMarkSubCents)}`
+                    ? `GTH SMART Sell (${sellSideAction}) anchored on ${GTH_MARK_BADGE_LABEL} Mark $${formatSubCentsPlain(roundedMarkSubCents)}`
                     : `Curb SMART Sell (${sellSideAction}) — Auto-Walk Mid→Bid`
                 }
                 label="Sell SMART"
@@ -3102,7 +3104,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
               }
               idleTitle={
                 isOvernightMarkOnly
-                  ? `Limit Buy (${buySideAction}) @ GTH 15s Mark $${formatSubCentsPlain(roundedMarkSubCents)}`
+                  ? `Limit Buy (${buySideAction}) @ ${GTH_MARK_BADGE_LABEL} Mark $${formatSubCentsPlain(roundedMarkSubCents)}`
                   : `Join Bid @ $${formatSubCentsPlain(safeBidSubCents)}`
               }
               label={isOvernightMarkOnly ? 'Buy Mark' : 'Join Bid'}
@@ -3134,7 +3136,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
               }
               idleTitle={
                 isOvernightMarkOnly
-                  ? `Limit Sell (${sellSideAction}) @ GTH 15s Mark $${formatSubCentsPlain(roundedMarkSubCents)}`
+                  ? `Limit Sell (${sellSideAction}) @ ${GTH_MARK_BADGE_LABEL} Mark $${formatSubCentsPlain(roundedMarkSubCents)}`
                   : `Join Ask @ $${formatSubCentsPlain(safeAskSubCents)}`
               }
               label={isOvernightMarkOnly ? 'Sell Mark' : 'Join Ask'}
@@ -4118,7 +4120,7 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
               {isOvernightStaleRth
                 ? `Stale RTH Close $${formatSubCentsPlain(roundedMarkSubCents)} · Exec blocked`
                 : isOvernightMarkOnly
-                  ? `GTH 15s Mark $${formatSubCentsPlain(roundedMarkSubCents)} · NBBO paused`
+                  ? `${GTH_MARK_BADGE_LABEL} Mark $${formatSubCentsPlain(roundedMarkSubCents)} · NBBO paused`
                   : `Bid $${formatSubCentsPlain(safeBidSubCents)} · Ask $${formatSubCentsPlain(safeAskSubCents)}`}
             </span>
           </span>

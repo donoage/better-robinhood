@@ -2,6 +2,14 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.33] — 2026-12-27
+
+- **Order Normalization, Equity Flatten Parity & Popover UX Hardening:**
+  - Fix `mcpNormalizers` order quantity normalization so `null`, `undefined`, or empty-string `remaining_quantity` / `pending_quantity` values cleanly fall back to `quantity - filled_quantity` instead of coercing to `0`.
+  - Route `handleFlattenEquityPosition` through `getExecutionBoundaryBlock` and handle `alreadyFlat` responses in parity with option position flattens.
+  - Attach capture-phase `Escape` handling to `PriceTriggerPopover` so dismissing the popover intercepts cleanly before underlying hotkey listeners.
+  - Sync `verify-better-robinhood` feature maps with recent execution safety and Wave 3 guards.
+
 ## [0.2.32] — 2026-12-27
 
 - **Execution Safety, Quote Guards & Market Data Resilience:**

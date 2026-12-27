@@ -30,48 +30,21 @@ import {
   formatPct,
   formatStrikeCompact,
 } from '../utils/format';
+import {
+  getOptionFlattenGuard,
+  type OptionFlattenGuardParams,
+  type OptionFlattenGuardResult,
+} from '../lib/executionGuards';
 import { HoldConfirmButton } from './HoldConfirmButton';
 import { FLATTEN_BLOCKING_STATES } from './HoldingsSubRows';
 import { TickerLogo } from './TickerLogo';
 
-export interface ChartDockFlattenGuard {
-  disabled: boolean;
-  disabledTitle?: string;
-}
+export type ChartDockFlattenGuard = OptionFlattenGuardResult;
 
-export function getChartDockFlattenGuard(params: {
-  isLiveMode: boolean;
-  tradable: boolean;
-  isFrozenQuotes: boolean;
-  isStaleOvernightRth: boolean;
-  isFlattening: boolean;
-  lockedState?: string | null;
-}): ChartDockFlattenGuard {
-  if (params.isFlattening) {
-    return { disabled: true, disabledTitle: 'Flatten already in progress…' };
-  }
-  if (!params.tradable) {
-    return { disabled: true, disabledTitle: 'Position held in read-only Primary account' };
-  }
-  if (!params.isLiveMode) {
-    return { disabled: true, disabledTitle: 'Switch to LIVE mode to place exits' };
-  }
-  if (params.isFrozenQuotes) {
-    return { disabled: true, disabledTitle: 'Quotes FROZEN — refresh before exiting' };
-  }
-  if (params.isStaleOvernightRth) {
-    return {
-      disabled: true,
-      disabledTitle: 'Overnight GTH quote stale (awaiting live 24/5 mark)',
-    };
-  }
-  if (params.lockedState) {
-    return {
-      disabled: true,
-      disabledTitle: `Position locked (${params.lockedState.replace(/_/g, ' ')})`,
-    };
-  }
-  return { disabled: false };
+export function getChartDockFlattenGuard(
+  params: OptionFlattenGuardParams,
+): ChartDockFlattenGuard {
+  return getOptionFlattenGuard(params);
 }
 
 export interface ChartBottomDockProps {
@@ -586,7 +559,7 @@ export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
                         isFlattening ||
                         isFlatteningAll ||
                         Boolean(flatteningOptionIds?.has(pos.optionId));
-                      const flattenGuard = getChartDockFlattenGuard({
+                      const flattenGuard = getOptionFlattenGuard({
                         isLiveMode: effectiveIsLiveMode,
                         tradable: pos.tradable,
                         isFrozenQuotes,

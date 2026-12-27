@@ -151,6 +151,9 @@ export function parseWsServerMessageFast(raw: unknown): WsServerMessage | null {
   }
 }
 
+/** Exceeds 2× the server's 15s HEARTBEAT cadence; shared with useCockpitWebSocket watchdog. */
+export const WS_HEARTBEAT_STALE_MS = 35_000;
+
 export class CockpitApiClient {
   private static readonly WARM_QUOTE_THROTTLE_MS = 500;
   private static readonly WARM_QUOTE_HOVER_COOLDOWN_MS = 150;
@@ -1037,7 +1040,7 @@ export class CockpitApiClient {
     onReconnect?: () => void;
   }): () => void {
     const HEARTBEAT_WATCHDOG_INTERVAL_MS = 10_000;
-    const HEARTBEAT_STALE_MS = 35_000;
+    const HEARTBEAT_STALE_MS = WS_HEARTBEAT_STALE_MS;
 
     let ws: WebSocket | null = null;
     let disposed = false;

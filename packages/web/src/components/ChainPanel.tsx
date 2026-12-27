@@ -13,7 +13,14 @@ import {
 import { ChevronLeft, ChevronRight, Loader2, Zap } from 'lucide-react';
 import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
 import { computeExpectedMoveSubCents } from '../lib/chartsAndAnalytics';
-import { formatDteBadge, formatExpShort, formatPct } from '../utils/format';
+import {
+  formatClockTime,
+  formatDteBadge,
+  formatExpShort,
+  formatPct,
+  GTH_MARK_BADGE_LABEL,
+  GTH_MARK_TOOLTIP_LABEL,
+} from '../utils/format';
 import { HoldConfirmButton } from './HoldConfirmButton';
 import { TickerLogo } from './TickerLogo';
 import {
@@ -477,11 +484,7 @@ export const ChainPanel = React.memo<ChainPanelProps>(
                       : isChainLoading
                         ? 'Refreshing live option chain quotes…'
                         : chain?.asOfMs
-                          ? `Live option quotes updated ${new Date(chain.asOfMs).toLocaleTimeString([], {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                              second: '2-digit',
-                            })}`
+                          ? `Live option quotes updated ${formatClockTime(chain.asOfMs)}`
                           : 'Waiting for live option chain quotes'
                   }
                   className={`w-1.5 h-1.5 rounded-full shrink-0 ${
@@ -532,7 +535,7 @@ export const ChainPanel = React.memo<ChainPanelProps>(
                         ),
                       );
                     const badgeText = hasOvernightMarkOnly
-                      ? 'GTH 15s'
+                      ? GTH_MARK_BADGE_LABEL
                       : hasOvernightStaleRth
                         ? 'STALE RTH'
                         : isCurb
@@ -542,7 +545,7 @@ export const ChainPanel = React.memo<ChainPanelProps>(
                       <span
                         title={
                           hasOvernightMarkOnly
-                            ? `${snapshot.marketSessionLabel ?? 'Cboe GTH'} — Live 15s overnight mark (NBBO bid/ask paused outside RTH)`
+                            ? `${snapshot.marketSessionLabel ?? 'Cboe GTH'} — ${GTH_MARK_TOOLTIP_LABEL}`
                             : hasOvernightStaleRth
                               ? `${snapshot.marketSessionLabel ?? 'Cboe GTH'} — Stale RTH close quotes (awaiting live 24/5 mark; execution blocked)`
                               : snapshot.marketSessionLabel ?? 'Cboe GTH/Curb Extended Trading Hours'

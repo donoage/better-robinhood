@@ -42,6 +42,7 @@ import {
   formatStrikeCompact,
   formatSubCentsPlain,
   generateUuidV4,
+  GTH_MARK_TOOLTIP_LABEL,
   maskAccountNumber,
 } from '../utils/format';
 import { ComboPayoffChart } from './ComboPayoffChart';
@@ -892,7 +893,7 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
                       <div className="ml-auto flex items-center gap-2 tabular-nums text-2xs">
                         {isLegGthMarkOnly ? (
                           <span
-                            title="GTH 15s overnight mark (NBBO bid/ask paused outside RTH)"
+                            title={GTH_MARK_TOOLTIP_LABEL}
                             className="text-[#64CFC4]"
                           >
                             Mark ${leg.mark.toFixed(2)}

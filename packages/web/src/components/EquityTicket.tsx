@@ -41,6 +41,7 @@ import {
 } from 'lucide-react';
 import { cockpitApi } from '../api/client';
 import { type ExecutionSafetyMode } from '../hooks/useHoldAction';
+import { getEquityTicketFooterGate } from '../lib/executionGuards';
 import {
   PRIVACY_MASK_AMOUNT,
   PRIVACY_MASK_QTY,
@@ -469,6 +470,16 @@ export const EquityTicket = React.memo(
   const needsCollarAck = blockingChecks.some((c) => c.requiresAck === 'COLLAR');
   // Fail-closed until broker equity capabilities confirm place_equity_order is available
   const hasPlaceEquityCap = snapshot?.equityCapabilities?.hasPlaceEquityOrder ?? false;
+  const footerGate = useMemo(
+    () =>
+      getEquityTicketFooterGate({
+        isAccountTradable,
+        isLiveMode,
+        isFrozenQuotes,
+        hasPlaceEquityCap,
+      }),
+    [isAccountTradable, isLiveMode, isFrozenQuotes, hasPlaceEquityCap],
+  );
 
   const displayLimitSubCents =
     limitPriceSubCents > 0
@@ -1298,30 +1309,40 @@ export const EquityTicket = React.memo(
         </div>
       )}
 
-      {/* READ-ONLY / Primary Account Banner */}
-      {(!isAccountTradable || !isLiveMode) && (
-        <div className="flex items-center justify-between gap-2 rounded border border-white/[0.08] bg-[#141517] px-2.5 py-1.5">
-          <span className="text-compact text-[#8F95A0] inline-flex items-center gap-1.5">
-            <AlertTriangle className="w-3.5 h-3.5 text-[#D4A14B]" />
-            {!isAccountTradable
-              ? 'Primary account is read-only — switch to Agentic account'
-              : 'READ-ONLY mode active'}
-          </span>
-          {isAccountTradable && !isLiveMode && (
-            <button
-              type="button"
-              onClick={handleEnableLiveClick}
-              className={`px-2.5 py-1 rounded font-semibold text-2xs transition-colors ${
-                confirmEnableLive
-                  ? 'bg-[#D4A14B] text-[#111214] font-bold'
-                  : 'bg-[#26A69A] text-[#0B1211] hover:bg-[#33B8AB]'
-              }`}
-            >
-              {confirmEnableLive ? 'Confirm LIVE?' : 'Enable LIVE'}
-            </button>
-          )}
+      {/* Footer Gate Banner (Primary Account / READ-ONLY / Quotes FROZEN / Unsupported) */}
+      {footerGate.state === 'FROZEN' && footerGate.bannerMessage && (
+        <div
+          role="status"
+          data-testid="equity-ticket-frozen-banner"
+          className="px-2.5 py-1.5 rounded-[4px] bg-[#D1594D]/12 border border-[#D1594D]/35 text-compact text-[#EDA199] flex items-start gap-1.5"
+        >
+          <ShieldAlert className="w-3.5 h-3.5 text-[#D1594D] shrink-0 mt-0.5" />
+          <span className="leading-snug">{footerGate.bannerMessage}</span>
         </div>
       )}
+      {footerGate.state !== 'READY' &&
+        footerGate.state !== 'FROZEN' &&
+        footerGate.bannerMessage && (
+          <div className="flex items-center justify-between gap-2 rounded border border-white/[0.08] bg-[#141517] px-2.5 py-1.5">
+            <span className="text-compact text-[#8F95A0] inline-flex items-center gap-1.5">
+              <AlertTriangle className="w-3.5 h-3.5 text-[#D4A14B]" />
+              {footerGate.bannerMessage}
+            </span>
+            {footerGate.showEnableLiveAction && (
+              <button
+                type="button"
+                onClick={handleEnableLiveClick}
+                className={`px-2.5 py-1 rounded font-semibold text-2xs transition-colors ${
+                  confirmEnableLive
+                    ? 'bg-[#D4A14B] text-[#111214] font-bold'
+                    : 'bg-[#26A69A] text-[#0B1211] hover:bg-[#33B8AB]'
+                }`}
+              >
+                {confirmEnableLive ? 'Confirm LIVE?' : 'Enable LIVE'}
+              </button>
+            )}
+          </div>
+        )}
 
       {/* Primary Submit */}
       <HoldConfirmButton
@@ -1346,17 +1367,8 @@ export const EquityTicket = React.memo(
         }
         disabled={submitDisabled}
         disabledTitle={
-          !isAccountTradable
-            ? 'Switch to an Agentic account to route equity orders'
-            : !isLiveMode
-              ? 'Enable LIVE mode to route orders'
-              : !hasPlaceEquityCap
-                ? 'Equity orders not supported on this MCP server'
-                : isFrozenQuotes
-                  ? 'Quotes are frozen — refresh telemetry first'
-                  : missingRequiredPrice
-                    ? 'Enter a valid limit/stop price before submitting'
-                    : undefined
+          footerGate.disabledTitle ??
+          (missingRequiredPrice ? 'Enter a valid limit/stop price before submitting' : undefined)
         }
         onExecute={() => handleSubmit()}
         dataTestId="equity-ticket-submit"

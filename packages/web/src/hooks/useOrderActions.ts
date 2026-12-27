@@ -20,6 +20,10 @@ import {
 import { cockpitApi } from '../api/client';
 import type { ExitPeg, RowFlashKind } from '../components/HoldingsPanel';
 import type { ToastItem } from '../components/ModalsAndDrawers';
+import {
+  getExecutionBoundaryBlock,
+  isOptionOvernightStaleRth,
+} from '../lib/executionGuards';
 import { PRIVACY_MASK_QTY, redactSensitiveMessage } from '../state/privacyMode';
 import { formatActionableError } from '../utils/errorCopy';
 import { formatStrikeCompact, generateUuidV4 } from '../utils/format';
@@ -171,6 +175,18 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
 
   const handleSubmitOrder = useCallback(
     async (refId: string, intent: SingleLegOrderIntent): Promise<boolean> => {
+      const snap = snapshotRef.current;
+      const boundaryBlock = getExecutionBoundaryBlock({
+        snapshot: snap,
+        isFrozenQuotes,
+        actionLabel: 'Order',
+        targetAccountNumber: intent.accountNumber,
+        overnightStaleRth: isOptionOvernightStaleRth(snap, intent.optionId),
+      });
+      if (boundaryBlock) {
+        pushToast('warning', boundaryBlock.title, boundaryBlock.detail);
+        return false;
+      }
       const nowMs = Date.now();
       const expShort =
         intent.expirationDate.length >= 10
@@ -286,7 +302,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         return false;
       }
     },
-    [pushToast, triggerRowFlash],
+    [isFrozenQuotes, pushToast, triggerRowFlash],
   );
 
   const handleDirectLadderOrder = useCallback(
@@ -635,16 +651,16 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
   const handleFlattenPosition = useCallback(
     async (pos: OptionPosition): Promise<boolean> => {
       const snap = snapshotRef.current;
-      if (!snap || snap.policy.mode !== 'LIVE') {
-        pushToast('warning', 'Flatten Blocked', 'Enable LIVE mode before flattening.');
-        return false;
-      }
-      if (isFrozenQuotes) {
-        pushToast('warning', 'Quotes Frozen', 'Refresh telemetry before flattening.');
-        return false;
-      }
-      if (!pos.tradable || (snap.activeAccountNumber && pos.accountNumber !== snap.activeAccountNumber)) {
-        pushToast('warning', 'Read-Only Position', 'Switch to Agentic account to flatten.');
+      const boundaryBlock = getExecutionBoundaryBlock({
+        snapshot: snap,
+        isFrozenQuotes,
+        actionLabel: 'Flatten',
+        targetAccountNumber: pos.accountNumber,
+        tradable: pos.tradable,
+        overnightStaleRth: Boolean(pos.overnightStaleRth),
+      });
+      if (boundaryBlock) {
+        pushToast('warning', boundaryBlock.title, boundaryBlock.detail);
         return false;
       }
       if (flatteningAllRef.current || flatteningOptionIdsRef.current.has(pos.optionId)) {
@@ -708,15 +724,17 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
   const handleFlattenContract = useCallback(
     async (quote: OptionContractQuote, heldQty: number) => {
       const snap = snapshotRef.current;
-      const activeAccountNumber = snap?.activeAccountNumber;
-      if (!snap || !activeAccountNumber || snap.policy.mode !== 'LIVE') {
-        pushToast('warning', 'Flatten Blocked', 'Enable LIVE mode with an active account first.');
+      const preBlock = getExecutionBoundaryBlock({
+        snapshot: snap,
+        isFrozenQuotes,
+        actionLabel: 'Flatten',
+        overnightStaleRth: Boolean(quote.overnightStaleRth),
+      });
+      if (preBlock || !snap || !snap.activeAccountNumber) {
+        if (preBlock) pushToast('warning', preBlock.title, preBlock.detail);
         return;
       }
-      if (isFrozenQuotes) {
-        pushToast('warning', 'Quotes Frozen', 'Refresh telemetry before flattening.');
-        return;
-      }
+      const activeAccountNumber = snap.activeAccountNumber;
       const matchedPos = snap.optionPositions.find(
         (p) => p.optionId === quote.optionId && p.accountNumber === activeAccountNumber,
       );
@@ -724,8 +742,16 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         pushToast('info', 'Position Already Flat', 'No open position found on active account.');
         return;
       }
-      if (!matchedPos.tradable) {
-        pushToast('warning', 'Read-Only Position', 'Switch to Agentic account to flatten.');
+      const posBlock = getExecutionBoundaryBlock({
+        snapshot: snap,
+        isFrozenQuotes,
+        actionLabel: 'Flatten',
+        targetAccountNumber: matchedPos.accountNumber,
+        tradable: matchedPos.tradable,
+        overnightStaleRth: Boolean(matchedPos.overnightStaleRth),
+      });
+      if (posBlock) {
+        pushToast('warning', posBlock.title, posBlock.detail);
         return;
       }
       if (flatteningAllRef.current || flatteningOptionIdsRef.current.has(quote.optionId)) {
@@ -790,22 +816,38 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
 
   const handleFlattenAllPositions = useCallback(async () => {
     const snap = snapshotRef.current;
-    const activeAccountNumber = snap?.activeAccountNumber;
-    if (!snap || !activeAccountNumber || snap.policy.mode !== 'LIVE') {
-      pushToast('warning', 'Flatten All Blocked', 'Enable LIVE mode with an active account first.');
+    const preBlock = getExecutionBoundaryBlock({
+      snapshot: snap,
+      isFrozenQuotes,
+      actionLabel: 'Flatten All',
+    });
+    if (preBlock || !snap || !snap.activeAccountNumber) {
+      if (preBlock) pushToast('warning', preBlock.title, preBlock.detail);
       return;
     }
-    if (isFrozenQuotes) {
-      pushToast('warning', 'Quotes Frozen', 'Refresh telemetry before flattening.');
-      return;
-    }
+    const activeAccountNumber = snap.activeAccountNumber;
     if (flatteningAllRef.current) return;
-    const tradableOptions = snap.optionPositions.filter(
+    const allTradableOptions = snap.optionPositions.filter(
       (p) => p.accountNumber === activeAccountNumber && p.tradable && p.quantity > 0,
     );
+    const tradableOptions = allTradableOptions.filter((p) => !p.overnightStaleRth);
     const tradableEquities = snap.equityPositions.filter(
       (p) => p.accountNumber === activeAccountNumber && p.tradable && p.quantity > 0,
     );
+    if (
+      allTradableOptions.length > 0 &&
+      tradableOptions.length === 0 &&
+      tradableEquities.length === 0
+    ) {
+      const staleBlock = getExecutionBoundaryBlock({
+        snapshot: snap,
+        isFrozenQuotes,
+        actionLabel: 'Flatten All',
+        overnightStaleRth: true,
+      });
+      if (staleBlock) pushToast('warning', staleBlock.title, staleBlock.detail);
+      return;
+    }
     if (tradableOptions.length === 0 && tradableEquities.length === 0) {
       pushToast('info', 'No Tradable Positions', 'Nothing open to flatten in active account.');
       return;
@@ -1236,6 +1278,16 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
 
   const handleSubmitEquityOrder = useCallback(
     async (refId: string, intent: EquityOrderIntentInput): Promise<boolean> => {
+      const boundaryBlock = getExecutionBoundaryBlock({
+        snapshot: snapshotRef.current,
+        isFrozenQuotes,
+        actionLabel: 'Equity Order',
+        targetAccountNumber: intent.accountNumber,
+      });
+      if (boundaryBlock) {
+        pushToast('warning', boundaryBlock.title, boundaryBlock.detail);
+        return false;
+      }
       try {
         soundEngine.playSubmit();
         const res = await cockpitApi.submitEquityOrder({
@@ -1282,7 +1334,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         return false;
       }
     },
-    [pushToast],
+    [isFrozenQuotes, pushToast],
   );
 
   const handleCancelEquityOrder = useCallback(

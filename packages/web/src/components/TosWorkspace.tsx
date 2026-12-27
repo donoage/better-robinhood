@@ -47,6 +47,9 @@ export interface TosWorkspaceProps {
   safetyMode: ExecutionSafetyMode;
   isLiveMode: boolean;
   isFrozenQuotes: boolean;
+  isFlatteningAll?: boolean;
+  flatteningOptionIds?: ReadonlySet<string>;
+  flattenLockedOptionIds?: ReadonlySet<string>;
   smartFastPace: boolean;
   smartFallbackToMarket: boolean;
   serverPreferences?: Record<string, unknown> | null;
@@ -461,6 +464,9 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
     safetyMode,
     isLiveMode,
     isFrozenQuotes,
+    isFlatteningAll = false,
+    flatteningOptionIds,
+    flattenLockedOptionIds,
     smartFastPace,
     smartFallbackToMarket,
     serverPreferences,
@@ -2878,6 +2884,9 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
           safetyMode={safetyMode}
           isLiveMode={isLiveMode}
           isFrozenQuotes={isFrozenQuotes}
+          isFlatteningAll={isFlatteningAll}
+          flatteningOptionIds={flatteningOptionIds}
+          flattenLockedOptionIds={flattenLockedOptionIds}
           smartFastPace={smartFastPace}
           smartFallbackToMarket={smartFallbackToMarket}
           onSubmitOrder={onSubmitOrder}

@@ -2,6 +2,7 @@ import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } fr
 import {
   computeSideFavorableMidSubCents,
   CONTRACT_LOCKING_STATES,
+  DEFAULT_RISK_POLICY,
   isTightOneTickSpread,
   resolveIndexQuoteSymbol,
   roundToTick,
@@ -1345,7 +1346,7 @@ export const App: React.FC = () => {
   const isSim = snapshot?.isSimServer ?? false;
   const isFrozenQuotes = useFrozenDeadline(
     snapshot?.lastQuotePollSuccessMs ?? snapshot?.lastPollSuccessMs ?? 0,
-    snapshot?.policy.frozenQuoteBlockMs ?? 15_000,
+    snapshot?.policy.frozenQuoteBlockMs ?? DEFAULT_RISK_POLICY.frozenQuoteBlockMs,
   );
   const isRateLimited = useDeadlineActive(snapshot?.rateLimitedUntilMs);
 
@@ -4076,6 +4077,9 @@ export const App: React.FC = () => {
                 safetyMode={safetyMode}
                 isLiveMode={isLiveMode}
                 isFrozenQuotes={isFrozenQuotes}
+                isFlatteningAll={isFlatteningAll}
+                flatteningOptionIds={flatteningOptionIds}
+                flattenLockedOptionIds={flattenLockedOptionIds}
                 smartFastPace={smartFastPace}
                 smartFallbackToMarket={smartFallbackToMarket}
                 serverPreferences={serverPreferences}

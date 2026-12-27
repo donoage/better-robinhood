@@ -14,11 +14,13 @@ import { cockpitApi } from '../api/client';
 import { PRIVACY_MASK_QTY, usePrivacyMode } from '../state/privacyMode';
 import { type ExecutionSafetyMode, useHoldAction } from '../hooks/useHoldAction';
 import { computeExpectedMoveSubCents, estimateOptionPopPct } from '../lib/chartsAndAnalytics';
+import { getOptionFlattenGuard } from '../lib/executionGuards';
 import {
   formatPct,
   formatStrike,
   formatStrikeCompact,
   formatSubCentsPlain,
+  GTH_MARK_BADGE_LABEL,
   usePriceFlashRef,
 } from '../utils/format';
 import { HoldConfirmButton } from './HoldConfirmButton';
@@ -166,29 +168,18 @@ const StrikeFlattenButton = React.memo<StrikeFlattenButtonProps>(
     const isShort = heldQty < 0;
     const cp = quote.optionType === 'call' ? 'C' : 'P';
     const contractText = `${quote.symbol} ${formatStrikeCompact(quote.strikeSubCents)}${cp}`;
-    const disabled =
-      !isLiveMode ||
-      safetyMode === 'SAFE' ||
-      isFrozenQuotes ||
-      !isTradable ||
-      isStaleTransition ||
-      isFlattening ||
-      isLocked;
+    const flattenGuard = getOptionFlattenGuard({
+      isLiveMode,
+      tradable: isTradable,
+      isFrozenQuotes,
+      isStaleOvernightRth: Boolean(quote.overnightStaleRth),
+      isFlattening,
+      isStaleTransition,
+      lockedState: isLocked ? 'ORDER_TRANSITION' : null,
+    });
+    const disabled = flattenGuard.disabled;
     const requireHold = true;
-
-    const disabledTitle = isFlattening
-      ? `Flattening ${contractText}…`
-      : isLocked
-        ? `${contractText} — order transition in progress`
-        : isStaleTransition
-          ? 'Chain switching — wait for fresh quotes'
-          : !isTradable
-            ? `${contractText} (${isShort ? 'SHORT' : 'LONG'} ${displayQty}×) — position in read-only account`
-            : !isLiveMode
-              ? `${contractText} (${isShort ? 'SHORT' : 'LONG'} ${displayQty}×) — enable LIVE mode to flatten`
-              : safetyMode === 'SAFE'
-                ? `${contractText} (${isShort ? 'SHORT' : 'LONG'} ${displayQty}×) — ARM execution in top bar to flatten`
-                : `${contractText} — quotes FROZEN, refresh before flattening`;
+    const disabledTitle = flattenGuard.disabledTitle;
 
     const holdHint = `Flatten ALL ${displayQty}× ${contractText} (${
       isShort ? 'SHORT' : 'LONG'
@@ -354,7 +345,7 @@ const TickCellSelectButton = React.memo<{
         ? `Prior RTH Mark $${formatSubCentsPlain(quote.markSubCents)} (awaiting live GTH 24/5 print — execution blocked until fresh GTH mark)`
         : `Overnight GTH quote stale (awaiting live 24/5 mark) — click to inspect`
       : quote?.overnightMarkOnly
-        ? `GTH 15s Mark $${formatSubCentsPlain(quote.markSubCents)} (NBBO paused overnight) — click to load ${action}`
+        ? `${GTH_MARK_BADGE_LABEL} Mark $${formatSubCentsPlain(quote.markSubCents)} (NBBO paused overnight) — click to load ${action}`
         : side === 'bid'
           ? action === 'STC'
             ? 'Load STC (Sell to Close) @ BID'

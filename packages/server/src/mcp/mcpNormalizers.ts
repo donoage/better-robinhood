@@ -68,7 +68,7 @@ export function toNumber(v: unknown, fallback = 0): number {
 }
 
 export function toOptionalNumber(v: unknown): number | null {
-  if (v === null || v === undefined || v === '') return null;
+  if (v === null || v === undefined || (typeof v === 'string' && v.trim() === '')) return null;
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 }
@@ -902,11 +902,13 @@ export function normalizeBrokerOrder(
 
   const quantity = Math.max(1, toInt(r['quantity'], 1));
   const processedQuantity = Math.max(0, Math.min(quantity, toInt(r['processed_quantity'] ?? r['processedQuantity'] ?? r['filled_quantity'], 0)));
+  const explicitRemaining =
+    toOptionalNumber(r['remaining_quantity']) ??
+    toOptionalNumber(r['remainingQuantity']) ??
+    toOptionalNumber(r['pending_quantity']);
   const remainingQuantity =
-    r['remaining_quantity'] !== undefined ||
-    r['remainingQuantity'] !== undefined ||
-    r['pending_quantity'] !== undefined
-      ? Math.max(0, toInt(r['remaining_quantity'] ?? r['remainingQuantity'] ?? r['pending_quantity'], 0))
+    explicitRemaining !== null
+      ? Math.max(0, Math.round(explicitRemaining))
       : Math.max(0, quantity - processedQuantity);
 
   const limitPriceSubCents =
@@ -1136,10 +1138,13 @@ export function normalizeEquityBrokerOrder(
     0,
     toNumber(r['cumulative_quantity'] ?? r['processed_quantity'] ?? r['processedQuantity'] ?? r['filled_quantity'] ?? 0, 0),
   );
-  const explicitRemaining = r['remaining_quantity'] ?? r['remainingQuantity'];
+  const explicitRemaining =
+    toOptionalNumber(r['remaining_quantity']) ??
+    toOptionalNumber(r['remainingQuantity']) ??
+    toOptionalNumber(r['pending_quantity']);
   const remainingQuantity =
-    explicitRemaining !== undefined
-      ? Math.max(0, toNumber(explicitRemaining, 0))
+    explicitRemaining !== null
+      ? Math.max(0, explicitRemaining)
       : Math.max(0, Number((quantity - processedQuantity).toFixed(6)));
 
   const rawLimit = r['price'] ?? r['limit_price'] ?? r['limitPriceSubCents'];

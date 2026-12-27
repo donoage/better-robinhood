@@ -1427,16 +1427,15 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
   const handleFlattenEquityPosition = useCallback(
     async (pos: EquityPosition, maxQuantity?: number): Promise<boolean> => {
       const snap = snapshotRef.current;
-      if (!snap || snap.policy.mode !== 'LIVE') {
-        pushToast('warning', 'Flatten Blocked', 'Enable LIVE mode before selling shares.');
-        return false;
-      }
-      if (isFrozenQuotes) {
-        pushToast('warning', 'Quotes Frozen', 'Refresh telemetry before selling shares.');
-        return false;
-      }
-      if (!pos.tradable || !snap.activeAccountNumber || pos.accountNumber !== snap.activeAccountNumber) {
-        pushToast('warning', 'Read-Only Position', 'Switch to Agentic account to trade shares.');
+      const boundaryBlock = getExecutionBoundaryBlock({
+        snapshot: snap,
+        isFrozenQuotes,
+        actionLabel: 'Flatten',
+        targetAccountNumber: pos.accountNumber,
+        tradable: pos.tradable,
+      });
+      if (boundaryBlock) {
+        pushToast('warning', boundaryBlock.title, boundaryBlock.detail);
         return false;
       }
       const mutexKey = `${pos.accountNumber}:${pos.symbol.trim().toUpperCase()}`;
@@ -1461,6 +1460,14 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
             privacyModeRef.current ? redactSensitiveMessage(failReason) : failReason,
           );
           return false;
+        } else if (res.alreadyFlat) {
+          const alreadyMsg = res.reason ?? 'Position is already closed.';
+          pushToast(
+            'info',
+            `${pos.symbol} Already Flat`,
+            privacyModeRef.current ? redactSensitiveMessage(alreadyMsg) : alreadyMsg,
+          );
+          return true;
         }
         pushToast(
           'warning',

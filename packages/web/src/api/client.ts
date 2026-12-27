@@ -952,6 +952,9 @@ export class CockpitApiClient {
 
   public async flattenEquityPosition(req: EquityFlattenRequest): Promise<{
     ok?: boolean;
+    alreadyFlat?: boolean;
+    haltedForManual?: boolean;
+    reason?: string;
     order?: LocalOrderRecord;
     brokerOrder?: EquityBrokerOrder | null;
     cancelledWorkingCount?: number;

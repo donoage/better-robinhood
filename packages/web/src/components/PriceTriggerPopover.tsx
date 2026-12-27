@@ -252,10 +252,10 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
         onCloseRef.current();
       }
     };
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
     return () => {
       cancelAnimationFrame(frame);
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKey, true);
       if (prevFocus && document.contains(prevFocus)) {
         prevFocus.focus();
       }

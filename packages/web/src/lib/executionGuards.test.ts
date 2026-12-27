@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import type { CockpitSnapshot, OptionContractQuote, OptionPosition } from '@better-robinhood/shared';
 import { describe, expect, it } from 'vitest';
 import { safeFormatAuditTime } from '../components/ModalsAndDrawers.js';
+import { getFlattenFailureReason } from '../hooks/useOrderActions.js';
 import {
   formatClockTime,
   GTH_MARK_BADGE_LABEL,
@@ -229,6 +230,21 @@ describe('getExecutionBoundaryBlock', () => {
       })?.code,
     ).toBe('READ_ONLY_ACCOUNT');
 
+    // Equity flatten on a read-only active account must fail closed even when pos.tradable === true
+    expect(
+      getExecutionBoundaryBlock({
+        snapshot: makeLiveSnapshot({ activeAccountNumber: 'ACCT-PRIMARY' }),
+        isFrozenQuotes: false,
+        actionLabel: 'Flatten',
+        targetAccountNumber: 'ACCT-PRIMARY',
+        tradable: true,
+      }),
+    ).toEqual({
+      code: 'READ_ONLY_ACCOUNT',
+      title: 'Read-Only Account',
+      detail: 'Switch to Agentic account to route orders.',
+    });
+
     expect(
       getExecutionBoundaryBlock({
         snapshot: makeLiveSnapshot(),
@@ -266,6 +282,24 @@ describe('getExecutionBoundaryBlock', () => {
         overnightStaleRth: true,
       })?.code,
     ).toBe('STALE_OVERNIGHT_RTH');
+  });
+
+  it('treats alreadyFlat flatten responses as non-failure in getFlattenFailureReason', () => {
+    expect(
+      getFlattenFailureReason({
+        ok: true,
+        alreadyFlat: true,
+        reason: 'Position already closed',
+      }),
+    ).toBeNull();
+
+    expect(
+      getFlattenFailureReason({
+        ok: true,
+        alreadyFlat: true,
+        order: { state: 'CANCELLED', filledQuantity: 0 } as never,
+      }),
+    ).toBeNull();
   });
 });
 

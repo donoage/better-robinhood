@@ -1950,16 +1950,17 @@ export function registerMarketDataRoutes(
         return reply.code(200).send({ ok: true, quote: existing });
       }
       // (d) Market session gating when live (not sim / not ignoreMarketClosed)
+      let sessionState: string | null = null;
       if (!isSimServer && !ignoreMarketClosed) {
         const cachedInst = instrumentCache.get(body.optionId);
         const sym = existing?.symbol ?? cachedInst?.symbol;
         const exp = existing?.expirationDate ?? cachedInst?.expirationDate;
         const settle = existing?.settleOnOpen ?? cachedInst?.settleOnOpen;
-        const sessionState = getMarketSessionStatus(nowMs, sym, exp, settle).state;
+        sessionState = getMarketSessionStatus(nowMs, sym, exp, settle).state;
         if (sessionState === 'CLOSED' && !existing?.overnightMarkOnly) {
           return reply.code(200).send({ ok: true, quote: existing });
         }
-        if ((sessionState === 'EXTENDED_CURB' || existing?.overnightMarkOnly) && existingAgeMs <= 4_500) {
+        if ((sessionState === 'EXTENDED_CURB' || existing?.overnightMarkOnly) && existingAgeMs <= 1_500) {
           return reply.code(200).send({ ok: true, quote: existing });
         }
       }
@@ -1974,30 +1975,48 @@ export function registerMarketDataRoutes(
           return reply.code(200).send({ ok: true, quote: existing });
         }
         const reqEpoch = getAuthSessionEpoch();
-        const hints = new Map<string, OptionInstrumentInfo>();
-        const cachedInst = instrumentCache.get(body.optionId);
-        if (cachedInst) {
-          hints.set(body.optionId, cachedInst);
-        } else if (existing && existing.symbol !== 'UNKNOWN') {
-          hints.set(body.optionId, {
-            optionId: existing.optionId,
-            chainId: existing.chainId,
-            symbol: existing.symbol,
-            expirationDate: existing.expirationDate,
-            strikeSubCents: existing.strikeSubCents,
-            optionType: existing.optionType,
-            multiplier: existing.multiplier,
-            minTicks: existing.minTicks,
-            tradable: true,
-            state: 'active',
-          });
-        }
-        inFlight = mcpClient
-          .getOptionQuotes(
-            [body.optionId],
-            RequestLane.INTERACTIVE,
-            hints.size > 0 ? hints : undefined,
-          )
+        const canDirectOvernight =
+          !isSimServer &&
+          !ignoreMarketClosed &&
+          sessionState === 'EXTENDED_CURB' &&
+          existing !== null &&
+          existing.overnightMarkOnly === true &&
+          !existing.overnightStaleRth &&
+          (existing.quoteUpdatedAtMs ?? 0) > 0 &&
+          isGthCurbEligibleSymbol(existing.symbol) &&
+          typeof mcpClient.hasTool === 'function' &&
+          mcpClient.hasTool('get_option_historicals') &&
+          typeof mcpClient.refreshOvernightIndexOptionMarks === 'function';
+
+        const fetchQuotePromise: Promise<Map<string, OptionContractQuote>> = canDirectOvernight
+          ? mcpClient.refreshOvernightIndexOptionMarks([existing], RequestLane.INTERACTIVE)
+          : (() => {
+              const hints = new Map<string, OptionInstrumentInfo>();
+              const cachedInst = instrumentCache.get(body.optionId);
+              if (cachedInst) {
+                hints.set(body.optionId, cachedInst);
+              } else if (existing && existing.symbol !== 'UNKNOWN') {
+                hints.set(body.optionId, {
+                  optionId: existing.optionId,
+                  chainId: existing.chainId,
+                  symbol: existing.symbol,
+                  expirationDate: existing.expirationDate,
+                  strikeSubCents: existing.strikeSubCents,
+                  optionType: existing.optionType,
+                  multiplier: existing.multiplier,
+                  minTicks: existing.minTicks,
+                  tradable: true,
+                  state: 'active',
+                });
+              }
+              return mcpClient.getOptionQuotes(
+                [body.optionId],
+                RequestLane.INTERACTIVE,
+                hints.size > 0 ? hints : undefined,
+              );
+            })();
+
+        inFlight = fetchQuotePromise
           .then((fetched) => {
             if (reqEpoch !== getAuthSessionEpoch() || getIsClosing()) {
               return null;

@@ -2137,7 +2137,7 @@ export class OfficialRobinhoodMcpClient {
 
   private readonly overnightOptionMarkCache = new Map<
     string,
-    { markSubCents: number; barTsMs: number; fetchedAtMs: number }
+    { markSubCents: number; barTsMs: number; checkedAtMs: number; verifiedAtMs: number }
   >();
   private static readonly OVERNIGHT_MARK_TTL_MS = 5_000;
   private static readonly OVERNIGHT_INTERACTIVE_MARK_TTL_MS = 1_500;
@@ -2221,9 +2221,10 @@ export class OfficialRobinhoodMcpClient {
       fetchedAtMs - existing.barTsMs <= 30 * 60_000 &&
       (markSubCents <= 0 || existing.barTsMs > barTsMs)
     ) {
-      // Never poison or regress a still-valid cached overnight mark with an older or transient empty bar
+      // Never poison or regress a still-valid cached overnight mark with an older or transient empty bar,
+      // and NEVER advance verifiedAtMs on an unverified/empty fetch (only advance checkedAtMs cooldown).
       this.overnightOptionMarkCache.delete(optionId);
-      this.overnightOptionMarkCache.set(optionId, { ...existing, fetchedAtMs });
+      this.overnightOptionMarkCache.set(optionId, { ...existing, checkedAtMs: fetchedAtMs });
       return;
     }
     this.overnightOptionMarkCache.delete(optionId);
@@ -2234,7 +2235,8 @@ export class OfficialRobinhoodMcpClient {
     this.overnightOptionMarkCache.set(optionId, {
       markSubCents,
       barTsMs,
-      fetchedAtMs,
+      checkedAtMs: fetchedAtMs,
+      verifiedAtMs: markSubCents > 0 ? fetchedAtMs : 0,
     });
   }
 
@@ -2276,7 +2278,7 @@ export class OfficialRobinhoodMcpClient {
       byId.set(base.optionId, base);
 
       const cached = this.overnightOptionMarkCache.get(base.optionId);
-      if (cached && startNowMs - cached.fetchedAtMs < effectiveTtlMs) {
+      if (cached && startNowMs - cached.checkedAtMs < effectiveTtlMs) {
         if (cached.markSubCents > 0 && cached.barTsMs >= (base.quoteUpdatedAtMs ?? 0)) {
           const updated: OptionContractQuote = {
             ...base,
@@ -2288,7 +2290,7 @@ export class OfficialRobinhoodMcpClient {
             askSize: null,
             highFillRateBuySubCents: null,
             highFillRateSellSubCents: null,
-            quoteAsOfMs: startNowMs,
+            quoteAsOfMs: cached.verifiedAtMs > 0 ? cached.verifiedAtMs : base.quoteAsOfMs,
             quoteUpdatedAtMs: cached.barTsMs,
             overnightMarkOnly: true,
           };
@@ -2424,6 +2426,7 @@ export class OfficialRobinhoodMcpClient {
       quote: OptionContractQuote,
       markSubCents: number,
       barTsMs: number,
+      verifiedAtMs: number,
     ): void => {
       const updatedAt = quote.quoteUpdatedAtMs ?? 0;
       if (markSubCents <= 0 || barTsMs <= updatedAt) return;
@@ -2437,6 +2440,7 @@ export class OfficialRobinhoodMcpClient {
         askSize: null,
         highFillRateBuySubCents: null,
         highFillRateSellSubCents: null,
+        quoteAsOfMs: verifiedAtMs > 0 ? verifiedAtMs : quote.quoteAsOfMs,
         quoteUpdatedAtMs: barTsMs,
         overnightMarkOnly: true,
       };
@@ -2483,8 +2487,8 @@ export class OfficialRobinhoodMcpClient {
       staleCandidates.push(markedStale);
 
       const cached = this.overnightOptionMarkCache.get(quote.optionId);
-      if (cached && nowMs - cached.fetchedAtMs < effectiveOvernightTtlMs) {
-        applyOvernightMark(markedStale, cached.markSubCents, cached.barTsMs);
+      if (cached && nowMs - cached.checkedAtMs < effectiveOvernightTtlMs) {
+        applyOvernightMark(markedStale, cached.markSubCents, cached.barTsMs, cached.verifiedAtMs);
       } else if (canFetchHistoricals && toFetchIds.length < 50) {
         toFetchIds.push(quote.optionId);
       }
@@ -2532,12 +2536,13 @@ export class OfficialRobinhoodMcpClient {
         true,
       );
 
+      const completedAtMs = this.clock.now();
       for (const oid of toFetchIds) {
         const hit = liveById.get(oid) ?? { markSubCents: 0, barTsMs: 0 };
-        this.setOvernightOptionMarkCache(oid, hit.markSubCents, hit.barTsMs, nowMs);
+        this.setOvernightOptionMarkCache(oid, hit.markSubCents, hit.barTsMs, completedAtMs);
         const quote = quotes.get(oid);
         if (quote && hit.markSubCents > 0) {
-          applyOvernightMark(quote, hit.markSubCents, hit.barTsMs);
+          applyOvernightMark(quote, hit.markSubCents, hit.barTsMs, completedAtMs);
         }
       }
     } catch (err) {

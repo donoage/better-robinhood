@@ -423,12 +423,17 @@ export class EquityExecutionEngine {
       opts?.excludeOrderIds,
       intent.accountNumber,
     );
-    const localClosingOrders = this.ledger.findNonTerminalClosingOrdersByOptionId(key, intent.accountNumber);
+    const localClosingOrders = this.ledger.findNonTerminalClosingOrdersByOptionId(
+      key,
+      intent.accountNumber,
+      opts?.excludeOrderIds,
+    );
     const nowMs = this.clock.now();
     const dailyOpenNotionalUsedCents = this.ledger.computeDailyOpenNotionalUsedCents(
       getStartOfEasternDayMs(nowMs),
       intent.accountNumber,
       opts?.excludeOrderIds,
+      'equity',
     );
     const caps = this.mcpClient.getCapabilities();
     return evaluateEquityOrderGuards({
@@ -1192,7 +1197,9 @@ export class EquityExecutionEngine {
         return {
           kind: 'replay',
           order: existing,
-          evaluation: this.buildGuardEvaluation(intent, quote),
+          evaluation: this.buildGuardEvaluation(intent, quote, {
+            excludeOrderIds: new Set([existing.id]),
+          }),
         };
       }
 

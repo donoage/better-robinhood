@@ -2380,4 +2380,231 @@ describe('EquityExecutionEngine Round-2 P1 fixes', () => {
     engine.close();
     ledger.close();
   });
+
+  it('isolates equity daily opening notional cap from filled option BTO exposure', async () => {
+    const rthMs = Date.UTC(2026, 11, 16, 15, 30, 0);
+    const clock = new FakeClock(rthMs);
+    const ledger = createLiveLedger(clock.now());
+    ledger.saveRiskPolicy(
+      {
+        ...DEFAULT_RISK_POLICY,
+        mode: 'LIVE',
+        capSizingMode: 'FIXED',
+        maxNotionalPerOrderCents: 1_000_000, // $10,000 per order
+        maxDailyGrossNotionalCents: 1_000_000, // $10,000 daily equity cap
+      },
+      clock.now(),
+    );
+
+    // Seed a filled $100,000 option BTO order today in the same account
+    ledger.insertOrder({
+      id: 'opt-bto-100k',
+      refId: '44444444-4444-4444-8444-444444444401',
+      payloadHash: 'opt-hash-1',
+      brokerOrderId: 'brk-opt-100k',
+      parentOrderId: null,
+      sagaId: null,
+      accountNumber: TEST_ACCOUNT.accountNumber,
+      assetClass: 'option',
+      symbol: 'SPX',
+      optionId: 'opt-spx-6000c',
+      contractLabel: 'SPX 6000C',
+      action: 'BTO',
+      orderType: 'limit',
+      side: 'buy',
+      positionEffect: 'open',
+      quantity: 10,
+      filledQuantity: 10,
+      limitPriceSubCents: 1_000_000, // $100 * 10 * 100 = $100,000
+      openingExposureCents: 10_000_000, // $100,000
+      timeInForce: 'gfd',
+      multiplier: 100,
+      state: 'FILLED',
+      rejectReason: null,
+      createdAtMs: rthMs - 60_000,
+      updatedAtMs: rthMs - 60_000,
+    });
+
+    const aaplQuote: EquityQuoteSnapshot = {
+      symbol: 'AAPL',
+      lastPriceSubCents: 2_000_000, // $200
+      bidSubCents: 1_999_500,
+      askSubCents: 2_000_500,
+      quoteAsOfMs: rthMs,
+    };
+
+    let brokerSeq = 0;
+    const mcpClient = {
+      getTransportState: () => 'READY',
+      getCapabilities: () => ({ hasPlaceEquityOrder: true, hasGetEquityOrders: true }),
+      placeEquityOrder: vi.fn(async (params: { symbol: string; side: 'buy' | 'sell'; quantity: number; limitPriceSubCents?: number }) => {
+        brokerSeq += 1;
+        return {
+          brokerOrderId: `brk-eq-cap-${brokerSeq}`,
+          accountNumber: TEST_ACCOUNT.accountNumber,
+          symbol: params.symbol,
+          side: params.side,
+          orderType: 'limit' as const,
+          quantity: params.quantity,
+          processedQuantity: params.quantity,
+          remainingQuantity: 0,
+          limitPriceSubCents: params.limitPriceSubCents ?? 2_000_500,
+          timeInForce: 'gfd' as const,
+          marketHours: 'regular_hours' as const,
+          state: 'filled',
+          isReplaceable: false,
+          createdAtMs: clock.now(),
+          updatedAtMs: clock.now(),
+        };
+      }),
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const engine = new EquityExecutionEngine({
+      mcpClient,
+      ledger,
+      clock,
+      ignoreMarketClosed: true,
+      getAccount: () => TEST_ACCOUNT,
+      getPortfolio: () => ({ ...TEST_PORTFOLIO, buyingPowerCents: 5_000_000 }),
+      getEquityQuote: () => aaplQuote,
+      fetchFreshEquityQuote: async () => aaplQuote,
+      getEquityPositions: () => [],
+      getEquityOrders: () => [],
+      setEquityOrders: () => {},
+      setEquityPositions: () => {},
+    });
+
+    // 1. $6,000 equity buy (30 shares @ $200) succeeds despite $100k option BTO today
+    const okBuy = await engine.submitEquityOrder({
+      refId: '44444444-4444-4444-8444-444444444402',
+      intent: {
+        accountNumber: TEST_ACCOUNT.accountNumber,
+        symbol: 'AAPL',
+        side: 'buy',
+        orderType: 'limit',
+        quantity: 30,
+        limitPriceSubCents: 2_000_000,
+        timeInForce: 'gfd',
+        marketHours: 'regular_hours',
+        skipBrokerReview: true,
+        ackWideSpread: true,
+        ackCollarOverride: false,
+      },
+    });
+    expect(okBuy.order.state).toBe('FILLED');
+
+    // 2. Another $6,000 equity buy brings equity daily total to $12,000 > $10,000 cap -> BLOCKED!
+    await expect(
+      engine.submitEquityOrder({
+        refId: '44444444-4444-4444-8444-444444444403',
+        intent: {
+          accountNumber: TEST_ACCOUNT.accountNumber,
+          symbol: 'AAPL',
+          side: 'buy',
+          orderType: 'limit',
+          quantity: 30,
+          limitPriceSubCents: 2_000_000,
+          timeInForce: 'gfd',
+          marketHours: 'regular_hours',
+          skipBrokerReview: true,
+          ackWideSpread: true,
+          ackCollarOverride: false,
+        },
+      }),
+    ).rejects.toMatchObject({
+      evaluation: {
+        allowed: false,
+        checks: expect.arrayContaining([
+          expect.objectContaining({ code: 'MAX_DAILY_OPEN_NOTIONAL_EXCEEDED', allowed: false }),
+        ]),
+      },
+    });
+
+    engine.close();
+    ledger.close();
+  });
+
+  it('excludes the replayed order id from both lockingLocalOrders and localClosingOrders on idempotent equity sell replay', async () => {
+    const rthMs = Date.UTC(2026, 11, 16, 15, 30, 0);
+    const clock = new FakeClock(rthMs);
+    const ledger = createLiveLedger(clock.now());
+    const aaplQuote: EquityQuoteSnapshot = {
+      symbol: 'AAPL',
+      lastPriceSubCents: 2_000_000,
+      bidSubCents: 1_999_500,
+      askSubCents: 2_000_500,
+      quoteAsOfMs: rthMs,
+    };
+    const pos = makeEquityPos({ symbol: 'AAPL', quantity: 50, availableQty: 50, workingCloseQty: 0 });
+    const mcpClient = {
+      getTransportState: () => 'READY',
+      getCapabilities: () => ({ hasPlaceEquityOrder: true, hasGetEquityOrders: true }),
+      placeEquityOrder: vi.fn(async () => ({
+        brokerOrderId: 'brk-eq-sell-working-1',
+        accountNumber: TEST_ACCOUNT.accountNumber,
+        symbol: 'AAPL',
+        side: 'sell' as const,
+        orderType: 'limit' as const,
+        quantity: 50,
+        processedQuantity: 0,
+        remainingQuantity: 50,
+        limitPriceSubCents: 2_000_000,
+        timeInForce: 'gfd' as const,
+        marketHours: 'regular_hours' as const,
+        state: 'confirmed',
+        isReplaceable: true,
+        createdAtMs: clock.now(),
+        updatedAtMs: clock.now(),
+      })),
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const engine = new EquityExecutionEngine({
+      mcpClient,
+      ledger,
+      clock,
+      ignoreMarketClosed: true,
+      getAccount: () => TEST_ACCOUNT,
+      getPortfolio: () => TEST_PORTFOLIO,
+      getEquityQuote: () => aaplQuote,
+      fetchFreshEquityQuote: async () => aaplQuote,
+      getEquityPositions: () => [pos],
+      getEquityOrders: () => [],
+      setEquityOrders: () => {},
+      setEquityPositions: () => {},
+    });
+
+    const refId = '55555555-5555-4555-8555-555555555501';
+    const req = {
+      refId,
+      intent: {
+        accountNumber: TEST_ACCOUNT.accountNumber,
+        symbol: 'AAPL',
+        side: 'sell' as const,
+        orderType: 'limit' as const,
+        quantity: 50,
+        limitPriceSubCents: 2_000_000,
+        timeInForce: 'gfd' as const,
+        marketHours: 'regular_hours' as const,
+        skipBrokerReview: true,
+        ackWideSpread: false,
+        ackCollarOverride: false,
+      },
+    };
+
+    const first = await engine.submitEquityOrder(req);
+    expect(first.idempotentReplay).toBe(false);
+    expect(first.order.state).toBe('ACCEPTED_WORKING');
+
+    // Replay the exact same refId while the local sell order is still non-terminal:
+    // excluding existing.id prevents self-blocking via EXCEEDS_AVAILABLE_SHARES or CONTRACT_LOCKED.
+    const replay = await engine.submitEquityOrder(req);
+    expect(replay.idempotentReplay).toBe(true);
+    expect(replay.order.id).toBe(first.order.id);
+    expect(replay.evaluation.allowed).toBe(true);
+    expect(replay.evaluation.checks.some((c) => c.code === 'EXCEEDS_AVAILABLE_SHARES')).toBe(false);
+    expect(replay.evaluation.checks.some((c) => c.code === 'CONTRACT_LOCKED')).toBe(false);
+
+    engine.close();
+    ledger.close();
+  });
 });

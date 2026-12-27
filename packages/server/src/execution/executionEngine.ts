@@ -14,7 +14,6 @@ import {
   computeNotionalCents,
   formatSubCentsToBrokerPrice,
   getMarketSessionStatus,
-  getStartOfEasternDayMs,
   getTickForPrice,
   isAllHoursIndexOrderEligible,
   isValidTickPrice,
@@ -53,6 +52,10 @@ import {
 } from '../mcp/officialMcpClient.js';
 import { RequestLane, type RateGovernor } from '../mcp/rateGovernor.js';
 import { computeAvailableCloseQty, evaluateOrderGuards, isBrokerOrderOpen } from './guardrails.js';
+import {
+  evaluateCommonGuardPreamble,
+  evaluateQuoteFreshnessAndCrossed,
+} from './guardrailHelpers.js';
 import {
   buildSmartChaseLadder,
   computeAdaptiveSmartDwellMs,
@@ -1489,11 +1492,7 @@ export class ExecutionEngine {
       localClosingOrders,
       replacingCloseQty: extra?.replacingCloseQty,
       replacingBrokerOrderId: extra?.replacingBrokerOrderId,
-      dailyOpenNotionalUsedCents: this.ledger.computeDailyOpenNotionalUsedCents(
-        getStartOfEasternDayMs(nowMs),
-        intent.accountNumber,
-        excludeOrderIds,
-      ),
+      dailyOpenNotionalUsedCents: 0,
       nowMs,
       ignoreMarketClosed: this.ignoreMarketClosed,
     });
@@ -6829,31 +6828,21 @@ export class ExecutionEngine {
     const effectiveCaps = resolveEffectiveRiskCaps(policy, portfolio);
     const checks: GuardCheckResult[] = [];
 
-    if (policy.mode === 'READ_ONLY') {
-      checks.push({
-        allowed: false,
-        code: GUARD_CHECK_CODES.READ_ONLY_MODE,
-        severity: 'BLOCK',
-        message: 'Cockpit is in READ-ONLY mode. Arm LIVE trading to submit multi-leg orders.',
-      });
-    }
+    const account =
+      this.stateProvider
+        .getAccounts()
+        .find((a) => a.accountNumber === intent.accountNumber) ?? null;
 
-    const transport = this.mcpClient.getTransportState();
-    if (transport === 'SCHEMA_MISMATCH') {
-      checks.push({
-        allowed: false,
-        code: GUARD_CHECK_CODES.SCHEMA_MISMATCH,
-        severity: 'BLOCK',
-        message: 'Order mutations are hard-locked due to Robinhood MCP schema drift/mismatch.',
-      });
-    } else if (transport !== 'READY') {
-      checks.push({
-        allowed: false,
-        code: GUARD_CHECK_CODES.TRANSPORT_NOT_READY,
-        severity: 'BLOCK',
-        message: `Broker transport is ${transport}; cannot submit multi-leg order.`,
-      });
-    }
+    evaluateCommonGuardPreamble(
+      {
+        policy,
+        transportState: this.mcpClient.getTransportState(),
+        account,
+        accountNumber: intent.accountNumber,
+        subject: 'multi-leg',
+      },
+      checks,
+    );
 
     const caps = this.mcpClient.getCapabilities();
     if (caps && !caps.hasPlaceMultiLegOptionOrder) {
@@ -6862,25 +6851,6 @@ export class ExecutionEngine {
         code: GUARD_CHECK_CODES.MULTI_LEG_UNSUPPORTED,
         severity: 'BLOCK',
         message: 'Connected broker MCP does not advertise place_multi_leg_option_order.',
-      });
-    }
-
-    const account = this.stateProvider
-      .getAccounts()
-      .find((a) => a.accountNumber === intent.accountNumber);
-    if (!account) {
-      checks.push({
-        allowed: false,
-        code: GUARD_CHECK_CODES.ACCOUNT_NOT_FOUND,
-        severity: 'BLOCK',
-        message: `Account ${intent.accountNumber} was not found.`,
-      });
-    } else if (!account.agenticAllowed) {
-      checks.push({
-        allowed: false,
-        code: GUARD_CHECK_CODES.AGENTIC_TRADING_DISABLED,
-        severity: 'BLOCK',
-        message: `Account ${intent.accountNumber} is not agentic-enabled for trading.`,
       });
     }
 
@@ -6927,7 +6897,9 @@ export class ExecutionEngine {
       }
     }
 
-    // Block multi-leg submission when any leg still has a stale frozen RTH quote during overnight GTH
+    // Block multi-leg submission when any leg still has a stale frozen RTH quote during overnight GTH,
+    // and check every leg's quote for crossed NBBO, frozen quote, and stale quote freshness.
+    let maxQuoteAgeMs = -1;
     const staleOvernightLeg = intent.legs.find((leg) =>
       Boolean(this.stateProvider.getQuote(leg.optionId)?.overnightStaleRth),
     );
@@ -6938,6 +6910,23 @@ export class ExecutionEngine {
         severity: 'BLOCK',
         message: `Leg ${staleOvernightLeg.optionId} has a stale frozen RTH quote during overnight GTH — wait for live 24/5 marks before submitting.`,
       });
+    }
+
+    for (const leg of intent.legs) {
+      const legQuote = this.stateProvider.getQuote(leg.optionId);
+      if (!legQuote) continue;
+      const freshness = evaluateQuoteFreshnessAndCrossed(
+        {
+          quoteAsOfMs: legQuote.quoteAsOfMs,
+          bidSubCents: legQuote.bidSubCents,
+          askSubCents: legQuote.askSubCents,
+          nowMs,
+          policy,
+          label: `Leg ${leg.optionId} quote`,
+        },
+        checks,
+      );
+      maxQuoteAgeMs = Math.max(maxQuoteAgeMs, freshness.quoteAgeMs);
     }
 
     // Symbol-aware market session check across legs (allows Cboe GTH/Curb & All-Hours index routing)
@@ -7277,7 +7266,7 @@ export class ExecutionEngine {
       estimatedNotionalCents: baseNotionalCents,
       estimatedCollateralCents,
       spreadBps: 0,
-      quoteAgeMs: 0,
+      quoteAgeMs: maxQuoteAgeMs,
       effectiveMaxOrderNotionalCents: effectiveCaps.maxOrderNotionalCents,
     };
   }
@@ -7356,6 +7345,80 @@ export class ExecutionEngine {
       .join('/');
     const contractLabel = `${intent.symbol} ${intent.strategy.replace(/_/g, ' ')} (${strikesSummary})`;
     const spreadMinTicks = this.resolveMultiLegMinTicks(intent);
+
+    // Pre-submit Lane-0 batch quote refresh for any missing or stale leg quotes before entering SQLite tx
+    if (
+      !this.ledger.findOrderByRefId(refId) &&
+      this.mcpClient.getTransportState() === 'READY'
+    ) {
+      if (isPreemptedByCancel()) {
+        throw new AbortError('Multi-leg order cancelled before submission');
+      }
+      const policy = this.ledger.getRiskPolicy();
+      const preTxNow = this.clock.now();
+      const staleLegIds: string[] = [];
+      const seenLegIds = new Set<string>();
+      const hints = new Map<string, OptionInstrumentInfo>();
+      for (const leg of intent.legs) {
+        if (seenLegIds.has(leg.optionId)) continue;
+        seenLegIds.add(leg.optionId);
+        const existingQuote = this.stateProvider.getQuote(leg.optionId);
+        if (!existingQuote || preTxNow - existingQuote.quoteAsOfMs >= policy.staleQuoteWarningMs) {
+          staleLegIds.push(leg.optionId);
+          const cachedInst = this.stateProvider.getInstrumentHint?.(leg.optionId);
+          if (cachedInst && cachedInst.symbol !== 'UNKNOWN') {
+            hints.set(leg.optionId, cachedInst);
+          } else if (existingQuote && existingQuote.symbol !== 'UNKNOWN') {
+            hints.set(leg.optionId, {
+              optionId: existingQuote.optionId,
+              chainId: existingQuote.chainId,
+              symbol: existingQuote.symbol,
+              expirationDate: existingQuote.expirationDate,
+              strikeSubCents: existingQuote.strikeSubCents,
+              optionType: existingQuote.optionType,
+              multiplier: existingQuote.multiplier,
+              minTicks: existingQuote.minTicks,
+              tradable: true,
+              state: 'active',
+              ...(existingQuote.settleOnOpen !== undefined
+                ? { settleOnOpen: existingQuote.settleOnOpen }
+                : {}),
+            });
+          } else {
+            hints.set(leg.optionId, {
+              optionId: leg.optionId,
+              chainId: '',
+              symbol: intent.symbol,
+              expirationDate: leg.expirationDate,
+              strikeSubCents: leg.strikeSubCents,
+              optionType: leg.optionType,
+              multiplier: 100,
+              minTicks: spreadMinTicks,
+              tradable: true,
+              state: 'active',
+            });
+          }
+        }
+      }
+      if (staleLegIds.length > 0) {
+        try {
+          const fetched = await this.mcpClient.getOptionQuotes(
+            staleLegIds,
+            RequestLane.URGENT_TRADING,
+            hints.size > 0 ? hints : undefined,
+          );
+          for (const q of fetched.values()) {
+            this.stateProvider.upsertQuote(q);
+          }
+        } catch (err) {
+          if (err instanceof AbortError) throw err;
+          // Non-fatal: fall through to evaluateMultiLegGuards so frozen/stale leg quotes still block
+        }
+        if (isPreemptedByCancel()) {
+          throw new AbortError('Multi-leg order cancelled while refreshing leg quotes');
+        }
+      }
+    }
 
     type MultiLegTxOutcome =
       | { kind: 'replay'; order: LocalOrderRecord; evaluation: GuardEvaluation }

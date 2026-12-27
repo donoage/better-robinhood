@@ -1594,4 +1594,52 @@ describe('evaluateOrderGuards', () => {
       ).toBe(true);
     });
   });
+
+  describe('fail-closed >= quote freshness boundary semantics', () => {
+    it('blocks with QUOTE_FROZEN at exact quoteAgeMs === frozenQuoteBlockMs and warns with QUOTE_STALE at exact staleQuoteWarningMs', () => {
+      const policy = { ...DEFAULT_RISK_POLICY, mode: 'LIVE' as const, staleQuoteWarningMs: 5_000, frozenQuoteBlockMs: 15_000 };
+
+      // Exact frozen boundary: quoteAgeMs === 15_000 -> BLOCK (QUOTE_FROZEN)
+      const exactFrozen = evaluateOrderGuards(
+        makeBaseInput({
+          policy,
+          quote: makeQuote({ quoteAsOfMs: OPEN_MARKET_NOW_MS - 15_000 }),
+        }),
+      );
+      expect(exactFrozen.allowed).toBe(false);
+      expect(exactFrozen.quoteAgeMs).toBe(15_000);
+      expect(exactFrozen.checks.some((c) => c.code === GUARD_CHECK_CODES.QUOTE_FROZEN && !c.allowed)).toBe(true);
+
+      // 1ms below frozen boundary: quoteAgeMs === 14_999 -> WARN (QUOTE_STALE), allowed
+      const belowFrozen = evaluateOrderGuards(
+        makeBaseInput({
+          policy,
+          quote: makeQuote({ quoteAsOfMs: OPEN_MARKET_NOW_MS - 14_999 }),
+        }),
+      );
+      expect(belowFrozen.allowed).toBe(true);
+      expect(belowFrozen.checks.some((c) => c.code === GUARD_CHECK_CODES.QUOTE_STALE && c.severity === 'WARN')).toBe(true);
+      expect(belowFrozen.checks.some((c) => c.code === GUARD_CHECK_CODES.QUOTE_FROZEN)).toBe(false);
+
+      // Exact stale boundary: quoteAgeMs === 5_000 -> WARN (QUOTE_STALE)
+      const exactStale = evaluateOrderGuards(
+        makeBaseInput({
+          policy,
+          quote: makeQuote({ quoteAsOfMs: OPEN_MARKET_NOW_MS - 5_000 }),
+        }),
+      );
+      expect(exactStale.allowed).toBe(true);
+      expect(exactStale.checks.some((c) => c.code === GUARD_CHECK_CODES.QUOTE_STALE && c.severity === 'WARN')).toBe(true);
+
+      // 1ms below stale boundary: quoteAgeMs === 4_999 -> neither stale nor frozen
+      const fresh = evaluateOrderGuards(
+        makeBaseInput({
+          policy,
+          quote: makeQuote({ quoteAsOfMs: OPEN_MARKET_NOW_MS - 4_999 }),
+        }),
+      );
+      expect(fresh.allowed).toBe(true);
+      expect(fresh.checks.some((c) => c.code === GUARD_CHECK_CODES.QUOTE_STALE || c.code === GUARD_CHECK_CODES.QUOTE_FROZEN)).toBe(false);
+    });
+  });
 });

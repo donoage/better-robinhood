@@ -248,6 +248,8 @@ export class SqliteLedger {
   private readonly stmtListTriggersAll: StatementSync;
   private readonly stmtDailyNotionalByAcct: StatementSync;
   private readonly stmtDailyNotionalAll: StatementSync;
+  private readonly stmtDailyNotionalByAcctAndAsset: StatementSync;
+  private readonly stmtDailyNotionalByAsset: StatementSync;
   private readonly stmtGetWatchlistOverrides: StatementSync;
   private readonly stmtSaveWatchlistOverrides: StatementSync;
   private readonly stmtGetUiPreferences: StatementSync;
@@ -290,6 +292,16 @@ export class SqliteLedger {
       `SELECT id, action, quantity, filled_quantity, limit_price_sub_cents, multiplier, opening_exposure_cents, state
        FROM orders
        WHERE created_at_ms >= ? AND (position_effect = 'open' OR opening_exposure_cents > 0)`,
+    );
+    this.stmtDailyNotionalByAcctAndAsset = this.db.prepare(
+      `SELECT id, action, quantity, filled_quantity, limit_price_sub_cents, multiplier, opening_exposure_cents, state
+       FROM orders
+       WHERE created_at_ms >= ? AND account_number = ? AND asset_class = ? AND (position_effect = 'open' OR opening_exposure_cents > 0)`,
+    );
+    this.stmtDailyNotionalByAsset = this.db.prepare(
+      `SELECT id, action, quantity, filled_quantity, limit_price_sub_cents, multiplier, opening_exposure_cents, state
+       FROM orders
+       WHERE created_at_ms >= ? AND asset_class = ? AND (position_effect = 'open' OR opening_exposure_cents > 0)`,
     );
     this.stmtGetWatchlistOverrides = this.db.prepare(
       'SELECT added_json, removed_json, updated_at_ms FROM watchlist_overrides WHERE id = 1',
@@ -949,18 +961,25 @@ export class SqliteLedger {
     sinceMs: number,
     accountNumber?: string,
     excludeOrderIds?: ReadonlySet<string>,
+    assetClass?: 'option' | 'equity',
   ): number {
     const hasExcludes = Boolean(excludeOrderIds && excludeOrderIds.size > 0);
-    const cacheKey = `${sinceMs}|${accountNumber ?? '*'}`;
+    const cacheKey = `${sinceMs}|${accountNumber ?? '*'}|${assetClass ?? '*'}`;
     if (!hasExcludes) {
       const cached = this.cachedDailyNotionalByKey.get(cacheKey);
       if (cached !== undefined) {
         return cached;
       }
     }
-    const rows = (accountNumber
-      ? this.stmtDailyNotionalByAcct.all(sinceMs, accountNumber)
-      : this.stmtDailyNotionalAll.all(sinceMs)) as Record<string, unknown>[];
+    const rows = (
+      assetClass
+        ? accountNumber
+          ? this.stmtDailyNotionalByAcctAndAsset.all(sinceMs, accountNumber, assetClass)
+          : this.stmtDailyNotionalByAsset.all(sinceMs, assetClass)
+        : accountNumber
+          ? this.stmtDailyNotionalByAcct.all(sinceMs, accountNumber)
+          : this.stmtDailyNotionalAll.all(sinceMs)
+    ) as Record<string, unknown>[];
 
     let totalCents = 0;
     for (const r of rows) {

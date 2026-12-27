@@ -28,6 +28,10 @@ import {
   type SingleLegOrderIntent,
   type TransportState,
 } from '@better-robinhood/shared';
+import {
+  evaluateCommonGuardPreamble,
+  evaluateQuoteFreshnessAndCrossed,
+} from './guardrailHelpers.js';
 
 export interface GuardrailInput {
   intent: SingleLegOrderIntent;
@@ -284,49 +288,17 @@ export function evaluateOrderGuards(input: GuardrailInput): GuardEvaluation {
         })
       : 0;
 
-  // 1. Live mode gate
-  if (policy.mode !== 'LIVE') {
-    checks.push({
-      allowed: false,
-      code: GUARD_CHECK_CODES.READ_ONLY_MODE,
-      severity: 'BLOCK',
-      message: 'Better Robinhood is in READ_ONLY mode. Switch Risk Policy to LIVE to submit orders.',
-    });
-  }
-
-  // 2. Transport / SchemaGuard gate
-  if (transportState === 'SCHEMA_MISMATCH') {
-    checks.push({
-      allowed: false,
-      code: GUARD_CHECK_CODES.SCHEMA_MISMATCH,
-      severity: 'BLOCK',
-      message: 'Order mutations are hard-locked due to Robinhood MCP schema drift/mismatch.',
-    });
-  } else if (transportState !== 'READY') {
-    checks.push({
-      allowed: false,
-      code: GUARD_CHECK_CODES.TRANSPORT_NOT_READY,
-      severity: 'BLOCK',
-      message: `MCP transport is not ready (current state: ${transportState}).`,
-    });
-  }
-
-  // 3. Account & agentic_allowed gate
-  if (!account) {
-    checks.push({
-      allowed: false,
-      code: GUARD_CHECK_CODES.ACCOUNT_NOT_FOUND,
-      severity: 'BLOCK',
-      message: `Account ${intent.accountNumber} was not found in connected Robinhood accounts.`,
-    });
-  } else if (!account.agenticAllowed) {
-    checks.push({
-      allowed: false,
-      code: GUARD_CHECK_CODES.AGENTIC_TRADING_DISABLED,
-      severity: 'BLOCK',
-      message: `Account ${account.accountNumber} does not have agentic_allowed enabled.`,
-    });
-  }
+  // 1-3. Shared live mode, transport/schema, and account/agentic gates
+  evaluateCommonGuardPreamble(
+    {
+      policy,
+      transportState,
+      account,
+      accountNumber: intent.accountNumber,
+      subject: 'option',
+    },
+    checks,
+  );
 
   // 4. Hard contract lock check (non-terminal in-flight mutations on same account + optionId)
   const intentOptLower = intent.optionId.trim().toLowerCase();
@@ -367,21 +339,21 @@ export function evaluateOrderGuards(input: GuardrailInput): GuardEvaluation {
       message: 'No live option quote available for this contract.',
     });
   } else {
-    quoteAgeMs = Math.max(0, nowMs - quote.quoteAsOfMs);
     spreadBps = computeSpreadBps(quote.bidSubCents, quote.askSubCents);
 
-    const isCrossedQuote =
-      quote.bidSubCents > 0 &&
-      quote.askSubCents > 0 &&
-      quote.bidSubCents > quote.askSubCents;
-    if (isCrossedQuote) {
-      checks.push({
-        allowed: false,
-        code: GUARD_CHECK_CODES.CROSSED_QUOTE,
-        severity: 'BLOCK',
-        message: `Option quote is crossed (bid ${formatSubCentsDisplay(quote.bidSubCents)} > ask ${formatSubCentsDisplay(quote.askSubCents)}). Order blocked until valid NBBO resumes.`,
-      });
-    }
+    const freshness = evaluateQuoteFreshnessAndCrossed(
+      {
+        quoteAsOfMs: quote.quoteAsOfMs,
+        bidSubCents: quote.bidSubCents,
+        askSubCents: quote.askSubCents,
+        nowMs,
+        policy,
+        label: 'Option quote',
+      },
+      checks,
+    );
+    quoteAgeMs = freshness.quoteAgeMs;
+    const isCrossedQuote = freshness.isCrossed;
 
     if (quote.overnightStaleRth) {
       checks.push({
@@ -390,23 +362,6 @@ export function evaluateOrderGuards(input: GuardrailInput): GuardEvaluation {
         severity: 'BLOCK',
         message:
           'Overnight GTH quote is still showing a stale RTH close (live 24/5 mark unavailable). Wait for live overnight enrichment before submitting.',
-      });
-    }
-
-    // Decoupled quote freshness (based strictly on MCP poll timestamp, NOT trade recency)
-    if (quoteAgeMs > policy.frozenQuoteBlockMs) {
-      checks.push({
-        allowed: false,
-        code: GUARD_CHECK_CODES.QUOTE_FROZEN,
-        severity: 'BLOCK',
-        message: `Quote is frozen (${(quoteAgeMs / 1000).toFixed(1)}s old > ${(policy.frozenQuoteBlockMs / 1000).toFixed(0)}s limit). Refresh before submitting.`,
-      });
-    } else if (quoteAgeMs > policy.staleQuoteWarningMs) {
-      checks.push({
-        allowed: true,
-        code: GUARD_CHECK_CODES.QUOTE_STALE,
-        severity: 'WARN',
-        message: `Quote is stale (${(quoteAgeMs / 1000).toFixed(1)}s old > ${(policy.staleQuoteWarningMs / 1000).toFixed(0)}s threshold).`,
       });
     }
 

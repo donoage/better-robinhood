@@ -374,4 +374,136 @@ describe('POST /api/orders/multi-leg', () => {
     expect(found?.isMultiLeg).toBe(true);
     expect(found?.legs).toHaveLength(2);
   });
+
+  it('blocks crossed leg quotes, refreshes stale legs pre-submit, blocks frozen legs, and reports true max leg quoteAgeMs', async () => {
+    const { ctx, authHeaders, clock, settle } = await setupConnectedApp(fixedNow);
+    ctx.ledger.saveRiskPolicy(
+      { ...ctx.ledger.getRiskPolicy(), mode: 'LIVE', staleQuoteWarningMs: 5_000, frozenQuoteBlockMs: 15_000 },
+      clock.now(),
+    );
+
+    const [, exp1] = buildExpirations(fixedNow);
+    const longCall = buildOptionId('SPY', exp1, 598, 'call');
+    const shortCall = buildOptionId('SPY', exp1, 602, 'call');
+
+    const baseIntent = {
+      accountNumber: 'RH-AG-4821',
+      symbol: 'SPY',
+      strategy: 'bull_call_spread' as const,
+      direction: 'debit' as const,
+      quantity: 1,
+      limitPriceSubCents: 15_000,
+      timeInForce: 'gfd' as const,
+      marketHours: 'regular_hours' as const,
+      legs: [
+        {
+          optionId: longCall,
+          symbol: 'SPY',
+          strikeSubCents: 5_980_000,
+          expirationDate: exp1,
+          optionType: 'call' as const,
+          action: 'BTO' as const,
+          ratioQuantity: 1,
+        },
+        {
+          optionId: shortCall,
+          symbol: 'SPY',
+          strikeSubCents: 6_020_000,
+          expirationDate: exp1,
+          optionType: 'call' as const,
+          action: 'STO' as const,
+          ratioQuantity: 1,
+        },
+      ],
+    };
+
+    const internalExec = ctx.executionEngine as unknown as {
+      stateProvider: {
+        getQuote: (id: string) => Record<string, unknown> | null;
+        upsertQuote: (q: Record<string, unknown>) => void;
+      };
+      mcpClient: {
+        getOptionQuotes: (ids: string[], lane: unknown, hints?: unknown) => Promise<Map<string, Record<string, unknown>>>;
+      };
+    };
+
+    // 1. No leg quotes cached -> quoteAgeMs is -1
+    const noQuoteEval = ctx.executionEngine.evaluateMultiLegGuards(baseIntent, undefined, clock.now());
+    expect(noQuoteEval.quoteAgeMs).toBe(-1);
+
+    // 2. Seed fresh quotes with one leg crossed -> blocks with CROSSED_QUOTE and reports true max leg quoteAgeMs
+    const now0 = clock.now();
+    const makeLegQuote = (optionId: string, strikeSubCents: number, bidSubCents: number, askSubCents: number, quoteAsOfMs: number) => ({
+      optionId,
+      chainId: 'chain-spy',
+      symbol: 'SPY',
+      expirationDate: exp1,
+      strikeSubCents,
+      optionType: 'call',
+      multiplier: 100,
+      minTicks: { belowTickSubCents: 100, aboveTickSubCents: 500, cutoffPriceSubCents: 30_000 },
+      bidSubCents,
+      askSubCents,
+      markSubCents: Math.round((bidSubCents + askSubCents) / 2),
+      lastTradeSubCents: Math.round((bidSubCents + askSubCents) / 2),
+      bidSize: 10,
+      askSize: 10,
+      highFillRateBuySubCents: null,
+      highFillRateSellSubCents: null,
+      quoteAsOfMs,
+      quoteUpdatedAtMs: quoteAsOfMs,
+    });
+
+    internalExec.stateProvider.upsertQuote(makeLegQuote(longCall, 5_980_000, 35_000, 36_000, now0 - 1_000));
+    internalExec.stateProvider.upsertQuote(makeLegQuote(shortCall, 6_020_000, 22_000, 20_000, now0 - 2_500)); // crossed!
+
+    const crossedEval = ctx.executionEngine.evaluateMultiLegGuards(baseIntent, undefined, now0);
+    expect(crossedEval.allowed).toBe(false);
+    expect(crossedEval.checks.some((c) => c.code === 'CROSSED_QUOTE' && !c.allowed)).toBe(true);
+    expect(crossedEval.quoteAgeMs).toBe(2_500);
+
+    // 3. Seed valid non-crossed quotes at now0, then advance FakeClock by 20s so both legs become frozen,
+    //    and force getOptionQuotes failure -> pre-submit refresh attempted, then blocked with QUOTE_FROZEN
+    internalExec.stateProvider.upsertQuote(makeLegQuote(longCall, 5_980_000, 35_000, 36_000, now0));
+    internalExec.stateProvider.upsertQuote(makeLegQuote(shortCall, 6_020_000, 19_000, 21_000, now0));
+    await clock.advance(20_000);
+
+    const origGetOptionQuotes = internalExec.mcpClient.getOptionQuotes.bind(internalExec.mcpClient);
+    let refreshBatches: string[][] = [];
+    internalExec.mcpClient.getOptionQuotes = async (ids) => {
+      refreshBatches.push([...ids]);
+      throw new Error('transient MCP timeout');
+    };
+
+    const frozenRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/orders/multi-leg',
+      headers: authHeaders,
+      payload: { refId: randomUUID(), intent: baseIntent },
+    });
+    expect(frozenRes.statusCode).toBe(422);
+    expect(refreshBatches).toEqual([[longCall, shortCall]]);
+    const frozenBody = frozenRes.json() as { details?: { quoteAgeMs?: number; checks?: Array<{ code: string }> } };
+    expect(JSON.stringify(frozenBody)).toContain('QUOTE_FROZEN');
+
+    // 4. Restore live refresh -> pre-submit 1-call batch refresh updates stale legs and allows submission with fresh quoteAgeMs
+    refreshBatches = [];
+    internalExec.mcpClient.getOptionQuotes = async (ids, lane, hints) => {
+      refreshBatches.push([...ids]);
+      return origGetOptionQuotes(ids, lane, hints);
+    };
+    const okRes = await settle(
+      ctx.app.inject({
+        method: 'POST',
+        url: '/api/orders/multi-leg',
+        headers: authHeaders,
+        payload: { refId: randomUUID(), intent: baseIntent },
+      }),
+    );
+    expect(okRes.statusCode).toBe(201);
+    expect(refreshBatches).toEqual([[longCall, shortCall]]);
+    const okBody = okRes.json() as { evaluation: { quoteAgeMs: number } };
+    expect(okBody.evaluation.quoteAgeMs).toBeGreaterThanOrEqual(0);
+    expect(okBody.evaluation.quoteAgeMs).toBeLessThan(5_000);
+  });
 });

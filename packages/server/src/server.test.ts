@@ -27,6 +27,7 @@ import {
   type TokenStore,
 } from './auth/tokenStore.js';
 import { FakeClock } from './clock.js';
+import { evaluateOrderGuards } from './execution/guardrails.js';
 import { SqliteLedger, sanitizeAuditPayload } from './ledger/sqliteLedger.js';
 import {
   computeHistoricalStartIso,
@@ -41,6 +42,7 @@ import {
 } from './mcp/officialMcpClient.js';
 import {
   ChartsCandlesResponseSchema,
+  DEFAULT_RISK_POLICY,
   getMarketSessionStatus,
   resolveIndexQuoteSymbol,
   stepPriceByTicks,
@@ -8852,5 +8854,346 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       ),
     );
     expect(matchingDelta).toBeDefined();
+  });
+
+  it('overnight GTH empty historical fetches never advance verifiedAtMs or mask staleness past frozenQuoteBlockMs', async () => {
+    // Thu 2026-12-17 23:33:25 ET (live Cboe GTH overnight EXTENDED_CURB)
+    const t0 = Date.UTC(2026, 11, 18, 4, 33, 25);
+    const clock = new FakeClock(t0);
+    const tokenStore = new InMemoryTokenStore();
+    const oauthManager = new OAuthManager({
+      mcpUrl: 'https://agent.robinhood.com/mcp/trading',
+      redirectUri: 'http://127.0.0.1:41973/oauth/callback',
+      tokenStore,
+      clock,
+    });
+    const rateGovernor = new RateGovernor({ clock, totalRatePerSec: 100, totalBurst: 100 });
+    stopCallbacks.push(async () => rateGovernor.dispose());
+
+    const client = new OfficialRobinhoodMcpClient({
+      mcpUrl: 'https://agent.robinhood.com/mcp/trading',
+      oauthManager,
+      rateGovernor,
+      clock,
+    });
+    const internal = client as unknown as {
+      availableToolNames: Set<string>;
+      toolSchemasByName: Map<string, Record<string, unknown>>;
+      client: object;
+      callToolRaw: (toolName: string, args: Record<string, unknown>, opts: unknown) => Promise<unknown>;
+    };
+    internal.client = {};
+    internal.availableToolNames.add('get_option_quotes');
+    internal.toolSchemasByName.set('get_option_quotes', { instrument_ids: { type: 'array' } });
+    internal.availableToolNames.add('get_option_historicals');
+    internal.toolSchemasByName.set('get_option_historicals', {
+      instrument_ids: { type: 'array' },
+      start_time: { type: 'string' },
+      end_time: { type: 'string' },
+      interval: { type: 'string' },
+      bounds: { type: 'string' },
+    });
+
+    const spxOptId = 'opt-spx-6000c-gth-stale';
+    let returnEmptyBars = false;
+    internal.callToolRaw = async (toolName) => {
+      if (toolName === 'get_option_quotes') {
+        return {
+          data: {
+            results: [
+              {
+                quote: {
+                  instrument_id: spxOptId,
+                  ask_price: '25.000000',
+                  bid_price: '24.500000',
+                  adjusted_mark_price: '24.750000',
+                  updated_at: '2026-12-17T21:14:59.903Z',
+                },
+                close: { instrument_id: spxOptId, symbol: 'SPX', date: '2026-12-17', price: '24.75' },
+              },
+            ],
+          },
+        };
+      }
+      if (toolName === 'get_option_historicals') {
+        return {
+          data: {
+            results: returnEmptyBars
+              ? [{ instrument_id: spxOptId, symbol: 'SPX', interval: '15second', bounds: '24_5', bars: [] }]
+              : [
+                  {
+                    instrument_id: spxOptId,
+                    symbol: 'SPX',
+                    interval: '15second',
+                    bounds: '24_5',
+                    bars: [{ begins_at: '2026-12-18T04:33:15Z', close_price: '25.100000', session: 'overnight' }],
+                  },
+                ],
+          },
+        };
+      }
+      throw new Error(`Unexpected tool ${toolName}`);
+    };
+
+    const hints = new Map([
+      [
+        spxOptId,
+        {
+          optionId: spxOptId,
+          chainId: 'chain-spx',
+          symbol: 'SPX',
+          strikeSubCents: 60_000_000,
+          expirationDate: '2026-12-18',
+          optionType: 'call' as const,
+          multiplier: 100,
+          minTicks: { belowTickSubCents: 500, aboveTickSubCents: 1_000, cutoffPriceSubCents: 30_000 },
+          settleOnOpen: false,
+          state: 'active',
+          tradable: true,
+        },
+      ],
+    ]);
+
+    // t=0: seed live GTH mark
+    const seededMap = await client.getOptionQuotes([spxOptId], RequestLane.INTERACTIVE, hints);
+    let latestQuote = seededMap.get(spxOptId)!;
+    expect(latestQuote.markSubCents).toBe(251_000);
+    expect(latestQuote.quoteAsOfMs).toBe(t0);
+
+    // Return empty bars at t=2s, t=10s, t=35s (plus cached hit inside cooldown)
+    returnEmptyBars = true;
+    for (const targetOffsetMs of [2_000, 10_000, 35_000]) {
+      await clock.advance(t0 + targetOffsetMs - clock.now());
+      const res = await client.refreshOvernightIndexOptionMarks([latestQuote], RequestLane.INTERACTIVE);
+      if (res.has(spxOptId)) {
+        latestQuote = res.get(spxOptId)!;
+      }
+      expect(latestQuote.quoteAsOfMs).toBe(t0);
+
+      // Even a cache-hit call 100ms later (inside the 1.5s checkedAtMs cooldown) must stay anchored at t0!
+      await clock.advance(100);
+      const cachedHit = await client.refreshOvernightIndexOptionMarks([latestQuote], RequestLane.INTERACTIVE);
+      if (cachedHit.has(spxOptId)) {
+        latestQuote = cachedHit.get(spxOptId)!;
+      }
+      expect(latestQuote.quoteAsOfMs).toBe(t0);
+    }
+
+    // At t=35.1s (> 15s frozenQuoteBlockMs), evaluateOrderGuards MUST block with QUOTE_FROZEN
+    const evalRes = evaluateOrderGuards({
+      intent: {
+        accountNumber: 'RH-AG-4821',
+        optionId: spxOptId,
+        symbol: 'SPX',
+        strikeSubCents: 60_000_000,
+        expirationDate: '2026-12-18',
+        optionType: 'call',
+        action: 'BTO',
+        orderType: 'limit',
+        quantity: 1,
+        limitPriceSubCents: 251_000,
+        timeInForce: 'gfd',
+        ackWideSpread: true,
+        ack0dte: true,
+        ackCollarOverride: false,
+      },
+      policy: { ...DEFAULT_RISK_POLICY, mode: 'LIVE', frozenQuoteBlockMs: 15_000, staleQuoteWarningMs: 5_000 },
+      transportState: 'READY',
+      account: {
+        accountNumber: 'RH-AG-4821',
+        accountType: 'margin',
+        agenticAllowed: true,
+        optionsApproved: true,
+        status: 'active',
+      },
+      portfolio: {
+        accountNumber: 'RH-AG-4821',
+        equityCents: 10_000_000,
+        buyingPowerCents: 10_000_000,
+        optionsBuyingPowerCents: 10_000_000,
+        cashCents: 10_000_000,
+        asOfMs: clock.now(),
+      },
+      quote: latestQuote,
+      position: null,
+      brokerOrders: [],
+      lockingLocalOrders: [],
+      dailyOpenNotionalUsedCents: 0,
+      nowMs: clock.now(),
+    });
+    expect(evalRes.allowed).toBe(false);
+    expect(evalRes.quoteAgeMs).toBe(35_100);
+    expect(evalRes.checks.some((c) => c.code === 'QUOTE_FROZEN' && !c.allowed)).toBe(true);
+  });
+
+  it('POST /api/v1/quotes/warm during EXTENDED_CURB at age=2000ms uses 1-RTT refreshOvernightIndexOptionMarks (0 get_option_quotes) and broadcasts QUOTE_DELTA', async () => {
+    // Thu 2026-12-17 23:33:25 ET (live Cboe GTH overnight EXTENDED_CURB)
+    const gthNowMs = Date.UTC(2026, 11, 18, 4, 33, 25);
+    const routeClock = new FakeClock(gthNowMs);
+    const tokenStore = new InMemoryTokenStore();
+    const oauthManager = new OAuthManager({
+      mcpUrl: 'https://agent.robinhood.com/mcp/trading',
+      redirectUri: 'http://127.0.0.1:41973/oauth/callback',
+      tokenStore,
+      clock: routeClock,
+    });
+    const rateGovernor = new RateGovernor({ clock: routeClock, totalRatePerSec: 100, totalBurst: 100 });
+    stopCallbacks.push(async () => rateGovernor.dispose());
+
+    const client = new OfficialRobinhoodMcpClient({
+      mcpUrl: 'https://agent.robinhood.com/mcp/trading',
+      oauthManager,
+      rateGovernor,
+      clock: routeClock,
+    });
+    const internal = client as unknown as {
+      availableToolNames: Set<string>;
+      toolSchemasByName: Map<string, Record<string, unknown>>;
+      client: object;
+      transportState: string;
+      callToolRaw: (toolName: string, args: Record<string, unknown>, opts: unknown) => Promise<unknown>;
+    };
+    internal.client = {};
+    internal.transportState = 'READY';
+    internal.availableToolNames.add('get_option_quotes');
+    internal.toolSchemasByName.set('get_option_quotes', { instrument_ids: { type: 'array' } });
+    internal.availableToolNames.add('get_option_historicals');
+    internal.toolSchemasByName.set('get_option_historicals', {
+      instrument_ids: { type: 'array' },
+      start_time: { type: 'string' },
+      end_time: { type: 'string' },
+      interval: { type: 'string' },
+      bounds: { type: 'string' },
+    });
+
+    const optId = 'opt-xsp-728p-warm-gth';
+    const toolCalls: string[] = [];
+    internal.callToolRaw = async (toolName) => {
+      toolCalls.push(toolName);
+      if (toolName === 'get_option_historicals') {
+        return {
+          data: {
+            results: [
+              {
+                instrument_id: optId,
+                symbol: 'XSP',
+                interval: '15second',
+                bounds: '24_5',
+                bars: [{ begins_at: '2026-12-18T04:33:15Z', close_price: '0.720000', session: 'overnight' }],
+              },
+            ],
+          },
+        };
+      }
+      throw new Error(`Unexpected tool ${toolName}`);
+    };
+
+    const existingQuote = {
+      optionId: optId,
+      chainId: 'chain-xsp',
+      symbol: 'XSP',
+      expirationDate: '2026-12-18',
+      strikeSubCents: 7_280_000,
+      optionType: 'put' as const,
+      multiplier: 100,
+      minTicks: { belowTickSubCents: 100, aboveTickSubCents: 500, cutoffPriceSubCents: 30_000 },
+      settleOnOpen: false,
+      bidSubCents: 0,
+      askSubCents: 0,
+      markSubCents: 6_800,
+      lastTradeSubCents: 6_800,
+      bidSize: null,
+      askSize: null,
+      highFillRateBuySubCents: null,
+      highFillRateSellSubCents: null,
+      quoteAsOfMs: gthNowMs - 2_000, // age = 2,000ms (> 1,500ms cooldown, < old 4,500ms cooldown!)
+      quoteUpdatedAtMs: Date.parse('2026-12-18T04:33:00Z'),
+      overnightMarkOnly: true,
+    };
+
+    const quoteCache = new Map([[optId, existingQuote]]);
+    let activeChain = {
+      symbol: 'XSP',
+      expirationDate: '2026-12-18',
+      expirations: ['2026-12-18'],
+      underlyingPriceSubCents: 7_280_000,
+      asOfMs: gthNowMs - 2_000,
+      strikes: [{ strikeSubCents: 7_280_000, call: null, put: existingQuote }],
+    };
+    const broadcastQuoteDeltaSpy = vi.fn();
+
+    const routeApp = Fastify({ logger: false });
+    stopCallbacks.push(async () => routeApp.close());
+    registerMarketDataRoutes(routeApp, {
+      mcpClient: client,
+      clock: routeClock,
+      isSimServer: false,
+      ignoreMarketClosed: false,
+      validSymbolRe: /^[A-Z0-9.\-^]{1,12}$/,
+      safeOptionIdRe: /^[A-Za-z0-9._:-]{1,96}$/,
+      l2BookTtlMs: 5_000,
+      optionCandlesTtlMs: 30_000,
+      maxConcurrentQuoteWarms: 4,
+      chartCandlesCache: new Map(),
+      chartCandlesInFlight: new Map(),
+      underlyingQuotesCache: new Map(),
+      underlyingQuoteAsOfCache: new Map(),
+      equityQuoteCache: new Map(),
+      priceBookCache: new Map(),
+      priceBookInFlight: new Map(),
+      optionCandlesCache: new Map(),
+      optionCandlesInFlight: new Map(),
+      quoteCache,
+      instrumentCache: new Map(),
+      quoteWarmInFlight: new Map(),
+      getSelectedChainSymbol: () => 'XSP',
+      getSelectedStrikeRadius: () => 20,
+      getChartCacheEpoch: () => 1,
+      getEnrichmentEpoch: () => 1,
+      getAuthSessionEpoch: () => 1,
+      getIsClosing: () => false,
+      getFocusedOptionId: () => null,
+      setFocusedOptionId: () => undefined,
+      getFocusedOptionIds: () => [],
+      setFocusedOptionIds: () => undefined,
+      getOptionPositions: () => [],
+      setOptionPositions: () => undefined,
+      getActiveChain: () => activeChain,
+      setActiveChain: (next) => {
+        activeChain = next;
+      },
+      loadChain: async () => null,
+      setChartCandlesCacheEntry: () => undefined,
+      setPriceBookCacheEntry: () => undefined,
+      setOptionCandlesCacheEntry: () => undefined,
+      upsertQuoteRaceSafe: (q) => {
+        quoteCache.set(q.optionId, q);
+        return q;
+      },
+      mergeQuotesIntoOptionPositions: (p) => p,
+      broadcastSnapshot: () => undefined,
+      broadcastQuoteDelta: broadcastQuoteDeltaSpy,
+      sendDomainError: (reply, err) =>
+        reply.code(502).send({ error: err instanceof Error ? err.message : String(err) }),
+    });
+    await routeApp.ready();
+
+    const warmRes = await routeApp.inject({
+      method: 'POST',
+      url: '/api/v1/quotes/warm',
+      payload: { optionId: optId, source: 'intent' },
+    });
+    expect(warmRes.statusCode).toBe(200);
+    const body = warmRes.json() as { ok: boolean; quote: { markSubCents: number; overnightMarkOnly?: boolean } };
+    expect(body.ok).toBe(true);
+    expect(body.quote.markSubCents).toBe(7_200);
+    expect(body.quote.overnightMarkOnly).toBe(true);
+    expect(toolCalls).toEqual(['get_option_historicals']);
+    expect(broadcastQuoteDeltaSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        optionIds: [optId],
+        touchedChain: true,
+      }),
+    );
   });
 });

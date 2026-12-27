@@ -23,6 +23,10 @@ import {
   type RiskPolicy,
   type TransportState,
 } from '@better-robinhood/shared';
+import {
+  evaluateCommonGuardPreamble,
+  evaluateQuoteFreshnessAndCrossed,
+} from './guardrailHelpers.js';
 
 export interface EquityQuoteSnapshot {
   symbol: string;
@@ -193,49 +197,17 @@ export function evaluateEquityOrderGuards(input: EvaluateEquityOrderGuardsInput)
     });
   }
 
-  // 1. Trading mode
-  if (policy.mode !== 'LIVE') {
-    checks.push({
-      allowed: false,
-      code: GUARD_CHECK_CODES.READ_ONLY_MODE,
-      severity: 'BLOCK',
-      message: 'Cockpit is in READ-ONLY mode. Switch to LIVE to place share orders.',
-    });
-  }
-
-  // 2. Transport health
-  if (transportState === 'SCHEMA_MISMATCH') {
-    checks.push({
-      allowed: false,
-      code: GUARD_CHECK_CODES.SCHEMA_MISMATCH,
-      severity: 'BLOCK',
-      message: 'MCP schema mismatch detected. Order placement is locked until verified.',
-    });
-  } else if (transportState !== 'READY') {
-    checks.push({
-      allowed: false,
-      code: GUARD_CHECK_CODES.TRANSPORT_NOT_READY,
-      severity: 'BLOCK',
-      message: `Broker transport is ${transportState}; must be READY to submit equity orders.`,
-    });
-  }
-
-  // 3. Account & Agentic check
-  if (!account) {
-    checks.push({
-      allowed: false,
-      code: GUARD_CHECK_CODES.ACCOUNT_NOT_FOUND,
-      severity: 'BLOCK',
-      message: `Account ${intent.accountNumber} not found in connected Robinhood accounts.`,
-    });
-  } else if (!account.agenticAllowed) {
-    checks.push({
-      allowed: false,
-      code: GUARD_CHECK_CODES.AGENTIC_TRADING_DISABLED,
-      severity: 'BLOCK',
-      message: `Account ${account.accountNumber} is read-only. Switch to your Agentic account to trade shares.`,
-    });
-  }
+  // 1-3. Shared live mode, transport/schema, and account/agentic gates
+  evaluateCommonGuardPreamble(
+    {
+      policy,
+      transportState,
+      account,
+      accountNumber: intent.accountNumber,
+      subject: 'equity',
+    },
+    checks,
+  );
 
   // 4. Per-symbol lock
   const activeLock = lockingLocalOrders.find(
@@ -332,36 +304,24 @@ export function evaluateEquityOrderGuards(input: EvaluateEquityOrderGuardsInput)
       message: `Live equity quote unavailable for ${symbol}.`,
     });
   } else {
-    quoteAgeMs = Math.max(0, nowMs - quote.quoteAsOfMs);
-    if (quoteAgeMs >= policy.frozenQuoteBlockMs) {
-      checks.push({
-        allowed: false,
-        code: GUARD_CHECK_CODES.QUOTE_FROZEN,
-        severity: 'BLOCK',
-        message: `${symbol} quote is FROZEN (${(quoteAgeMs / 1000).toFixed(1)}s old). Refresh before ordering.`,
-      });
-    } else if (quoteAgeMs >= policy.staleQuoteWarningMs) {
-      checks.push({
-        allowed: true,
-        code: GUARD_CHECK_CODES.QUOTE_STALE,
-        severity: 'WARN',
-        message: `${symbol} quote is stale (${(quoteAgeMs / 1000).toFixed(1)}s old).`,
-      });
-    }
+    const freshness = evaluateQuoteFreshnessAndCrossed(
+      {
+        quoteAsOfMs: quote.quoteAsOfMs,
+        bidSubCents: quote.bidSubCents,
+        askSubCents: quote.askSubCents,
+        nowMs,
+        policy,
+        label: `${symbol} quote`,
+      },
+      checks,
+    );
+    quoteAgeMs = freshness.quoteAgeMs;
 
     const bid = quote.bidSubCents > 0 ? quote.bidSubCents : quote.lastPriceSubCents;
     const ask = quote.askSubCents > 0 ? quote.askSubCents : quote.lastPriceSubCents;
     const last = quote.lastPriceSubCents > 0 ? quote.lastPriceSubCents : Math.round((bid + ask) / 2);
 
     if (quote.bidSubCents > 0 && quote.askSubCents > 0) {
-      if (quote.bidSubCents > quote.askSubCents) {
-        checks.push({
-          allowed: false,
-          code: GUARD_CHECK_CODES.CROSSED_QUOTE,
-          severity: 'BLOCK',
-          message: `Crossed ${symbol} NBBO (${formatSubCentsDisplay(quote.bidSubCents)} / ${formatSubCentsDisplay(quote.askSubCents)}).`,
-        });
-      }
       spreadBps = computeSpreadBps(quote.bidSubCents, quote.askSubCents);
       const eqSpreadThreshold = policy.equitySpreadWarningBps ?? 75;
       if (spreadBps > eqSpreadThreshold) {
@@ -517,8 +477,12 @@ export function evaluateEquityOrderGuards(input: EvaluateEquityOrderGuardsInput)
         replacingBrokerOrderId,
         intent.accountNumber,
       );
+      const combinedLocalClosingOrders: LocalOrderRecord[] = [
+        ...localClosingOrders,
+        ...lockingLocalOrders.filter((o) => o.side === 'sell'),
+      ];
       const unmatchedLocalSells = sumUnmatchedLocalEquitySellQty(
-        localClosingOrders,
+        combinedLocalClosingOrders,
         equityOrders,
         symbol,
         replacingBrokerOrderId,

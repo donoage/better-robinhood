@@ -565,4 +565,80 @@ describe('Shares (Equities) tick math, sessions & guardrails', () => {
     expect(isEquityBrokerOrderOpen({ ...baseNotionalOrder, state: 'filled' })).toBe(false);
     expect(isEquityBrokerOrderOpen({ ...baseNotionalOrder, state: 'cancelled' })).toBe(false);
   });
+
+  it('merges lockingLocalOrders sell orders into unmatched local close accounting to prevent over-selling', () => {
+    const pos: EquityPosition = {
+      accountNumber: 'RH-AG-4821',
+      symbol: 'AAPL',
+      quantity: 100,
+      availableQty: 100,
+      workingCloseQty: 0,
+      collateralHeldQty: 0,
+      averageCostPerShareSubCents: 190_0000,
+      lastPriceSubCents: 200_0000,
+      bidSubCents: 199_9900,
+      askSubCents: 200_0100,
+      marketValueCents: 20_000_00,
+      unrealizedPnlCents: 1_000_00,
+      unrealizedPnlPct: 5.26,
+      tradable: true,
+    };
+    const res = evaluateEquityOrderGuards({
+      intent: {
+        accountNumber: 'RH-AG-4821',
+        symbol: 'AAPL',
+        side: 'sell',
+        orderType: 'limit',
+        quantity: 60,
+        limitPriceSubCents: 200_0000,
+        timeInForce: 'gfd',
+        marketHours: 'regular_hours',
+        skipBrokerReview: true,
+        ackWideSpread: false,
+        ackCollarOverride: false,
+      },
+      policy: { ...DEFAULT_RISK_POLICY, mode: 'LIVE' },
+      transportState: 'READY',
+      account: BASE_ACCOUNT,
+      portfolio: BASE_PORTFOLIO,
+      quote: { symbol: 'AAPL', lastPriceSubCents: 200_0000, bidSubCents: 199_9900, askSubCents: 200_0100, quoteAsOfMs: RTH_NOW_MS },
+      position: pos,
+      equityOrders: [],
+      // Local in-flight sell in lockingLocalOrders (not passed via localClosingOrders)
+      lockingLocalOrders: [
+        {
+          id: 'loc-sell-lock-1',
+          refId: 'ref-sell-lock-1',
+          payloadHash: 'hash',
+          brokerOrderId: null,
+          parentOrderId: null,
+          sagaId: null,
+          accountNumber: 'RH-AG-4821',
+          assetClass: 'equity',
+          symbol: 'AAPL',
+          optionId: 'eq:AAPL',
+          contractLabel: 'AAPL 60sh',
+          action: 'STC',
+          orderType: 'limit',
+          side: 'sell',
+          positionEffect: 'close',
+          quantity: 60,
+          filledQuantity: 0,
+          limitPriceSubCents: 200_0000,
+          timeInForce: 'gfd',
+          multiplier: 1,
+          state: 'SUBMITTING',
+          rejectReason: null,
+          createdAtMs: RTH_NOW_MS,
+          updatedAtMs: RTH_NOW_MS,
+        },
+      ],
+      localClosingOrders: [],
+      dailyOpenNotionalUsedCents: 0,
+      nowMs: RTH_NOW_MS,
+      hasPlaceEquityOrder: true,
+    });
+    expect(res.allowed).toBe(false);
+    expect(res.checks.some((c) => c.code === GUARD_CHECK_CODES.EXCEEDS_AVAILABLE_SHARES)).toBe(true);
+  });
 });

@@ -2,6 +2,13 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.34] — 2026-12-27
+
+- **Full-Hydration `BootSplash` Readiness Gate:**
+  - Introduce a pure 4-stage `bootReadiness` state machine (`bootReadiness.ts`) that keeps `BootSplash` active until the local engine, Robinhood MCP connection, accounts/portfolio hydration, active option chain, live WebSocket stream, and initial Desk charts finish hydrating.
+  - Report initial chart readiness from `MultiChartGrid` into `App.tsx` and `BootSplash` so the splash screen transitions cleanly once core trading surfaces are populated.
+  - Add a 20-second offline safety cap with an early-entry hint, yield immediately when `AUTH_REQUIRED` is signaled, and preserve Playwright and `prefers-reduced-motion` splash bypasses.
+
 ## [0.2.33] — 2026-12-27
 
 - **Order Normalization, Equity Flatten Parity & Popover UX Hardening:**

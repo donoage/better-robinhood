@@ -74,6 +74,8 @@ export interface MultiChartGridProps {
   rateLimitedUntilMs?: number | null;
   serverPreferences?: Record<string, unknown> | null;
   onPersistPreference?: (patch: Record<string, unknown>) => void;
+  /** Called once after the initial non-aborted candle batch settles (success or error) */
+  onInitialReady?: () => void;
 }
 
 const WALL_STORAGE_KEY = 'rh_cockpit_multichart_prefs_v1';
@@ -336,7 +338,13 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
     rateLimitedUntilMs = null,
     serverPreferences,
     onPersistPreference,
+    onInitialReady,
   }) => {
+    const initialReadyFiredRef = useRef<boolean>(false);
+    const onInitialReadyRef = useRef(onInitialReady);
+    onInitialReadyRef.current = onInitialReady;
+    const transportStateRef = useRef(transportState);
+    transportStateRef.current = transportState;
     const activeUpper = resolveIndexQuoteSymbol(activeChainSymbol) || 'SPY';
     const isPaper = useIsPaperTheme();
     const privacyMode = usePrivacyMode();
@@ -906,11 +914,13 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
 
       setIsFetching(true);
       setFetchError(null);
+      let receivedBars = false;
       try {
         const res = await cockpitApi.getChartCandles(syms, interval, bounds, controller.signal);
         if (controller.signal.aborted) return;
         lastFetchMsRef.current = Date.now();
         if (res && res.charts) {
+          receivedBars = Object.values(res.charts).some((data) => data.bars.length > 0);
           setCandlesByKey((prev) => {
             const next: Record<string, SymbolCandles> = { ...prev };
             for (const [sym, data] of Object.entries(res.charts)) {
@@ -942,6 +952,10 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
       } finally {
         if (!controller.signal.aborted) {
           setIsFetching(false);
+          if (!initialReadyFiredRef.current && (receivedBars || transportStateRef.current === 'READY')) {
+            initialReadyFiredRef.current = true;
+            onInitialReadyRef.current?.();
+          }
         }
       }
     }, [isAuthenticated, visibleSymbolsKey, interval, bounds]);

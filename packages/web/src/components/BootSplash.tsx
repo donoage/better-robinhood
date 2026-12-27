@@ -1,10 +1,12 @@
 import React, { useEffect, useId, useState } from 'react';
+import type { BootReadiness } from '../lib/bootReadiness';
+
+export const BOOT_SPLASH_HARD_CAP_MS = 20_000;
+const BOOT_SPLASH_SKIP_HINT_DELAY_MS = 4_000;
 
 export interface BootSplashProps {
-  /** True once the local session is bootstrapped and initial cockpit snapshot has arrived */
-  ready: boolean;
-  /** Live MCP transport state label for boot telemetry pill */
-  transportState?: string | null;
+  /** Real background hydration readiness computed by computeBootReadiness() */
+  readiness: BootReadiness;
 }
 
 const CANDLES = [
@@ -34,11 +36,11 @@ function shouldBypassSplash(): boolean {
  * Cinema-grade "Emerald Ignition" startup overlay shown once per page boot while
  * the local engine & Robinhood MCP telemetry hydrate, then dissolves smoothly into the cockpit.
  */
-export const BootSplash: React.FC<BootSplashProps> = ({ ready, transportState }) => {
+export const BootSplash: React.FC<BootSplashProps> = ({ readiness }) => {
   const uid = useId();
   const [bypassed] = useState<boolean>(() => shouldBypassSplash());
   const [minShowcaseDone, setMinShowcaseDone] = useState<boolean>(() => shouldBypassSplash());
-  const [stageIdx, setStageIdx] = useState<number>(0);
+  const [showSkipHint, setShowSkipHint] = useState<boolean>(false);
   const [exiting, setExiting] = useState<boolean>(false);
   const [unmounted, setUnmounted] = useState<boolean>(() => shouldBypassSplash());
 
@@ -55,33 +57,30 @@ export const BootSplash: React.FC<BootSplashProps> = ({ ready, transportState })
       // ignore storage restrictions
     }
     if (isDesktop || isRepeatReload) {
-      // Electron already showed the native splash; don't add an artificial showcase lockout
+      // Electron already showed the native splash; don't add an artificial showcase lockout once data is ready
       setMinShowcaseDone(true);
     }
-    const t1 = window.setTimeout(() => setStageIdx(1), isDesktop || isRepeatReload ? 100 : 220);
-    const t2 = window.setTimeout(() => setStageIdx(2), isDesktop || isRepeatReload ? 200 : 480);
     const tMin = window.setTimeout(() => setMinShowcaseDone(true), isDesktop || isRepeatReload ? 0 : 280);
-    // Hard safety cap so even an offline/auth-required launch never traps the user on the splash
-    const tMax = window.setTimeout(() => setExiting(true), 2400);
+    const tHint = window.setTimeout(() => setShowSkipHint(true), BOOT_SPLASH_SKIP_HINT_DELAY_MS);
+    // Long safety cap so an offline/degraded backend never permanently traps the user
+    const tMax = window.setTimeout(() => setExiting(true), BOOT_SPLASH_HARD_CAP_MS);
     return () => {
-      window.clearTimeout(t1);
-      window.clearTimeout(t2);
       window.clearTimeout(tMin);
+      window.clearTimeout(tHint);
       window.clearTimeout(tMax);
     };
   }, [bypassed]);
 
   useEffect(() => {
     if (bypassed || exiting) return;
-    if (ready && minShowcaseDone) {
-      setStageIdx(2);
+    if (readiness.ready && (minShowcaseDone || readiness.needsBrokerAuth)) {
       setExiting(true);
     }
-  }, [bypassed, exiting, ready, minShowcaseDone]);
+  }, [bypassed, exiting, readiness.ready, readiness.needsBrokerAuth, minShowcaseDone]);
 
   useEffect(() => {
     if (!exiting) return;
-    const t = window.setTimeout(() => setUnmounted(true), 220);
+    const t = window.setTimeout(() => setUnmounted(true), 420);
     return () => window.clearTimeout(t);
   }, [exiting]);
 
@@ -98,12 +97,8 @@ export const BootSplash: React.FC<BootSplashProps> = ({ ready, transportState })
 
   if (unmounted) return null;
 
-  const progressPct = exiting ? 100 : ready ? 92 : stageIdx === 0 ? 34 : stageIdx === 1 ? 68 : 88;
-  const stages = [
-    { num: '01', label: 'LOCAL ENGINE', done: stageIdx >= 1 || ready },
-    { num: '02', label: 'ROBINHOOD MCP', done: stageIdx >= 2 || transportState === 'READY' },
-    { num: '03', label: 'LIVE TELEMETRY', done: ready && minShowcaseDone },
-  ];
+  const progressPct = exiting ? 100 : readiness.progressPct;
+  const stages = readiness.stages;
 
   return (
     <div
@@ -286,8 +281,12 @@ export const BootSplash: React.FC<BootSplashProps> = ({ ready, transportState })
         />
       </div>
 
-      {/* 3-Stage Live Telemetry Pills */}
-      <div className="mt-4 flex items-center gap-3 font-mono-num text-[10px] tracking-[0.12em]">
+      {/* Live Hydration Status + 4-Stage Telemetry Pills */}
+      <div className="mt-3 text-[11px] font-mono-num tracking-[0.06em] text-[#9BA1AE]">
+        {readiness.statusText}
+      </div>
+
+      <div className="mt-3 flex flex-wrap items-center justify-center gap-2.5 px-4 font-mono-num text-[10px] tracking-[0.12em]">
         {stages.map((s) => (
           <div
             key={s.num}
@@ -309,6 +308,12 @@ export const BootSplash: React.FC<BootSplashProps> = ({ ready, transportState })
           </div>
         ))}
       </div>
+
+      {showSkipHint && !exiting && (
+        <div className="mt-4 text-[10px] font-mono-num tracking-[0.14em] uppercase text-[#646D7A]">
+          Click or press Esc to enter early
+        </div>
+      )}
     </div>
   );
 };

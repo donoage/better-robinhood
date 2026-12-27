@@ -23,6 +23,7 @@ import {
 import { AlertTriangle, RefreshCw, X } from 'lucide-react';
 import { BetterRobinhoodMark } from './components/BrandMark';
 import { BootSplash } from './components/BootSplash';
+import { computeBootReadiness } from './lib/bootReadiness';
 import { ApiError, cockpitApi } from './api/client';
 import {
   decideChainLoadFailureAction,
@@ -286,6 +287,8 @@ export const App: React.FC = () => {
   const [authState, setAuthState] = useState<'loading' | 'authenticated' | 'unauthorized'>('loading');
   const [authError, setAuthError] = useState<string | null>(null);
   const [snapshot, setSnapshot] = useState<CockpitSnapshot | null>(null);
+  const [initialChartReady, setInitialChartReady] = useState(false);
+  const handleInitialChartReady = useCallback(() => setInitialChartReady(true), []);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isChainLoading, setIsChainLoading] = useState(false);
   const isChainLoadingRef = useRef<boolean>(isChainLoading);
@@ -3176,6 +3179,18 @@ export const App: React.FC = () => {
     return fromPulse ?? 0;
   }, [snapshot?.activeChain, snapshot?.underlyingQuotes, snapshot?.marketPulse, equityTicketSymbol, equityTicketPosition]);
 
+  const bootReadiness = useMemo(
+    () =>
+      computeBootReadiness({
+        authState,
+        snapshot,
+        wsStatus,
+        workspaceView,
+        initialChartReady,
+      }),
+    [authState, snapshot, wsStatus, workspaceView, initialChartReady],
+  );
+
   /* ==================== Unauthorized Local Bootstrap Gate ==================== */
 
   if (authState === 'unauthorized') {
@@ -3259,14 +3274,7 @@ export const App: React.FC = () => {
 
   return (
     <PrivacyModeProvider value={privacyMode}>
-    <BootSplash
-      ready={
-        authState === 'authenticated' &&
-        snapshot !== null &&
-        (snapshot.transportState === 'READY' || snapshot.transportState === 'AUTH_REQUIRED')
-      }
-      transportState={snapshot?.transportState ?? null}
-    />
+    <BootSplash readiness={bootReadiness} />
     <div className="relative h-full w-full flex flex-col overflow-hidden bg-[#111214]">
       {/* Compact SIM Telemetry Strip */}
       {isSim && (
@@ -3655,6 +3663,7 @@ export const App: React.FC = () => {
                         onPickChartTrigger={handlePickChartTrigger}
                         serverPreferences={serverPreferences}
                         onPersistPreference={persistPreferences}
+                        onInitialReady={handleInitialChartReady}
                       />
                     </Suspense>
                   </LazyBladeErrorBoundary>

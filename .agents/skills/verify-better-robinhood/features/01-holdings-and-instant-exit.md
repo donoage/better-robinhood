@@ -1,7 +1,7 @@
 # Feature 01 — Live Holdings, Account Switch & Instant Exit / Cancel All
 
 ## How to reach it
-- UI: Open `$BASE_URL` in Chromium; the right-hand Holdings & Orders pane displays the active Agentic account (`RH-AG-4821`) with 4 seeded option positions and working orders.
+- UI: Open `$BASE_URL` in Chromium; the center Holdings & Orders pane (below the Hero Chart in `packages/web/src/App.tsx:3474,3681,3743`) displays the active Agentic account (`RH-AG-4821`) with 4 seeded option positions and working orders.
 - API: `GET /api/v1/snapshot`, `PATCH /api/v1/policy`, `POST /api/v1/account/select`, `POST /api/v1/orders/flatten`, `POST /api/v1/orders/cancel-all`.
 
 ## How to drive it
@@ -19,3 +19,4 @@
 ## Known gotchas
 - Default `policy.mode` is `READ_ONLY`; mutating orders fail with `422` (`READ_ONLY_MODE`) until `LIVE` is explicitly enabled.
 - High-risk UI exit controls (`Snap BID/ASK`, short `Flat`) require press-and-hold (`220ms`); `Flatten All` requires a `300ms` hold that opens `FlattenAllModal` to review and confirm closing all tradable options and stocks.
+- Frontend option-flatten and execution-boundary guards live in `packages/web/src/lib/executionGuards.ts` (`getOptionFlattenGuard`, `getExecutionBoundaryBlock`, covered by `packages/web/src/lib/executionGuards.test.ts`); MCP position/order payload normalization lives in `packages/server/src/mcp/mcpNormalizers.ts` (`packages/server/src/mcp/mcpNormalizers.test.ts`).

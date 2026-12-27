@@ -27,3 +27,6 @@
 ## Known gotchas
 - `POST /api/v1/orders/cancel-all` cancels both open option orders and open equity orders on the active account.
 - Extended-hours / overnight equity trading enforces limit-only and session guardrails covered in `packages/server/src/execution/equityGuardrails.test.ts`.
+- `EquityTicket` displays an inline `FROZEN` banner (`data-testid="equity-ticket-frozen-banner"`) when trading is frozen or blocked.
+- `handleFlattenEquityPosition` routes through `getExecutionBoundaryBlock` and handles `alreadyFlat` responses cleanly.
+- `Flatten All` partitions options via `partitionFlattenAllOptions` to protect against stale overnight RTH quotes and covered-call collateral exposure.

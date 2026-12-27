@@ -1,7 +1,7 @@
 # Feature 03 — Underlying & Option-Mark Price Triggers & OCO Brackets
 
 ## How to reach it
-- UI: Open the Price Trigger popover from Holdings or Chart Pick; armed triggers appear on the Holdings row and on the chart price line.
+- UI: Open `PriceTriggerPopover` from Holdings or Chart Pick (dismissible via capture-phase `Escape`); armed triggers appear on the Holdings row and on the chart price line.
 - API: `POST /api/v1/triggers`, `GET /api/v1/triggers`, `PATCH /api/v1/triggers/:id`, `DELETE /api/v1/triggers/:id`.
 
 ## How to drive it
@@ -20,4 +20,4 @@
 - `MAX_ARMED_TRIGGERS_PER_ACCOUNT` is capped at `50`.
 - `POST /api/v1/triggers` also supports equity triggers (`assetClass: "equity"` or `optionId: "eq:<SYMBOL>"`).
 - Omit `Content-Type: application/json` on bodyless `DELETE /api/v1/triggers/:id?cancelGroup=1` requests (Fastify rejects an empty JSON body with HTTP `400`).
-- Trigger single-fire atomicity is also covered deterministically in `packages/server/src/execution/triggerEngine.test.ts`.
+- Trigger single-fire atomicity, Wave 2 crossed-quote guards, and equity entry spread/collar guards are covered deterministically in `packages/server/src/execution/triggerEngine.test.ts`.

@@ -2,7 +2,8 @@
 
 ## How to reach it
 - BFF security hooks: `packages/server/src/api/createApp.ts` + `packages/server/src/api/loopbackSecurity.ts` (`Host`, `Origin`, `Sec-Fetch-Site`, HttpOnly cookie, `X-CSRF-Token`).
-- Desktop shell guards & lifecycle: `packages/desktop/src/security.ts` (`isAllowedExternalUrl`, `isLocalAppUrl`, `parseReadyIpcLine`, `resolvePlatformUpdateSlug`) and `packages/desktop/src/lifecycle.ts` (child-process cleanup & timer lifecycle guards).
+- Desktop shell guards & lifecycle: `packages/desktop/src/security.ts` (`isAllowedExternalUrl`, `isLocalAppUrl`, `parseReadyIpcLine`, `resolvePlatformUpdateSlug`) and `packages/desktop/src/lifecycle.ts` (child-process cleanup, timer lifecycle guards, and single-use `bootstrapUrl` via `createWindowUrlResolver`).
+- Preferences persistence resilience: `GET /api/v1/preferences` and `PATCH /api/v1/preferences` (`packages/server/src/api/routes/preferencesRoutes.ts`) fall back to SQLite when Postgres writes fail.
 
 ## How to drive it
 1. Run security & fault-injection suites:
@@ -11,6 +12,7 @@
    npx vitest run \
      packages/desktop/src/security.test.ts \
      packages/desktop/src/lifecycle.test.ts \
+     packages/server/src/api/routes/preferencesRoutes.test.ts \
      packages/server/src/server.test.ts \
      tests/integration/fault-injection.test.ts
    ```
@@ -26,3 +28,5 @@
 ## Known gotchas
 - `packages/server/src/index.ts` uses `/[/\\]index\.(ts|js)$/` so direct startup works on both macOS/Linux (`/`) and Windows (`\`).
 - Electron passes OS `safeStorage` master keys to the BFF child via single-line JSON on stdin (`RH_SAFE_STORAGE_MASTER_KEY_STDIN=1`) rather than environment variables.
+- `createWindowUrlResolver` in `packages/desktop/src/lifecycle.ts` (covered by `packages/desktop/src/lifecycle.test.ts`) ensures `bootstrapUrl` is single-use so subsequent window opens/reloads do not replay bootstrap credentials.
+- `GET/PATCH /api/v1/preferences` falls back to SQLite when Postgres writes fail (covered by `packages/server/src/api/routes/preferencesRoutes.test.ts`).

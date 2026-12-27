@@ -461,12 +461,18 @@ Better Robinhood handles local-first execution. Pair it with our companion marke
 <table>
   <tr>
     <td width="50%" valign="top">
+      <a href="https://bigearnings.ai/?utm_source=better-robinhood&amp;utm_medium=readme">
+        <img src="docs/assets/companion-bigearnings.png" alt="BigEarnings — Live earnings transcripts, Growth Trajectory Score, EPS surprises, and post-earnings drift" width="100%" />
+      </a>
       <h4><a href="https://bigearnings.ai/?utm_source=better-robinhood&amp;utm_medium=readme">BigEarnings</a> &nbsp;<sub><code>bigearnings.ai</code></sub></h4>
       <p><strong>Live earnings transcripts, EPS surprises &amp; analyst estimates.</strong></p>
       <p>Track earnings catalysts, real-time call transcripts, guidance, dark pool signals, and institutional ownership shifts in one dashboard before sizing your options trades.</p>
       <p><a href="https://bigearnings.ai/?utm_source=better-robinhood&amp;utm_medium=readme"><strong>Explore BigEarnings &rarr;</strong></a></p>
     </td>
     <td width="50%" valign="top">
+      <a href="https://bigtape.app/?utm_source=better-robinhood&amp;utm_medium=readme">
+        <img src="docs/assets/companion-bigtape.png" alt="BigTape — Dark pool prints, lit block trades, and ranked institutional levels since 2016" width="100%" />
+      </a>
       <h4><a href="https://bigtape.app/?utm_source=better-robinhood&amp;utm_medium=readme">BigTape</a> &nbsp;<sub><code>bigtape.app</code></sub></h4>
       <p><strong>Dark pool prints &amp; institutional block flow, ranked since 2016.</strong></p>
       <p>Spot unusually large lit and dark-pool block trades on one chart — each ranked against that ticker's own history since 2016 — alongside your live Active Trader DOM.</p>

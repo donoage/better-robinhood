@@ -2,6 +2,10 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.37] — 2026-12-27
+
+- **Packaging Fix:** Remove accidental root `node_modules` symlink from `v0.2.36` so clean builds and desktop releases succeed.
+
 ## [0.2.36] — 2026-12-27
 
 - **Arc UI Foundation, Warm Paper Parity & Desktop Splash Polish:**

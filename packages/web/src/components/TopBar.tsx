@@ -61,6 +61,7 @@ import {
 import { TickerLogo } from './TickerLogo';
 import type { HotkeyOverrides } from '../lib/hotkeyConfig';
 import type { WorkspaceLayoutSnapshot, WorkspacePreset } from '../lib/workspacePresets';
+import { COMPANION_TOOLS } from '../lib/companionTools';
 
 const createLazyRiskSettingsPopover = () =>
   React.lazy(() =>
@@ -1418,7 +1419,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                 role="dialog"
                 aria-modal="true"
                 aria-label="System status and tools"
-                className="animate-mode-pop absolute right-0 top-[38px] z-50 w-[356px] max-w-[calc(100vw-1.5rem)] rounded-[6px] cockpit-elevated border border-white/[0.08] shadow-2xl p-3 text-xs space-y-2.5"
+                className="animate-mode-pop cockpit-scroll absolute right-0 top-[38px] z-50 w-[356px] max-w-[calc(100vw-1.5rem)] max-h-[calc(100vh-56px)] overflow-y-auto rounded-[6px] cockpit-elevated border border-white/[0.08] shadow-2xl p-3 text-xs space-y-2.5"
               >
                 {/* Transport & Telemetry Header */}
                 <div className="rounded-[6px] bg-[#181A1E] border border-white/[0.075] p-2.5 space-y-2">
@@ -1816,6 +1817,37 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                       {copiedDiag ? 'Copied!' : 'JSON'}
                     </span>
                   </button>
+
+                  {/* Companion Trading Tools */}
+                  <div className="pt-2 mt-1.5 border-t border-white/[0.075] space-y-1">
+                    <div className="px-2.5 pb-0.5 text-2xs uppercase tracking-wider font-semibold text-[#7A8190]">
+                      Companion Tools
+                    </div>
+                    {COMPANION_TOOLS.map((tool) => (
+                      <a
+                        key={tool.id}
+                        href={tool.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        data-testid={`companion-tool-${tool.id}`}
+                        onClick={() => setOpenMenu(null)}
+                        className="w-full px-2.5 py-2 rounded-[6px] hover:bg-white/[0.06] text-[#F4F5F7] flex items-center justify-between gap-2 transition-colors"
+                      >
+                        <span className="min-w-0">
+                          <span className="flex items-center gap-1.5">
+                            <span className="font-semibold text-[#F4F5F7]">{tool.name}</span>
+                            <span className="font-mono-num text-2xs text-[#26A69A]">
+                              {tool.domain}
+                            </span>
+                          </span>
+                          <span className="block text-compact text-[#7A8190] truncate">
+                            {tool.tagline}
+                          </span>
+                        </span>
+                        <ExternalLink className="w-3.5 h-3.5 text-[#7A8190] shrink-0" />
+                      </a>
+                    ))}
+                  </div>
                 </div>
               </div>
             )}

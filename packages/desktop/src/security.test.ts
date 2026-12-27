@@ -13,16 +13,31 @@ import {
   sanitizeChildEnv,
 } from './security.js';
 import { TRAY_ICON_1X_PNG_B64, TRAY_ICON_2X_PNG_B64 } from './trayIcon.js';
+import { COMPANION_TOOLS } from '../../web/src/lib/companionTools.js';
 
 describe('Desktop shell security guards', () => {
-  it('strictly allowlists HTTPS external URLs for Robinhood OAuth and GitHub only', () => {
+  it('strictly allowlists HTTPS external URLs for Robinhood OAuth, GitHub, and companion tools only', () => {
     expect(isAllowedExternalUrl('https://robinhood.com/oauth?client_id=abc')).toBe(true);
     expect(isAllowedExternalUrl('https://www.robinhood.com/login')).toBe(true);
     expect(isAllowedExternalUrl('https://github.com/donoage/better-robinhood/releases')).toBe(true);
+    expect(
+      isAllowedExternalUrl('https://bigearnings.ai/?utm_source=better-robinhood&utm_medium=app'),
+    ).toBe(true);
+    expect(
+      isAllowedExternalUrl('https://bigtape.app/?utm_source=better-robinhood&utm_medium=app'),
+    ).toBe(true);
+    // Keep desktop external-URL allowlist aligned with every web companion tool entry
+    for (const tool of COMPANION_TOOLS) {
+      expect(isAllowedExternalUrl(tool.url)).toBe(true);
+    }
 
-    // Rejects Discord, HTTP downgrade, arbitrary hosts, file/javascript schemes
+    // Rejects Discord, HTTP downgrade, arbitrary hosts, subdomains, file/javascript schemes
     expect(isAllowedExternalUrl('https://discord.com/oauth2/authorize?state=1')).toBe(false);
     expect(isAllowedExternalUrl('http://robinhood.com/oauth')).toBe(false);
+    expect(isAllowedExternalUrl('http://bigearnings.ai/')).toBe(false);
+    expect(isAllowedExternalUrl('http://bigtape.app/')).toBe(false);
+    expect(isAllowedExternalUrl('https://evil.bigearnings.ai/')).toBe(false);
+    expect(isAllowedExternalUrl('https://bigtape.app.evil.com/')).toBe(false);
     expect(isAllowedExternalUrl('https://evil.example.com/phish')).toBe(false);
     expect(isAllowedExternalUrl('file:///etc/passwd')).toBe(false);
     expect(isAllowedExternalUrl('javascript:alert(1)')).toBe(false);

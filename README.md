@@ -64,6 +64,7 @@
   <a href="#architecture"><strong>Architecture</strong></a> &nbsp;·&nbsp;
   <a href="#faq"><strong>FAQ</strong></a> &nbsp;·&nbsp;
   <a href="#roadmap"><strong>Roadmap</strong></a> &nbsp;·&nbsp;
+  <a href="#companion-trading-tools"><strong>Companion Tools</strong></a> &nbsp;·&nbsp;
   <a href="#star-history"><strong>Star History</strong></a>
 </p>
 
@@ -453,6 +454,29 @@ Contributions, bug reports, and pull requests are welcome! Please read **[CONTRI
 
 ---
 
+## Companion Trading Tools
+
+Better Robinhood handles local-first execution. Pair it with our companion market intelligence tools built for active traders:
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h4><a href="https://bigearnings.ai/?utm_source=better-robinhood&amp;utm_medium=readme">BigEarnings</a> &nbsp;<sub><code>bigearnings.ai</code></sub></h4>
+      <p><strong>Live earnings transcripts, EPS surprises &amp; analyst estimates.</strong></p>
+      <p>Track earnings catalysts, real-time call transcripts, guidance, dark pool signals, and institutional ownership shifts in one dashboard before sizing your options trades.</p>
+      <p><a href="https://bigearnings.ai/?utm_source=better-robinhood&amp;utm_medium=readme"><strong>Explore BigEarnings &rarr;</strong></a></p>
+    </td>
+    <td width="50%" valign="top">
+      <h4><a href="https://bigtape.app/?utm_source=better-robinhood&amp;utm_medium=readme">BigTape</a> &nbsp;<sub><code>bigtape.app</code></sub></h4>
+      <p><strong>Dark pool prints &amp; institutional block flow, ranked since 2016.</strong></p>
+      <p>Spot unusually large lit and dark-pool block trades on one chart — each ranked against that ticker's own history since 2016 — alongside your live Active Trader DOM.</p>
+      <p><a href="https://bigtape.app/?utm_source=better-robinhood&amp;utm_medium=readme"><strong>Explore BigTape &rarr;</strong></a></p>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## Star History
 
 If Better Robinhood saves you a tick on your fills or makes your desk cleaner, consider dropping a star to support development and track releases!
@@ -474,5 +498,6 @@ If Better Robinhood saves you a tick on your fills or makes your desk cleaner, c
 Released under the [MIT License](LICENSE).
 
 <div align="center">
-  <sub>Built for traders who want local-first speed, transparent execution, and auditable code.</sub>
+  <sub>Built for traders who want local-first speed, transparent execution, and auditable code.</sub><br />
+  <sub>Companion tools: <a href="https://bigearnings.ai/?utm_source=better-robinhood&amp;utm_medium=readme_footer">BigEarnings</a> &middot; <a href="https://bigtape.app/?utm_source=better-robinhood&amp;utm_medium=readme_footer">BigTape</a></sub>
 </div>

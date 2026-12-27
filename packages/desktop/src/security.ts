@@ -59,6 +59,8 @@ const ALWAYS_ALLOWED_EXTERNAL_HOSTS = new Set([
   'robinhood.com',
   'www.robinhood.com',
   'github.com',
+  'bigearnings.ai',
+  'bigtape.app',
 ]);
 
 const STRIPPED_RUNTIME_ENV_KEYS = new Set([
@@ -111,7 +113,7 @@ export function sanitizeChildEnv(
 
 /**
  * Strictly validates external browser URLs launched from the Electron shell via shell.openExternal.
- * Allows only HTTPS URLs targeting Robinhood OAuth or GitHub.
+ * Allows only HTTPS URLs targeting Robinhood OAuth, GitHub, or official companion tools.
  */
 export function isAllowedExternalUrl(rawUrl: string): boolean {
   try {

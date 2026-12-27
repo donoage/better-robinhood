@@ -14,6 +14,7 @@ import {
   BookOpen,
   Briefcase,
   CornerDownLeft,
+  ExternalLink,
   Eye,
   EyeOff,
   Flame,
@@ -36,6 +37,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { ExecutionSafetyMode } from '../hooks/useHoldAction';
+import { COMPANION_TOOLS, matchesCompanionToolQuery } from '../lib/companionTools';
 import { PRIVACY_MASK_AMOUNT, PRIVACY_MASK_QTY } from '../state/privacyMode';
 import {
   formatExpNumeric,
@@ -119,7 +121,7 @@ const COMMAND_WORDS = new Set([
 
 const WORKING_ORDER_STATES = WORKING_ORDER_STATE_SET;
 
-type PaletteSection = 'Open Positions' | 'Tickers' | 'Workspaces' | 'Actions';
+type PaletteSection = 'Open Positions' | 'Tickers' | 'Workspaces' | 'Actions' | 'Companion Tools';
 
 interface PaletteItem {
   id: string;
@@ -828,6 +830,22 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     });
     const filteredWorkspaces = workspaceItems.filter(matchesQuery);
     const filteredActions = actionItems.filter(matchesQuery);
+    // Keep Companion Tools in a dedicated section matched by explicit word prefixes so
+    // valid ticker queries (e.g. UAL, NU, ALLY, BIG, POOL, EARN, FLOW) never lose Enter focus.
+    const filteredCompanions: PaletteItem[] = COMPANION_TOOLS.filter((tool) =>
+      matchesCompanionToolQuery(tool, tokens),
+    ).map((tool) => ({
+      id: `companion-${tool.id}`,
+      section: 'Companion Tools' as const,
+      label: `Open ${tool.name} (${tool.domain})`,
+      sublabel: tool.description,
+      icon: <ExternalLink className="w-4 h-4 text-[#26A69A]" />,
+      keywords: tool.keywords.join(' '),
+      run: () => {
+        onClose();
+        window.open(tool.url, '_blank', 'noopener,noreferrer');
+      },
+    }));
 
     // Rank any matching command/workspace prefix or keyword ABOVE custom fallback ticker
     // unless the user typed an exact known watchlist/held ticker symbol!
@@ -847,6 +865,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           { section: 'Actions', list: filteredActions },
           { section: 'Open Positions', list: filteredPositions },
           { section: 'Tickers', list: filteredTickers },
+          { section: 'Companion Tools', list: filteredCompanions },
         ]
       : tokens.length >= 2 && filteredPositions.length > 0
         ? [
@@ -854,12 +873,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
             { section: 'Tickers', list: filteredTickers },
             { section: 'Workspaces', list: filteredWorkspaces },
             { section: 'Actions', list: filteredActions },
+            { section: 'Companion Tools', list: filteredCompanions },
           ]
         : [
             { section: 'Tickers', list: filteredTickers },
             { section: 'Open Positions', list: filteredPositions },
             { section: 'Workspaces', list: filteredWorkspaces },
             { section: 'Actions', list: filteredActions },
+            { section: 'Companion Tools', list: filteredCompanions },
           ];
 
     const sections: Array<{

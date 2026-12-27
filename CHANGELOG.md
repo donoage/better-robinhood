@@ -2,6 +2,13 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.35] — 2026-12-27
+
+- **Companion Trading Tools Integration (`BigEarnings` & `BigTape`):**
+  - Add a **Companion Trading Tools** section, top navigation anchor, and footer links in `README.md` featuring **BigEarnings** (`bigearnings.ai`) and **BigTape** (`bigtape.app`).
+  - Add a **Companion Tools** section to the **Tools** dropdown (`TopBar.tsx`, with `cockpit-scroll` and viewport-bounded overflow) and a dedicated **Companion Tools** section in the Command Palette (`Cmd/Ctrl+K`, word-prefix matched after tickers so ticker queries never lose `Enter` focus), backed by `packages/web/src/lib/companionTools.ts`.
+  - Allowlist exact HTTPS origins `bigearnings.ai` and `bigtape.app` in `@better-robinhood/desktop` (`security.ts`), update `docs/architecture.md`, and add unit plus cross-package allowlist drift tests.
+
 ## [0.2.34] — 2026-12-27
 
 - **Full-Hydration `BootSplash` Readiness Gate:**

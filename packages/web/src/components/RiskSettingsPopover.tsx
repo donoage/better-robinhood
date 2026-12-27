@@ -213,7 +213,7 @@ export const RiskSettingsPopover: React.FC<RiskSettingsPopoverProps> = ({
       role="dialog"
       aria-modal="true"
       aria-label="Risk settings"
-      className="animate-mode-pop absolute right-0 top-[44px] z-50 w-[378px] max-w-[calc(100vw-1.5rem)] rounded-[6px] cockpit-elevated border border-white/[0.11] p-4 text-xs focus:outline-none"
+      className="arc-popover absolute right-0 top-[44px] z-50 w-[378px] max-w-[calc(100vw-1.5rem)] rounded-[8px] p-4 text-xs focus:outline-none"
       onClick={(e) => e.stopPropagation()}
     >
       <div className="flex items-center justify-between pb-3 mb-3 border-b border-white/[0.075]">
@@ -507,14 +507,14 @@ export const RiskSettingsPopover: React.FC<RiskSettingsPopoverProps> = ({
         <button
           type="button"
           onClick={onClose}
-          className="px-3 py-1.5 rounded-[4px] border border-white/[0.11] text-[#8F95A0] hover:bg-white/[0.06] hover:text-[#E8EAEE] transition-colors"
+          className="arc-pressable px-3 py-1.5 rounded-[4px] border border-white/[0.11] text-[#8F95A0] hover:bg-white/[0.06] hover:text-[#E8EAEE]"
         >
           Cancel
         </button>
         <button
           type="submit"
           disabled={saving || !parsedValidation.isValid}
-          className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-[4px] bg-[#26A69A] text-[#111214] hover:bg-[#33B8AB] font-display font-bold transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+          className="arc-pressable inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-[4px] bg-[#26A69A] text-[#111214] hover:bg-[#33B8AB] font-display font-bold disabled:opacity-45 disabled:cursor-not-allowed"
         >
           <Check className="w-3.5 h-3.5" />
           {saving ? 'Saving…' : 'Save Policy'}

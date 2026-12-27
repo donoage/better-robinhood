@@ -308,7 +308,7 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 arc-backdrop flex items-center justify-center p-4"
       onClick={onClose}
     >
       <div
@@ -318,18 +318,18 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
         aria-modal="true"
         aria-label="Hotkey Manager"
         data-testid="hotkey-manager-modal"
-        className="animate-mode-pop w-full max-w-[680px] max-h-[88vh] flex flex-col rounded-[6px] cockpit-elevated border border-white/[0.11] overflow-hidden focus:outline-none"
+        className="arc-modal w-full max-w-[680px] max-h-[88vh] flex flex-col rounded-[8px] overflow-hidden focus:outline-none"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="shrink-0 px-4 py-3 border-b border-white/[0.075] bg-[#181A1E] flex items-center justify-between gap-2">
+        <div className="shrink-0 px-4 py-3 border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)] flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
-            <Keyboard className="w-4 h-4 text-[#26A69A] shrink-0" />
-            <h2 className="font-display font-bold text-sm text-[#E8EAEE] truncate">
+            <Keyboard className="w-4 h-4 text-[var(--om-bull)] shrink-0" />
+            <h2 className="font-display font-bold text-sm text-[var(--text-primary)] truncate">
               Keyboard Shortcuts &amp; Remapping
             </h2>
             {customizedCount > 0 && (
-              <span className="px-1.5 py-px rounded-[4px] font-mono-num text-2xs font-bold bg-[#26A69A]/14 border border-[#26A69A]/35 text-[#8BE0D7] shrink-0">
+              <span className="px-1.5 py-px rounded-[4px] font-mono-num text-2xs font-bold bg-[var(--tone-bull-bg)] border border-[var(--tone-bull-border)] text-[var(--tone-bull-text)] shrink-0">
                 {customizedCount} custom
               </span>
             )}
@@ -338,7 +338,7 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
             <button
               type="button"
               onClick={handleExportDownload}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-[4px] border border-white/[0.11] text-compact text-[#C7CCD6] hover:bg-white/[0.06] hover:text-[#E8EAEE] transition-colors"
+              className="arc-pressable inline-flex items-center gap-1 px-2 py-1 rounded-[4px] border border-[var(--border-elevated)] text-compact text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               title="Download keymap JSON"
             >
               <Download className="w-3 h-3" />
@@ -347,11 +347,11 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
             <button
               type="button"
               onClick={() => void handleCopyJson()}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-[4px] border border-white/[0.11] text-compact text-[#C7CCD6] hover:bg-white/[0.06] hover:text-[#E8EAEE] transition-colors"
+              className="arc-pressable inline-flex items-center gap-1 px-2 py-1 rounded-[4px] border border-[var(--border-elevated)] text-compact text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               title="Copy keymap JSON to clipboard"
             >
               {copiedJson ? (
-                <Check className="w-3 h-3 text-[#26A69A]" />
+                <Check className="w-3 h-3 text-[var(--om-bull)]" />
               ) : (
                 <Copy className="w-3 h-3" />
               )}
@@ -360,10 +360,10 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
             <button
               type="button"
               onClick={() => setImportOpen((v) => !v)}
-              className={`inline-flex items-center gap-1 px-2 py-1 rounded-[4px] border text-compact transition-colors ${
+              className={`arc-pressable inline-flex items-center gap-1 px-2 py-1 rounded-[4px] border text-compact ${
                 importOpen
-                  ? 'bg-[#26A69A]/16 border-[#26A69A]/40 text-[#8BE0D7]'
-                  : 'border-white/[0.11] text-[#C7CCD6] hover:bg-white/[0.06] hover:text-[#E8EAEE]'
+                  ? 'bg-[var(--tone-bull-bg)] border-[var(--tone-bull-border)] text-[var(--tone-bull-text)]'
+                  : 'border-[var(--border-elevated)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
               }`}
             >
               <Upload className="w-3 h-3" />
@@ -372,7 +372,7 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="p-1 rounded-[4px] hover:bg-white/[0.07] text-[#8F95A0] hover:text-[#E8EAEE] transition-colors ml-1"
+              className="arc-pressable p-1 rounded-[4px] hover:bg-[var(--bg-hover)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] ml-1"
               aria-label="Close hotkey manager"
             >
               <X className="w-4 h-4" />
@@ -381,22 +381,22 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
         </div>
 
         {/* Search & Category Filter Bar */}
-        <div className="shrink-0 px-4 py-2.5 border-b border-white/[0.075] bg-[#141517] space-y-2">
+        <div className="shrink-0 px-4 py-2.5 border-b border-[var(--border-hairline)] bg-[var(--bg-panel)] space-y-2">
           <div className="flex items-center gap-2">
             <div className="relative flex-1">
-              <Search className="w-3.5 h-3.5 text-[#646A75] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder="Search actions, descriptions, or keys…"
-                className="w-full h-8 pl-8 pr-7 rounded-[4px] bg-[#202328] border border-white/[0.11] text-xs text-[#E8EAEE] placeholder:text-[#646A75] focus:border-white/[0.26] focus:outline-none"
+                className="w-full h-8 pl-8 pr-7 rounded-[4px] bg-[var(--bg-elevated)] border border-[var(--border-elevated)] text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
               />
               {searchQuery && (
                 <button
                   type="button"
                   onClick={() => setSearchQuery('')}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-[#646A75] hover:text-[#E8EAEE]"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                   aria-label="Clear search"
                 >
                   <X className="w-3 h-3" />
@@ -407,7 +407,7 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
               type="button"
               disabled={customizedCount === 0}
               onClick={handleResetAll}
-              className="inline-flex items-center gap-1 h-8 px-2.5 rounded-[4px] border border-white/[0.11] text-compact text-[#C7CCD6] hover:bg-white/[0.06] hover:text-[#E8EAEE] transition-colors disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
+              className="arc-pressable inline-flex items-center gap-1 h-8 px-2.5 rounded-[4px] border border-[var(--border-elevated)] text-compact text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
             >
               <RotateCcw className="w-3 h-3" />
               Reset All Defaults
@@ -418,10 +418,10 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
             <button
               type="button"
               onClick={() => setSelectedCategory('all')}
-              className={`px-2 py-1 rounded-[4px] text-compact font-medium transition-colors ${
+              className={`arc-pressable px-2 py-1 rounded-[4px] text-compact font-medium ${
                 selectedCategory === 'all'
-                  ? 'bg-[#E8EAEE] text-[#141517] font-semibold'
-                  : 'bg-white/[0.04] text-[#8F95A0] hover:text-[#E8EAEE] hover:bg-white/[0.08]'
+                  ? 'bg-[var(--text-primary)] text-[var(--bg-panel)] font-semibold'
+                  : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
               }`}
             >
               All ({HOTKEY_ACTIONS.length})
@@ -431,10 +431,10 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
                 key={cat}
                 type="button"
                 onClick={() => setSelectedCategory(cat)}
-                className={`px-2 py-1 rounded-[4px] text-compact font-medium transition-colors ${
+                className={`arc-pressable px-2 py-1 rounded-[4px] text-compact font-medium ${
                   selectedCategory === cat
-                    ? 'bg-[#E8EAEE] text-[#141517] font-semibold'
-                    : 'bg-white/[0.04] text-[#8F95A0] hover:text-[#E8EAEE] hover:bg-white/[0.08]'
+                    ? 'bg-[var(--text-primary)] text-[var(--bg-panel)] font-semibold'
+                    : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
                 }`}
               >
                 {HOTKEY_CATEGORY_LABELS[cat]}
@@ -444,9 +444,9 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
 
           {/* Import JSON inline panel */}
           {importOpen && (
-            <div className="rounded-[5px] bg-[#181A1E] border border-white/[0.11] p-2.5 space-y-2">
+            <div className="rounded-[6px] bg-[var(--bg-elevated)] border border-[var(--border-elevated)] p-2.5 space-y-2">
               <div className="flex items-center justify-between">
-                <span className="text-compact font-semibold text-[#E8EAEE]">
+                <span className="text-compact font-semibold text-[var(--text-primary)]">
                   Import Keymap JSON
                 </span>
                 <div>
@@ -460,7 +460,7 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
-                    className="px-2 py-0.5 rounded-[4px] border border-white/[0.11] text-compact text-[#8BE0D7] hover:bg-white/[0.06]"
+                    className="arc-pressable px-2 py-0.5 rounded-[4px] border border-[var(--border-elevated)] text-compact text-[var(--tone-bull-text)] hover:bg-[var(--bg-hover)]"
                   >
                     Choose .json file…
                   </button>
@@ -471,7 +471,7 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
                 value={importText}
                 onChange={(e) => setImportText(e.target.value)}
                 placeholder='Paste exported JSON (e.g. {"version":1,"overrides":{"toggle_theme":"Alt+T"}})'
-                className="w-full p-2 rounded-[4px] bg-[#111214] border border-white/[0.11] font-mono-num text-compact text-[#E8EAEE] placeholder:text-[#646A75] focus:border-white/[0.26] focus:outline-none"
+                className="w-full p-2 rounded-[4px] bg-[var(--bg-void)] border border-[var(--border-elevated)] font-mono-num text-compact text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
               />
               <div className="flex items-center justify-end gap-1.5">
                 <button
@@ -480,7 +480,7 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
                     setImportOpen(false);
                     setImportText('');
                   }}
-                  className="px-2.5 py-1 rounded-[4px] border border-white/[0.11] text-compact text-[#8F95A0] hover:text-[#E8EAEE]"
+                  className="arc-pressable px-2.5 py-1 rounded-[4px] border border-[var(--border-elevated)] text-compact text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                 >
                   Cancel
                 </button>
@@ -488,7 +488,7 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
                   type="button"
                   disabled={!importText.trim()}
                   onClick={() => handleApplyImport(importText)}
-                  className="px-2.5 py-1 rounded-[4px] bg-[#26A69A] text-[#111214] font-display font-bold text-compact hover:bg-[#33B8AB] disabled:opacity-45"
+                  className="arc-pressable px-2.5 py-1 rounded-[4px] bg-[var(--cta-bull-bg)] text-[var(--accent-foreground)] font-display font-bold text-compact hover:bg-[var(--cta-bull-hover)] disabled:opacity-45"
                 >
                   Apply JSON
                 </button>
@@ -500,10 +500,10 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
           {pendingConflict && (
             <div
               role="alert"
-              className="rounded-[5px] bg-[#D4A14B]/14 border border-[#D4A14B]/40 px-3 py-2 text-xs text-[#F3D8A0] flex items-center justify-between gap-3 flex-wrap"
+              className="rounded-[6px] bg-[var(--tone-warn-bg)] border border-[var(--tone-warn-border)] px-3 py-2 text-xs text-[var(--tone-warn-text)] flex items-center justify-between gap-3 flex-wrap"
             >
               <div className="flex items-center gap-2 min-w-0">
-                <AlertTriangle className="w-4 h-4 text-[#D4A14B] shrink-0" />
+                <AlertTriangle className="w-4 h-4 text-[var(--om-warn)] shrink-0" />
                 <span>
                   <strong className="font-mono-num">{pendingConflict.combo}</strong> is already
                   assigned to{' '}
@@ -519,7 +519,7 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
                 <button
                   type="button"
                   onClick={() => handleResolveConflict('swap')}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-[4px] bg-[#26A69A] text-[#111214] font-display font-bold text-compact hover:bg-[#33B8AB]"
+                  className="arc-pressable inline-flex items-center gap-1 px-2 py-1 rounded-[4px] bg-[var(--cta-bull-bg)] text-[var(--accent-foreground)] font-display font-bold text-compact hover:bg-[var(--cta-bull-hover)]"
                 >
                   <ArrowLeftRight className="w-3 h-3" />
                   Swap
@@ -527,14 +527,14 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
                 <button
                   type="button"
                   onClick={() => handleResolveConflict('override')}
-                  className="px-2 py-1 rounded-[4px] border border-[#D4A14B]/50 text-[#F3D8A0] hover:bg-[#D4A14B]/20 text-compact font-semibold"
+                  className="arc-pressable px-2 py-1 rounded-[4px] border border-[var(--tone-warn-border)] text-[var(--tone-warn-text)] hover:brightness-110 text-compact font-semibold"
                 >
                   Override
                 </button>
                 <button
                   type="button"
                   onClick={() => setPendingConflict(null)}
-                  className="px-2 py-1 rounded-[4px] border border-white/[0.11] text-[#8F95A0] hover:text-[#E8EAEE] text-compact"
+                  className="arc-pressable px-2 py-1 rounded-[4px] border border-[var(--border-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] text-compact"
                 >
                   Cancel
                 </button>
@@ -548,10 +548,10 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
               role="status"
               className={`rounded-[4px] px-2.5 py-1.5 text-compact flex items-center justify-between gap-2 border ${
                 feedback.tone === 'err'
-                  ? 'bg-[#D1594D]/14 border-[#D1594D]/35 text-[#F0B4AE]'
+                  ? 'bg-[var(--tone-bear-bg)] border-[var(--tone-bear-border)] text-[var(--tone-bear-text)]'
                   : feedback.tone === 'warn'
-                    ? 'bg-[#D4A14B]/14 border-[#D4A14B]/35 text-[#F3D8A0]'
-                    : 'bg-[#26A69A]/14 border-[#26A69A]/35 text-[#8BE0D7]'
+                    ? 'bg-[var(--tone-warn-bg)] border-[var(--tone-warn-border)] text-[var(--tone-warn-text)]'
+                    : 'bg-[var(--tone-bull-bg)] border-[var(--tone-bull-border)] text-[var(--tone-bull-text)]'
               }`}
             >
               <span>{feedback.message}</span>
@@ -568,18 +568,18 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
         </div>
 
         {/* Actions List */}
-        <div className="flex-1 min-h-0 overflow-y-auto cockpit-scroll p-4 bg-[#141517] space-y-4 text-xs">
+        <div className="flex-1 min-h-0 overflow-y-auto cockpit-scroll p-4 bg-[var(--bg-panel)] space-y-4 text-xs">
           {groupedActions.length === 0 ? (
-            <div className="py-10 text-center text-[#8F95A0]">
+            <div className="py-10 text-center text-[var(--text-secondary)]">
               No shortcuts match &ldquo;{searchQuery.trim()}&rdquo;.
             </div>
           ) : (
             groupedActions.map(({ category, items }) => (
               <div key={category}>
-                <div className="text-2xs font-mono-num font-bold uppercase tracking-[0.14em] text-[#26A69A] mb-1.5">
+                <div className="text-2xs font-mono-num font-bold uppercase tracking-[0.14em] text-[var(--tone-bull-text)] mb-1.5">
                   {HOTKEY_CATEGORY_LABELS[category]}
                 </div>
-                <div className="divide-y divide-white/[0.06] border border-white/[0.06] rounded-[5px] bg-[#111214]/60 px-3">
+                <div className="divide-y divide-[var(--border-hairline)] border border-[var(--border-hairline)] rounded-[6px] bg-[var(--bg-elevated)]/65 px-3">
                   {items.map((action) => {
                     const currentCombo = bindings[action.id] ?? action.defaultCombo;
                     const isCustom = currentCombo !== action.defaultCombo;
@@ -594,20 +594,20 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
                       >
                         <div className="min-w-0 flex-1">
                           <div className="flex items-center gap-1.5">
-                            <span className="font-medium text-[#E8EAEE]">{action.label}</span>
+                            <span className="font-medium text-[var(--text-primary)]">{action.label}</span>
                             {isCustom && (
-                              <span className="px-1 py-px rounded text-2xs font-mono-num bg-[#26A69A]/14 text-[#8BE0D7]">
+                              <span className="px-1 py-px rounded text-2xs font-mono-num bg-[var(--tone-bull-bg)] text-[var(--tone-bull-text)]">
                                 edited
                               </span>
                             )}
                             {hasConflict && (
-                              <span className="inline-flex items-center gap-0.5 px-1 py-px rounded text-2xs font-mono-num bg-[#D1594D]/16 text-[#F0B4AE]">
+                              <span className="inline-flex items-center gap-0.5 px-1 py-px rounded text-2xs font-mono-num bg-[var(--tone-bear-bg)] text-[var(--tone-bear-text)]">
                                 <AlertTriangle className="w-2.5 h-2.5" />
                                 conflict
                               </span>
                             )}
                           </div>
-                          <div className="text-compact text-[#7D8492] truncate">
+                          <div className="text-compact text-[var(--text-muted)] truncate">
                             {action.description}
                           </div>
                         </div>
@@ -620,12 +620,12 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
                               setRecordingActionId(isRecording ? null : action.id);
                             }}
                             aria-label={`Remap ${action.label}`}
-                            className={`min-w-[88px] px-2 py-1 rounded-[4px] border transition-colors flex items-center justify-center gap-1 ${
+                            className={`arc-pressable min-w-[88px] px-2 py-1 rounded-[4px] border flex items-center justify-center gap-1 ${
                               isRecording
-                                ? 'bg-[#26A69A]/20 border-[#26A69A] text-[#8BE0D7] animate-pulse'
+                                ? 'bg-[var(--tone-bull-bg)] border-[var(--om-bull)] text-[var(--tone-bull-text)] motion-safe:animate-pulse'
                                 : hasConflict
-                                  ? 'bg-[#D1594D]/12 border-[#D1594D]/45 hover:bg-[#D1594D]/20'
-                                  : 'bg-[#181A1E] border-white/[0.11] hover:border-white/[0.28] hover:bg-white/[0.06]'
+                                  ? 'bg-[var(--tone-bear-bg)] border-[var(--tone-bear-border)] hover:brightness-110'
+                                  : 'bg-[var(--bg-elevated)] border-[var(--border-elevated)] hover:border-[var(--border-specular)] hover:bg-[var(--bg-hover)]'
                             }`}
                           >
                             {isRecording ? (
@@ -647,7 +647,7 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
                             onClick={() => handleResetSingle(action.id)}
                             title={`Reset to ${action.defaultCombo}`}
                             aria-label={`Reset ${action.label} to default`}
-                            className="p-1 rounded-[4px] border border-white/[0.08] text-[#8F95A0] hover:text-[#E8EAEE] hover:bg-white/[0.06] disabled:opacity-25 disabled:cursor-not-allowed transition-colors"
+                            className="arc-pressable p-1 rounded-[4px] border border-[var(--border-hairline)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-25 disabled:cursor-not-allowed"
                           >
                             <RotateCcw className="w-3 h-3" />
                           </button>
@@ -662,7 +662,7 @@ export const HotkeyManagerModal: React.FC<HotkeyManagerModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="shrink-0 px-4 py-2 border-t border-white/[0.075] bg-[#111214] flex items-center justify-between text-compact text-[#7D8492] gap-2">
+        <div className="shrink-0 px-4 py-2 border-t border-[var(--border-hairline)] bg-[var(--bg-elevated)] flex items-center justify-between text-compact text-[var(--text-muted)] gap-2">
           <span>
             Click any binding to record a new key combo. <kbd className="kbd-cap">Esc</kbd> always
             cancels recording or closes modals.

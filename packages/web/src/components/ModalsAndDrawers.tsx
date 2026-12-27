@@ -158,7 +158,7 @@ export const OAuthModal: React.FC<OAuthModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 arc-backdrop flex items-center justify-center p-4"
       onClick={onClose}
     >
       <div
@@ -167,7 +167,7 @@ export const OAuthModal: React.FC<OAuthModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-label="Robinhood MCP Connection"
-        className="animate-mode-pop w-full max-w-[540px] max-h-[90vh] flex flex-col rounded-[6px] cockpit-elevated border border-white/[0.11] overflow-hidden focus:outline-none"
+        className="arc-modal w-full max-w-[540px] max-h-[90vh] flex flex-col rounded-[8px] overflow-hidden focus:outline-none"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="shrink-0 px-5 py-4 border-b border-white/[0.075] flex items-center justify-between bg-[#181A1E]">
@@ -353,7 +353,7 @@ export const OAuthModal: React.FC<OAuthModalProps> = ({
               <button
                 type="button"
                 onClick={onClose}
-                className="px-3 py-2 rounded-[4px] border border-white/[0.11] text-[#8F95A0] hover:bg-white/[0.06] hover:text-[#E8EAEE] transition-colors"
+                className="arc-pressable px-3 py-2 rounded-[4px] border border-white/[0.11] text-[#8F95A0] hover:bg-white/[0.06] hover:text-[#E8EAEE]"
               >
                 Close
               </button>
@@ -361,7 +361,7 @@ export const OAuthModal: React.FC<OAuthModalProps> = ({
                 type="button"
                 disabled={starting}
                 onClick={() => void handleConnect()}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-[4px] bg-[#26A69A] text-[#111214] hover:bg-[#33B8AB] font-display font-bold transition-colors disabled:opacity-50"
+                className="arc-pressable inline-flex items-center gap-1.5 px-4 py-2 rounded-[4px] bg-[#26A69A] text-[#111214] hover:bg-[#33B8AB] font-display font-bold disabled:opacity-50"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
                 {starting
@@ -822,14 +822,14 @@ export const AuditLogDrawer: React.FC<AuditDrawerProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex justify-end"
+      className="fixed inset-0 z-50 arc-backdrop flex justify-end"
       onClick={onClose}
     >
       <aside
         role="dialog"
         aria-modal="true"
         aria-label="Execution Audit Ledger"
-        className="w-full max-w-[520px] h-full bg-[#141517] border-l border-white/[0.11] flex flex-col"
+        className="arc-drawer w-full max-w-[520px] h-full flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-4 py-3 border-b border-white/[0.075] bg-[#181A1E] flex items-center justify-between">
@@ -847,7 +847,7 @@ export const AuditLogDrawer: React.FC<AuditDrawerProps> = ({
               type="button"
               onClick={handleExportCsv}
               disabled={filtered.length === 0}
-              className="h-7 px-2 rounded-[4px] border border-white/[0.09] hover:bg-white/[0.07] text-[#C4C9D4] hover:text-[#E8EAEE] font-mono-num text-compact inline-flex items-center gap-1 transition-colors disabled:opacity-40"
+              className="arc-pressable h-7 px-2 rounded-[4px] border border-white/[0.09] hover:bg-white/[0.07] text-[#C4C9D4] hover:text-[#E8EAEE] font-mono-num text-compact inline-flex items-center gap-1 disabled:opacity-40"
               title={
                 privacyMode
                   ? 'Export filtered audit events as CSV (quantities & sensitive fields redacted in Privacy Mode)'
@@ -862,7 +862,7 @@ export const AuditLogDrawer: React.FC<AuditDrawerProps> = ({
               type="button"
               onClick={() => void loadEvents()}
               disabled={loading}
-              className="p-1.5 rounded-[4px] hover:bg-white/[0.07] text-[#8F95A0] hover:text-[#E8EAEE] transition-colors disabled:opacity-50"
+              className="arc-pressable p-1.5 rounded-[4px] hover:bg-white/[0.07] text-[#8F95A0] hover:text-[#E8EAEE] disabled:opacity-50"
               title="Reload audit trail"
               aria-label="Reload audit trail"
             >
@@ -871,7 +871,7 @@ export const AuditLogDrawer: React.FC<AuditDrawerProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="p-1.5 rounded-[4px] hover:bg-white/[0.07] text-[#8F95A0] hover:text-[#E8EAEE] transition-colors"
+              className="arc-pressable p-1.5 rounded-[4px] hover:bg-white/[0.07] text-[#8F95A0] hover:text-[#E8EAEE]"
               aria-label="Close audit drawer"
             >
               <X className="w-4 h-4" />
@@ -1175,7 +1175,7 @@ export const ShortcutsModal: React.FC<{ open: boolean; onClose: () => void }> = 
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 arc-backdrop flex items-center justify-center p-4"
       onClick={onClose}
     >
       <div
@@ -1184,7 +1184,7 @@ export const ShortcutsModal: React.FC<{ open: boolean; onClose: () => void }> = 
         role="dialog"
         aria-modal="true"
         aria-label="Better Robinhood Keyboard Shortcuts"
-        className="animate-mode-pop w-full max-w-[560px] rounded-[6px] cockpit-elevated border border-white/[0.11] overflow-hidden focus:outline-none"
+        className="arc-modal w-full max-w-[560px] rounded-[8px] overflow-hidden focus:outline-none"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="px-4 py-3 border-b border-white/[0.075] bg-[#181A1E] flex items-center justify-between">

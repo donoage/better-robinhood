@@ -19,6 +19,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  nativeTheme,
   safeStorage,
   session,
   shell,
@@ -327,7 +328,7 @@ function createMainWindow(): BrowserWindow {
     minWidth: 960,
     minHeight: 680,
     title: 'Better Robinhood',
-    backgroundColor: '#090B0E',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#111214' : '#E8E4DA',
     webPreferences: {
       preload: join(currentDir, 'preload.cjs'),
       contextIsolation: true,

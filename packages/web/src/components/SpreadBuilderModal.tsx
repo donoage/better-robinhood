@@ -638,7 +638,7 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 arc-backdrop flex items-center justify-center p-4"
       onClick={onClose}
     >
       <div
@@ -647,10 +647,10 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-label={`Multi-Leg Spread Builder · ${symbol}`}
-        className={`animate-mode-pop w-full max-w-[820px] max-h-[92vh] flex flex-col rounded-[6px] border overflow-hidden focus:outline-none ${
+        className={`arc-modal w-full max-w-[820px] max-h-[92vh] flex flex-col rounded-[8px] overflow-hidden focus:outline-none ${
           isPaper
             ? 'bg-[#F6F3EB] border-[#181A1E]/15 text-[#181A1E]'
-            : 'cockpit-elevated border-white/[0.11] text-[#E8EAEE]'
+            : 'text-[#E8EAEE]'
         }`}
         onClick={(e) => e.stopPropagation()}
       >
@@ -1305,7 +1305,7 @@ export const SpreadBuilderModal: React.FC<SpreadBuilderModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="px-3 py-1.5 rounded-[4px] border border-white/[0.11] text-[#8F95A0] hover:bg-white/[0.06] hover:text-[#E8EAEE] transition-colors"
+              className="arc-pressable px-3 py-1.5 rounded-[4px] border border-white/[0.11] text-[#8F95A0] hover:bg-white/[0.06] hover:text-[#E8EAEE]"
             >
               Cancel
             </button>

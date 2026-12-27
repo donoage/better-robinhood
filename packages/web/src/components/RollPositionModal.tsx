@@ -299,7 +299,7 @@ export const RollPositionModal: React.FC<RollPositionModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 arc-backdrop flex items-center justify-center p-4"
       onClick={onClose}
     >
       <div
@@ -308,7 +308,7 @@ export const RollPositionModal: React.FC<RollPositionModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-label={`Roll ${currentLabel}`}
-        className="animate-mode-pop w-full max-w-[540px] max-h-[88vh] flex flex-col rounded-[6px] cockpit-elevated border border-white/[0.11] overflow-hidden focus:outline-none"
+        className="arc-modal w-full max-w-[540px] max-h-[88vh] flex flex-col rounded-[8px] overflow-hidden focus:outline-none"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -527,7 +527,7 @@ export const RollPositionModal: React.FC<RollPositionModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="px-3 py-1.5 rounded-[4px] border border-white/[0.11] text-[#8F95A0] hover:bg-white/[0.06] hover:text-[#E8EAEE] transition-colors"
+              className="arc-pressable px-3 py-1.5 rounded-[4px] border border-white/[0.11] text-[#8F95A0] hover:bg-white/[0.06] hover:text-[#E8EAEE]"
             >
               Cancel
             </button>
@@ -539,7 +539,7 @@ export const RollPositionModal: React.FC<RollPositionModalProps> = ({
                 onStageTargetInTicket(selectedTarget, position);
                 onClose();
               }}
-              className="px-3 py-1.5 rounded-[4px] border border-white/[0.14] bg-[#1E2025] hover:bg-[#262930] text-[#E8EAEE] font-display font-semibold transition-colors disabled:opacity-40"
+              className="arc-pressable px-3 py-1.5 rounded-[4px] border border-white/[0.14] bg-[#1E2025] hover:bg-[#262930] text-[#E8EAEE] font-display font-semibold disabled:opacity-40"
             >
               Stage Target Only
             </button>

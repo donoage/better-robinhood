@@ -459,7 +459,7 @@ export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
         </div>
 
         {/* Tab Body */}
-        <div className="flex-1 min-h-0 overflow-auto cockpit-scroll">
+        <div className="flex-1 min-h-0 overflow-auto cockpit-scroll arc-table-scroll">
           {/* BALANCES TAB */}
           {activeTab === 'balances' && (
             <div className="min-w-full">
@@ -468,18 +468,18 @@ export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
                   Portfolio balances unavailable
                 </div>
               ) : (
-                <table className="w-full text-left border-collapse">
-                  <thead className="sticky top-0 z-10 bg-[#141517] border-b border-white/[0.06]">
-                    <tr className="text-[9px] font-semibold uppercase tracking-wider text-[#646A75]">
+                <table className="arc-table">
+                  <thead className="arc-table-head">
+                    <tr>
                       <th className="py-1.5 px-3">Asset</th>
                       <th className="py-1.5 px-3 text-right">Total Value</th>
                       <th className="py-1.5 px-3 text-right">Buying Power</th>
                       <th className="py-1.5 px-3 text-right">Allocation</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-white/[0.04] text-[11px] font-mono-num">
+                  <tbody className="arc-table-body text-[11px] font-mono-num tabular-nums">
                     {balanceRows.map((row) => (
-                      <tr key={row.id} className="hover:bg-white/[0.03] transition-colors">
+                      <tr key={row.id}>
                         <td className="py-1.5 px-3 font-sans">
                           <div className="font-semibold text-[#E8EAEE]">{row.asset}</div>
                           <div className="text-[10px] text-[#646A75]">{row.detail}</div>
@@ -495,7 +495,7 @@ export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
                         </td>
                       </tr>
                     ))}
-                    <tr className="bg-[#181A1E]/60">
+                    <tr className="arc-table-summary-row">
                       <td className="py-1.5 px-3 font-sans font-semibold text-[#E8EAEE]">
                         Total Account Value
                       </td>
@@ -530,9 +530,9 @@ export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
                   No open option or equity positions
                 </div>
               ) : (
-                <table className="w-full text-left border-collapse">
-                  <thead className="sticky top-0 z-10 bg-[#141517] border-b border-white/[0.06]">
-                    <tr className="text-[9px] font-semibold uppercase tracking-wider text-[#646A75]">
+                <table className="arc-table">
+                  <thead className="arc-table-head">
+                    <tr>
                       <th className="py-1.5 px-3">Instrument</th>
                       <th className="py-1.5 px-2 text-right">Qty</th>
                       <th className="py-1.5 px-2 text-right">Avg Cost</th>
@@ -545,7 +545,7 @@ export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
                       <th className="py-1.5 px-3 text-right">Actions</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-white/[0.04] text-[11px] font-mono-num">
+                  <tbody className="arc-table-body text-[11px] font-mono-num tabular-nums">
                     {optionPositions.map((pos) => {
                       const isPositive = pos.unrealizedPnlCents >= 0;
                       const isShort = pos.positionType === 'short';
@@ -575,10 +575,7 @@ export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
                       );
 
                       return (
-                        <tr
-                          key={`opt-${pos.optionId}-${pos.positionType}`}
-                          className="hover:bg-white/[0.03] transition-colors"
-                        >
+                        <tr key={`opt-${pos.optionId}-${pos.positionType}`}>
                           <td className="py-1.5 px-3 font-sans">
                             <div className="flex items-center gap-1.5 min-w-0">
                               <TickerLogo symbol={pos.symbol} size={15} />
@@ -658,7 +655,7 @@ export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
                               <button
                                 type="button"
                                 onClick={() => onSelectSymbol(pos.symbol)}
-                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[4px] bg-[#181A1E] border border-white/[0.10] text-[10px] font-sans font-medium text-[#8F95A0] hover:text-[#E8EAEE] hover:bg-[#202328] transition-colors"
+                                className="arc-pressable inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[4px] bg-[#181A1E] border border-white/[0.10] text-[10px] font-sans font-medium text-[#8F95A0] hover:text-[#E8EAEE] hover:bg-[#202328]"
                               >
                                 <LineChart className="w-2.5 h-2.5" />
                                 Chart
@@ -704,10 +701,7 @@ export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
                         portfolio?.totalValueCents ?? 0,
                       );
                       return (
-                        <tr
-                          key={`eq-${eq.symbol}`}
-                          className="hover:bg-white/[0.03] transition-colors"
-                        >
+                        <tr key={`eq-${eq.symbol}`}>
                           <td className="py-1.5 px-3 font-sans">
                             <div className="flex items-center gap-1.5 min-w-0">
                               <TickerLogo symbol={eq.symbol} size={15} />
@@ -767,7 +761,7 @@ export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
                             <button
                               type="button"
                               onClick={() => onSelectSymbol(eq.symbol)}
-                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[4px] bg-[#181A1E] border border-white/[0.10] text-[10px] font-sans font-medium text-[#8F95A0] hover:text-[#E8EAEE] hover:bg-[#202328] transition-colors"
+                              className="arc-pressable inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[4px] bg-[#181A1E] border border-white/[0.10] text-[10px] font-sans font-medium text-[#8F95A0] hover:text-[#E8EAEE] hover:bg-[#202328]"
                             >
                               <LineChart className="w-2.5 h-2.5" />
                               Chart
@@ -790,9 +784,9 @@ export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
                   No working option or equity orders
                 </div>
               ) : (
-                <table className="w-full text-left border-collapse">
-                  <thead className="sticky top-0 z-10 bg-[#141517] border-b border-white/[0.06]">
-                    <tr className="text-[9px] font-semibold uppercase tracking-wider text-[#646A75]">
+                <table className="arc-table">
+                  <thead className="arc-table-head">
+                    <tr>
                       <th className="py-1.5 px-3">Instrument</th>
                       <th className="py-1.5 px-2">Side / Type</th>
                       <th className="py-1.5 px-2 text-right">Qty</th>
@@ -801,7 +795,7 @@ export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
                       <th className="py-1.5 px-3 text-right">Action</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-white/[0.04] text-[11px] font-mono-num">
+                  <tbody className="arc-table-body text-[11px] font-mono-num tabular-nums">
                     {workingOptionOrders.map((order) => {
                       const firstLeg = order.legs[0];
                       const sideLabel = firstLeg ? firstLeg.side.toUpperCase() : 'OPT';
@@ -810,10 +804,7 @@ export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
                       const isCancelling = busyKeys.has(cancelKey);
 
                       return (
-                        <tr
-                          key={`wo-${order.brokerOrderId}`}
-                          className="hover:bg-white/[0.03] transition-colors"
-                        >
+                        <tr key={`wo-${order.brokerOrderId}`}>
                           <td className="py-1.5 px-3 font-sans">
                             <div className="flex items-center gap-1.5 min-w-0">
                               <TickerLogo symbol={order.chainSymbol} size={15} />
@@ -888,10 +879,7 @@ export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
                             : 'MKT';
 
                       return (
-                        <tr
-                          key={`weq-${order.brokerOrderId}`}
-                          className="hover:bg-white/[0.03] transition-colors"
-                        >
+                        <tr key={`weq-${order.brokerOrderId}`}>
                           <td className="py-1.5 px-3 font-sans">
                             <div className="flex items-center gap-1.5 min-w-0">
                               <TickerLogo symbol={order.symbol} size={15} />
@@ -966,9 +954,9 @@ export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
                   No armed price triggers
                 </div>
               ) : (
-                <table className="w-full text-left border-collapse">
-                  <thead className="sticky top-0 z-10 bg-[#141517] border-b border-white/[0.06]">
-                    <tr className="text-[9px] font-semibold uppercase tracking-wider text-[#646A75]">
+                <table className="arc-table">
+                  <thead className="arc-table-head">
+                    <tr>
                       <th className="py-1.5 px-3">Instrument</th>
                       <th className="py-1.5 px-2">Condition &amp; Target</th>
                       <th className="py-1.5 px-2">Basis / Role</th>
@@ -976,7 +964,7 @@ export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
                       <th className="py-1.5 px-3 text-right">Action</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-white/[0.04] text-[11px] font-mono-num">
+                  <tbody className="arc-table-body text-[11px] font-mono-num tabular-nums">
                     {armedTriggers.map((trig) => {
                       const cancelKey = `cancel-trig-${trig.id}`;
                       const isCancelling = busyKeys.has(cancelKey);
@@ -991,7 +979,7 @@ export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
                             : 'EXIT';
 
                       return (
-                        <tr key={trig.id} className="hover:bg-white/[0.03] transition-colors">
+                        <tr key={trig.id}>
                           <td className="py-1.5 px-3 font-sans">
                             <div className="flex items-center gap-1.5 min-w-0">
                               <TickerLogo symbol={trig.underlyingSymbol} size={15} />
@@ -1080,9 +1068,9 @@ export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
                   No recent session order activity
                 </div>
               ) : (
-                <table className="w-full text-left border-collapse">
-                  <thead className="sticky top-0 z-10 bg-[#141517] border-b border-white/[0.06]">
-                    <tr className="text-[9px] font-semibold uppercase tracking-wider text-[#646A75]">
+                <table className="arc-table">
+                  <thead className="arc-table-head">
+                    <tr>
                       <th className="py-1.5 px-3">Time</th>
                       <th className="py-1.5 px-2">Instrument</th>
                       <th className="py-1.5 px-2">Action</th>
@@ -1091,7 +1079,7 @@ export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
                       <th className="py-1.5 px-3">Status / Detail</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-white/[0.04] text-[11px] font-mono-num">
+                  <tbody className="arc-table-body text-[11px] font-mono-num tabular-nums">
                     {recentActivity.map((order) => {
                       const sym =
                         order.symbol ??
@@ -1106,7 +1094,7 @@ export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
                         : null;
 
                       return (
-                        <tr key={order.id} className="hover:bg-white/[0.03] transition-colors">
+                        <tr key={order.id}>
                           <td className="py-1.5 px-3 text-[10px] text-[#646A75] whitespace-nowrap">
                             {formatClockTime(order.updatedAtMs)}
                           </td>

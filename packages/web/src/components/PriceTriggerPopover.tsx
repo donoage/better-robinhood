@@ -637,13 +637,13 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
 
   const modal = (
     <div
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
+      className="fixed inset-0 z-50 arc-backdrop flex items-center justify-center p-4"
       onClick={onClose}
     >
       <div
         ref={dialogRef}
         tabIndex={-1}
-        className="animate-mode-pop w-full max-w-[444px] rounded-[6px] bg-[#141517] border border-white/[0.09] shadow-2xl overflow-hidden text-xs focus:outline-none"
+        className="arc-modal w-full max-w-[444px] rounded-[8px] overflow-hidden text-xs focus:outline-none"
         onClick={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
@@ -1482,7 +1482,7 @@ export const PriceTriggerPopover: React.FC<PriceTriggerPopoverProps> = ({
               type="submit"
               data-testid="arm-trigger-btn"
               disabled={!canSubmit}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[6px] bg-[#D4A14B] text-[#141517] hover:bg-[#DFB162] font-display font-bold whitespace-nowrap transition-colors disabled:opacity-45 disabled:cursor-not-allowed"
+              className="arc-pressable inline-flex items-center gap-1.5 px-3.5 py-2 rounded-[6px] bg-[#D4A14B] text-[#141517] hover:bg-[#DFB162] font-display font-bold whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed"
             >
               <Zap className="w-3.5 h-3.5 text-[#141517]" />
               {submitting

@@ -3203,29 +3203,29 @@ export const App: React.FC = () => {
       window.location.hostname.endsWith('.localhost');
 
     return (
-      <div className="h-full w-full flex items-center justify-center bg-[#111214] p-6">
-        <div className="max-w-md w-full rounded-xl cockpit-elevated border border-white/[0.08] p-6 text-center space-y-4">
+      <div className="h-full w-full flex items-center justify-center bg-[var(--bg-void)] p-6">
+        <div className="max-w-md w-full rounded-xl arc-modal p-6 text-center space-y-4">
           <div className="mx-auto flex items-center justify-center">
             <BetterRobinhoodMark size={44} tone="live" />
           </div>
           <div>
-            <h1 className="font-display font-bold text-lg text-[#F4F5F7]">
+            <h1 className="font-display font-bold text-lg text-[var(--text-primary)]">
               {isLoopbackHost ? 'Local Session Required' : 'Session Expired'}
             </h1>
             {isLoopbackHost ? (
-              <p className="text-xs text-[#9BA1AE] mt-1.5 leading-relaxed">
+              <p className="text-xs text-[var(--text-secondary)] mt-1.5 leading-relaxed">
                 For execution security, open Better Robinhood using the one-time launch URL printed by the
-                local CLI (<code className="font-mono-num text-[#26A69A]">#code=...</code>) so an
+                local CLI (<code className="font-mono-num text-[var(--tone-bull-text)]">#code=...</code>) so an
                 HttpOnly session cookie and CSRF token can be established.
               </p>
             ) : (
-              <p className="text-xs text-[#9BA1AE] mt-1.5 leading-relaxed">
+              <p className="text-xs text-[var(--text-secondary)] mt-1.5 leading-relaxed">
                 Your session expired or requires re-authentication. Reload the page to sign in again,
                 or retry the session check.
               </p>
             )}
             {authError && (
-              <div className="mt-2.5 text-data font-mono-num text-[#E5C886] bg-[#D4A14B]/10 border border-[#D4A14B]/30 rounded-lg px-2.5 py-1.5">
+              <div className="mt-2.5 text-data font-mono-num text-[var(--tone-warn-text)] bg-[var(--tone-warn-bg)] border border-[var(--tone-warn-border)] rounded-lg px-2.5 py-1.5">
                 {authError}
               </div>
             )}
@@ -3236,14 +3236,14 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => void bootstrapSession()}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#26A69A] text-[#111214] hover:bg-[#33B8AB] text-xs font-display font-bold transition-colors"
+                  className="arc-pressable inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--cta-bull-bg)] text-[var(--accent-foreground)] hover:bg-[var(--cta-bull-hover)] text-xs font-display font-bold"
                 >
                   <RefreshCw className="w-3.5 h-3.5" /> Retry Session Check
                 </button>
                 <button
                   type="button"
                   onClick={() => window.location.reload()}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-white/[0.12] bg-white/[0.05] text-[#E8EAEE] hover:bg-white/[0.1] text-xs font-display font-medium transition-colors"
+                  className="arc-pressable inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[var(--border-elevated)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] text-xs font-display font-medium"
                 >
                   Reload Page
                 </button>
@@ -3253,14 +3253,14 @@ export const App: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => window.location.reload()}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#26A69A] text-[#111214] hover:bg-[#33B8AB] text-xs font-display font-bold transition-colors"
+                  className="arc-pressable inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--cta-bull-bg)] text-[var(--accent-foreground)] hover:bg-[var(--cta-bull-hover)] text-xs font-display font-bold"
                 >
                   <RefreshCw className="w-3.5 h-3.5" /> Reload Page
                 </button>
                 <button
                   type="button"
                   onClick={() => void bootstrapSession()}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-white/[0.12] bg-white/[0.05] text-[#E8EAEE] hover:bg-white/[0.1] text-xs font-display font-medium transition-colors"
+                  className="arc-pressable inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[var(--border-elevated)] bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] text-xs font-display font-medium"
                 >
                   Retry Session Check
                 </button>
@@ -3275,19 +3275,19 @@ export const App: React.FC = () => {
   return (
     <PrivacyModeProvider value={privacyMode}>
     <BootSplash readiness={bootReadiness} />
-    <div className="relative h-full w-full flex flex-col overflow-hidden bg-[#111214]">
+    <div className="relative h-full w-full flex flex-col overflow-hidden bg-[var(--bg-void)]">
       {/* Compact SIM Telemetry Strip */}
       {isSim && (
-        <div className="relative z-30 h-5 shrink-0 bg-[#141517] border-b border-[#D4A14B]/25 px-2.5 flex items-center justify-between text-compact font-mono-num">
-          <span className="inline-flex items-center gap-1.5 font-semibold tracking-wider text-[#D4A14B]">
-            <span className="w-1.5 h-1.5 rounded-full bg-[#D4A14B]" aria-hidden="true" />
+        <div className="relative z-30 h-5 shrink-0 bg-[var(--bg-panel)] border-b border-[var(--tone-warn-border)] px-2.5 flex items-center justify-between text-compact font-mono-num">
+          <span className="inline-flex items-center gap-1.5 font-semibold tracking-wider text-[var(--tone-warn-text)]">
+            <span className="w-1.5 h-1.5 rounded-full bg-[var(--om-warn)]" aria-hidden="true" />
             <span>SIMULATION MODE ACTIVE</span>
-            <span className="text-[#5E6472]">·</span>
-            <span className="text-[#9BA1AE] font-medium">
+            <span className="text-[var(--text-muted)]">·</span>
+            <span className="text-[var(--text-secondary)] font-medium">
               FAKE ROBINHOOD MCP · NO REAL ORDERS ROUTED
             </span>
           </span>
-          <span className="text-[#5E6472] hidden sm:inline">BETTER ROBINHOOD // SIM</span>
+          <span className="text-[var(--text-muted)] hidden sm:inline">BETTER ROBINHOOD // SIM</span>
         </div>
       )}
 
@@ -3375,9 +3375,9 @@ export const App: React.FC = () => {
 
       {/* Rate-Limit or Frozen Telemetry Warning Strip */}
       {(isFrozenQuotes && snapshot) || isRateLimited ? (
-        <div className="relative z-20 shrink-0 px-2.5 py-1 bg-[#1D1516] border-b border-[#D1594D]/35 flex items-center justify-between gap-2 text-data text-[#EBC5C1]">
+        <div className="relative z-20 shrink-0 px-2.5 py-1 bg-[var(--banner-danger-bg)] border-b border-[var(--banner-danger-border)] flex items-center justify-between gap-2 text-data text-[var(--banner-danger-text)]">
           <span className="flex items-center gap-1.5 font-medium">
-            <AlertTriangle className="w-3.5 h-3.5 text-[#D1594D] shrink-0" />
+            <AlertTriangle className="w-3.5 h-3.5 text-[var(--om-bear)] shrink-0" />
             {isRateLimited
               ? 'Robinhood MCP rate limit backoff active. Cancels remain active.'
               : 'Quotes are FROZEN. New entries & exits are blocked until fresh telemetry resumes; CANCEL ALL stays active.'}
@@ -3385,7 +3385,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             onClick={handleRefreshSync}
-            className="px-2 py-0.5 rounded bg-[#D1594D]/18 border border-[#D1594D]/40 text-[#F4F5F7] hover:bg-[#D1594D]/28 font-mono-num text-data transition-colors"
+            className="arc-pressable px-2 py-0.5 rounded bg-[var(--tone-bear-bg)] border border-[var(--tone-bear-border)] text-[var(--banner-danger-text)] hover:brightness-110 font-mono-num text-data font-semibold"
           >
             Retry Now (R)
           </button>
@@ -3396,10 +3396,10 @@ export const App: React.FC = () => {
       {watchdogAlert ? (
         <div
           data-testid="armed-trigger-watchdog-banner"
-          className="relative z-20 shrink-0 px-2.5 py-1 bg-[#1C1812] border-b border-[#D4A14B]/35 flex items-center justify-between gap-2 text-data text-[#E9D7B2]"
+          className="relative z-20 shrink-0 px-2.5 py-1 bg-[var(--banner-warn-bg)] border-b border-[var(--banner-warn-border)] flex items-center justify-between gap-2 text-data text-[var(--banner-warn-text)]"
         >
           <span className="flex items-center gap-1.5 font-medium">
-            <AlertTriangle className="w-3.5 h-3.5 text-[#D4A14B] shrink-0" />
+            <AlertTriangle className="w-3.5 h-3.5 text-[var(--om-warn)] shrink-0" />
             {watchdogAlert.reason}
             {watchdogAlert.gapSec !== undefined ? ` (${watchdogAlert.gapSec}s gap)` : ''} — verify{' '}
             {watchdogAlert.count} armed {watchdogAlert.count === 1 ? 'trigger' : 'triggers'} against live
@@ -3411,7 +3411,7 @@ export const App: React.FC = () => {
               dismissWatchdogAlert();
               void handleRefreshSync();
             }}
-            className="px-2 py-0.5 rounded bg-[#D4A14B]/18 border border-[#D4A14B]/40 text-[#F4F5F7] hover:bg-[#D4A14B]/28 font-mono-num text-data transition-colors shrink-0"
+            className="arc-pressable px-2 py-0.5 rounded bg-[var(--tone-warn-bg)] border border-[var(--tone-warn-border)] text-[var(--banner-warn-text)] hover:brightness-110 font-mono-num text-data font-semibold shrink-0"
           >
             Sync &amp; Dismiss
           </button>

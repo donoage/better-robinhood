@@ -1,7 +1,8 @@
 /**
  * Self-contained instant Electron boot splash ("Emerald Ignition") displayed
  * immediately on app launch while the local Node BFF initializes in parallel.
- * Zero external requests, sandbox-safe, pure CSS + inline SVG.
+ * Adapts to system light/dark appearance (Warm Paper / Matte Charcoal),
+ * respects prefers-reduced-motion, zero external requests, sandbox-safe.
  */
 export function buildDesktopSplashDataUrl(): string {
   const html = `<!doctype html>
@@ -9,13 +10,62 @@ export function buildDesktopSplashDataUrl(): string {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="color-scheme" content="dark light" />
 <title>Better Robinhood</title>
 <style>
+  :root{
+    color-scheme:dark;
+    --bg:#111214;
+    --stage-grad:radial-gradient(ellipse 68% 58% at 50% 46%, rgba(38,166,154,.14) 0%, rgba(20,21,23,.94) 56%, #111214 100%);
+    --grid-line:rgba(38,166,154,.075);
+    --aurora-grad:radial-gradient(circle, rgba(38,166,154,.22) 0%, rgba(51,184,171,.07) 42%, transparent 70%);
+    --ring-outer:rgba(52,211,153,.24);
+    --ring-inner:rgba(45,212,191,.34);
+    --ring-dot:#6EE7B7;
+    --sonar-border:rgba(52,211,153,.52);
+    --badge-shadow:inset 0 1px 0 rgba(255,255,255,.12), 0 0 0 1px rgba(52,211,153,.28), 0 18px 50px -12px rgba(16,185,129,.42);
+    --title-solid:#E8EAEE;
+    --title-grad:linear-gradient(90deg,#8F95A0 0%,#E8EAEE 32%,#6EE7B7 50%,#E8EAEE 68%,#8F95A0 100%);
+    --subtitle:#8F95A0;
+    --track-bg:rgba(255,255,255,.08);
+    --bar-grad:linear-gradient(90deg, rgba(38,166,154,.25), #26A69A 65%, #A7F3D0 100%);
+    --bar-glow:0 0 12px rgba(52,211,153,.65);
+    --status-ink:#8F95A0;
+    --dot:#26A69A;
+    --dot-glow:0 0 10px rgba(38,166,154,.85);
+    --wave-opacity:.72;
+    --candle-opacity:.28;
+  }
+  @media (prefers-color-scheme: light){
+    :root{
+      color-scheme:light;
+      --bg:#E8E4DA;
+      --stage-grad:radial-gradient(ellipse 68% 58% at 50% 46%, rgba(30,138,126,.12) 0%, rgba(246,243,235,.94) 58%, #E8E4DA 100%);
+      --grid-line:rgba(30,138,126,.09);
+      --aurora-grad:radial-gradient(circle, rgba(30,138,126,.14) 0%, rgba(36,155,142,.05) 44%, transparent 70%);
+      --ring-outer:rgba(30,138,126,.28);
+      --ring-inner:rgba(30,138,126,.38);
+      --ring-dot:#1E8A7E;
+      --sonar-border:rgba(30,138,126,.42);
+      --badge-shadow:inset 0 1px 0 rgba(255,255,255,.6), 0 0 0 1px rgba(30,138,126,.25), 0 16px 40px -12px rgba(24,26,30,.26);
+      --title-solid:#1B1D22;
+      --title-grad:linear-gradient(90deg,#535965 0%,#1B1D22 32%,#1E8A7E 50%,#1B1D22 68%,#535965 100%);
+      --subtitle:#535965;
+      --track-bg:rgba(24,26,30,.1);
+      --bar-grad:linear-gradient(90deg, rgba(30,138,126,.3), #1E8A7E 65%, #33B8AB 100%);
+      --bar-glow:none;
+      --status-ink:#535965;
+      --dot:#1E8A7E;
+      --dot-glow:0 0 8px rgba(30,138,126,.45);
+      --wave-opacity:.62;
+      --candle-opacity:.32;
+    }
+  }
   *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
   html,body{
     width:100%;height:100%;overflow:hidden;
-    background:#090B0E;color:#F4F5F7;
-    font-family:-apple-system,BlinkMacSystemFont,"Inter","SF Pro Display",system-ui,sans-serif;
+    background:var(--bg);color:var(--title-solid);
+    font-family:-apple-system,BlinkMacSystemFont,"Geist","Inter","SF Pro Display",system-ui,sans-serif;
     -webkit-font-smoothing:antialiased;
     user-select:none;
   }
@@ -23,13 +73,13 @@ export function buildDesktopSplashDataUrl(): string {
     position:relative;width:100%;height:100%;
     display:flex;flex-direction:column;align-items:center;justify-content:center;
     overflow:hidden;
-    background:radial-gradient(ellipse 68% 58% at 50% 46%, rgba(16,185,129,.12) 0%, rgba(11,16,18,.92) 56%, #080A0D 100%);
+    background:var(--stage-grad);
   }
   .grid{
     position:absolute;inset:-10%;
     background-image:
-      linear-gradient(rgba(38,166,154,.07) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(38,166,154,.07) 1px, transparent 1px);
+      linear-gradient(var(--grid-line) 1px, transparent 1px),
+      linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
     background-size:44px 44px;
     mask-image:radial-gradient(circle at 50% 48%, rgba(0,0,0,.85) 0%, transparent 66%);
     -webkit-mask-image:radial-gradient(circle at 50% 48%, rgba(0,0,0,.85) 0%, transparent 66%);
@@ -37,7 +87,7 @@ export function buildDesktopSplashDataUrl(): string {
   }
   .aurora{
     position:absolute;width:540px;height:540px;border-radius:50%;
-    background:radial-gradient(circle, rgba(16,185,129,.22) 0%, rgba(45,212,191,.07) 40%, transparent 70%);
+    background:var(--aurora-grad);
     filter:blur(36px);
     animation:auroraDrift 6s ease-in-out infinite alternate;
     pointer-events:none;
@@ -45,8 +95,9 @@ export function buildDesktopSplashDataUrl(): string {
   .wave-wrap{
     position:absolute;width:min(820px, 92vw);height:210px;
     top:50%;left:50%;transform:translate(-50%,-56%);
-    opacity:.72;pointer-events:none;
+    opacity:var(--wave-opacity);pointer-events:none;
   }
+  .candles{opacity:var(--candle-opacity)}
   .wave-path{
     stroke-dasharray:1200;stroke-dashoffset:1200;
     animation:waveDraw 1.5s cubic-bezier(.22,1,.36,1) .12s forwards;
@@ -63,15 +114,18 @@ export function buildDesktopSplashDataUrl(): string {
   .ring{position:absolute;inset:0;pointer-events:none}
   .ring-cw{animation:spinCw 18s linear infinite}
   .ring-ccw{animation:spinCcw 12s linear infinite}
+  .ring-outer-stroke{stroke:var(--ring-outer)}
+  .ring-inner-stroke{stroke:var(--ring-inner)}
+  .ring-dot-fill{fill:var(--ring-dot)}
   .sonar{
     position:absolute;width:88px;height:88px;border-radius:24px;
-    border:1.5px solid rgba(52,211,153,.55);
+    border:1.5px solid var(--sonar-border);
     animation:sonar 2.1s cubic-bezier(0,.65,.35,1) infinite;
   }
   .sonar.s2{animation-delay:.7s}
   .badge{
     position:relative;width:86px;height:86px;border-radius:22px;overflow:hidden;
-    box-shadow:0 0 0 1px rgba(52,211,153,.28), 0 18px 50px -12px rgba(16,185,129,.45);
+    box-shadow:var(--badge-shadow);
     animation:badgePop .72s cubic-bezier(.16,1.18,.3,1) both;
   }
   .badge::after{
@@ -86,36 +140,36 @@ export function buildDesktopSplashDataUrl(): string {
   }
   .title{
     font-size:21px;font-weight:750;letter-spacing:.26em;text-indent:.26em;
-    background:linear-gradient(90deg,#94A3B8 0%,#F4F5F7 32%,#6EE7B7 50%,#F4F5F7 68%,#94A3B8 100%);
+    background:var(--title-grad);
     background-size:220% 100%;
     -webkit-background-clip:text;background-clip:text;color:transparent;
     animation:fadeUp .55s cubic-bezier(.16,1,.3,1) .18s both, shimmer 2.8s linear infinite;
   }
   .subtitle{
     margin-top:7px;font-size:10.5px;letter-spacing:.28em;text-indent:.28em;
-    color:#7D8694;font-weight:600;
+    color:var(--subtitle);font-weight:600;
     animation:fadeUp .55s cubic-bezier(.16,1,.3,1) .28s both;
   }
   .bar-track{
     margin-top:24px;width:248px;height:2.5px;border-radius:99px;
-    background:rgba(255,255,255,.07);overflow:hidden;position:relative;
+    background:var(--track-bg);overflow:hidden;position:relative;
     animation:fadeUp .55s cubic-bezier(.16,1,.3,1) .34s both;
   }
   .bar-fill{
     position:absolute;inset:0 auto 0 0;width:58%;border-radius:99px;
-    background:linear-gradient(90deg, rgba(16,185,129,.25), #10B981 65%, #A7F3D0 100%);
-    box-shadow:0 0 14px rgba(52,211,153,.85);
+    background:var(--bar-grad);
+    box-shadow:var(--bar-glow);
     animation:barSlide 1.5s cubic-bezier(.4,0,.2,1) infinite;
   }
   .status{
     margin-top:14px;display:flex;align-items:center;gap:8px;
     font-family:ui-monospace,"SFMono-Regular","JetBrains Mono",Menlo,monospace;
-    font-size:10.5px;letter-spacing:.12em;color:#8F98A6;
+    font-size:10.5px;letter-spacing:.12em;color:var(--status-ink);
     animation:fadeUp .55s cubic-bezier(.16,1,.3,1) .4s both;
   }
   .dot{
-    width:6px;height:6px;border-radius:50%;background:#10B981;
-    box-shadow:0 0 10px #10B981;
+    width:6px;height:6px;border-radius:50%;background:var(--dot);
+    box-shadow:var(--dot-glow);
     animation:dotBlink 1.1s ease-in-out infinite;
   }
   @keyframes spinCw{to{transform:rotate(360deg)}}
@@ -132,6 +186,25 @@ export function buildDesktopSplashDataUrl(): string {
   @keyframes dotBlink{0%,100%{opacity:1}50%{opacity:.3}}
   @keyframes auroraDrift{0%{transform:translate(-18px,-12px) scale(.96)}100%{transform:translate(20px,14px) scale(1.08)}}
   @keyframes gridPulse{0%,100%{opacity:.55}50%{opacity:.9}}
+  @media (prefers-reduced-motion: reduce){
+    .grid,.aurora,.ring-cw,.ring-ccw,.sonar,.badge,.badge::after,.spine-glow,.wave-path,.candle,.title,.subtitle,.bar-track,.bar-fill,.status,.dot{
+      animation:none !important;
+    }
+    .grid{opacity:.65}
+    .sonar{display:none}
+    .badge::after{display:none}
+    .spine-glow,.wave-path{stroke-dashoffset:0}
+    .candle{opacity:.72;transform:none}
+    .title{background:none;-webkit-background-clip:initial;background-clip:initial;color:var(--title-solid)}
+    .bar-fill{left:0;width:62%}
+    .dot{opacity:1}
+  }
+  @media (forced-colors: active){
+    .title{background:none;-webkit-background-clip:initial;background-clip:initial;color:CanvasText}
+    .bar-track{border:1px solid CanvasText}
+    .bar-fill{background:Highlight;box-shadow:none}
+    .dot{background:Highlight;box-shadow:none}
+  }
 </style>
 </head>
 <body>
@@ -142,23 +215,23 @@ export function buildDesktopSplashDataUrl(): string {
     <svg class="wave-wrap" viewBox="0 0 820 210" fill="none" aria-hidden="true">
       <defs>
         <linearGradient id="wl" x1="0" y1="0" x2="820" y2="0" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stop-color="#10B981" stop-opacity="0" />
-          <stop offset="22%" stop-color="#10B981" stop-opacity="0.55" />
-          <stop offset="52%" stop-color="#6EE7B7" stop-opacity="0.95" />
-          <stop offset="80%" stop-color="#2DD4BF" stop-opacity="0.55" />
-          <stop offset="100%" stop-color="#2DD4BF" stop-opacity="0" />
+          <stop offset="0%" stop-color="#26A69A" stop-opacity="0" />
+          <stop offset="22%" stop-color="#26A69A" stop-opacity="0.55" />
+          <stop offset="52%" stop-color="#33B8AB" stop-opacity="0.95" />
+          <stop offset="80%" stop-color="#26A69A" stop-opacity="0.55" />
+          <stop offset="100%" stop-color="#26A69A" stop-opacity="0" />
         </linearGradient>
       </defs>
-      <g opacity="0.28">
-        <rect class="candle" x="95" y="138" width="5" height="24" rx="1.5" fill="#10B981" style="animation-delay:.08s" />
-        <rect class="candle" x="135" y="126" width="5" height="32" rx="1.5" fill="#10B981" style="animation-delay:.14s" />
+      <g class="candles">
+        <rect class="candle" x="95" y="138" width="5" height="24" rx="1.5" fill="#26A69A" style="animation-delay:.08s" />
+        <rect class="candle" x="135" y="126" width="5" height="32" rx="1.5" fill="#26A69A" style="animation-delay:.14s" />
         <rect class="candle" x="175" y="132" width="5" height="20" rx="1.5" fill="#D1594D" style="animation-delay:.20s" />
-        <rect class="candle" x="215" y="108" width="5" height="38" rx="1.5" fill="#10B981" style="animation-delay:.26s" />
-        <rect class="candle" x="255" y="96" width="5" height="30" rx="1.5" fill="#10B981" style="animation-delay:.32s" />
-        <rect class="candle" x="560" y="92" width="5" height="34" rx="1.5" fill="#10B981" style="animation-delay:.38s" />
-        <rect class="candle" x="600" y="76" width="5" height="40" rx="1.5" fill="#10B981" style="animation-delay:.44s" />
+        <rect class="candle" x="215" y="108" width="5" height="38" rx="1.5" fill="#26A69A" style="animation-delay:.26s" />
+        <rect class="candle" x="255" y="96" width="5" height="30" rx="1.5" fill="#26A69A" style="animation-delay:.32s" />
+        <rect class="candle" x="560" y="92" width="5" height="34" rx="1.5" fill="#26A69A" style="animation-delay:.38s" />
+        <rect class="candle" x="600" y="76" width="5" height="40" rx="1.5" fill="#26A69A" style="animation-delay:.44s" />
         <rect class="candle" x="640" y="84" width="5" height="22" rx="1.5" fill="#D1594D" style="animation-delay:.50s" />
-        <rect class="candle" x="680" y="60" width="5" height="44" rx="1.5" fill="#2DD4BF" style="animation-delay:.56s" />
+        <rect class="candle" x="680" y="60" width="5" height="44" rx="1.5" fill="#33B8AB" style="animation-delay:.56s" />
         <rect class="candle" x="720" y="48" width="5" height="38" rx="1.5" fill="#6EE7B7" style="animation-delay:.62s" />
       </g>
       <path class="wave-path" d="M 10 164 C 95 162, 130 132, 195 138 C 255 144, 295 96, 355 104 C 415 112, 445 78, 505 84 C 565 90, 610 56, 680 62 C 735 66, 772 34, 812 28" stroke="url(#wl)" stroke-width="2" stroke-linecap="round" />
@@ -168,11 +241,11 @@ export function buildDesktopSplashDataUrl(): string {
       <div class="sonar"></div>
       <div class="sonar s2"></div>
       <svg class="ring ring-cw" viewBox="0 0 156 156" fill="none">
-        <circle cx="78" cy="78" r="72" stroke="rgba(52,211,153,0.22)" stroke-width="1" stroke-dasharray="6 9" />
-        <circle cx="78" cy="6" r="2.2" fill="#6EE7B7" />
+        <circle class="ring-outer-stroke" cx="78" cy="78" r="72" stroke-width="1" stroke-dasharray="6 9" />
+        <circle class="ring-dot-fill" cx="78" cy="6" r="2.2" />
       </svg>
       <svg class="ring ring-ccw" viewBox="0 0 156 156" fill="none">
-        <circle cx="78" cy="78" r="59" stroke="rgba(45,212,191,0.32)" stroke-width="1.25" stroke-dasharray="36 62 18 70" stroke-linecap="round" />
+        <circle class="ring-inner-stroke" cx="78" cy="78" r="59" stroke-width="1.25" stroke-dasharray="36 62 18 70" stroke-linecap="round" />
       </svg>
       <div class="badge">
         <svg width="86" height="86" viewBox="0 0 32 32" fill="none">

@@ -353,7 +353,7 @@ export const WorkspacePresetsPopover: React.FC<WorkspacePresetsPopoverProps> = (
       aria-modal="true"
       aria-label="Workspace Layout Presets"
       data-testid="workspace-presets-popover"
-      className="animate-mode-pop absolute right-0 top-[44px] z-50 w-[396px] max-w-[calc(100vw-1.5rem)] rounded-[6px] cockpit-elevated border border-white/[0.11] p-4 text-xs focus:outline-none"
+      className="arc-popover absolute right-0 top-[44px] z-50 w-[396px] max-w-[calc(100vw-1.5rem)] rounded-[8px] p-4 text-xs focus:outline-none"
       onClick={(e) => e.stopPropagation()}
     >
       {/* Header */}
@@ -402,7 +402,7 @@ export const WorkspacePresetsPopover: React.FC<WorkspacePresetsPopoverProps> = (
           <button
             type="submit"
             disabled={!newName.trim()}
-            className="inline-flex items-center gap-1 h-8 px-3 rounded-[4px] bg-[#26A69A] text-[#111214] hover:bg-[#33B8AB] font-display font-bold transition-colors disabled:opacity-45 disabled:cursor-not-allowed shrink-0"
+            className="arc-pressable inline-flex items-center gap-1 h-8 px-3 rounded-[4px] bg-[#26A69A] text-[#111214] hover:bg-[#33B8AB] font-display font-bold disabled:opacity-45 disabled:cursor-not-allowed shrink-0"
           >
             <Plus className="w-3.5 h-3.5" />
             Save
@@ -416,7 +416,6 @@ export const WorkspacePresetsPopover: React.FC<WorkspacePresetsPopoverProps> = (
               checked={bundleHotkeysOnSave}
               disabled={!hasCurrentHotkeys}
               onChange={(e) => setBundleHotkeysOnSave(e.target.checked)}
-              className="w-3.5 h-3.5"
             />
             <span className={!hasCurrentHotkeys ? 'opacity-50' : ''}>
               Bundle custom hotkeys
@@ -427,7 +426,6 @@ export const WorkspacePresetsPopover: React.FC<WorkspacePresetsPopoverProps> = (
               type="checkbox"
               checked={applyBundledHotkeys}
               onChange={(e) => setApplyBundledHotkeys(e.target.checked)}
-              className="w-3.5 h-3.5"
             />
             <span>Apply bundled hotkeys</span>
           </label>

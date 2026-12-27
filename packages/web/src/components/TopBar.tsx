@@ -94,7 +94,7 @@ class PopoverErrorBoundary extends React.Component<
         <div
           role="dialog"
           aria-label={this.props.label}
-          className="animate-mode-pop absolute right-0 top-[38px] z-50 w-[260px] rounded-[6px] cockpit-elevated border border-white/[0.08] shadow-2xl p-3 text-xs space-y-2"
+          className="arc-popover absolute right-0 top-[38px] z-50 w-[260px] rounded-[8px] p-3 text-xs space-y-2"
         >
           <div className="text-[#FFA9A3] font-medium">{this.props.label} failed to load.</div>
           <div className="flex items-center justify-end gap-1.5">
@@ -697,7 +697,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                 setConfirmLiveStep(false);
                 setOpenMenu((m) => (m === 'mode' ? null : 'mode'));
               }}
-              className={`h-7 px-1.5 min-[1120px]:px-2 rounded-md border flex items-center gap-1.5 text-data font-medium tracking-tight active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 whitespace-nowrap ${
+              className={`h-7 px-1.5 min-[1120px]:px-2 rounded-md border flex items-center gap-1.5 text-data font-medium tracking-tight arc-pressable whitespace-nowrap ${
                 openMenu === 'mode'
                   ? 'border-white/[0.2] bg-white/[0.1] text-[#F4F5F7]'
                   : canRouteLive
@@ -760,7 +760,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                 role="dialog"
                 aria-modal="true"
                 aria-label="Execution mode and connected accounts"
-                className="animate-mode-pop absolute left-0 top-[38px] z-50 w-[304px] rounded-[6px] cockpit-elevated border border-white/[0.08] shadow-2xl p-3.5 text-xs"
+                className="arc-popover absolute left-0 top-[38px] z-50 w-[304px] rounded-[8px] p-3.5 text-xs"
               >
                 <div className="text-compact uppercase tracking-wider text-[#7A8190] font-semibold mb-2">
                   Execution Mode
@@ -940,7 +940,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   aria-pressed={active}
                   data-testid={`workspace-btn-${id}`}
                   onClick={() => onChangeWorkspaceView(id)}
-                  className={`h-[22px] px-1.5 min-[1360px]:px-2 rounded text-data font-display inline-flex items-center gap-1 shrink-0 whitespace-nowrap active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 ${
+                  className={`h-[22px] px-1.5 min-[1360px]:px-2 rounded text-data font-display inline-flex items-center gap-1 shrink-0 whitespace-nowrap arc-pressable ${
                     active
                       ? 'bg-[#F4F5F7] text-[#141517] font-semibold'
                       : 'text-[#9BA1AE] font-medium hover:text-[#F4F5F7] hover:bg-white/[0.05]'
@@ -964,7 +964,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               }}
               aria-label="Open Multi-Leg Spread Builder"
               title="Multi-Leg Spread Builder (Verticals, Iron Condors, Straddles & Payoff)"
-              className="h-7 px-1.5 min-[1560px]:px-2 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-[#26A69A]/40 text-[#9BA1AE] hover:text-[#F4F5F7] flex items-center gap-1 text-data font-display font-medium active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 shrink-0 whitespace-nowrap"
+              className="h-7 px-1.5 min-[1560px]:px-2 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-[#26A69A]/40 text-[#9BA1AE] hover:text-[#F4F5F7] flex items-center gap-1 text-data font-display font-medium arc-pressable shrink-0 whitespace-nowrap"
             >
               <Layers
                 className="w-3 h-3 text-[#26A69A] shrink-0"
@@ -1219,7 +1219,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                 aria-expanded={openMenu === 'presets'}
                 aria-label="Workspace layout presets"
                 title="Workspace Layout Presets (Save, switch & export layouts)"
-                className={`h-7 px-1.5 min-[1960px]:px-2 rounded-md border flex items-center justify-center gap-1 text-data font-display font-medium active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 shrink-0 whitespace-nowrap ${
+                className={`h-7 px-1.5 min-[1960px]:px-2 rounded-md border flex items-center justify-center gap-1 text-data font-display font-medium arc-pressable shrink-0 whitespace-nowrap ${
                   openMenu === 'presets'
                     ? 'border-[#26A69A]/45 bg-[#26A69A]/14 text-[#4DC4B8]'
                     : 'border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7]'
@@ -1262,7 +1262,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   ? 'Privacy Mode ON — click or press Shift+P to reveal balances, P&L & sizes'
                   : 'Privacy Mode — hide balances, P&L, account IDs & position sizes (Shift+P)'
               }
-              className={`h-7 w-7 rounded-md border flex items-center justify-center active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 shrink-0 ${
+              className={`h-7 w-7 rounded-md border flex items-center justify-center arc-pressable shrink-0 ${
                 privacyMode
                   ? 'border-[#26A69A]/45 bg-[#26A69A]/14 text-[#4DC4B8] hover:bg-[#26A69A]/22'
                   : 'border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7]'
@@ -1284,7 +1284,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               onClick={onToggleTheme}
               aria-label={themeMode === 'dark' ? 'Switch to Light theme' : 'Switch to Dark theme'}
               title="Switch between Dark and Light color theme (T)"
-              className="h-7 w-7 min-[1660px]:w-[64px] min-[1660px]:px-1.5 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7] flex items-center justify-center gap-1 text-data font-display font-medium active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 shrink-0 whitespace-nowrap"
+              className="h-7 w-7 min-[1660px]:w-[64px] min-[1660px]:px-1.5 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7] flex items-center justify-center gap-1 text-data font-display font-medium arc-pressable shrink-0 whitespace-nowrap"
             >
               {themeMode === 'dark' ? (
                 <Sun className="w-3 h-3 shrink-0" strokeWidth={1.65} aria-hidden="true" />
@@ -1305,7 +1305,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             }}
             aria-label="Open keyboard shortcuts guide"
             title="Keyboard Shortcuts Guide (Press ?)"
-            className="hidden min-[1240px]:flex h-7 w-7 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7] items-center justify-center font-mono-num text-data font-bold active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 shrink-0"
+            className="hidden min-[1240px]:flex h-7 w-7 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7] items-center justify-center font-mono-num text-data font-bold arc-pressable shrink-0"
           >
             ?
           </button>
@@ -1319,7 +1319,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
             }}
             aria-label="Open command palette"
             title="Search tickers or run commands (⌘K or /)"
-            className="h-7 px-1.5 lg:px-2 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7] flex items-center justify-center gap-1.5 text-data font-display font-medium active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 shrink-0 whitespace-nowrap"
+            className="h-7 px-1.5 lg:px-2 rounded-md border border-white/[0.08] bg-[#1B1D21] hover:bg-white/[0.07] hover:border-white/[0.15] text-[#9BA1AE] hover:text-[#F4F5F7] flex items-center justify-center gap-1.5 text-data font-display font-medium arc-pressable shrink-0 whitespace-nowrap"
           >
             <Search className="w-3 h-3 shrink-0" strokeWidth={1.65} aria-hidden="true" />
             <span className="hidden min-[1500px]:inline">Search</span>
@@ -1345,7 +1345,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
               onClick={() =>
                 setOpenMenu((m) => (m === 'tools' || m === 'settings' ? null : 'tools'))
               }
-              className={`h-7 px-2 rounded-md border flex items-center gap-1.5 text-data font-medium tracking-wide active:scale-[0.98] transition-[background-color,border-color,color,scale] duration-150 whitespace-nowrap shrink-0 ${
+              className={`h-7 px-2 rounded-md border flex items-center gap-1.5 text-data font-medium tracking-wide arc-pressable whitespace-nowrap shrink-0 ${
                 openMenu === 'tools' || openMenu === 'settings'
                   ? 'border-white/[0.2] bg-white/[0.09]'
                   : mcpStatusMeta.pillClass
@@ -1419,7 +1419,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                 role="dialog"
                 aria-modal="true"
                 aria-label="System status and tools"
-                className="animate-mode-pop cockpit-scroll absolute right-0 top-[38px] z-50 w-[356px] max-w-[calc(100vw-1.5rem)] max-h-[calc(100vh-56px)] overflow-y-auto rounded-[6px] cockpit-elevated border border-white/[0.08] shadow-2xl p-3 text-xs space-y-2.5"
+                className="arc-popover cockpit-scroll absolute right-0 top-[38px] z-50 w-[356px] max-w-[calc(100vw-1.5rem)] max-h-[calc(100vh-56px)] overflow-y-auto rounded-[8px] p-3 text-xs space-y-2.5"
               >
                 {/* Transport & Telemetry Header */}
                 <div className="rounded-[6px] bg-[#181A1E] border border-white/[0.075] p-2.5 space-y-2">
@@ -1949,7 +1949,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                 role="dialog"
                 aria-modal="true"
                 aria-label="Execution safety mode"
-                className="animate-mode-pop absolute right-0 top-[38px] z-50 w-[308px] rounded-[6px] cockpit-elevated border border-white/[0.08] shadow-2xl p-3.5 text-xs space-y-2.5"
+                className="arc-popover absolute right-0 top-[38px] z-50 w-[308px] rounded-[8px] p-3.5 text-xs space-y-2.5"
               >
                 {!isAccountTradable ? (
                   <div className="space-y-2.5">
@@ -2149,7 +2149,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
                   : 'READ-ONLY mode: click twice to confirm cancelling all working orders'
                 : 'Cancel ALL working orders immediately (Shift+X) — always 1-click, works even in SAFE or FROZEN quotes'
             }
-            className={`h-7 px-1.5 lg:px-2 min-[1180px]:px-2.5 rounded-md border flex items-center gap-1.5 text-data font-semibold tracking-tight transition-colors whitespace-nowrap shrink-0 disabled:opacity-70 ${
+            className={`arc-pressable h-7 px-1.5 lg:px-2 min-[1180px]:px-2.5 rounded-md border flex items-center gap-1.5 text-data font-semibold tracking-tight whitespace-nowrap shrink-0 disabled:opacity-70 ${
               confirmCancelReadOnly && !isLivePolicy
                 ? 'bg-[#D4A14B]/20 border-[#D4A14B]/65 text-[#E9D7B2] hover:bg-[#D4A14B]/28'
                 : workingOrderCount > 0 || cancelling

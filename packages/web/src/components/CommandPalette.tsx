@@ -1004,7 +1004,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-start justify-center pt-[11vh] px-4"
+      className="fixed inset-0 z-50 arc-backdrop flex items-start justify-center pt-[11vh] px-4"
       onClick={onClose}
     >
       <div
@@ -1014,7 +1014,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         data-testid="command-palette"
         onKeyDown={handleKeyDown}
         onClick={(e) => e.stopPropagation()}
-        className="palette-enter w-full max-w-[560px] rounded-[6px] cockpit-elevated border border-white/[0.08] shadow-2xl overflow-hidden flex flex-col"
+        className="arc-modal palette-enter w-full max-w-[560px] rounded-[8px] overflow-hidden flex flex-col"
       >
         {/* Search Input Header */}
         <div className="px-4 py-3 border-b border-white/[0.075] bg-[#181A1E] flex items-center gap-2.5">

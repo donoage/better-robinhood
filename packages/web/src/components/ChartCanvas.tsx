@@ -1613,7 +1613,7 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
                 left: Math.min(pendingTextPoint.x, Math.max(20, (containerRef.current?.clientWidth ?? 400) - 210)),
                 top: Math.max(12, pendingTextPoint.y - 16),
               }}
-              className="absolute z-20 flex items-center gap-1 bg-[#181A1E] border border-[#26A69A]/50 rounded-[5px] p-1 shadow-xl"
+              className="arc-popover absolute z-20 flex items-center gap-1 border-[var(--tone-bull-border)] rounded-[6px] p-1"
               onPointerDown={(e) => e.stopPropagation()}
             >
               <input
@@ -1622,18 +1622,18 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
                 value={textDraftValue}
                 onChange={(e) => setTextDraftValue(e.target.value)}
                 placeholder="Chart note…"
-                className="w-36 h-6 px-1.5 rounded bg-[#111214] border border-white/[0.1] font-mono-num text-xs text-[#F4F5F7] focus:outline-none"
+                className="w-36 h-6 px-1.5 rounded bg-[var(--bg-void)] border border-[var(--border-elevated)] font-mono-num text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)]"
               />
               <button
                 type="submit"
-                className="h-6 px-2 rounded bg-[#26A69A] text-[#111214] font-display text-xs font-bold"
+                className="arc-pressable h-6 px-2 rounded bg-[var(--cta-bull-bg)] hover:bg-[var(--cta-bull-hover)] text-[var(--accent-foreground)] font-display text-xs font-bold"
               >
                 Add
               </button>
               <button
                 type="button"
                 onClick={() => setPendingTextPoint(null)}
-                className="h-6 w-6 rounded text-[#9BA1AE] hover:text-[#F4F5F7] inline-flex items-center justify-center"
+                className="arc-pressable h-6 w-6 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] inline-flex items-center justify-center"
               >
                 <X className="w-3 h-3" />
               </button>
@@ -1642,9 +1642,9 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
 
           {/* Loading / Error State Overlay */}
           {isLoading && displayBars.length === 0 && (
-            <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#111214]/50">
-              <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-md bg-[#181A1E] border border-white/[0.08] font-mono-num text-xs text-[#C6CCD5]">
-                <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#26A69A]" />
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[var(--bg-void)]/60">
+              <div className="arc-popover inline-flex items-center gap-2 px-3 py-1.5 rounded-md font-mono-num text-xs text-[var(--text-primary)]">
+                <RefreshCw className="w-3.5 h-3.5 motion-safe:animate-spin text-[var(--om-bull)]" />
                 <span>Loading {symbol} {timeframeLabel} candles…</span>
               </div>
             </div>
@@ -1657,12 +1657,12 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
               onMouseDown={(e) => e.stopPropagation()}
               className="absolute inset-0 flex items-center justify-center"
             >
-              <div className="px-4 py-3 rounded-md bg-[#181A1E] border border-[#D1594D]/35 text-center space-y-2 max-w-xs">
-                <div className="font-mono-num text-xs text-[#EDA199]">{errorMessage}</div>
+              <div className="arc-popover px-4 py-3 rounded-md border-[var(--tone-bear-border)] text-center space-y-2 max-w-xs">
+                <div className="font-mono-num text-xs text-[var(--tone-bear-text)]">{errorMessage}</div>
                 <button
                   type="button"
                   onClick={onRefresh}
-                  className="h-7 px-3 rounded bg-white/[0.08] hover:bg-white/[0.14] text-xs font-medium text-[#F4F5F7]"
+                  className="arc-pressable h-7 px-3 rounded border border-[var(--border-elevated)] bg-[var(--bg-hover)] hover:brightness-110 text-xs font-medium text-[var(--text-primary)]"
                 >
                   Retry
                 </button>
@@ -1672,19 +1672,19 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
         </div>
 
         {/* Bottom Chart Footer Strip: Range Jumps + Scale Toggles + Attribution */}
-        <div className="h-[26px] shrink-0 px-2.5 bg-[#141517] border-t border-white/[0.07] flex items-center justify-between gap-2 font-mono-num text-[11px]">
+        <div className="h-[26px] shrink-0 px-2.5 bg-[var(--bg-panel)] border-t border-[var(--border-hairline)] flex items-center justify-between gap-2 font-mono-num text-[11px]">
           <div className="flex items-center gap-1">
             {RANGE_PRESETS.map((r) => (
               <button
                 key={r.id}
                 type="button"
                 onClick={() => handleJumpRange(r.id)}
-                className="px-1.5 py-0.5 rounded text-[#8F95A0] hover:text-[#F4F5F7] hover:bg-white/[0.06] transition-colors"
+                className="arc-pressable px-1.5 py-0.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
               >
                 {r.label}
               </button>
             ))}
-            <span className="hidden md:inline text-[#686F7B] ml-2 text-[10px]">
+            <span className="hidden md:inline text-[var(--text-muted)] ml-2 text-[10px]">
               Source: Robinhood MCP · Local GEX &amp; Est. CVD
             </span>
           </div>

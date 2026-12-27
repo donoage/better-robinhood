@@ -72,7 +72,7 @@ export const FlattenAllModal: React.FC<FlattenAllModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xs p-4"
+      className="fixed inset-0 z-50 arc-backdrop flex items-center justify-center p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget && !isFlattening) onCancel();
       }}
@@ -84,7 +84,7 @@ export const FlattenAllModal: React.FC<FlattenAllModalProps> = ({
         aria-modal="true"
         aria-label="Confirm Flatten All Options and Stocks"
         data-testid="flatten-all-modal"
-        className="w-full max-w-lg rounded-lg border border-[#D1594D]/45 bg-[#141517] shadow-2xl overflow-hidden outline-none"
+        className="arc-modal w-full max-w-lg rounded-lg border-[#D1594D]/45 overflow-hidden outline-none"
       >
         {/* Header */}
         <div className="flex items-center justify-between px-4 py-3 border-b border-white/[0.08] bg-[#D1594D]/12">
@@ -217,7 +217,7 @@ export const FlattenAllModal: React.FC<FlattenAllModalProps> = ({
             type="button"
             disabled={isFlattening}
             onClick={onCancel}
-            className="px-3 py-1.5 rounded border border-white/[0.12] bg-[#181A1E] text-xs font-semibold text-[#D1D5DB] hover:bg-[#202328] disabled:opacity-40"
+            className="arc-pressable px-3 py-1.5 rounded border border-white/[0.12] bg-[#181A1E] text-xs font-semibold text-[#D1D5DB] hover:bg-[#202328] disabled:opacity-40"
           >
             Cancel
           </button>
@@ -233,7 +233,7 @@ export const FlattenAllModal: React.FC<FlattenAllModalProps> = ({
             }
             data-testid="confirm-flatten-all-btn"
             onClick={() => void onConfirm()}
-            className="px-4 py-1.5 rounded bg-[#D1594D] hover:bg-[#DE6E62] text-white font-display font-bold text-xs disabled:opacity-40"
+            className="arc-pressable px-4 py-1.5 rounded bg-[#D1594D] hover:bg-[#DE6E62] text-white font-display font-bold text-xs disabled:opacity-40"
           >
             {isFlattening
               ? 'Flattening All…'

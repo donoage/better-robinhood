@@ -12,21 +12,95 @@
 
 :root {
   color-scheme: dark;
+  /* Canonical Arc UI 4-Step OKLCH Surface Hierarchy (Dark Matte Charcoal) */
+  --arc-surface-0: oklch(18.0% 0.004 260);
+  --arc-surface-1: oklch(19.6% 0.004 260);
+  --arc-surface-2: oklch(21.7% 0.006 260);
+  --arc-surface-3: oklch(25.3% 0.008 260);
+
   /* Canonical OpenMarket.xyz Semantic Tokens (Dark Matte Charcoal) */
-  --om-bg: #111214;
-  --om-surface: #141517;
-  --om-elevated: #181a1e;
-  --om-hover: #202328;
+  --om-bg: var(--arc-surface-0);
+  --om-surface: var(--arc-surface-1);
+  --om-elevated: var(--arc-surface-2);
+  --om-hover: var(--arc-surface-3);
   --om-border: rgba(255, 255, 255, 0.075);
   --om-border-strong: rgba(255, 255, 255, 0.11);
   --om-text: #e8eaee;
   --om-text-secondary: #8f95a0;
-  --om-text-muted: #646a75;
+  --om-text-muted: #828997;
   --om-bull: #26a69a;
   --om-bull-bright: #33b8ab;
   --om-bear: #d1594d;
   --om-bear-bright: #de6e62;
   --om-warn: #d4a14b;
+
+  /* Arc UI Canonical Semantic Surface, Border & Elevation Tokens */
+  --background: var(--arc-surface-0);
+  --surface: var(--arc-surface-1);
+  --surface-raised: var(--arc-surface-2);
+  --surface-muted: var(--arc-surface-3);
+  --foreground: var(--om-text);
+  --border: var(--om-border);
+  --border-subtle: rgba(255, 255, 255, 0.05);
+  --border-strong: var(--om-border-strong);
+  --accent: var(--om-bull);
+  --accent-strong: var(--om-bull-bright);
+  --accent-subtle: rgba(38, 166, 154, 0.16);
+  --accent-foreground: #111214;
+  --cta-bull-bg: var(--om-bull);
+  --cta-bull-hover: var(--om-bull-bright);
+
+  /* Specular Top-Edge Bevels, Elevation Shadows & Frosted Scrim */
+  --bevel-top: inset 0 1px 0 oklch(100% 0 0 / 0.065);
+  --arc-inset:
+    inset 0 1px 0 oklch(100% 0 0 / 0.045),
+    inset 0 0 0 1px oklch(100% 0 0 / 0.05);
+  --shadow-resting: 0 1px 2px oklch(0% 0 0 / 0.24);
+  --shadow-raised:
+    0 12px 28px -8px oklch(0% 0 0 / 0.52),
+    0 0 0 1px oklch(100% 0 0 / 0.05);
+  --shadow-floating:
+    0 20px 48px -12px oklch(0% 0 0 / 0.66),
+    0 0 0 1px oklch(100% 0 0 / 0.06);
+  --scrim: oklch(6% 0.004 260 / 0.68);
+  --backdrop-blur: 10px;
+  --backdrop-blur-sm: 6px;
+
+  /* Selection Controls & Focus Tokens */
+  --control-on: var(--om-bull);
+  --control-glyph: #ffffff;
+  --control-track: var(--arc-surface-2);
+  --control-track-hover: var(--arc-surface-3);
+  --control-border: rgba(255, 255, 255, 0.22);
+  --control-border-hover: rgba(255, 255, 255, 0.38);
+  --focus-outline: color-mix(in oklab, var(--om-bull-bright) 78%, transparent);
+  --focus-outline-width: 2px;
+  --focus-outline-offset: 2px;
+  --focus-input-border: color-mix(in oklab, var(--om-bull) 62%, var(--border-elevated));
+  --focus-input-halo: color-mix(in oklab, var(--om-bull) 24%, transparent);
+
+  /* Semantic Status & Banner Tokens (WCAG AA in both Dark & Warm Paper) */
+  --tone-bull-bg: rgba(38, 166, 154, 0.14);
+  --tone-bull-border: rgba(38, 166, 154, 0.36);
+  --tone-bull-text: #8be0d7;
+  --tone-bear-bg: rgba(209, 89, 77, 0.15);
+  --tone-bear-border: rgba(209, 89, 77, 0.38);
+  --tone-bear-text: #f2bcb6;
+  --tone-warn-bg: rgba(212, 161, 75, 0.14);
+  --tone-warn-border: rgba(212, 161, 75, 0.38);
+  --tone-warn-text: #f3d8a0;
+  --banner-danger-bg: #1d1516;
+  --banner-danger-border: rgba(209, 89, 77, 0.38);
+  --banner-danger-text: #f2c4bf;
+  --banner-warn-bg: #1c1812;
+  --banner-warn-border: rgba(212, 161, 75, 0.38);
+  --banner-warn-text: #f0d9a8;
+
+  /* Flush Arc Table Tokens */
+  --table-header-bg: color-mix(in oklab, var(--arc-surface-2) 86%, transparent);
+  --table-row-hover: oklch(100% 0 0 / 0.038);
+  --table-footer-bg: color-mix(in oklab, var(--arc-surface-2) 74%, var(--arc-surface-1));
+  --table-divider: oklch(100% 0 0 / 0.055);
 
   /* OpenMarket Warm Matte Charcoal Palette Aliases */
   --bg-void: var(--om-bg);
@@ -56,9 +130,60 @@
   --amber-short: #c96240;
   --amber-armed: var(--om-warn);
 
-  /* GPU Motion Tokens */
-  --ease-snappy: cubic-bezier(0.16, 1, 0.3, 1);
-  --ease-kinetic: cubic-bezier(0.22, 1, 0.36, 1);
+  /* Canonical Arc Spring & GPU Motion Tokens */
+  --ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-standard: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-exit: cubic-bezier(0.7, 0, 0.84, 0);
+  --ease-snappy: var(--ease-enter);
+  --ease-kinetic: var(--ease-standard);
+  /* Canonical 37-point critically damped Arc spring: fast start, smooth settle, zero jitter */
+  --ease-spring: linear(
+    0,
+    0.0213,
+    0.0739,
+    0.1443,
+    0.2235,
+    0.305,
+    0.3849,
+    0.4606,
+    0.5305,
+    0.594,
+    0.6508,
+    0.7011,
+    0.7452,
+    0.7836,
+    0.8168,
+    0.8454,
+    0.8699,
+    0.8907,
+    0.9084,
+    0.9234,
+    0.9361,
+    0.9467,
+    0.9557,
+    0.9632,
+    0.9694,
+    0.9747,
+    0.979,
+    0.9826,
+    0.9857,
+    0.9882,
+    0.9902,
+    0.992,
+    0.9934,
+    0.9946,
+    0.9955,
+    0.9963,
+    1
+  );
+  --duration-instant: 80ms;
+  --duration-fast: 140ms;
+  --duration-exit: 120ms;
+  --duration-standard: 180ms;
+  --duration-spring: 240ms;
+  --duration-considered: 280ms;
+  --press-scale: 0.97;
+  --press-scale-icon: 0.97;
   --dur-flash: 260ms;
   --dur-pop: 170ms;
   --dur-shockwave: 660ms;
@@ -80,22 +205,80 @@
 /* OpenMarket Warm Paper Light Mode */
 html[data-theme="paper"] {
   color-scheme: light;
-  --om-bg: #e8e4da;
-  --om-surface: #f6f3eb;
-  --om-elevated: #efece4;
-  --om-hover: #e5e1d7;
+  /* Canonical Arc UI 4-Step OKLCH Surface Hierarchy (Warm Paper Light) */
+  --arc-surface-0: oklch(91.8% 0.014 85);
+  --arc-surface-1: oklch(96.3% 0.011 85);
+  --arc-surface-2: oklch(94.2% 0.011 85);
+  --arc-surface-3: oklch(90.9% 0.013 85);
+
+  --om-bg: var(--arc-surface-0);
+  --om-surface: var(--arc-surface-1);
+  --om-elevated: var(--arc-surface-2);
+  --om-hover: var(--arc-surface-3);
   --om-border: rgba(24, 26, 30, 0.1);
   --om-border-strong: rgba(24, 26, 30, 0.16);
   --om-text: #1b1d22;
-  --om-text-secondary: #5c626e;
-  --om-text-muted: #7c828d;
+  --om-text-secondary: #535965;
+  --om-text-muted: #5c626e;
   --om-bull: #1e8a7e;
   --om-bull-bright: #249b8e;
   --om-bear: #c44e43;
   --om-bear-bright: #d15f54;
-  --om-warn: #a97a26;
+  --om-warn: #9d6f1d;
 
+  --border-subtle: rgba(24, 26, 30, 0.065);
   --border-specular: rgba(24, 26, 30, 0.22);
+  --accent: var(--om-bull);
+  --accent-strong: #156e64;
+  --accent-subtle: rgba(30, 138, 126, 0.12);
+  --accent-foreground: #faf8f2;
+  --cta-bull-bg: #156e64;
+  --cta-bull-hover: #115c54;
+
+  --bevel-top: inset 0 1px 0 oklch(100% 0 0 / 0.72);
+  --arc-inset:
+    inset 0 1px 0 oklch(100% 0 0 / 0.65),
+    inset 0 0 0 1px oklch(20% 0.008 260 / 0.06);
+  --shadow-resting: 0 1px 2px oklch(18% 0.008 260 / 0.05);
+  --shadow-raised:
+    0 10px 26px -8px oklch(18% 0.008 260 / 0.16),
+    0 1px 3px oklch(18% 0.008 260 / 0.06);
+  --shadow-floating:
+    0 18px 40px -10px oklch(18% 0.008 260 / 0.22),
+    0 2px 6px -2px oklch(18% 0.008 260 / 0.07);
+  --scrim: oklch(16% 0.008 260 / 0.34);
+
+  --control-on: var(--om-bull);
+  --control-glyph: #ffffff;
+  --control-track: #faf8f2;
+  --control-track-hover: #ffffff;
+  --control-border: rgba(24, 26, 30, 0.24);
+  --control-border-hover: rgba(24, 26, 30, 0.44);
+  --focus-outline: color-mix(in oklab, var(--om-bull) 82%, transparent);
+  --focus-input-border: color-mix(in oklab, var(--om-bull) 68%, var(--border-elevated));
+  --focus-input-halo: color-mix(in oklab, var(--om-bull) 20%, transparent);
+
+  --tone-bull-bg: #dcefeb;
+  --tone-bull-border: rgba(30, 138, 126, 0.36);
+  --tone-bull-text: #0f5c54;
+  --tone-bear-bg: #f6e3e0;
+  --tone-bear-border: rgba(196, 78, 67, 0.36);
+  --tone-bear-text: #8c2c23;
+  --tone-warn-bg: #f5ebd6;
+  --tone-warn-border: rgba(157, 111, 29, 0.4);
+  --tone-warn-text: #6e4a0c;
+  --banner-danger-bg: #f6e3e0;
+  --banner-danger-border: rgba(196, 78, 67, 0.38);
+  --banner-danger-text: #7e251d;
+  --banner-warn-bg: #f5ebd6;
+  --banner-warn-border: rgba(157, 111, 29, 0.42);
+  --banner-warn-text: #6e4a0c;
+
+  --table-header-bg: color-mix(in oklab, var(--arc-surface-2) 88%, transparent);
+  --table-row-hover: oklch(20% 0.008 260 / 0.045);
+  --table-footer-bg: color-mix(in oklab, var(--arc-surface-2) 86%, var(--arc-surface-1));
+  --table-divider: oklch(20% 0.008 260 / 0.08);
+
   --rh-vermilion: #b85636;
   --amber-short: #b85636;
 }
@@ -169,27 +352,46 @@ body,
   input[type="checkbox"] {
     -webkit-appearance: none;
     appearance: none;
-    width: 13px;
-    height: 13px;
-    border-radius: 3px;
-    border: 1px solid rgba(255, 255, 255, 0.22);
-    background-color: #1a1c20;
+    width: 16px;
+    height: 16px;
+    border-radius: 4.5px;
+    border: 1px solid var(--control-border);
+    background-color: var(--control-track);
+    box-shadow: var(--bevel-top);
     background-repeat: no-repeat;
     background-position: center;
-    background-size: 9px 9px;
+    background-size: 11px 11px;
     flex-shrink: 0;
     vertical-align: middle;
-    transition: background-color 120ms ease, border-color 120ms ease;
+    transition:
+      transform var(--duration-spring) var(--ease-spring),
+      background-color var(--duration-fast) var(--ease-standard),
+      border-color var(--duration-fast) var(--ease-standard),
+      box-shadow var(--duration-fast) var(--ease-standard);
   }
 
   input[type="checkbox"]:hover:not(:disabled):not(:checked) {
-    border-color: rgba(255, 255, 255, 0.38);
+    border-color: var(--control-border-hover);
+    background-color: var(--control-track-hover);
+  }
+
+  input[type="checkbox"]:active:not(:disabled) {
+    transform: scale(var(--press-scale));
   }
 
   input[type="checkbox"]:checked {
-    background-color: #26a69a;
-    border-color: #26a69a;
-    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.5 6.2L5 8.7L9.5 3.5' stroke='%23ffffff' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    background-color: var(--control-on);
+    border-color: var(--control-on);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.5 6.2L5 8.7L9.5 3.5' stroke='%23ffffff' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  }
+
+  input[type="checkbox"]:focus-visible {
+    outline: var(--focus-outline-width, 2px) solid var(--focus-outline);
+    outline-offset: var(--focus-outline-offset, 2px);
+  }
+
+  input[type="checkbox"]:disabled {
+    opacity: 0.45;
   }
 
   input[type="number"] {
@@ -451,20 +653,171 @@ html[data-theme="paper"] .cockpit-select-check {
   font-feature-settings: "tnum" 1, "lnum" 1;
 }
 
-/* OpenMarket Editorial Flat Matte Panels & Elevated Popover Surfaces */
+/* OpenMarket Editorial Flat Matte Panels & Arc Elevated Surfaces */
 .cockpit-panel {
   background: var(--bg-panel);
   border: 1px solid var(--border-hairline);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.025);
+  box-shadow: var(--bevel-top), var(--shadow-resting);
   contain: style;
 }
 
 .cockpit-elevated {
   background: var(--bg-elevated);
   border: 1px solid var(--border-elevated);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.04),
-    0 14px 34px -12px rgba(0, 0, 0, 0.52);
+  box-shadow: var(--bevel-top), var(--shadow-floating);
+}
+
+/* Shared Arc UI Surface, Backdrop, Motion & Tactile Utilities */
+@keyframes arcBackdropIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes arcSurfaceIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.982);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes arcPopoverIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes arcDrawerIn {
+  from {
+    opacity: 0;
+    transform: translate3d(18px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.arc-backdrop {
+  background-color: var(--scrim);
+  backdrop-filter: blur(var(--backdrop-blur));
+  -webkit-backdrop-filter: blur(var(--backdrop-blur));
+  animation: arcBackdropIn var(--duration-fast) var(--ease-enter) both;
+}
+
+@layer components {
+  .arc-modal {
+    background-color: var(--surface);
+    border: 1px solid var(--border-elevated);
+    box-shadow: var(--bevel-top), var(--shadow-floating);
+    color: var(--text-primary);
+    animation: arcSurfaceIn var(--duration-spring) var(--ease-spring) both;
+  }
+
+  .arc-drawer {
+    background-color: var(--surface);
+    border-left: 1px solid var(--border-elevated);
+    box-shadow: var(--bevel-top), var(--shadow-floating);
+    color: var(--text-primary);
+    animation: arcDrawerIn var(--duration-spring) var(--ease-spring) both;
+  }
+
+  .arc-popover {
+    background-color: var(--surface-raised);
+    border: 1px solid var(--border-elevated);
+    box-shadow: var(--bevel-top), var(--shadow-raised);
+    color: var(--text-primary);
+    animation: arcPopoverIn var(--duration-spring) var(--ease-spring) both;
+  }
+
+  html[data-theme="paper"] .arc-popover {
+    background-color: var(--surface);
+  }
+
+  .arc-pressable {
+    transition:
+      transform var(--duration-spring) var(--ease-spring),
+      background-color var(--duration-fast) var(--ease-standard),
+      border-color var(--duration-fast) var(--ease-standard),
+      color var(--duration-fast) var(--ease-standard),
+      box-shadow var(--duration-fast) var(--ease-standard);
+  }
+
+  .arc-pressable:active:not(:disabled):not([aria-disabled="true"]) {
+    transform: scale(var(--press-scale));
+  }
+
+  /* Arc Flush Scroll Tables (ChartBottomDock & dense ledgers) */
+  .arc-table-scroll {
+    scrollbar-gutter: stable;
+    overscroll-behavior: contain;
+  }
+
+  .arc-table {
+    width: 100%;
+    text-align: left;
+    border-collapse: separate;
+    border-spacing: 0;
+    font-variant-numeric: tabular-nums lining-nums;
+    font-feature-settings: "tnum" 1, "lnum" 1;
+  }
+
+  .arc-table-head {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    background-color: var(--table-header-bg);
+    backdrop-filter: blur(var(--backdrop-blur-sm));
+    -webkit-backdrop-filter: blur(var(--backdrop-blur-sm));
+  }
+
+  .arc-table-head th {
+    font-size: var(--fs-2xs);
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+    border-bottom: 1px solid var(--border-hairline);
+    box-shadow: var(--bevel-top);
+    white-space: nowrap;
+  }
+
+  .arc-table-body td {
+    border-bottom: 1px solid var(--table-divider);
+  }
+
+  .arc-table-body > tr:last-child td {
+    border-bottom-color: transparent;
+  }
+
+  .arc-table-body > tr {
+    transition: background-color var(--duration-fast) var(--ease-standard);
+  }
+
+  .arc-table-body > tr:not(.arc-table-summary-row):hover {
+    background-color: var(--table-row-hover);
+  }
+
+  .arc-table-summary-row {
+    background-color: var(--table-footer-bg);
+  }
+
+  .arc-table-summary-row td {
+    border-top: 1px solid var(--border-elevated);
+    border-bottom-color: transparent;
+  }
 }
 
 /* Deterministic Editorial Ticker Monogram Badge (Dark + Paper adaptive) */
@@ -746,7 +1099,7 @@ html[data-theme="paper"] .ticker-monogram {
 }
 
 .animate-mode-pop {
-  animation: modePop var(--dur-pop) var(--ease-snappy) forwards;
+  animation: modePop var(--duration-spring) var(--ease-spring) forwards;
 }
 
 /* OpenMarket Micro-Motion: Fade Slide-Up */
@@ -765,7 +1118,7 @@ html[data-theme="paper"] .ticker-monogram {
   animation: omFadeSlideUp 220ms var(--ease-snappy) both;
 }
 
-/* Command Palette 140ms GPU Scale + Fade Entrance (prefers-reduced-motion guarded) */
+/* Command Palette Spring Scale + Fade Entrance (prefers-reduced-motion guarded) */
 @keyframes paletteEnter {
   from {
     opacity: 0;
@@ -779,7 +1132,7 @@ html[data-theme="paper"] .ticker-monogram {
 
 @media (prefers-reduced-motion: no-preference) {
   .palette-enter {
-    animation: paletteEnter 140ms var(--ease-snappy) forwards;
+    animation: paletteEnter var(--duration-spring) var(--ease-spring) forwards;
   }
 }
 
@@ -1150,17 +1503,85 @@ html[data-theme="paper"] [data-cell-wrap="ask"]:hover ~ .sl-hover-hint::before {
   display: none;
 }
 
-/* Crisp Editorial Teal Visible Keyboard Focus Ring */
-button:focus-visible,
-a:focus-visible,
-input:focus-visible,
-textarea:focus-visible,
-select:focus-visible,
-[role="button"]:focus-visible,
-[role="combobox"]:focus-visible,
-[tabindex]:focus-visible {
-  outline: 1.5px solid rgba(38, 166, 154, 0.8);
-  outline-offset: 1px;
+/* Arc Keyboard Focus Hygiene: suppress pointer focus rings; draw crisp keyboard :focus-visible rings */
+:focus:not(:focus-visible) {
+  outline: none;
+}
+
+:is(
+  input:not(
+    [type="button"],
+    [type="checkbox"],
+    [type="color"],
+    [type="file"],
+    [type="image"],
+    [type="radio"],
+    [type="range"],
+    [type="reset"],
+    [type="submit"]
+  ),
+  textarea,
+  [contenteditable]:not([contenteditable="false"]),
+  [role="menuitem"],
+  [role="menuitemcheckbox"],
+  [role="menuitemradio"],
+  [role="option"],
+  [tabindex="-1"]
+):focus {
+  outline: none;
+}
+
+:is(
+  button,
+  a,
+  select,
+  summary,
+  input[type="button"],
+  input[type="checkbox"],
+  input[type="radio"],
+  input[type="range"],
+  input[type="reset"],
+  input[type="submit"],
+  [role="button"],
+  [role="combobox"]:not(input),
+  [tabindex]:not([tabindex="-1"])
+):focus-visible {
+  outline: var(--focus-outline-width, 2px) solid var(--focus-outline);
+  outline-offset: var(--focus-outline-offset, 2px);
+}
+
+@layer base {
+  :is(
+    input:not(
+      [type="button"],
+      [type="checkbox"],
+      [type="color"],
+      [type="file"],
+      [type="image"],
+      [type="radio"],
+      [type="range"],
+      [type="reset"],
+      [type="submit"]
+    ),
+    textarea
+  ):not(.bg-transparent):focus-visible,
+  :is(
+    input:not(
+      [type="button"],
+      [type="checkbox"],
+      [type="color"],
+      [type="file"],
+      [type="image"],
+      [type="radio"],
+      [type="range"],
+      [type="reset"],
+      [type="submit"]
+    ),
+    textarea
+  ):not(.bg-transparent):focus {
+    border-color: var(--focus-input-border);
+    box-shadow: 0 0 0 2px var(--focus-input-halo);
+  }
 }
 
 /* ============================================================================
@@ -1177,15 +1598,13 @@ html[data-theme="paper"] #root {
 html[data-theme="paper"] .cockpit-panel {
   background-color: var(--bg-panel);
   border-color: var(--border-hairline);
-  box-shadow: 0 1px 2px rgba(24, 26, 30, 0.04);
+  box-shadow: var(--bevel-top), var(--shadow-resting);
 }
 
 html[data-theme="paper"] .cockpit-elevated {
   background-color: var(--bg-panel);
   border-color: var(--border-elevated);
-  box-shadow:
-    0 12px 30px -10px rgba(24, 26, 30, 0.16),
-    0 0 0 1px rgba(24, 26, 30, 0.05);
+  box-shadow: var(--bevel-top), var(--shadow-floating);
 }
 
 html[data-theme="paper"] .kbd-cap {
@@ -1284,17 +1703,6 @@ html[data-theme="paper"] .cockpit-scroll::-webkit-scrollbar-thumb:hover {
   background-color: rgba(24, 26, 30, 0.42);
 }
 
-html[data-theme="paper"] button:focus-visible,
-html[data-theme="paper"] a:focus-visible,
-html[data-theme="paper"] input:focus-visible,
-html[data-theme="paper"] textarea:focus-visible,
-html[data-theme="paper"] select:focus-visible,
-html[data-theme="paper"] [role="button"]:focus-visible,
-html[data-theme="paper"] [role="combobox"]:focus-visible,
-html[data-theme="paper"] [tabindex]:focus-visible {
-  outline-color: rgba(30, 138, 126, 0.85);
-}
-
 /* Scoped Paper-mode remapping using exact CSS-escaped class selectors for O(1) Blink RuleSet indexing
    (zero [class~="..."] / [class*=" ..."] linear attribute scans) */
 html[data-theme="paper"] :is(
@@ -1350,33 +1758,28 @@ html[data-theme="paper"] :is([role="dialog"], aside[role="dialog"]) {
   color: var(--text-primary);
 }
 
-html[data-theme="paper"] :is(
-  input:not([type="checkbox"]):not([type="radio"]):not(.bg-transparent),
-  textarea,
-  pre
-) {
-  background-color: var(--bg-elevated);
-  border-color: var(--border-elevated);
-  color: var(--text-primary);
+@layer base {
+  html[data-theme="paper"] :where(
+    input:not([type="checkbox"]):not([type="radio"]):not(.bg-transparent),
+    textarea,
+    pre
+  ) {
+    background-color: var(--bg-elevated);
+    border-color: var(--border-elevated);
+    color: var(--text-primary);
+  }
+
+  html[data-theme="paper"] :where(
+    input:not([type="checkbox"]):not([type="radio"]):not(.bg-transparent),
+    textarea
+  ):focus {
+    border-color: var(--focus-input-border);
+    box-shadow: 0 0 0 2px var(--focus-input-halo);
+  }
 }
 
 html[data-theme="paper"] input.bg-transparent {
   color: var(--text-primary);
-}
-
-html[data-theme="paper"] input[type="checkbox"] {
-  background-color: #faf8f2;
-  border-color: rgba(24, 26, 30, 0.24);
-}
-
-html[data-theme="paper"] input[type="checkbox"]:hover:not(:disabled):not(:checked) {
-  border-color: rgba(24, 26, 30, 0.42);
-}
-
-html[data-theme="paper"] input[type="checkbox"]:checked {
-  background-color: #1e8a7e;
-  border-color: #1e8a7e;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M2.5 6.2L5 8.7L9.5 3.5' stroke='%23ffffff' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
 }
 
 html[data-theme="paper"] .animate-toast-in {
@@ -1855,8 +2258,27 @@ html[data-theme="paper"] :is(
   50% { opacity: 0.92; }
 }
 
-/* Strict prefers-reduced-motion respect */
+/* Strict prefers-reduced-motion respect (Arc token zeroing + animation suppression) */
 @media (prefers-reduced-motion: reduce) {
+  :root,
+  html[data-theme="paper"] {
+    --press-scale: 1;
+    --press-scale-icon: 1;
+    --duration-instant: 0ms;
+    --duration-fast: 0ms;
+    --duration-exit: 0ms;
+    --duration-standard: 0ms;
+    --duration-spring: 0ms;
+    --duration-considered: 0ms;
+    --dur-flash: 0ms;
+    --dur-pop: 0ms;
+    --dur-shockwave: 0ms;
+  }
+
+  .arc-backdrop,
+  .arc-modal,
+  .arc-drawer,
+  .arc-popover,
   .brh-boot-grid,
   .brh-boot-aurora,
   .brh-boot-spin-cw,
@@ -1895,5 +2317,52 @@ html[data-theme="paper"] :is(
   *::before,
   *::after {
     transition-duration: 0.01ms !important;
+  }
+}
+
+/* Reduced transparency accessibility: disable frosted blur and strengthen opaque surfaces */
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --backdrop-blur: 0px;
+    --backdrop-blur-sm: 0px;
+    --scrim: oklch(8% 0.004 260 / 0.88);
+    --table-header-bg: var(--arc-surface-2);
+  }
+
+  html[data-theme="paper"] {
+    --backdrop-blur: 0px;
+    --backdrop-blur-sm: 0px;
+    --scrim: oklch(16% 0.008 260 / 0.56);
+    --table-header-bg: var(--arc-surface-2);
+  }
+
+  .arc-backdrop,
+  .arc-table-head {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+}
+
+/* Windows High Contrast / Forced Colors support */
+@media (forced-colors: active) {
+  .arc-modal,
+  .arc-drawer,
+  .arc-popover,
+  .cockpit-elevated,
+  .cockpit-panel {
+    border: 1px solid CanvasText !important;
+    box-shadow: none !important;
+  }
+
+  input[type="checkbox"] {
+    -webkit-appearance: auto;
+    appearance: auto;
+    background-image: none;
+    forced-color-adjust: auto;
+  }
+
+  :focus-visible {
+    outline: 2px solid Highlight !important;
+    outline-offset: 2px !important;
   }
 }

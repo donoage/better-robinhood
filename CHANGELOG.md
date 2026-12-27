@@ -2,6 +2,14 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.36] — 2026-12-27
+
+- **Arc UI Foundation, Warm Paper Parity & Desktop Splash Polish:**
+  - Introduce a canonical 4-step OKLCH Arc UI surface hierarchy (`--arc-surface-0..3`), specular bevel tokens, frosted backdrops, critically damped spring motion (`--ease-spring`, `--duration-spring`, `--press-scale`), and `@media (prefers-reduced-motion: reduce)`, `@media (prefers-reduced-transparency: reduce)`, and `@media (forced-colors: active)` accessibility guards in `packages/web/src/styles/cockpit.css`.
+  - Fix hardcoded dark hex leaks in Warm Paper mode across `App.tsx`, `ChartCanvas.tsx`, and `HotkeyManagerModal.tsx` with WCAG AA semantic theme tokens.
+  - Apply shared Arc elevation, specular bevels, and tactile press physics across all modals, drawers, and popovers; upgrade all 5 `ChartBottomDock` tables with sticky frosted headers, tabular numerals, and hover washes; upgrade checkboxes to 16px Arc controls and refine `:focus-visible` pointer-focus suppression.
+  - Make `@better-robinhood/desktop` splash screen (`splashHtml.ts` / `main.ts`) adapt to `prefers-color-scheme` (Matte Charcoal / Warm Paper), `prefers-reduced-motion`, and `forced-colors`, with unit tests in `splashHtml.test.ts`.
+
 ## [0.2.35] — 2026-12-27
 
 - **Companion Trading Tools Integration (`BigEarnings` & `BigTape`):**

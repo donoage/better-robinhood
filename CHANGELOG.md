@@ -2,6 +2,14 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.32] — 2026-12-27
+
+- **Execution Safety, Quote Guards & Market Data Resilience:**
+  - Fix GTH staleness handling, add 1-RTT GTH warm-up, enforce multi-leg quote guards and asset-isolated daily notional limits, consolidate shared server guardrail logic (`guardrailHelpers.ts`), and bring equity guardrails to full parity.
+  - Harden Equity SMART Chase with `READ_ONLY` and trading-session re-checks across chase steps, add crossed-quote and equity entry guards to `triggerEngine`, and add `preferencesRoutes` Postgres store fallback resilience.
+  - Centralize web execution safety in `executionGuards.ts` with fail-closed `useOrderActions`, flatten-all stale-collateral guards, ToS equity capability gating, `HoldConfirmButton` on `TosActiveTraderCell`, `EquityTicket` `FROZEN` banner, `1.5s` GTH freshness cadence, and US Eastern Time (`ET`) clocks.
+  - Enforce single-use `bootstrapUrl` handling in `@better-robinhood/desktop` (`lifecycle.ts` / `main.ts`) so desktop bootstrap credentials are consumed once on initial load.
+
 ## [0.2.31] — 2026-12-26
 
 - **Deterministic Test Suites & Hang Prevention:**

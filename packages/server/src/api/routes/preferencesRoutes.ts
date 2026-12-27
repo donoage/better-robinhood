@@ -72,7 +72,14 @@ export function registerPreferencesRoutes(
       }
       const nowMs = clock.now();
       const preferences = ledger.mergeUiPreferences(cleaned, nowMs);
-      await pgStore.set('ui_preferences', preferences, nowMs);
+      try {
+        await pgStore.set('ui_preferences', preferences, nowMs);
+      } catch (pgErr) {
+        app.log.warn(
+          { err: pgErr instanceof Error ? pgErr.message : String(pgErr) },
+          'PostgreSQL ui_preferences write failed; local SQLite preferences remain persisted',
+        );
+      }
       return reply.code(200).send({
         ok: true,
         storage: pgStore.isReady() ? 'postgres' : 'sqlite',

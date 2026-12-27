@@ -113,6 +113,9 @@ function resolveOptionMarkSubCents(
     if (quote.overnightStaleRth) {
       return { priceSubCents: 0, asOfMs: undefined };
     }
+    if (quote.bidSubCents > 0 && quote.askSubCents > 0 && quote.bidSubCents > quote.askSubCents) {
+      return { priceSubCents: 0, asOfMs: undefined };
+    }
     let priceSubCents = 0;
     if (quote.markSubCents > 0) priceSubCents = quote.markSubCents;
     else if (quote.bidSubCents > 0 && quote.askSubCents > 0) {
@@ -125,6 +128,9 @@ function resolveOptionMarkSubCents(
     }
   }
   if (pos && !pos.overnightStaleRth) {
+    if (pos.bidSubCents > 0 && pos.askSubCents > 0 && pos.bidSubCents > pos.askSubCents) {
+      return { priceSubCents: 0, asOfMs: undefined };
+    }
     let priceSubCents = 0;
     if (pos.markSubCents > 0) priceSubCents = pos.markSubCents;
     else if (pos.bidSubCents > 0 && pos.askSubCents > 0) {
@@ -2751,8 +2757,8 @@ export class TriggerEngine {
             timeInForce: 'gfd',
             marketHours,
             skipBrokerReview: true,
-            ackWideSpread: true,
-            ackCollarOverride: true,
+            ackWideSpread: false,
+            ackCollarOverride: false,
           },
         });
         submittedOrder = submitRes.order;

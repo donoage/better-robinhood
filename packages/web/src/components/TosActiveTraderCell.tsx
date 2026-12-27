@@ -1919,6 +1919,10 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           ? Boolean(isAccountTradable && equityPosition?.tradable)
           : Boolean(isAccountTradable && position?.tradable),
       isFrozenQuotes,
+      unsupportedReason:
+        mode === 'equity' && !hasPlaceEquityCap
+          ? 'Equity orders not supported on this MCP server'
+          : null,
       isStaleOvernightRth:
         mode === 'option' && Boolean(position?.overnightStaleRth || quote?.overnightStaleRth),
       isFlattening: isPosFlattening,
@@ -1931,7 +1935,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
     const handleExecuteFlatten = useCallback(async () => {
       if (flattenGuard.disabled) return;
       if (mode === 'equity') {
-        if (!equityPosition || equityPosition.quantity <= 0 || !onFlattenEquityPosition) return;
+        if (!hasPlaceEquityCap || !equityPosition || equityPosition.quantity <= 0 || !onFlattenEquityPosition) return;
         if (busyRef.current) return;
         busyRef.current = true;
         setBusy(true);
@@ -1955,6 +1959,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
     }, [
       flattenGuard.disabled,
       mode,
+      hasPlaceEquityCap,
       equityPosition,
       onFlattenEquityPosition,
       flashStatus,

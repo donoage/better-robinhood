@@ -140,3 +140,30 @@ export async function handleStartupFailure(opts: {
   opts.showErrorBox('Better Robinhood failed to start', msg);
   opts.exitApp(1);
 }
+
+export interface WindowUrlResolver {
+  nextUrl(ready: { bootstrapUrl: string; url: string }): string;
+  reset(): void;
+}
+
+/**
+ * Resolves the URL to load in the Electron BrowserWindow.
+ * The single-use `bootstrapUrl` is returned only once so subsequent window
+ * recreations reuse the `rh_cockpit_session` cookie via `ready.url` instead
+ * of hitting `401 INVALID_BOOT_CODE`.
+ */
+export function createWindowUrlResolver(): WindowUrlResolver {
+  let bootstrapConsumed = false;
+  return {
+    nextUrl(ready) {
+      if (!bootstrapConsumed) {
+        bootstrapConsumed = true;
+        return ready.bootstrapUrl;
+      }
+      return ready.url;
+    },
+    reset() {
+      bootstrapConsumed = false;
+    },
+  };
+}

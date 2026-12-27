@@ -397,6 +397,26 @@ export class EquityExecutionEngine {
     return cached;
   }
 
+  private isLiveSessionValidForIntent(
+    intent: Pick<EquityOrderIntent, 'marketHours'>,
+    nowMs: number,
+  ): boolean {
+    const policy = this.ledger.getRiskPolicy();
+    if (policy.mode !== 'LIVE') return false;
+    if (this.ignoreMarketClosed) {
+      if (intent.marketHours === 'all_day_hours' && !policy.allow24HourMarket) return false;
+      if (intent.marketHours === 'extended_hours' && !policy.allowEquityExtendedHours) return false;
+      return true;
+    }
+    const session = getEquityMarketSessionStatus(nowMs);
+    if (session.state === 'CLOSED') return false;
+    const effective24h = intent.marketHours === 'all_day_hours' || session.is24HourSession;
+    const effectiveExtended = intent.marketHours === 'extended_hours' || session.isExtendedHours;
+    if (effective24h && !policy.allow24HourMarket) return false;
+    if (!effective24h && effectiveExtended && !policy.allowEquityExtendedHours) return false;
+    return true;
+  }
+
   private buildGuardEvaluation(
     intent: EquityOrderIntent,
     quote: EquityQuoteSnapshot | null,
@@ -2072,13 +2092,18 @@ export class EquityExecutionEngine {
         this.onOrderUpdate?.(hopAcquired);
 
         try {
-          if (this.isClosed || controller.signal.aborted || this.getSymbolCancelEpoch(sym) !== startEpoch) {
+          if (
+            this.isClosed ||
+            controller.signal.aborted ||
+            this.getSymbolCancelEpoch(sym) !== startEpoch ||
+            !this.isLiveSessionValidForIntent(intent, this.clock.now())
+          ) {
             await this.recoverEquityOrderAfterFailedReplace(
               currentLocal.id,
               hopBrokerBefore.brokerOrderId,
               intent.accountNumber,
               sym,
-              'SMART chase hop aborted by CancelEpoch before broker replace',
+              'SMART chase hop aborted before broker replace (CancelEpoch, READ_ONLY, or session closed)',
             );
             markedReplacing = false;
             hopSagaFinalState = 'ABORTED';
@@ -2275,10 +2300,12 @@ export class EquityExecutionEngine {
                 ? computeNotionalCents(effectiveReplacePrice, check.remainingToReplace, 1)
                 : 0;
             const replaceLocal = this.ledger.runImmediateTransaction((): LocalOrderRecord | null => {
+              const replaceNow = this.clock.now();
               if (
                 this.isClosed ||
                 controller.signal.aborted ||
-                this.getSymbolCancelEpoch(sym) !== startEpoch
+                this.getSymbolCancelEpoch(sym) !== startEpoch ||
+                !this.isLiveSessionValidForIntent(intent, replaceNow)
               ) {
                 return null;
               }
@@ -2296,7 +2323,6 @@ export class EquityExecutionEngine {
               if (foreignLocks.length > 0) {
                 return null;
               }
-              const replaceNow = this.clock.now();
               const candidate: LocalOrderRecord = {
                 ...currentLocal,
                 id: randomUUID(),

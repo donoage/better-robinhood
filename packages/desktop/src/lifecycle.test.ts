@@ -4,6 +4,7 @@ import {
   computeJitteredDelayMs,
   createBeforeQuitHandler,
   createBffStopController,
+  createWindowUrlResolver,
   focusWindowIfAlive,
   handleStartupFailure,
   type FocusableWindow,
@@ -185,5 +186,21 @@ describe('Desktop lifecycle guards', () => {
     // Clamps extreme inputs safely
     expect(computeJitteredDelayMs(0, 0.2, () => 0)).toBe(1);
     expect(computeJitteredDelayMs(10_000, 0.9, () => 0)).toBe(5_000);
+  });
+
+  it('uses single-use bootstrapUrl only once and loads base url on subsequent window recreations', () => {
+    const resolver = createWindowUrlResolver();
+    const ready = {
+      url: 'http://127.0.0.1:41973/',
+      bootstrapUrl: 'http://127.0.0.1:41973/?boot=one-time-secret',
+    };
+
+    expect(resolver.nextUrl(ready)).toBe(ready.bootstrapUrl);
+    expect(resolver.nextUrl(ready)).toBe(ready.url);
+    expect(resolver.nextUrl(ready)).toBe(ready.url);
+
+    resolver.reset();
+    expect(resolver.nextUrl(ready)).toBe(ready.bootstrapUrl);
+    expect(resolver.nextUrl(ready)).toBe(ready.url);
   });
 });

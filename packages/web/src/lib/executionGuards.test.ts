@@ -14,6 +14,7 @@ import {
   getExecutionBoundaryBlock,
   getOptionFlattenGuard,
   isOptionOvernightStaleRth,
+  partitionFlattenAllOptions,
 } from './executionGuards.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -77,6 +78,15 @@ describe('getOptionFlattenGuard', () => {
     expect(getOptionFlattenGuard({ ...clean, isStaleOvernightRth: true })).toEqual({
       disabled: true,
       disabledTitle: 'Overnight GTH quote stale (awaiting live 24/5 mark)',
+    });
+    expect(
+      getOptionFlattenGuard({
+        ...clean,
+        unsupportedReason: 'Equity orders not supported on this MCP server',
+      }),
+    ).toEqual({
+      disabled: true,
+      disabledTitle: 'Equity orders not supported on this MCP server',
     });
     expect(getOptionFlattenGuard({ ...clean, lockedState: 'PENDING_REPLACE' })).toEqual({
       disabled: true,
@@ -402,5 +412,57 @@ describe('GTH 1.5s labels & ET 12-hour clock formatting hygiene', () => {
 
     expect(staleGthHits).toEqual([]);
     expect(localTzHits).toEqual([]);
+  });
+});
+
+describe('partitionFlattenAllOptions', () => {
+  it('separates stale overnight options, seeds skippedShortCallSymbols for short calls, and reports skipped labels', () => {
+    const positions: OptionPosition[] = [
+      {
+        optionId: 'opt-short-call-stale',
+        accountNumber: 'ACCT-AGENTIC',
+        symbol: 'aapl',
+        optionType: 'call',
+        positionType: 'short',
+        strikeSubCents: 2_000_000,
+        quantity: 1,
+        tradable: true,
+        overnightStaleRth: true,
+      } as unknown as OptionPosition,
+      {
+        optionId: 'opt-long-put-stale',
+        accountNumber: 'ACCT-AGENTIC',
+        symbol: 'SPY',
+        optionType: 'put',
+        positionType: 'long',
+        strikeSubCents: 5_000_000,
+        quantity: 2,
+        tradable: true,
+        overnightStaleRth: true,
+      } as unknown as OptionPosition,
+      {
+        optionId: 'opt-long-call-fresh',
+        accountNumber: 'ACCT-AGENTIC',
+        symbol: 'NVDA',
+        optionType: 'call',
+        positionType: 'long',
+        strikeSubCents: 1_300_000,
+        quantity: 3,
+        tradable: true,
+        overnightStaleRth: false,
+      } as unknown as OptionPosition,
+    ];
+
+    const res = partitionFlattenAllOptions(positions, (s) => String(s / 10_000));
+    expect(res.tradableOptions.map((p) => p.optionId)).toEqual(['opt-long-call-fresh']);
+    expect(res.skippedStaleOptions.map((p) => p.optionId)).toEqual([
+      'opt-short-call-stale',
+      'opt-long-put-stale',
+    ]);
+    expect(Array.from(res.skippedShortCallSymbols)).toEqual(['AAPL']);
+    expect(res.skippedStaleLabels).toEqual([
+      'aapl 200C (stale overnight quote)',
+      'SPY 500P (stale overnight quote)',
+    ]);
   });
 });

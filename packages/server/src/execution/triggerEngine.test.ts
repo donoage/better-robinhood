@@ -4932,5 +4932,180 @@ describe('TriggerEngine (Underlying Price Exits & OCO Brackets)', () => {
 
       ledger.close();
     });
+
+    it('ignores crossed option quotes (bid > ask) so OPTION_MARK triggers and trailing stops never fire or ratchet', async () => {
+      const clock = new FakeClock(Date.UTC(2026, 5, 10, 15, 0, 0));
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+      const mockExec = makeMockExec();
+
+      const pos = makePosition({
+        optionId: 'opt-crossed-1',
+        symbol: 'SPY',
+        optionType: 'call',
+        strikeSubCents: 5_000_000,
+        quantity: 2,
+        availableQty: 2,
+        bidSubCents: 20_000,
+        askSubCents: 20_500,
+        markSubCents: 20_250,
+        quoteAsOfMs: clock.now(),
+      });
+
+      let currentQuote: OptionContractQuote = {
+        optionId: 'opt-crossed-1',
+        chainId: 'chain-spy',
+        symbol: 'SPY',
+        expirationDate: '2026-12-18',
+        strikeSubCents: 5_000_000,
+        optionType: 'call',
+        multiplier: 100,
+        minTicks: PENNY_MIN_TICKS,
+        bidSubCents: 20_000,
+        askSubCents: 20_500,
+        markSubCents: 20_250,
+        lastTradeSubCents: 20_250,
+        priorCloseSubCents: 19_000,
+        bidSize: 10,
+        askSize: 10,
+        volume: 100,
+        openInterest: 500,
+        quoteAsOfMs: clock.now(),
+      };
+
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: mockExec.engine,
+        clock,
+        ignoreMarketClosed: true,
+        getOptionQuote: () => currentQuote,
+      });
+
+      const [trailTrigger] = te.createTriggers(
+        {
+          accountNumber: pos.accountNumber,
+          optionId: pos.optionId,
+          priceBasis: 'OPTION_MARK',
+          exitStyle: 'SMART',
+          quantity: 2,
+          exitPercent: 100,
+          confirmTicks: 1,
+          trailPercentBps: 1_000,
+        },
+        [pos],
+        5_000_000,
+      );
+      const initialHwm = ledger.findPriceTriggerById(trailTrigger!.id)!.highWaterMarkSubCents;
+      const initialStop = ledger.findPriceTriggerById(trailTrigger!.id)!.targetUnderlyingSubCents;
+
+      // Crossed quote with inflated mark (bid 35_000 > ask 10_000) must be ignored completely
+      clock.setNow(clock.now() + 1_000);
+      currentQuote = {
+        ...currentQuote,
+        bidSubCents: 35_000,
+        askSubCents: 10_000,
+        markSubCents: 30_000,
+        quoteAsOfMs: clock.now(),
+      };
+      await te.evaluateTick(new Map([['SPY', 5_000_000]]), [pos], livePolicy, pos.accountNumber, 'tick-crossed-1');
+
+      const afterCrossedHigh = ledger.findPriceTriggerById(trailTrigger!.id)!;
+      expect(afterCrossedHigh.status).toBe('ARMED');
+      expect(afterCrossedHigh.highWaterMarkSubCents).toBe(initialHwm);
+      expect(afterCrossedHigh.targetUnderlyingSubCents).toBe(initialStop);
+      expect(mockExec.submitOrder).not.toHaveBeenCalled();
+
+      // Crossed quote with crashed mark (bid 15_000 > ask 5_000, mark 10_000 < stop) must NOT fire!
+      clock.setNow(clock.now() + 1_000);
+      currentQuote = {
+        ...currentQuote,
+        bidSubCents: 15_000,
+        askSubCents: 5_000,
+        markSubCents: 10_000,
+        quoteAsOfMs: clock.now(),
+      };
+      await te.evaluateTick(new Map([['SPY', 5_000_000]]), [pos], livePolicy, pos.accountNumber, 'tick-crossed-2');
+
+      expect(ledger.findPriceTriggerById(trailTrigger!.id)?.status).toBe('ARMED');
+      expect(mockExec.submitOrder).not.toHaveBeenCalled();
+
+      ledger.close();
+    });
+
+    it('sets ackWideSpread: false and ackCollarOverride: false on equity ENTRY triggers', async () => {
+      const clock = new FakeClock(Date.UTC(2026, 5, 10, 15, 0, 0));
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+      const mockExec = makeMockExec();
+
+      const submitEquityOrder = vi.fn(async (req: { refId: string; intent: Record<string, unknown> }) => ({
+        order: {
+          id: `eq-ord-${req.refId}`,
+          refId: req.refId,
+          payloadHash: 'h',
+          brokerOrderId: `brk-${req.refId}`,
+          parentOrderId: null,
+          sagaId: null,
+          accountNumber: 'RH-AG-4821',
+          assetClass: 'equity' as const,
+          symbol: 'AAPL',
+          optionId: 'eq:AAPL',
+          contractLabel: 'AAPL 5sh',
+          action: 'BTO' as const,
+          orderType: 'smart_chase' as const,
+          side: 'buy' as const,
+          positionEffect: 'open' as const,
+          quantity: 5,
+          filledQuantity: 5,
+          limitPriceSubCents: 2_000_000,
+          multiplier: 1,
+          state: 'FILLED' as const,
+          rejectReason: null,
+          createdAtMs: clock.now(),
+          updatedAtMs: clock.now(),
+        },
+        evaluation: { allowed: true, checks: [] },
+        idempotentReplay: false,
+      }));
+
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: mockExec.engine,
+        equityExecutionEngine: {
+          submitEquityOrder,
+          flattenEquityPosition: vi.fn(),
+        } as unknown as EquityExecutionEngine,
+        clock,
+        ignoreMarketClosed: true,
+        getEquityPositions: () => [],
+      });
+
+      const [entryBuy] = te.createTriggers(
+        {
+          accountNumber: 'RH-AG-4821',
+          assetClass: 'equity',
+          symbol: 'AAPL',
+          triggerRole: 'ENTRY_BUY',
+          condition: 'LTE',
+          targetUnderlyingSubCents: 1_950_000,
+          exitStyle: 'SMART',
+          quantity: 5,
+          exitPercent: 100,
+          confirmTicks: 1,
+        },
+        [],
+        2_000_000,
+      );
+
+      await te.evaluateTick(new Map([['AAPL', 1_940_000]]), [], livePolicy, 'RH-AG-4821', 'tick-eq-entry-guard');
+
+      expect(submitEquityOrder).toHaveBeenCalledTimes(1);
+      const calledIntent = submitEquityOrder.mock.calls[0]![0].intent;
+      expect(calledIntent.ackWideSpread).toBe(false);
+      expect(calledIntent.ackCollarOverride).toBe(false);
+      expect(ledger.findPriceTriggerById(entryBuy!.id)?.status).toBe('EXECUTED');
+
+      ledger.close();
+    });
   });
 });

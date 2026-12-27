@@ -29,6 +29,7 @@ import {
 import {
   createBeforeQuitHandler,
   createBffStopController,
+  createWindowUrlResolver,
   focusWindowIfAlive,
   handleStartupFailure,
 } from './lifecycle.js';
@@ -58,6 +59,7 @@ let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let bffChild: ChildProcess | null = null;
 let bffReady: ReadyIpcMessage | null = null;
+const windowUrlResolver = createWindowUrlResolver();
 let updateController: DesktopUpdateController | null = null;
 let autoUpdateConfigured = false;
 let manualCheckInFlight = false;
@@ -410,7 +412,7 @@ function showOrRecreateMainWindow(): void {
   if (isQuitting) return;
   mainWindow = createMainWindow();
   if (bffReady && mainWindow && !mainWindow.isDestroyed()) {
-    void mainWindow.loadURL(bffReady.bootstrapUrl);
+    void mainWindow.loadURL(windowUrlResolver.nextUrl(bffReady));
   }
 }
 
@@ -590,7 +592,7 @@ if (!gotSingleInstanceLock) {
       bffReady = await bffPromise;
       if (isQuitting) return;
       if (mainWindow && !mainWindow.isDestroyed()) {
-        void mainWindow.loadURL(bffReady.bootstrapUrl);
+        void mainWindow.loadURL(windowUrlResolver.nextUrl(bffReady));
       }
       // Defer background auto-updater check so initial SPA paint & WebSocket connect have full priority
       const updateStartTimer = setTimeout(() => {

@@ -1,4 +1,4 @@
-import type { CockpitSnapshot } from '@better-robinhood/shared';
+import type { CockpitSnapshot, OptionPosition } from '@better-robinhood/shared';
 
 export interface OptionFlattenGuardParams {
   isLiveMode: boolean;
@@ -9,6 +9,7 @@ export interface OptionFlattenGuardParams {
   isStaleTransition?: boolean;
   lockedState?: string | null;
   hasPosition?: boolean;
+  unsupportedReason?: string | null;
 }
 
 export interface OptionFlattenGuardResult {
@@ -40,6 +41,12 @@ export function getOptionFlattenGuard(
   }
   if (params.isFrozenQuotes) {
     return { disabled: true, disabledTitle: 'Quotes FROZEN — refresh before exiting' };
+  }
+  if (params.unsupportedReason) {
+    return {
+      disabled: true,
+      disabledTitle: params.unsupportedReason,
+    };
   }
   if (params.isStaleOvernightRth) {
     return {
@@ -220,5 +227,50 @@ export function getEquityTicketFooterGate(params: {
     state: 'READY',
     bannerMessage: null,
     showEnableLiveAction: false,
+  };
+}
+
+export interface FlattenAllStalePartition {
+  tradableOptions: OptionPosition[];
+  skippedStaleOptions: OptionPosition[];
+  skippedShortCallSymbols: Set<string>;
+  skippedStaleLabels: string[];
+}
+
+/**
+ * Partitions tradable option positions for Flatten All into immediately actionable
+ * contracts vs. stale overnight RTH contracts that must be skipped. Any skipped short
+ * calls are recorded in `skippedShortCallSymbols` so covered-call equity shares are
+ * never raced against collateral-locked calls.
+ */
+export function partitionFlattenAllOptions(
+  allTradableOptions: readonly OptionPosition[],
+  formatStrike: (strikeSubCents: number) => string,
+): FlattenAllStalePartition {
+  const tradableOptions: OptionPosition[] = [];
+  const skippedStaleOptions: OptionPosition[] = [];
+  const skippedShortCallSymbols = new Set<string>();
+  const skippedStaleLabels: string[] = [];
+
+  for (const pos of allTradableOptions) {
+    if (pos.overnightStaleRth) {
+      skippedStaleOptions.push(pos);
+      if (pos.positionType === 'short' && pos.optionType === 'call') {
+        skippedShortCallSymbols.add(pos.symbol.trim().toUpperCase());
+      }
+      const cp = pos.optionType === 'call' ? 'C' : 'P';
+      skippedStaleLabels.push(
+        `${pos.symbol} ${formatStrike(pos.strikeSubCents)}${cp} (stale overnight quote)`,
+      );
+    } else {
+      tradableOptions.push(pos);
+    }
+  }
+
+  return {
+    tradableOptions,
+    skippedStaleOptions,
+    skippedShortCallSymbols,
+    skippedStaleLabels,
   };
 }

@@ -3395,7 +3395,8 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         quotesUpdatedForBroadcast &&
         polledAcct &&
         polledAcct === activeAccountNumber &&
-        loadedPositionsAccountNumber === polledAcct
+        (loadedPositionsAccountNumber === polledAcct ||
+          loadedEquityPositionsAccountNumber === polledAcct)
       ) {
         await triggerEngine.evaluateTick(
           underlyingQuotesCache,
@@ -3587,7 +3588,11 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       return;
     }
     const polledAcct = activeAccountNumber;
-    const accountLoaded = Boolean(polledAcct && loadedPositionsAccountNumber === polledAcct);
+    const accountLoaded = Boolean(
+      polledAcct &&
+        (loadedPositionsAccountNumber === polledAcct ||
+          loadedEquityPositionsAccountNumber === polledAcct),
+    );
 
     const armedOptionUnderlyingSymbols = accountLoaded
       ? triggerEngine.getArmedOptionUnderlyingSymbols(polledAcct)
@@ -3858,7 +3863,8 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         hasArmedTriggers &&
         polledAcct &&
         polledAcct === activeAccountNumber &&
-        loadedPositionsAccountNumber === polledAcct
+        (loadedPositionsAccountNumber === polledAcct ||
+          loadedEquityPositionsAccountNumber === polledAcct)
       ) {
         await triggerEngine.evaluateTick(
           underlyingQuotesCache,
@@ -4109,7 +4115,11 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
           if (startEpoch !== authSessionEpoch) {
             return buildSnapshot();
           }
-          if (acct === activeAccountNumber && loadedPositionsAccountNumber === acct) {
+          if (
+            acct === activeAccountNumber &&
+            (loadedPositionsAccountNumber === acct ||
+              loadedEquityPositionsAccountNumber === acct)
+          ) {
             syncHeldQtyOntoActiveChain();
             await triggerEngine.evaluateTick(
               underlyingQuotesCache,

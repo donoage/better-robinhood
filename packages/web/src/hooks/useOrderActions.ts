@@ -23,6 +23,7 @@ import type { ToastItem } from '../components/ModalsAndDrawers';
 import {
   getExecutionBoundaryBlock,
   isOptionOvernightStaleRth,
+  partitionFlattenAllOptions,
 } from '../lib/executionGuards';
 import { PRIVACY_MASK_QTY, redactSensitiveMessage } from '../state/privacyMode';
 import { formatActionableError } from '../utils/errorCopy';
@@ -830,7 +831,12 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
     const allTradableOptions = snap.optionPositions.filter(
       (p) => p.accountNumber === activeAccountNumber && p.tradable && p.quantity > 0,
     );
-    const tradableOptions = allTradableOptions.filter((p) => !p.overnightStaleRth);
+    const {
+      tradableOptions,
+      skippedStaleOptions,
+      skippedShortCallSymbols,
+      skippedStaleLabels,
+    } = partitionFlattenAllOptions(allTradableOptions, formatStrikeCompact);
     const tradableEquities = snap.equityPositions.filter(
       (p) => p.accountNumber === activeAccountNumber && p.tradable && p.quantity > 0,
     );
@@ -874,8 +880,9 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
           }),
         ),
       );
-      // Track any short-call symbols that did not confirm FILLED (or alreadyFlat) so covered-call collateral isn't blindly raced
-      const unfilledShortCallSymbols = new Set<string>();
+      // Track any short-call symbols that did not confirm FILLED (or alreadyFlat),
+      // seeded with any skipped stale-overnight short calls so covered-call collateral isn't blindly raced
+      const unfilledShortCallSymbols = new Set<string>(skippedShortCallSymbols);
       optResults.forEach((res, idx) => {
         const pos = tradableOptions[idx]!;
         if (pos.positionType === 'short' && pos.optionType === 'call') {
@@ -906,7 +913,7 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
           });
         }),
       );
-      const failedLabels: string[] = [];
+      const failedLabels: string[] = [...skippedStaleLabels];
       let firstErrorMsg: string | null = null;
       optResults.forEach((res, idx) => {
         const pos = tradableOptions[idx]!;
@@ -946,7 +953,11 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
           }
         }
       });
-      const totalAttempted = tradableOptions.length + tradableEquities.length;
+      if (skippedStaleOptions.length > 0 && !firstErrorMsg) {
+        firstErrorMsg = 'Skipped stale overnight GTH option quote(s) (awaiting live 24/5 mark)';
+      }
+      const totalAttempted =
+        tradableOptions.length + skippedStaleOptions.length + tradableEquities.length;
       const failed = failedLabels.length;
       const succeeded = totalAttempted - failed;
       if (failed === 0) {

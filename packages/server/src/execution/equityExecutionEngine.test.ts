@@ -2607,4 +2607,114 @@ describe('EquityExecutionEngine Round-2 P1 fixes', () => {
     engine.close();
     ledger.close();
   });
+
+  it('SMART chase Path-B aborts inside BEGIN IMMEDIATE and places no replacement when mode flips to READ_ONLY during cancel', async () => {
+    const clock = new FakeClock(Date.UTC(2026, 5, 10, 15, 0, 0)); // Wed 11:00 ET (RTH)
+    const ledger = createLiveLedger(clock.now());
+    const wideQuote: EquityQuoteSnapshot = {
+      symbol: 'MSFT',
+      lastPriceSubCents: 4_000_000,
+      bidSubCents: 3_999_000,
+      askSubCents: 4_002_000,
+      quoteAsOfMs: clock.now(),
+    };
+    const initialBroker = makeBrokerOrder({
+      brokerOrderId: 'eq-chase-ro-1',
+      symbol: 'MSFT',
+      side: 'buy',
+      orderType: 'limit',
+      quantity: 5,
+      processedQuantity: 0,
+      remainingQuantity: 5,
+      limitPriceSubCents: 3_999_000,
+      state: 'confirmed',
+      isReplaceable: false,
+    });
+    let orders: EquityBrokerOrder[] = [];
+    const cancelStarted = createDeferred<void>();
+
+    const placeEquityOrder = vi.fn(async () => {
+      orders = [initialBroker];
+      return initialBroker;
+    });
+    const cancelEquityOrder = vi.fn(async (brokerOrderId: string) => {
+      cancelStarted.resolve();
+      // Flip cockpit to READ_ONLY mid-cancel RTT before cancel returns
+      ledger.saveRiskPolicy({ ...ledger.getRiskPolicy(), mode: 'READ_ONLY' }, clock.now());
+      const cancelledOrder = makeBrokerOrder({
+        ...initialBroker,
+        brokerOrderId,
+        state: 'cancelled',
+        remainingQuantity: 0,
+      });
+      orders = [cancelledOrder];
+      return cancelledOrder;
+    });
+
+    const mcpClient = {
+      getTransportState: () => 'READY',
+      getCapabilities: () => ({
+        hasPlaceEquityOrder: true,
+        hasGetEquityOrders: true,
+        hasCancelEquityOrder: true,
+        hasReplaceEquityOrder: false,
+      }),
+      placeEquityOrder,
+      cancelEquityOrder,
+      getEquityOrders: vi.fn(async () => orders),
+      getEquityOrderById: vi.fn(async () => orders[0] ?? null),
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const engine = new EquityExecutionEngine({
+      mcpClient,
+      ledger,
+      clock,
+      ignoreMarketClosed: false,
+      getAccount: () => TEST_ACCOUNT,
+      getPortfolio: () => TEST_PORTFOLIO,
+      getEquityQuote: () => ({ ...wideQuote, quoteAsOfMs: clock.now() }),
+      fetchFreshEquityQuote: async () => ({ ...wideQuote, quoteAsOfMs: clock.now() }),
+      getEquityPositions: () => [],
+      getEquityOrders: () => orders,
+      setEquityOrders: (o) => {
+        orders = o;
+      },
+      setEquityPositions: () => {},
+    });
+
+    const res = await engine.submitEquityOrder({
+      refId: '55555555-5555-4555-8555-555555555502',
+      intent: {
+        accountNumber: TEST_ACCOUNT.accountNumber,
+        symbol: 'MSFT',
+        side: 'buy',
+        orderType: 'smart_chase',
+        quantity: 5,
+        limitPriceSubCents: 0,
+        timeInForce: 'gfd',
+        marketHours: 'regular_hours',
+        skipBrokerReview: true,
+        ackWideSpread: false,
+        ackCollarOverride: false,
+        smartStepIntervalMs: 150,
+        smartMaxSteps: 2,
+      },
+    });
+    expect(placeEquityOrder).toHaveBeenCalledTimes(1);
+
+    // Advance FakeClock to trigger step 1 dwell -> Path-B cancel
+    await clock.advance(200);
+    await cancelStarted.promise;
+    for (let i = 0; i < 10; i++) {
+      await Promise.resolve();
+    }
+
+    expect(cancelEquityOrder).toHaveBeenCalledTimes(1);
+    expect(placeEquityOrder).toHaveBeenCalledTimes(1); // NO replacement order placed!
+    expect(ledger.findOrderById(res.order.id)?.state).toBe('CANCELLED');
+    expect(ledger.listActiveSagasForOption('eq:MSFT', TEST_ACCOUNT.accountNumber)).toHaveLength(0);
+
+    engine.close();
+    ledger.close();
+  });
 });

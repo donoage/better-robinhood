@@ -303,6 +303,13 @@ describe('Desktop release & packaging configuration', () => {
       expect(parityStep?.run).toContain('packages/desktop/package.json');
     }
 
+    const ensureDepsPath = resolve(repoRoot, '.github', 'scripts', 'ensure-deps.sh');
+    expect(existsSync(ensureDepsPath), '.github/scripts/ensure-deps.sh must exist').toBe(true);
+    const ensureDepsSrc = readFileSync(ensureDepsPath, 'utf8');
+    expect(ensureDepsSrc).toContain("git clean -ffdx -e '/node_modules/' -e '/packages/*/node_modules/'");
+    expect(ensureDepsSrc).toContain('rm -f "$STAMP_FILE"\n  git clean -ffdx');
+    expect(ensureDepsSrc).toContain('node_modules/.vite-temp');
+
     const ciParsed = yaml.load(readFileSync(resolve(workflowsDir, 'ci.yml'), 'utf8')) as ReleaseWorkflow;
     expect(ciParsed.jobs['build-and-test']?.name).toBe('Build & Vitest (Linux)');
     expect(ciParsed.jobs['e2e']?.name).toBe('Playwright Browser E2E (Sim Mode)');
@@ -311,9 +318,7 @@ describe('Desktop release & packaging configuration', () => {
       const checkoutStep = steps.find((s) => s.uses?.startsWith('actions/checkout@'));
       expect(checkoutStep?.with?.['clean'], `ci.yml:${ciJobName} must set checkout clean: false`).toBe(false);
       const installStep = steps.find((s) => s.name === 'Clean workspace & install dependencies');
-      expect(installStep?.run).toContain("git clean -ffdx -e '/node_modules/' -e '/packages/*/node_modules/'");
-      expect(installStep?.run).toContain('rm -f "$STAMP_FILE"\n  git clean -ffdx');
-      expect(installStep?.run).toContain('node_modules/.vite-temp');
+      expect(installStep?.run).toContain('.github/scripts/ensure-deps.sh');
     }
   });
 

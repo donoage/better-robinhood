@@ -46,6 +46,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           clean: false
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -72,39 +73,7 @@ jobs:
             console.log(`Version parity OK: v${desktopVer}${tag ? ` (tag ${tag})` : ""}`);
           '
       - name: Clean workspace & install dependencies
-        run: |
-          set -euo pipefail
-          git reset --hard HEAD
-          LOCK_KEY=$(node -e '
-            const crypto = require("crypto");
-            const fs = require("fs");
-            const os = require("os");
-            const hash = crypto.createHash("sha256");
-            hash.update(`${process.version}\0${os.platform()}\0${os.arch()}\0`);
-            const files = [
-              "package.json",
-              "package-lock.json",
-              ...fs.readdirSync("packages").sort().map((d) => `packages/${d}/package.json`).filter((p) => fs.existsSync(p)),
-            ];
-            for (const f of files) {
-              hash.update(f + "\0");
-              hash.update(fs.readFileSync(f));
-              hash.update("\0");
-            }
-            process.stdout.write(hash.digest("hex"));
-          ')
-          STAMP_FILE="node_modules/.brh-ci-lock-key"
-          if [ -f "$STAMP_FILE" ] && [ "$(cat "$STAMP_FILE")" = "$LOCK_KEY" ] && [ -x node_modules/.bin/tsc ] && [ -x node_modules/.bin/electron-builder ]; then
-            echo "Reusing lockfile-matched node_modules (${LOCK_KEY:0:12})"
-            git clean -ffdx -e '/node_modules/' -e '/packages/*/node_modules/'
-            rm -rf node_modules/.vite node_modules/.vite-temp node_modules/.cache packages/*/node_modules/.vite packages/*/node_modules/.vite-temp packages/*/node_modules/.cache
-          else
-            echo "Lockfile/runtime changed or cold runner (${LOCK_KEY:0:12}); running clean npm ci"
-            rm -f "$STAMP_FILE"
-            git clean -ffdx
-            npm ci --prefer-offline --no-audit --no-fund
-            printf '%s' "$LOCK_KEY" > "$STAMP_FILE"
-          fi
+        run: .github/scripts/ensure-deps.sh tsc electron-builder
       - run: npm run build:desktop-runtime
 
       - name: Write public desktop build-config.json
@@ -155,6 +124,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: better-robinhood-mac-${{ matrix.arch }}
+          retention-days: 7
           path: |
             packages/desktop/release/*.dmg
             packages/desktop/release/*.zip
@@ -170,6 +140,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           clean: false
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -196,39 +167,7 @@ jobs:
             console.log(`Version parity OK: v${desktopVer}${tag ? ` (tag ${tag})` : ""}`);
           '
       - name: Clean workspace & install dependencies
-        run: |
-          set -euo pipefail
-          git reset --hard HEAD
-          LOCK_KEY=$(node -e '
-            const crypto = require("crypto");
-            const fs = require("fs");
-            const os = require("os");
-            const hash = crypto.createHash("sha256");
-            hash.update(`${process.version}\0${os.platform()}\0${os.arch()}\0`);
-            const files = [
-              "package.json",
-              "package-lock.json",
-              ...fs.readdirSync("packages").sort().map((d) => `packages/${d}/package.json`).filter((p) => fs.existsSync(p)),
-            ];
-            for (const f of files) {
-              hash.update(f + "\0");
-              hash.update(fs.readFileSync(f));
-              hash.update("\0");
-            }
-            process.stdout.write(hash.digest("hex"));
-          ')
-          STAMP_FILE="node_modules/.brh-ci-lock-key"
-          if [ -f "$STAMP_FILE" ] && [ "$(cat "$STAMP_FILE")" = "$LOCK_KEY" ] && [ -x node_modules/.bin/tsc ] && [ -x node_modules/.bin/electron-builder ]; then
-            echo "Reusing lockfile-matched node_modules (${LOCK_KEY:0:12})"
-            git clean -ffdx -e '/node_modules/' -e '/packages/*/node_modules/'
-            rm -rf node_modules/.vite node_modules/.vite-temp node_modules/.cache packages/*/node_modules/.vite packages/*/node_modules/.vite-temp packages/*/node_modules/.cache
-          else
-            echo "Lockfile/runtime changed or cold runner (${LOCK_KEY:0:12}); running clean npm ci"
-            rm -f "$STAMP_FILE"
-            git clean -ffdx
-            npm ci --prefer-offline --no-audit --no-fund
-            printf '%s' "$LOCK_KEY" > "$STAMP_FILE"
-          fi
+        run: .github/scripts/ensure-deps.sh tsc electron-builder
       - run: npm run build:desktop-runtime
 
       - name: Write public desktop build-config.json
@@ -304,6 +243,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: better-robinhood-win-x64
+          retention-days: 7
           path: |
             packages/desktop/release/*.exe
             packages/desktop/release/*.blockmap
@@ -317,6 +257,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           clean: false
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
@@ -343,39 +284,7 @@ jobs:
             console.log(`Version parity OK: v${desktopVer}${tag ? ` (tag ${tag})` : ""}`);
           '
       - name: Clean workspace & install dependencies
-        run: |
-          set -euo pipefail
-          git reset --hard HEAD
-          LOCK_KEY=$(node -e '
-            const crypto = require("crypto");
-            const fs = require("fs");
-            const os = require("os");
-            const hash = crypto.createHash("sha256");
-            hash.update(`${process.version}\0${os.platform()}\0${os.arch()}\0`);
-            const files = [
-              "package.json",
-              "package-lock.json",
-              ...fs.readdirSync("packages").sort().map((d) => `packages/${d}/package.json`).filter((p) => fs.existsSync(p)),
-            ];
-            for (const f of files) {
-              hash.update(f + "\0");
-              hash.update(fs.readFileSync(f));
-              hash.update("\0");
-            }
-            process.stdout.write(hash.digest("hex"));
-          ')
-          STAMP_FILE="node_modules/.brh-ci-lock-key"
-          if [ -f "$STAMP_FILE" ] && [ "$(cat "$STAMP_FILE")" = "$LOCK_KEY" ] && [ -x node_modules/.bin/tsc ] && [ -x node_modules/.bin/electron-builder ]; then
-            echo "Reusing lockfile-matched node_modules (${LOCK_KEY:0:12})"
-            git clean -ffdx -e '/node_modules/' -e '/packages/*/node_modules/'
-            rm -rf node_modules/.vite node_modules/.vite-temp node_modules/.cache packages/*/node_modules/.vite packages/*/node_modules/.vite-temp packages/*/node_modules/.cache
-          else
-            echo "Lockfile/runtime changed or cold runner (${LOCK_KEY:0:12}); running clean npm ci"
-            rm -f "$STAMP_FILE"
-            git clean -ffdx
-            npm ci --prefer-offline --no-audit --no-fund
-            printf '%s' "$LOCK_KEY" > "$STAMP_FILE"
-          fi
+        run: .github/scripts/ensure-deps.sh tsc electron-builder
       - run: npm run build:desktop-runtime
 
       - name: Write public desktop build-config.json
@@ -415,6 +324,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: better-robinhood-linux-x64
+          retention-days: 7
           path: |
             packages/desktop/release/*.AppImage
             packages/desktop/release/*.deb
@@ -634,6 +544,8 @@ jobs:
     runs-on: [self-hosted, better-robinhood]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

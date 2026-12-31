@@ -398,7 +398,7 @@ Want your **Price Triggers, OCO Brackets, and Trailing Stops** to keep watching 
   </a>
   &nbsp;
   <a href="https://fly.io/deploy?source=https://github.com/donoage/better-robinhood">
-    <img src="https://fly.io/app/pass-button.svg" alt="Deploy to Fly.io" height="36" />
+    <img src="https://img.shields.io/badge/Deploy_to_Fly.io-7B3BE2?style=for-the-badge&logo=flydotio&logoColor=white" alt="Deploy to Fly.io" height="36" />
   </a>
   &nbsp;
   <a href="https://cloud.digitalocean.com/apps/new?repo=https://github.com/donoage/better-robinhood/tree/main">
@@ -410,6 +410,8 @@ Want your **Price Triggers, OCO Brackets, and Trailing Stops** to keep watching 
 - **Fly.io (`fly.toml`)** — Cheapest always-on VM (~$3–5/mo): 512 MB VM with `auto_stop_machines = "off"` and a 1 GB persistent `/data` volume.
 - **Railway (`deploy/railway.toml`)** — Import this repo, attach a Volume at `/data`, and set `RH_ACCESS_TOKEN`.
 - **Docker Compose + Tailscale (`deploy/docker-compose.yml` + `deploy/docker-compose.tailscale.yml`)** — Free on your own Mac Mini, Raspberry Pi, NAS, Coolify, or VPS with zero public ports exposed (`docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.tailscale.yml up -d --build`).
+
+> **Self-hosted usage notes:** Access your deployed instance directly in your browser (the Electron desktop app does not connect to a remote VPS backend), and run **only 1 instance at a time** — do not run the local desktop app and a remote server simultaneously against the same Robinhood OAuth refresh token.
 
 See the full 3-step setup and OAuth hookup walkthrough in **[docs/SELF-HOSTING.md](docs/SELF-HOSTING.md)**.
 

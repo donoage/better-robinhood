@@ -13,12 +13,12 @@ To keep triggers, OCO brackets, and trailing stops running **24/7 even when your
 | Provider | 1-Click Hookup | Persistent Disk (SQLite + Encrypted Tokens) | Always-On Cost | Best For |
 | :--- | :--- | :---: | :---: | :--- |
 | **Render** | [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/donoage/better-robinhood) | Auto-provisioned 1 GB disk at `/data` (`render.yaml`) | ~$7/mo (`starter`) | Easiest true 1-click setup (auto-generates `RH_ACCESS_TOKEN` & URL) |
-| **Fly.io** | [![Deploy to Fly.io](https://fly.io/app/pass-button.svg)](https://fly.io/deploy?source=https://github.com/donoage/better-robinhood) | Auto-mounted 1 GB volume at `/data` (`fly.toml`) | ~$3–5/mo (`512mb`) | Cheapest always-on VM with fast global edge routing |
+| **Fly.io** | [![Deploy to Fly.io](https://img.shields.io/badge/Deploy_to_Fly.io-7B3BE2?style=for-the-badge&logo=flydotio&logoColor=white)](https://fly.io/deploy?source=https://github.com/donoage/better-robinhood) | Auto-mounted 1 GB volume at `/data` (`fly.toml`) | ~$3–5/mo (`512mb`) | Cheapest always-on VM with fast global edge routing |
 | **Railway** | Import repo + attach `/data` volume (`deploy/railway.toml`) | Mounted Volume at `/data` | ~$5/mo (usage) | Great UI & instant logs |
 | **DigitalOcean** | [![Deploy to DO](https://www.deploytodo.com/do-btn-blue.svg)](https://cloud.digitalocean.com/apps/new?repo=https://github.com/donoage/better-robinhood/tree/main) | Ephemeral container disk (pair with `DATABASE_URL` or VPS for durable SQLite) | ~$5/mo (`basic-xxs`) | Existing DigitalOcean users |
 | **Docker + Tailscale** | `docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.tailscale.yml up -d --build` | Named Docker volume at `/data` | $0 (own hardware) | Mac Mini, Raspberry Pi, NAS, Coolify, or private VPS with zero public ports |
 
-> **Important:** Always run **exactly 1 instance** (`instance_count: 1` / `min_machines_running = 1`) and do not simultaneously run the local desktop app against the same Robinhood OAuth refresh token while your 24/7 server is active. Free scale-to-zero tiers are not suitable because they sleep when idle and do not mount persistent disks.
+> **Important:** Open your hosted instance directly in your browser (the Electron desktop app does not point at a remote VPS backend). Always run **exactly 1 instance** (`instance_count: 1` / `min_machines_running = 1`) and do not simultaneously run the local desktop app against the same Robinhood OAuth refresh token while your 24/7 server is active. Free scale-to-zero tiers are not suitable because they sleep when idle and do not mount persistent disks.
 
 ---
 

@@ -369,7 +369,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
   const hasRemoteAccessToken = configuredAccessToken.length >= 16;
   const allowedDevPorts = new Set<number>(opts.allowedDevPorts ?? (isSimServer ? [41974] : []));
   const allowedHostPattern = hasRemoteAccessToken
-    ? /^[a-z0-9.-]+(?::\d{1,5})?$/
+    ? /^(?:[a-z0-9.-]+|\[[0-9a-f:.]+\])(?::\d{1,5})?$/
     : /^[a-z0-9-]+\.localhost(?::\d{1,5})?$/;
   const allowedHostSet = new Set<string>(
     (opts.allowedHosts ?? [])
@@ -547,6 +547,30 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       },
       MAX_ACCOUNT_DATA_CACHE,
     );
+  }
+
+  function switchActiveAccountInMemory(next: string): void {
+    // Immediately restore cached state (or clean empty state) for instant UI paint,
+    // but NEVER mark positions freshly loaded until refreshAccountOnly commits from broker!
+    const cached = accountDataCache.get(next);
+    if (cached) {
+      portfolio = cached.portfolio;
+      portfolioSparkline = [...cached.portfolioSparkline];
+      optionPositions = [...cached.optionPositions];
+      equityPositions = [...cached.equityPositions];
+      brokerOrders = [...cached.brokerOrders];
+      equityOrders = [...cached.equityOrders];
+    } else {
+      portfolio = null;
+      portfolioSparkline = [];
+      optionPositions = [];
+      equityPositions = [];
+      brokerOrders = [];
+      equityOrders = [];
+    }
+    loadedPositionsAccountNumber = null;
+    loadedEquityPositionsAccountNumber = null;
+    syncHeldQtyOntoActiveChain();
   }
   const quoteCache = new Map<string, OptionContractQuote>();
   const instrumentCache = new Map<string, OptionInstrumentInfo>();
@@ -881,6 +905,15 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     }
   }
   hydrateChainSelectionFromPrefs(ledger.getUiPreferences());
+  let userSelectedAccount = false;
+  let userSelectedAccountExplicitly = false;
+  {
+    const savedAcct = ledger.getUiPreferences().activeAccountNumber;
+    if (typeof savedAcct === 'string' && savedAcct.length > 0 && savedAcct.length <= 64) {
+      activeAccountNumber = savedAcct;
+      userSelectedAccount = true;
+    }
+  }
   let chainQuoteCursor = 0;
   let heldQuoteCursor = 0;
   let focusedOptionIds: string[] = [];
@@ -3350,8 +3383,93 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
   let fastTickInFlight = false;
   let accountOrdersPollInFlight = false;
   let equityPollInFlight = false;
+  let lastArmedAccountRotationMs = 0;
+  let armedRotationInFlight = false;
+  let armedAccountEvaluatedSinceRotate = true;
+  /**
+   * Headless (no browser tab) multi-account safety: when armed triggers exist on accounts other than the
+   * active one, rotate the active account through every account with ARMED triggers so their positions are
+   * loaded and evaluateTick() runs for each (a VPS restart never strands armed stops/OCO on a non-default account).
+   */
+  function maybeRotateToArmedAccount(): void {
+    if (
+      armedRotationInFlight ||
+      wsClients.size > 0 ||
+      isClosing ||
+      reconnectInFlight ||
+      pollInFlight ||
+      fastTickInFlight ||
+      triggerTickInFlight ||
+      accounts.length === 0 ||
+      mcpClient.getTransportState() !== 'READY' ||
+      rateGovernor.isUrgentSagaActive()
+    ) {
+      return;
+    }
+    const armedAccts = [...new Set(ledger.findArmedPriceTriggers().map((t) => t.accountNumber))].filter(
+      (a) => accounts.some((x) => x.accountNumber === a),
+    );
+    if (armedAccts.length === 0) return;
+    const nowMs = clock.now();
+    if (armedAccts.length === 1 && armedAccts[0] === activeAccountNumber) {
+      if (
+        loadedPositionsAccountNumber !== activeAccountNumber &&
+        loadedEquityPositionsAccountNumber !== activeAccountNumber &&
+        nowMs - lastArmedAccountRotationMs >= 4_000
+      ) {
+        const targetAcct = activeAccountNumber;
+        lastArmedAccountRotationMs = nowMs;
+        armedRotationInFlight = true;
+        armedAccountEvaluatedSinceRotate = false;
+        const switchSeq = ++accountSwitchSeq;
+        void refreshAccountOnly(targetAcct, switchSeq, RequestLane.BACKGROUND)
+          .catch(() => null)
+          .finally(() => {
+            lastArmedAccountRotationMs = clock.now();
+            armedRotationInFlight = false;
+          });
+      }
+      return;
+    }
+    const activeIsArmed = activeAccountNumber !== null && armedAccts.includes(activeAccountNumber);
+    // Guarantee every rotated armed account gets at least one full dwell (4s AFTER refresh finishes)
+    // AND at least one evaluateTick() pass (with a 15s safety valve so an un-evaluable account cannot stall rotation).
+    if (
+      activeIsArmed &&
+      (nowMs - lastArmedAccountRotationMs < 4_000 ||
+        (!armedAccountEvaluatedSinceRotate && nowMs - lastArmedAccountRotationMs < 15_000))
+    ) {
+      return;
+    }
+    const idx = activeAccountNumber ? armedAccts.indexOf(activeAccountNumber) : -1;
+    const next = armedAccts[(idx + 1) % armedAccts.length]!;
+    if (next === activeAccountNumber) return;
+    lastArmedAccountRotationMs = nowMs;
+    armedRotationInFlight = true;
+    armedAccountEvaluatedSinceRotate = false;
+    saveActiveAccountCache();
+    activeAccountNumber = next;
+    switchActiveAccountInMemory(next);
+    const switchSeq = ++accountSwitchSeq;
+    void refreshAccountOnly(next, switchSeq, RequestLane.BACKGROUND)
+      .catch(() => null)
+      .finally(() => {
+        lastArmedAccountRotationMs = clock.now();
+        armedRotationInFlight = false;
+      });
+  }
+
   async function runFastBackgroundTick(): Promise<void> {
-    if (fastTickInFlight || pollInFlight || mcpClient.getTransportState() !== 'READY') return;
+    if (armedRotationInFlight) return;
+    maybeRotateToArmedAccount();
+    if (
+      armedRotationInFlight ||
+      fastTickInFlight ||
+      pollInFlight ||
+      mcpClient.getTransportState() !== 'READY'
+    ) {
+      return;
+    }
     fastTickInFlight = true;
     const startEpoch = authSessionEpoch;
     try {
@@ -3793,6 +3911,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       if (wsClients.size === 0 && ledger.findArmedPriceTriggers().length === 0) {
         return;
       }
+      maybeRotateToArmedAccount();
       const polledAcct = activeAccountNumber;
       const accountLoaded = Boolean(
         polledAcct &&
@@ -4080,6 +4199,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
           underlyingQuoteAsOfCache,
           underlyingQuoteAsOfCache,
         );
+        armedAccountEvaluatedSinceRotate = true;
       }
       if (updatedSnapshotState && startEpoch === authSessionEpoch && !isClosing) {
         const hasRealDelta =
@@ -4120,7 +4240,6 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
   }
 
   let pollInFlight: Promise<CockpitSnapshot> | null = null;
-  let userSelectedAccount = false;
 
   async function refreshAll(lane: RequestLane = RequestLane.BACKGROUND): Promise<CockpitSnapshot> {
     if (pollInFlight && lane === RequestLane.BACKGROUND) {
@@ -4719,6 +4838,24 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
           }
         }
         hydrateChainSelectionFromPrefs(ledger.getUiPreferences());
+        if (!userSelectedAccountExplicitly) {
+          const savedAcct = ledger.getUiPreferences().activeAccountNumber;
+          if (typeof savedAcct === 'string' && savedAcct.length > 0 && savedAcct.length <= 64) {
+            if (accounts.length === 0 || accounts.some((a) => a.accountNumber === savedAcct)) {
+              if (activeAccountNumber !== savedAcct) {
+                saveActiveAccountCache();
+                activeAccountNumber = savedAcct;
+                switchActiveAccountInMemory(savedAcct);
+                const switchSeq = ++accountSwitchSeq;
+                broadcastSnapshot();
+                if (accounts.length > 0 && mcpClient.getTransportState() === 'READY') {
+                  void refreshAccountOnly(savedAcct, switchSeq, RequestLane.BACKGROUND).catch(() => null);
+                }
+              }
+              userSelectedAccount = true;
+            }
+          }
+        }
       } catch (err) {
         app.log.warn(
           { err: err instanceof Error ? err.message : String(err) },
@@ -4748,9 +4885,20 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     allowedDevPorts,
     getActualBoundPort: () => actualBoundPort,
     configuredPort,
+    allowTailscaleHosts: hasRemoteAccessToken,
   });
 
-  function createSessionAndSetCookie(reply: FastifyReply): SessionRecord {
+  function computeCookieSecure(req: FastifyRequest): boolean {
+    const xfpRaw = req.headers['x-forwarded-proto'];
+    const xfp = String(Array.isArray(xfpRaw) ? xfpRaw[0] : (xfpRaw ?? ''))
+      .split(',')[0]!
+      .trim()
+      .toLowerCase();
+    const origin = String(req.headers.origin ?? '');
+    return configuredPublicUrl.startsWith('https://') || xfp === 'https' || origin.startsWith('https://');
+  }
+
+  function createSessionAndSetCookie(req: FastifyRequest, reply: FastifyReply): SessionRecord {
     const sid = randomBytes(24).toString('base64url');
     const csrfToken = randomBytes(24).toString('base64url');
     const nowMs = clock.now();
@@ -4772,7 +4920,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       sameSite: 'strict',
       path: '/',
       maxAge: Math.floor(SESSION_TTL_MS / 1000),
-      secure: configuredPublicUrl.startsWith('https://'),
+      secure: computeCookieSecure(req),
     });
     return record;
   }
@@ -4978,6 +5126,8 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     initPersistence,
     consumeBootCode,
     createSessionAndSetCookie,
+    computeCookieSecure,
+    hasRemoteAccessToken,
     getRequestSession,
     normalizeHttpHost,
     buildSnapshot,
@@ -5024,6 +5174,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       loadedPositionsAccountNumber = null;
       loadedEquityPositionsAccountNumber = null;
       userSelectedAccount = false;
+      userSelectedAccountExplicitly = false;
       portfolio = null;
       portfolioSparkline = [];
       optionPositions = [];
@@ -5103,30 +5254,29 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
 
       activeAccountNumber = body.accountNumber;
       userSelectedAccount = true;
+      userSelectedAccountExplicitly = true;
+      const nowMs = clock.now();
+      let mergedPrefs: Record<string, unknown> | null = null;
+      try {
+        mergedPrefs = ledger.mergeUiPreferences({ activeAccountNumber: body.accountNumber }, nowMs);
+      } catch {
+        // best-effort persistence
+      }
       const switchSeq = ++accountSwitchSeq;
 
-      // Immediately restore cached state (or clean empty state) for instant UI paint,
-      // but NEVER mark positions freshly loaded until refreshAccountOnly commits from broker!
-      const cached = accountDataCache.get(body.accountNumber);
-      if (cached) {
-        portfolio = cached.portfolio;
-        portfolioSparkline = [...cached.portfolioSparkline];
-        optionPositions = [...cached.optionPositions];
-        equityPositions = [...cached.equityPositions];
-        brokerOrders = [...cached.brokerOrders];
-        equityOrders = [...cached.equityOrders];
-      } else {
-        portfolio = null;
-        portfolioSparkline = [];
-        optionPositions = [];
-        equityPositions = [];
-        brokerOrders = [];
-        equityOrders = [];
-      }
-      loadedPositionsAccountNumber = null;
-      loadedEquityPositionsAccountNumber = null;
-      syncHeldQtyOntoActiveChain();
+      switchActiveAccountInMemory(body.accountNumber);
       broadcastSnapshot();
+
+      if (mergedPrefs) {
+        try {
+          await pgStore.set('ui_preferences', mergedPrefs, nowMs);
+        } catch (pgErr) {
+          app.log.warn(
+            { err: pgErr instanceof Error ? pgErr.message : String(pgErr) },
+            'PostgreSQL ui_preferences write failed; local SQLite preferences remain persisted',
+          );
+        }
+      }
 
       // Run fast account-only sync (no 50-contract chain re-fetch!)
       // Transient upstream MCP error returns 200 with warning since switch already succeeded.
@@ -5323,12 +5473,34 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       }
       return;
     }
+    const wasEmpty = wsClients.size === 0;
     wsClients.add(socket);
     wsAlive.set(socket, true);
     hasEverHadWsClient = true;
     socket.on('pong', () => {
       wsAlive.set(socket, true);
     });
+    let restoredPersistedAccount = false;
+    if (wasEmpty) {
+      const savedAcct = ledger.getUiPreferences().activeAccountNumber;
+      if (
+        typeof savedAcct === 'string' &&
+        savedAcct.length > 0 &&
+        savedAcct.length <= 64 &&
+        savedAcct !== activeAccountNumber &&
+        accounts.some((a) => a.accountNumber === savedAcct)
+      ) {
+        saveActiveAccountCache();
+        activeAccountNumber = savedAcct;
+        userSelectedAccount = true;
+        switchActiveAccountInMemory(savedAcct);
+        const switchSeq = ++accountSwitchSeq;
+        restoredPersistedAccount = true;
+        if (mcpClient.getTransportState() === 'READY') {
+          void refreshAccountOnly(savedAcct, switchSeq, RequestLane.INTERACTIVE).catch(() => null);
+        }
+      }
+    }
     // Send immediate snapshot on connect & reset delta refs so existing clients never miss pending updates
     resetBroadcastDeltaRefs();
     try {
@@ -5338,6 +5510,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     }
     // If the server was idle while no tabs were open, trigger an immediate live refresh on reconnect
     if (
+      !restoredPersistedAccount &&
       !opts.disableBackgroundPolling &&
       mcpClient.getTransportState() === 'READY' &&
       clock.now() - lastPollSuccessMs >= 2_000
@@ -5374,6 +5547,8 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
   // Background Polling & Heartbeat Timers
   // -------------------------------------------------------------------------
 
+  let accountsRetryAttempts = 0;
+  let nextAccountsRetryMs = 0;
   let pollTimer: TimerHandle | null = null;
   let triggerTimer: TimerHandle | null = null;
   let heartbeatTimer: TimerHandle | null = null;
@@ -5413,7 +5588,25 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         }
       }
       const state = mcpClient.getTransportState();
-      if (state === 'READY' && !reconnectInFlight) {
+      if (
+        state === 'READY' &&
+        !reconnectInFlight &&
+        (!activeAccountNumber || accounts.length === 0)
+      ) {
+        // Headless startup: transient getAccounts() failure left no accounts/active account; retry with backoff.
+        if (!pollInFlight && clock.now() >= nextAccountsRetryMs) {
+          void refreshAll(RequestLane.BACKGROUND)
+            .then(() => {
+              if (activeAccountNumber && accounts.length > 0) accountsRetryAttempts = 0;
+              else throw new Error('accounts unavailable');
+            })
+            .catch(() => {
+              accountsRetryAttempts += 1;
+              nextAccountsRetryMs =
+                clock.now() + Math.min(30_000, 2_000 * 2 ** Math.min(4, accountsRetryAttempts - 1));
+            });
+        }
+      } else if (state === 'READY' && !reconnectInFlight) {
         void runFastBackgroundTick();
         // O(1) cached fast-path: skip reconciliation promises & SQLite scans when nothing is reconciling/triggered
         const hasReconciling = ledger.findReconcilingOrSubmittingOrders().length > 0;

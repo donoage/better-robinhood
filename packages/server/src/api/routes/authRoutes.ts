@@ -28,7 +28,9 @@ export interface RegisterAuthRoutesDeps {
   sessionCookieName: string;
   initPersistence: () => Promise<unknown>;
   consumeBootCode: (code: string) => boolean;
-  createSessionAndSetCookie: (reply: FastifyReply) => AuthSessionRecord;
+  createSessionAndSetCookie: (req: FastifyRequest, reply: FastifyReply) => AuthSessionRecord;
+  computeCookieSecure?: (req: FastifyRequest) => boolean;
+  hasRemoteAccessToken?: boolean;
   getRequestSession: (req: FastifyRequest) => AuthSessionRecord | null;
   normalizeHttpHost: (hostHeader: string) => string;
   buildSnapshot: () => CockpitSnapshot;
@@ -67,6 +69,8 @@ export function registerAuthRoutes(
     initPersistence,
     consumeBootCode,
     createSessionAndSetCookie,
+    computeCookieSecure = () => false,
+    hasRemoteAccessToken = false,
     getRequestSession,
     normalizeHttpHost,
     buildSnapshot,
@@ -88,7 +92,7 @@ export function registerAuthRoutes(
     if (!consumeBootCode(code)) {
       return reply.code(401).send({ error: 'Invalid or expired bootstrap code', code: 'INVALID_BOOT_CODE' });
     }
-    createSessionAndSetCookie(reply);
+    createSessionAndSetCookie(req, reply);
     return reply.redirect('/');
   });
 
@@ -99,11 +103,12 @@ export function registerAuthRoutes(
     if (!consumeBootCode(code)) {
       return reply.code(401).send({ error: 'Invalid or expired bootstrap code', code: 'INVALID_BOOT_CODE' });
     }
-    const session = createSessionAndSetCookie(reply);
+    const session = createSessionAndSetCookie(req, reply);
     return reply.code(200).send({
       ok: true,
       authenticated: true,
       csrfToken: session.csrfToken,
+      accessTokenEnabled: Boolean(hasRemoteAccessToken),
       snapshot: buildSnapshot(),
     });
   });
@@ -115,13 +120,14 @@ export function registerAuthRoutes(
     const canAutoMint =
       allowLoopbackAutoSession && (isSimServer || secFetchSite === 'same-origin');
     if (!session && canAutoMint) {
-      session = createSessionAndSetCookie(reply);
+      session = createSessionAndSetCookie(req, reply);
     }
     if (!session) {
       return reply.code(200).send({
         ok: false,
         authenticated: false,
         csrfToken: null,
+        accessTokenEnabled: Boolean(hasRemoteAccessToken),
       });
     }
     // Reload-safe: re-issues current session's csrfToken on Cmd+R!
@@ -129,6 +135,7 @@ export function registerAuthRoutes(
       ok: true,
       authenticated: true,
       csrfToken: session.csrfToken,
+      accessTokenEnabled: Boolean(hasRemoteAccessToken),
       snapshot: buildSnapshot(),
     });
   });
@@ -283,7 +290,7 @@ export function registerAuthRoutes(
     }
   });
 
-  const handleAuthLogout = async (_req: FastifyRequest, reply: FastifyReply) => {
+  const handleAuthLogout = async (req: FastifyRequest, reply: FastifyReply) => {
     try {
       // Immediately invalidate all in-flight polls, account switches, and active chases before awaiting network I/O
       invalidateInFlightForLogout();
@@ -296,6 +303,7 @@ export function registerAuthRoutes(
           path: '/',
           httpOnly: true,
           sameSite: 'strict',
+          secure: computeCookieSecure(req),
         });
       }
       closeWsClientsAndClearCachesOnLogout();

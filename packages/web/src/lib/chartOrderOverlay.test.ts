@@ -18,6 +18,7 @@ import {
   resolveEquityChartMarketHours,
   resolvePillCollisions,
   resolveSmartChartActions,
+  shallowEqualChartTradeContext,
   snapChartPriceSubCents,
   stepChartPriceSubCents,
 } from './chartOrderOverlay';
@@ -542,5 +543,47 @@ describe('chartOrderOverlay pure logic', () => {
     expect(bearishOco.rewardDollars).toBeCloseTo(15, 2);
     expect(bearishOco.riskDollars).toBeCloseTo(5, 2);
     expect(bearishOco.riskRewardRatio).toBeCloseTo(3, 4);
+  });
+
+  it('marks TRIGGERED pills non-cancellable once firedOrderId is attached, and compares ChartTradeContext shallowly', () => {
+    const firedTrig = makeTrigger({
+      id: 'trg-fired',
+      accountNumber: 'ACCT-1',
+      assetClass: 'option',
+      optionId: 'opt-spy-600c',
+      priceBasis: 'OPTION_MARK',
+      status: 'TRIGGERED',
+      firedOrderId: 'broker-ord-99',
+      targetUnderlyingSubCents: 2_5000,
+    });
+    const pendingTrig = makeTrigger({
+      id: 'trg-pending',
+      accountNumber: 'ACCT-1',
+      assetClass: 'option',
+      optionId: 'opt-spy-600c',
+      priceBasis: 'OPTION_MARK',
+      status: 'TRIGGERED',
+      firedOrderId: null,
+      targetUnderlyingSubCents: 2_4000,
+    });
+    const items = buildChartOrderItems({
+      chartKind: 'option_contract',
+      symbol: 'SPY',
+      optionId: 'opt-spy-600c',
+      accountNumber: 'ACCT-1',
+      liveSpotSubCents: 3_4500,
+      optionPosition: makeOptionPos({ accountNumber: 'ACCT-1' }),
+      workingOptionOrders: [],
+      priceTriggers: [firedTrig, pendingTrig],
+    });
+    const byId = new Map(items.map((i) => [i.id, i]));
+    expect(byId.get('trg-trg-fired')?.cancellable).toBe(false);
+    expect(byId.get('trg-trg-pending')?.cancellable).toBe(true);
+
+    const fn = () => {};
+    expect(shallowEqualChartTradeContext({ a: 1, fn }, { a: 1, fn })).toBe(true);
+    expect(shallowEqualChartTradeContext({ a: 1, fn }, { a: 2, fn })).toBe(false);
+    expect(shallowEqualChartTradeContext(null, null)).toBe(true);
+    expect(shallowEqualChartTradeContext({ a: 1 }, null)).toBe(false);
   });
 });

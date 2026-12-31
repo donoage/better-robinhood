@@ -479,9 +479,10 @@ export function evaluateOrderGuards(input: GuardrailInput): GuardEvaluation {
         });
       }
 
-      // Tiered fat-finger limit collar:
+      // Tiered fat-finger limit collar (one-sided on adverse pricing only):
       //   ref < $1.00  -> max(25% of ref, 2 * minTick)
       //   ref >= $1.00 -> max(15% of ref, $0.15)
+      // Favorable resting limits (BUY below ref, SELL above ref) are always allowed.
       const refSubCents =
         quote.bidSubCents > 0 && quote.askSubCents > 0
           ? Math.round((quote.bidSubCents + quote.askSubCents) / 2)
@@ -496,8 +497,10 @@ export function evaluateOrderGuards(input: GuardrailInput): GuardEvaluation {
             ? Math.max(Math.round(refSubCents * 0.25), 2 * refTick)
             : Math.max(Math.round(refSubCents * 0.15), 1_500);
 
-        const deviation = Math.abs(intent.limitPriceSubCents - refSubCents);
-        if (deviation > collarBandSubCents) {
+        const isAdverseBreach =
+          (side === 'buy' && intent.limitPriceSubCents > refSubCents + collarBandSubCents) ||
+          (side === 'sell' && intent.limitPriceSubCents < refSubCents - collarBandSubCents);
+        if (isAdverseBreach) {
           const coveredByPanicFloor =
             side === 'sell' &&
             intent.panicFloorSubCents !== undefined &&
@@ -515,14 +518,14 @@ export function evaluateOrderGuards(input: GuardrailInput): GuardEvaluation {
               allowed: true,
               code: GUARD_CHECK_CODES.COLLAR_OVERRIDE_ACCEPTED,
               severity: 'WARN',
-              message: `Limit ${formatSubCentsDisplay(intent.limitPriceSubCents)} outside fat-finger collar (±${formatSubCentsDisplay(collarBandSubCents)} from ${formatSubCentsDisplay(refSubCents)}); override accepted.`,
+              message: `Limit ${formatSubCentsDisplay(intent.limitPriceSubCents)} outside adverse fat-finger collar (${side === 'buy' ? '+' : '-'}${formatSubCentsDisplay(collarBandSubCents)} from ${formatSubCentsDisplay(refSubCents)}); override accepted.`,
             });
           } else {
             checks.push({
               allowed: false,
               code: GUARD_CHECK_CODES.COLLAR_BREACH,
               severity: 'BLOCK',
-              message: `Limit ${formatSubCentsDisplay(intent.limitPriceSubCents)} breaches tiered fat-finger collar (±${formatSubCentsDisplay(collarBandSubCents)} around ${formatSubCentsDisplay(refSubCents)}). Confirm collar override or set valid panic bound.`,
+              message: `Limit ${formatSubCentsDisplay(intent.limitPriceSubCents)} breaches adverse tiered fat-finger collar (${side === 'buy' ? '+' : '-'}${formatSubCentsDisplay(collarBandSubCents)} from ${formatSubCentsDisplay(refSubCents)}). Confirm collar override or set valid panic bound.`,
               requiresAck: 'COLLAR',
             });
           }

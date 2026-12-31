@@ -10,7 +10,10 @@ import {
   type RiskPolicy,
 } from '@better-robinhood/shared';
 import { FakeClock } from '../clock.js';
+import { OAuthFlowError } from '../auth/oauthManager.js';
 import { SqliteLedger } from '../ledger/sqliteLedger.js';
+import { McpToolError } from '../mcp/officialMcpClient.js';
+import { RateLimitError } from '../mcp/rateGovernor.js';
 import { TriggerEngine } from './triggerEngine.js';
 import {
   deriveDeterministicUuidV4,
@@ -760,7 +763,7 @@ describe('TriggerEngine (Underlying Price Exits & OCO Brackets)', () => {
     expect(te.reconcileOnStartup()).toHaveLength(0);
     expect(ledger.findPriceTriggerById(tpRec.id)?.status).toBe('TRIGGERED');
 
-    // Once background retryStuckReconcilingOrders resolves order to NOT_FOUND_EXPIRED, reconcileOnStartup finalizes FAILED + restores OCO sibling!
+    // Once background retryStuckReconcilingOrders resolves order to NOT_FOUND_EXPIRED, reconcileOnStartup re-arms exit trigger (bounded retry) + restores OCO sibling!
     ledger.updateOrder(recOrderId, {
       state: 'NOT_FOUND_EXPIRED',
       rejectReason: 'Order not found at broker after reconciliation window',
@@ -769,10 +772,11 @@ describe('TriggerEngine (Underlying Price Exits & OCO Brackets)', () => {
     toasts.length = 0;
     const finalized = te.reconcileOnStartup();
     expect(finalized).toHaveLength(1);
-    expect(ledger.findPriceTriggerById(tpRec.id)?.status).toBe('FAILED');
+    expect(ledger.findPriceTriggerById(tpRec.id)?.status).toBe('ARMED');
+    expect(ledger.findPriceTriggerById(tpRec.id)?.firedOrderId).toBeNull();
     expect(ledger.findPriceTriggerById(slRec.id)?.status).toBe('ARMED');
     expect(toasts.some((t) => t.level === 'warning' && /OCO Sibling Restored/i.test(t.title))).toBe(true);
-    te.cancelTrigger(slRec.id, false);
+    te.cancelTrigger(tpRec.id, true);
     toasts.length = 0;
 
     // --- Finding #5 (FLATTEN path): flattenPosition returning RECONCILING keeps trigger TRIGGERED until order fills ---
@@ -5356,6 +5360,551 @@ describe('TriggerEngine (Underlying Price Exits & OCO Brackets)', () => {
         expect(persisted?.status).toBe('ARMED');
         expect(persisted?.firedRefId ?? null).toBeNull();
       }
+
+      ledger.close();
+    });
+
+    it('cancelTrigger cancels TRIGGERED rows without firedOrderId and throws 409 TRIGGER_ALREADY_FIRED when firedOrderId is set', () => {
+      const clock = new FakeClock(1_797_270_000_000);
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+
+      const pos = makePosition({
+        optionId: 'opt-cancel-trig-1',
+        symbol: 'SPY',
+        quantity: 2,
+        availableQty: 2,
+      });
+      const te = new TriggerEngine({
+        ledger,
+        clock,
+        executionEngine: {
+          submitOrder: vi.fn(),
+        } as unknown as ExecutionEngine,
+      });
+
+      // 1. TRIGGERED with firedOrderId === null -> cancellable via cancelTrigger()
+      const [preOrderTrig] = te.createTriggers(
+        {
+          accountNumber: pos.accountNumber,
+          optionId: pos.optionId,
+          condition: 'LTE',
+          targetUnderlyingSubCents: 5_800_000,
+          exitStyle: 'SMART',
+          exitPercent: 100,
+          confirmTicks: 1,
+        },
+        [pos],
+        5_900_000,
+      );
+      ledger.updatePriceTrigger(preOrderTrig!.id, {
+        status: 'TRIGGERED',
+        firedOrderId: null,
+        updatedAtMs: clock.now(),
+      });
+
+      const cancelled = te.cancelTrigger(preOrderTrig!.id, false);
+      expect(cancelled).toHaveLength(1);
+      expect(cancelled[0]!.id).toBe(preOrderTrig!.id);
+      expect(cancelled[0]!.status).toBe('CANCELLED');
+      expect(ledger.findPriceTriggerById(preOrderTrig!.id)?.status).toBe('CANCELLED');
+
+      // 2. OCO group: TRIGGERED with firedOrderId === null -> cancellable via cancelTrigger(id, true)
+      const [ocoTp, ocoSl] = te.createTriggers(
+        {
+          accountNumber: pos.accountNumber,
+          optionId: pos.optionId,
+          takeProfitUnderlyingSubCents: 6_200_000,
+          stopLossUnderlyingSubCents: 5_700_000,
+          exitStyle: 'SMART',
+          exitPercent: 100,
+          confirmTicks: 1,
+        },
+        [pos],
+        5_900_000,
+      );
+      ledger.updatePriceTrigger(ocoSl!.id, {
+        status: 'TRIGGERED',
+        firedOrderId: null,
+        updatedAtMs: clock.now(),
+      });
+      ledger.updatePriceTrigger(ocoTp!.id, {
+        status: 'CANCELLED_OCO',
+        updatedAtMs: clock.now(),
+      });
+      const cancelledGroup = te.cancelTrigger(ocoSl!.id, true);
+      expect(cancelledGroup.map((t) => t.id)).toEqual([ocoSl!.id]);
+      expect(ledger.findPriceTriggerById(ocoSl!.id)?.status).toBe('CANCELLED');
+      // Sibling in CANCELLED_OCO must also be sealed to CANCELLED so in-flight recovery cannot resurrect it
+      expect(ledger.findPriceTriggerById(ocoTp!.id)?.status).toBe('CANCELLED');
+
+      // 3. TRIGGERED with firedOrderId set -> throws 409 TRIGGER_ALREADY_FIRED (single and group)
+      const [firedTrig] = te.createTriggers(
+        {
+          accountNumber: pos.accountNumber,
+          optionId: pos.optionId,
+          condition: 'LTE',
+          targetUnderlyingSubCents: 5_750_000,
+          exitStyle: 'SMART',
+          exitPercent: 100,
+          confirmTicks: 1,
+        },
+        [pos],
+        5_900_000,
+      );
+      ledger.updatePriceTrigger(firedTrig!.id, {
+        status: 'TRIGGERED',
+        firedOrderId: 'ord-in-flight-999',
+        updatedAtMs: clock.now(),
+      });
+
+      let caughtErr: unknown;
+      try {
+        te.cancelTrigger(firedTrig!.id, false);
+      } catch (err) {
+        caughtErr = err;
+      }
+      expect(caughtErr).toBeInstanceOf(ExecutionError);
+      expect((caughtErr as ExecutionError).code).toBe('TRIGGER_ALREADY_FIRED');
+      expect((caughtErr as ExecutionError).statusCode).toBe(409);
+      expect(ledger.findPriceTriggerById(firedTrig!.id)?.status).toBe('TRIGGERED');
+
+      let caughtGroupErr: unknown;
+      try {
+        te.cancelTrigger(firedTrig!.id, true);
+      } catch (err) {
+        caughtGroupErr = err;
+      }
+      expect(caughtGroupErr).toBeInstanceOf(ExecutionError);
+      expect((caughtGroupErr as ExecutionError).code).toBe('TRIGGER_ALREADY_FIRED');
+      expect((caughtGroupErr as ExecutionError).statusCode).toBe(409);
+
+      ledger.close();
+    });
+
+    it('P0: transient RateLimitError, OAuthFlowError, and non-deterministic McpToolError re-arm triggers & restore OCO siblings across option exit, equity exit, and option entry', async () => {
+      const clock = new FakeClock(1_797_270_000_000);
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+      const mock = makeMockExec();
+      const equitySubmit = vi.fn(async () => ({
+        order: { id: 'eq-ord-1', state: 'ACCEPTED_WORKING' },
+        evaluation: { allowed: true },
+        idempotentReplay: false,
+        latencyMs: 10,
+      }));
+      const mockEqExec = {
+        submitEquityOrder: equitySubmit,
+        flattenEquityPosition: vi.fn(),
+      } as unknown as import('./equityExecutionEngine.js').EquityExecutionEngine;
+
+      const pos = makePosition();
+      const eqPos = {
+        accountNumber: pos.accountNumber,
+        symbol: 'AAPL',
+        quantity: 10,
+        availableQty: 10,
+        workingCloseQty: 0,
+        averageCostSubCents: 2_000_000,
+        lastPriceSubCents: 2_050_000,
+        bidSubCents: 2_049_000,
+        askSubCents: 2_051_000,
+        priorCloseSubCents: 2_000_000,
+        marketValueCents: 205_000,
+        unrealizedPnlCents: 5_000,
+        unrealizedPnlPct: 2.5,
+        quoteAsOfMs: clock.now(),
+        tradable: true,
+      };
+      const quote: OptionContractQuote = {
+        optionId: pos.optionId,
+        symbol: pos.symbol,
+        strikeSubCents: pos.strikeSubCents,
+        expirationDate: pos.expirationDate,
+        optionType: pos.optionType,
+        bidSubCents: 26_000,
+        askSubCents: 26_400,
+        markSubCents: 26_200,
+        lastTradeSubCents: 26_200,
+        priorCloseSubCents: 22_000,
+        impliedVolatility: 0.25,
+        delta: 0.5,
+        gamma: 0.02,
+        theta: -0.05,
+        vega: 0.1,
+        openInterest: 1000,
+        volume: 500,
+        minTicks: PENNY_MIN_TICKS,
+        asOfMs: clock.now(),
+      };
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: mock.engine,
+        equityExecutionEngine: mockEqExec,
+        clock,
+        ignoreMarketClosed: true,
+        getPositions: () => [pos],
+        getEquityPositions: () => [eqPos],
+        getQuote: () => quote,
+      });
+
+      // 1. Option exit OCO bracket: RateLimitError, OAuthFlowError, non-deterministic McpToolError re-arm + restore OCO
+      const [optTp, optSl] = te.createTriggers(
+        {
+          accountNumber: pos.accountNumber,
+          optionId: pos.optionId,
+          takeProfitUnderlyingSubCents: 6_050_000,
+          stopLossUnderlyingSubCents: 5_950_000,
+          exitStyle: 'SMART',
+          exitPercent: 100,
+          confirmTicks: 1,
+        },
+        [pos],
+        6_000_000,
+      );
+
+      const transientErrors: Error[] = [
+        new RateLimitError('429 rate limited', 2_000),
+        new OAuthFlowError('token refresh transiently unavailable'),
+        new McpToolError('place_option_order', 'upstream 503 timeout', {
+          isDeterministicReject: false,
+          statusCode: 503,
+        }),
+      ];
+
+      for (let i = 0; i < transientErrors.length; i++) {
+        mock.submitOrder.mockRejectedValueOnce(transientErrors[i]);
+        await clock.advance(1_000);
+        await te.evaluateTick(new Map([['SPY', 5_940_000]]), [pos], livePolicy, pos.accountNumber, `opt-transient-${i}`);
+        expect(ledger.findPriceTriggerById(optSl!.id)?.status).toBe('ARMED');
+        expect(ledger.findPriceTriggerById(optSl!.id)?.firedRefId).toBeFalsy();
+        expect(ledger.findPriceTriggerById(optTp!.id)?.status).toBe('ARMED');
+      }
+
+      // Deterministic McpToolError still fails permanently and restores OCO sibling
+      mock.submitOrder.mockRejectedValueOnce(
+        new McpToolError('place_option_order', 'Invalid contract', {
+          isDeterministicReject: true,
+          statusCode: 400,
+        }),
+      );
+      await clock.advance(1_000);
+      await te.evaluateTick(new Map([['SPY', 5_940_000]]), [pos], livePolicy, pos.accountNumber, 'opt-det-reject');
+      expect(ledger.findPriceTriggerById(optSl!.id)?.status).toBe('FAILED');
+      expect(ledger.findPriceTriggerById(optTp!.id)?.status).toBe('ARMED');
+      te.cancelTrigger(optTp!.id, false);
+
+      // 2. Equity exit OCO bracket: transient errors re-arm + restore OCO
+      const [eqTp, eqSl] = te.createTriggers(
+        {
+          accountNumber: pos.accountNumber,
+          assetClass: 'equity',
+          symbol: 'AAPL',
+          takeProfitUnderlyingSubCents: 2_200_000,
+          stopLossUnderlyingSubCents: 1_980_000,
+          exitStyle: 'SMART',
+          exitPercent: 100,
+          confirmTicks: 1,
+        },
+        [],
+        2_050_000,
+      );
+
+      for (let i = 0; i < transientErrors.length; i++) {
+        equitySubmit.mockRejectedValueOnce(transientErrors[i]);
+        await clock.advance(1_000);
+        await te.evaluateTick(new Map([['AAPL', 1_970_000]]), [pos], livePolicy, pos.accountNumber, `eq-transient-${i}`);
+        expect(ledger.findPriceTriggerById(eqSl!.id)?.status).toBe('ARMED');
+        expect(ledger.findPriceTriggerById(eqSl!.id)?.firedRefId).toBeFalsy();
+        expect(ledger.findPriceTriggerById(eqTp!.id)?.status).toBe('ARMED');
+      }
+
+      equitySubmit.mockRejectedValueOnce(
+        new McpToolError('place_stock_order', 'Account restricted', {
+          isDeterministicReject: true,
+          statusCode: 400,
+        }),
+      );
+      await clock.advance(1_000);
+      await te.evaluateTick(new Map([['AAPL', 1_970_000]]), [pos], livePolicy, pos.accountNumber, 'eq-det-reject');
+      expect(ledger.findPriceTriggerById(eqSl!.id)?.status).toBe('FAILED');
+      expect(ledger.findPriceTriggerById(eqTp!.id)?.status).toBe('ARMED');
+      te.cancelTrigger(eqTp!.id, false);
+
+      // 3. Option entry trigger: transient errors re-arm; deterministic McpToolError fails
+      const [entryTrig] = te.createTriggers(
+        {
+          accountNumber: pos.accountNumber,
+          optionId: pos.optionId,
+          triggerRole: 'ENTRY_BUY',
+          quantity: 1,
+          exitStyle: 'SMART',
+          confirmTicks: 1,
+          condition: 'LTE',
+          targetUnderlyingSubCents: 5_950_000,
+        },
+        [pos],
+        6_000_000,
+      );
+
+      for (let i = 0; i < transientErrors.length; i++) {
+        mock.submitOrder.mockRejectedValueOnce(transientErrors[i]);
+        await clock.advance(1_000);
+        await te.evaluateTick(new Map([['SPY', 5_940_000]]), [pos], livePolicy, pos.accountNumber, `entry-transient-${i}`);
+        expect(ledger.findPriceTriggerById(entryTrig!.id)?.status).toBe('ARMED');
+        expect(ledger.findPriceTriggerById(entryTrig!.id)?.firedRefId).toBeFalsy();
+      }
+
+      mock.submitOrder.mockRejectedValueOnce(
+        new McpToolError('place_option_order', 'Insufficient buying power', {
+          isDeterministicReject: true,
+          statusCode: 400,
+        }),
+      );
+      await clock.advance(1_000);
+      await te.evaluateTick(new Map([['SPY', 5_940_000]]), [pos], livePolicy, pos.accountNumber, 'entry-det-reject');
+      expect(ledger.findPriceTriggerById(entryTrig!.id)?.status).toBe('FAILED');
+
+      ledger.close();
+    });
+
+    it('P0: NOT_FOUND_EXPIRED exit order re-arms with fresh retry refId up to max 3 retries in both executeTriggeredExit and reconcileOnStartup', async () => {
+      const clock = new FakeClock(1_797_270_000_000);
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+      const mock = makeMockExec();
+      const pos = makePosition();
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: mock.engine,
+        clock,
+        ignoreMarketClosed: true,
+        getPositions: () => [pos],
+      });
+
+      // Part A: executeTriggeredExit path
+      const [tpA, slA] = te.createTriggers(
+        {
+          accountNumber: pos.accountNumber,
+          optionId: pos.optionId,
+          takeProfitUnderlyingSubCents: 6_100_000,
+          stopLossUnderlyingSubCents: 5_950_000,
+          exitStyle: 'SMART',
+          exitPercent: 100,
+          confirmTicks: 1,
+        },
+        [pos],
+        6_000_000,
+      );
+
+      const seenRefIds: string[] = [];
+      for (let attempt = 0; attempt < 4; attempt++) {
+        mock.submitOrder.mockResolvedValueOnce({
+          order: { id: `ord-nfe-${attempt}`, state: 'NOT_FOUND_EXPIRED' } as unknown as { id: string },
+          evaluation: { allowed: true },
+          idempotentReplay: false,
+          latencyMs: 12,
+        });
+        await clock.advance(1_000);
+        await te.evaluateTick(new Map([['SPY', 5_940_000]]), [pos], livePolicy, pos.accountNumber, `nfe-tick-${attempt}`);
+        const callArg = (mock.submitOrder.mock.calls[attempt] as unknown as Array<{ refId: string }>)[0]!;
+        seenRefIds.push(callArg.refId);
+        if (attempt < 3) {
+          expect(ledger.findPriceTriggerById(slA!.id)?.status).toBe('ARMED');
+          expect(ledger.findPriceTriggerById(slA!.id)?.firedRefId).toBeFalsy();
+          expect(ledger.findPriceTriggerById(tpA!.id)?.status).toBe('ARMED');
+        } else {
+          // 4th total attempt (after 3 retries exhausted) permanently marks FAILED
+          expect(ledger.findPriceTriggerById(slA!.id)?.status).toBe('FAILED');
+          expect(ledger.findPriceTriggerById(tpA!.id)?.status).toBe('ARMED');
+        }
+      }
+
+      // All 4 attempts used distinct deterministic refIds
+      expect(new Set(seenRefIds).size).toBe(4);
+      expect(seenRefIds[0]).toBe(deriveDeterministicUuidV4(`price-trigger:${slA!.id}`));
+      expect(seenRefIds[1]).toBe(deriveDeterministicUuidV4(`price-trigger:${slA!.id}:retry:1`));
+      expect(seenRefIds[2]).toBe(deriveDeterministicUuidV4(`price-trigger:${slA!.id}:retry:2`));
+      expect(seenRefIds[3]).toBe(deriveDeterministicUuidV4(`price-trigger:${slA!.id}:retry:3`));
+      te.cancelTrigger(tpA!.id, false);
+
+      // Part B: reconcileOnStartup path across restarts with ledger NOT_FOUND_EXPIRED rows
+      const [tpB, slB] = te.createTriggers(
+        {
+          accountNumber: pos.accountNumber,
+          optionId: pos.optionId,
+          takeProfitUnderlyingSubCents: 6_100_000,
+          stopLossUnderlyingSubCents: 5_950_000,
+          exitStyle: 'SMART',
+          exitPercent: 100,
+          confirmTicks: 1,
+        },
+        [pos],
+        6_000_000,
+      );
+
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const expectedRefId =
+          attempt === 0
+            ? deriveDeterministicUuidV4(`price-trigger:${slB!.id}`)
+            : deriveDeterministicUuidV4(`price-trigger:${slB!.id}:retry:${attempt}`);
+        const ordId = `ord-startup-nfe-${attempt}`;
+        ledger.insertOrder({
+          id: ordId,
+          refId: expectedRefId,
+          payloadHash: `h-nfe-${attempt}`,
+          brokerOrderId: null,
+          parentOrderId: null,
+          sagaId: null,
+          accountNumber: pos.accountNumber,
+          optionId: pos.optionId,
+          contractLabel: 'SPY $600C',
+          action: 'STC',
+          orderType: 'smart_chase',
+          side: 'sell',
+          positionEffect: 'close',
+          quantity: 5,
+          filledQuantity: 0,
+          limitPriceSubCents: 26_000,
+          multiplier: 100,
+          state: 'NOT_FOUND_EXPIRED',
+          rejectReason: 'Order not found at broker',
+          createdAtMs: clock.now(),
+          updatedAtMs: clock.now(),
+        });
+        ledger.updatePriceTrigger(slB!.id, {
+          status: 'TRIGGERED',
+          firedOrderId: ordId,
+          firedRefId: expectedRefId,
+          updatedAtMs: clock.now(),
+        });
+        ledger.updatePriceTrigger(tpB!.id, {
+          status: 'CANCELLED_OCO',
+          updatedAtMs: clock.now(),
+        });
+
+        // Fresh TriggerEngine instance simulates a server restart (empty in-memory retry map)
+        const restartedTe = new TriggerEngine({
+          ledger,
+          executionEngine: mock.engine,
+          clock,
+          ignoreMarketClosed: true,
+        });
+        const recovered = restartedTe.reconcileOnStartup();
+        expect(recovered).toHaveLength(1);
+        if (attempt < 3) {
+          expect(ledger.findPriceTriggerById(slB!.id)?.status).toBe('ARMED');
+          expect(ledger.findPriceTriggerById(slB!.id)?.firedOrderId).toBeNull();
+          expect(ledger.findPriceTriggerById(tpB!.id)?.status).toBe('ARMED');
+        } else {
+          expect(ledger.findPriceTriggerById(slB!.id)?.status).toBe('FAILED');
+          expect(ledger.findPriceTriggerById(tpB!.id)?.status).toBe('ARMED');
+        }
+      }
+
+      ledger.close();
+    });
+
+    it('cancelTrigger rejects TRIGGERED trigger with in-flight firedRefId order (409) and restores OCO sibling on single-leg pre-order cancel', () => {
+      const clock = new FakeClock(1_797_270_000_000);
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+      const pos = makePosition();
+      const mock = makeMockExec();
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: mock.engine,
+        clock,
+        ignoreMarketClosed: true,
+        getPositions: () => [pos],
+      });
+
+      const [tp, sl] = te.createTriggers(
+        {
+          accountNumber: pos.accountNumber,
+          optionId: pos.optionId,
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          takeProfitUnderlyingSubCents: 6_200_000,
+          takeProfitCondition: 'GTE',
+          stopLossUnderlyingSubCents: 5_800_000,
+          stopLossCondition: 'LTE',
+          confirmTicks: 1,
+        },
+        [pos],
+        6_000_000,
+      );
+
+      // Case 1: TRIGGERED with firedOrderId === null BUT a ledger order exists for firedRefId -> must throw 409
+      const inFlightRef = deriveDeterministicUuidV4(`price-trigger:${sl!.id}`);
+      ledger.insertOrder({
+        id: 'ord-inflight-1',
+        refId: inFlightRef,
+        payloadHash: 'h-inflight-1',
+        brokerOrderId: null,
+        parentOrderId: null,
+        sagaId: null,
+        accountNumber: pos.accountNumber,
+        optionId: pos.optionId,
+        contractLabel: 'SPY $600C',
+        action: 'STC',
+        orderType: 'smart_chase',
+        side: 'sell',
+        positionEffect: 'close',
+        quantity: 5,
+        filledQuantity: 0,
+        limitPriceSubCents: 26_000,
+        multiplier: 100,
+        state: 'SUBMITTING',
+        rejectReason: null,
+        createdAtMs: clock.now(),
+        updatedAtMs: clock.now(),
+      });
+      ledger.updatePriceTrigger(sl!.id, {
+        status: 'TRIGGERED',
+        firedOrderId: null,
+        firedRefId: inFlightRef,
+        updatedAtMs: clock.now(),
+      });
+      ledger.updatePriceTrigger(tp!.id, {
+        status: 'CANCELLED_OCO',
+        updatedAtMs: clock.now(),
+      });
+
+      expect(() => te.cancelTrigger(sl!.id, false)).toThrow(/already fired/i);
+      expect(ledger.findPriceTriggerById(sl!.id)?.status).toBe('TRIGGERED');
+
+      // Case 2: Pre-order TRIGGERED leg (no order row, not executing) cancelled with cancelGroup=false restores OCO sibling to ARMED
+      const [tp2, sl2] = te.createTriggers(
+        {
+          accountNumber: pos.accountNumber,
+          optionId: pos.optionId,
+          exitPercent: 100,
+          exitStyle: 'SMART',
+          takeProfitUnderlyingSubCents: 6_300_000,
+          takeProfitCondition: 'GTE',
+          stopLossUnderlyingSubCents: 5_700_000,
+          stopLossCondition: 'LTE',
+          confirmTicks: 1,
+        },
+        [pos],
+        6_000_000,
+      );
+      ledger.updatePriceTrigger(sl2!.id, {
+        status: 'TRIGGERED',
+        firedOrderId: null,
+        firedRefId: null,
+        updatedAtMs: clock.now(),
+      });
+      ledger.updatePriceTrigger(tp2!.id, {
+        status: 'CANCELLED_OCO',
+        updatedAtMs: clock.now(),
+      });
+
+      const cancelled = te.cancelTrigger(sl2!.id, false);
+      expect(cancelled).toHaveLength(1);
+      expect(ledger.findPriceTriggerById(sl2!.id)?.status).toBe('CANCELLED');
+      expect(ledger.findPriceTriggerById(tp2!.id)?.status).toBe('ARMED');
 
       ledger.close();
     });

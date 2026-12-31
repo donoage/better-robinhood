@@ -2,6 +2,18 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.39] — 2026-12-31
+
+- **On-Chart Stops & Limit Sells Across Option Charts, Regular Charts & Dedicated Charts Tab:**
+  - Fix 60fps hover flicker and missed clicks on the floating right-axis `+ $price` quick-add button by guarding Lightweight Charts' canvas `mouseleave` crosshair clear while the pointer is over the button, moving visibility to CSS `data-visible="true"`, suppressing overlap over existing order/stop pill `×` cancel buttons, and exiting pick mode on `Escape`.
+  - Wire full interactive `ChartOrderOverlay` into the dedicated **Charts** tab (`ChartWorkspace` / `ChartCanvas`) with memoized context, Top-Left HUD `z-30` layering, `Shift+Drag` Measure ruler preservation, and accurate static `stop` / `stop_limit` price lines.
+  - Make option fat-finger collars one-sided on adverse pricing (so favorable resting Take-Profit Limit Sells and resting Limit Buys are never blocked), anchor equity `stop_limit` collars to `stopPriceSubCents` rather than live NBBO, add an explicit **Override Collar** confirmation path in the chart popover, and auto-sync `STOP_LIMIT` limit prices until manually edited.
+  - Improve multi-position option targeting on underlying charts (preferring the selected contract, adding an inline contract selector, syncing OCO defaults/metrics/`overnightStaleRth`/qty, and resetting `HoldConfirmButton` on contract or override changes), default quantities from `availableQty`, floor and guard fractional shares and broker stops outside RTH, validate option `STOP_LOSS`/`TAKE_PROFIT`/`OCO_BRACKET` side of spot, add a 0-bar `+ Order` fallback, pass `settleOnOpen` routing, evict replaced order IDs on native equity walks, patch synchronous terminal state in `handleCancelEquityOrder`, and harden `cancelTrigger()` against live `firedRefId` in-flight orders (`409 TRIGGER_ALREADY_FIRED`) while restoring OCO siblings on single-leg pre-order cancel.
+- **Self-Hosted / Third-Party VPS & Local Order Routing Reliability:**
+  - Fix `Dockerfile` `EACCES`/`SQLITE_CANTOPEN` startup crashes on root-owned mounted `/data` volumes (Fly.io, Render, Railway, Docker) by fixing ownership at startup before dropping privileges to `node` via `setpriv`.
+  - Automatically allow `*.ts.net` (Tailscale Serve) and bracketed IPv6 hosts when `RH_ACCESS_TOKEN` is configured, align `RH_BIND_PORT` with container `RH_PORT` in `deploy/docker-compose.yml`, detect `Secure` cookies behind TLS-terminating reverse proxies (`X-Forwarded-Proto` / HTTPS `Origin`), and propagate `accessTokenEnabled` across `/api/v1/session`, `/api/v1/bootstrap`, and token unlock so loopback Docker / SSH-tunnel sessions never lose the unlock form.
+  - Harden headless 24/7 multi-account trigger execution: persist and restore `activeAccountNumber` across SQLite/PostgreSQL restarts and `/ws` reconnects, isolate per-account cache swaps and guarantee dwell + `evaluateTick()` during headless rotation, retry startup `getAccounts()` with backoff, and re-arm triggers on transient `RateLimitError`/`OAuthFlowError`/non-deterministic `McpToolError` plus bounded `NOT_FOUND_EXPIRED` retries with fresh deterministic `refId`s.
+
 ## [0.2.38] — 2026-12-31
 
 - **Interactive On-Chart Stops & Limits (Desk View & ToS Grid):**

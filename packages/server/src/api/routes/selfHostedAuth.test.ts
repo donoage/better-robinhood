@@ -235,4 +235,134 @@ describe('Self-hosted remote access token & OAuth callback paste', () => {
     expect((sessionRes.json() as { authenticated: boolean }).authenticated).toBe(false);
     expect(sessionRes.headers['set-cookie']).toBeUndefined();
   });
+
+  function mk(extra: Record<string, unknown> = {}): CockpitAppContext {
+    const ctx = createApp({
+      host: '127.0.0.1',
+      port: 0,
+      mcpUrl: 'http://127.0.0.1:1/mcp',
+      isSimServer: false,
+      dbPath: ':memory:',
+      tokenStore: new InMemoryTokenStore(),
+      accessToken: 'test-self-hosted-secret-token-32chars',
+      disableBackgroundPolling: true,
+      logLevel: 'silent',
+      ...extra,
+    });
+    cleanups.push(() => ctx.close());
+    return ctx;
+  }
+
+  it('exposes accessTokenEnabled on unauthenticated GET /api/v1/session', async () => {
+    const on = mk();
+    const res = await on.app.inject({ method: 'GET', url: '/api/v1/session', headers: { host: 'localhost:80' } });
+    expect((res.json() as { accessTokenEnabled?: boolean }).accessTokenEnabled).toBe(true);
+    const off = mk({ accessToken: '' });
+    const res2 = await off.app.inject({ method: 'GET', url: '/api/v1/session', headers: { host: 'localhost:80' } });
+    expect((res2.json() as { accessTokenEnabled?: boolean }).accessTokenEnabled).toBe(false);
+  });
+
+  it('exposes accessTokenEnabled on POST /api/v1/bootstrap and authenticated GET /api/v1/session', async () => {
+    const on = mk();
+    const bootOn = await on.app.inject({
+      method: 'POST',
+      url: '/api/v1/bootstrap',
+      headers: { host: 'localhost:80', origin: 'http://localhost:80' },
+      payload: { code: 'test-self-hosted-secret-token-32chars' },
+    });
+    expect(bootOn.statusCode).toBe(200);
+    expect(bootOn.json()).toMatchObject({
+      ok: true,
+      authenticated: true,
+      accessTokenEnabled: true,
+    });
+    const cookieOn = String(bootOn.headers['set-cookie']).split(';')[0]!;
+    const sessOn = await on.app.inject({
+      method: 'GET',
+      url: '/api/v1/session',
+      headers: { host: 'localhost:80', cookie: cookieOn },
+    });
+    expect(sessOn.statusCode).toBe(200);
+    expect(sessOn.json()).toMatchObject({
+      ok: true,
+      authenticated: true,
+      accessTokenEnabled: true,
+    });
+
+    const off = mk({ accessToken: '' });
+    const bootOff = await off.app.inject({
+      method: 'POST',
+      url: '/api/v1/bootstrap',
+      headers: { host: 'localhost:80', origin: 'http://localhost:80' },
+      payload: { code: off.getInitialBootCode() },
+    });
+    expect(bootOff.statusCode).toBe(200);
+    expect(bootOff.json()).toMatchObject({
+      ok: true,
+      authenticated: true,
+      accessTokenEnabled: false,
+    });
+    const cookieOff = String(bootOff.headers['set-cookie']).split(';')[0]!;
+    const sessOff = await off.app.inject({
+      method: 'GET',
+      url: '/api/v1/session',
+      headers: { host: 'localhost:80', cookie: cookieOff },
+    });
+    expect(sessOff.statusCode).toBe(200);
+    expect(sessOff.json()).toMatchObject({
+      ok: true,
+      authenticated: true,
+      accessTokenEnabled: false,
+    });
+  });
+
+  it('auto-allows *.ts.net and bracketed IPv6 hosts when an access token is set, but not without one', async () => {
+    const ctx = mk({ allowedHosts: ['[::1]:41973'] });
+    const ts = await ctx.app.inject({
+      method: 'GET',
+      url: '/api/v1/session',
+      headers: { host: 'box.tail1234.ts.net', origin: 'https://box.tail1234.ts.net' },
+    });
+    expect(ts.statusCode).toBe(200);
+    const evil = await ctx.app.inject({
+      method: 'GET',
+      url: '/api/v1/session',
+      headers: { host: 'evil.example.com' },
+    });
+    expect(evil.statusCode).toBe(403);
+    const v6 = await ctx.app.inject({
+      method: 'GET',
+      url: '/api/v1/session',
+      headers: { host: '[::1]:41973' },
+    });
+    expect(v6.statusCode).toBe(200);
+
+    const noTok = mk({ accessToken: '' });
+    const denied = await noTok.app.inject({
+      method: 'GET',
+      url: '/api/v1/session',
+      headers: { host: 'box.tail1234.ts.net' },
+    });
+    expect(denied.statusCode).toBe(403);
+  });
+
+  it('sets Secure session cookie behind an HTTPS reverse proxy (x-forwarded-proto) and clears with Secure on logout', async () => {
+    const ctx = mk({ publicUrl: 'http://127.0.0.1' });
+    const boot = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/bootstrap',
+      headers: { host: 'localhost:80', 'x-forwarded-proto': 'https' },
+      payload: { code: 'test-self-hosted-secret-token-32chars' },
+    });
+    expect(boot.statusCode).toBe(200);
+    expect(String(boot.headers['set-cookie'])).toMatch(/Secure/i);
+
+    const plain = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/bootstrap',
+      headers: { host: 'localhost:80' },
+      payload: { code: 'test-self-hosted-secret-token-32chars' },
+    });
+    expect(String(plain.headers['set-cookie'])).not.toMatch(/Secure/i);
+  });
 });

@@ -15,10 +15,12 @@ To keep triggers, OCO brackets, and trailing stops running **24/7 even when your
 | **Render** | [![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/donoage/better-robinhood) | Auto-provisioned 1 GB disk at `/data` (`render.yaml`) | ~$7/mo (`starter`) | Easiest true 1-click setup (auto-generates `RH_ACCESS_TOKEN` & URL) |
 | **Fly.io** | [![Deploy to Fly.io](https://img.shields.io/badge/Deploy_to_Fly.io-7B3BE2?style=for-the-badge&logo=flydotio&logoColor=white)](https://fly.io/deploy?source=https://github.com/donoage/better-robinhood) | Auto-mounted 1 GB volume at `/data` (`fly.toml`) | ~$3–5/mo (`512mb`) | Cheapest always-on VM with fast global edge routing |
 | **Railway** | Import repo + attach `/data` volume (`deploy/railway.toml`) | Mounted Volume at `/data` | ~$5/mo (usage) | Great UI & instant logs |
-| **DigitalOcean** | [![Deploy to DO](https://www.deploytodo.com/do-btn-blue.svg)](https://cloud.digitalocean.com/apps/new?repo=https://github.com/donoage/better-robinhood/tree/main) | Ephemeral container disk (pair with `DATABASE_URL` or VPS for durable SQLite) | ~$5/mo (`basic-xxs`) | Existing DigitalOcean users |
+| **DigitalOcean** | [![Deploy to DO](https://www.deploytodo.com/do-btn-blue.svg)](https://cloud.digitalocean.com/apps/new?repo=https://github.com/donoage/better-robinhood/tree/main) | ⚠️ **Ephemeral container disk** — restarts/redeploys wipe OAuth tokens and armed SQLite triggers. Not for 24/7 triggers; use a **DO Droplet + Docker Compose** instead | ~$5/mo (`basic-xxs`) | Existing DigitalOcean users (UI/testing only; for durable triggers use a Droplet + Docker Compose) |
 | **Docker + Tailscale** | `docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.tailscale.yml up -d --build` | Named Docker volume at `/data` | $0 (own hardware) | Mac Mini, Raspberry Pi, NAS, Coolify, or private VPS with zero public ports |
 
 > **Important:** Open your hosted instance directly in your browser (the Electron desktop app does not point at a remote VPS backend). Always run **exactly 1 instance** (`instance_count: 1` / `min_machines_running = 1`) and do not simultaneously run the local desktop app against the same Robinhood OAuth refresh token while your 24/7 server is active. Free scale-to-zero tiers are not suitable because they sleep when idle and do not mount persistent disks.
+>
+> **DigitalOcean App Platform warning:** App Platform containers have **ephemeral disks**. Every restart or redeploy wipes `/data`, destroying your encrypted OAuth session (`session.enc`) and every armed stop / OCO bracket in SQLite, so triggers silently stop protecting you. For 24/7 durable triggers use a **DigitalOcean Droplet + Docker Compose** (named volume at `/data`), or Render / Fly.io / Railway with a persistent volume.
 
 ---
 
@@ -66,5 +68,5 @@ Your remote BFF completes the PKCE token exchange directly with Robinhood and st
 | `RH_PORT` / `PORT` | Auto | Port to listen on (`PORT` is auto-detected on Render, Railway, Fly, and DigitalOcean; defaults to `41973`). |
 | `RH_DATA_DIR` | Yes | Persistent mount path (e.g., `/data`) for SQLite ledger (`cockpit.sqlite`) and AES-256-GCM encrypted OAuth session (`session.enc`). |
 | `RH_PUBLIC_URL` | Auto | Auto-detected from `RENDER_EXTERNAL_URL`, `RAILWAY_PUBLIC_DOMAIN`, `FLY_APP_NAME`, or DigitalOcean `APP_URL`. Set manually for custom domains / Tailscale URLs. |
-| `RH_ALLOWED_HOSTS` | Optional | Comma-separated extra hostnames allowed in `Host`/`Origin` headers (e.g. `my-box.tail1234.ts.net`). |
+| `RH_ALLOWED_HOSTS` | Optional | Comma-separated extra hostnames allowed in `Host`/`Origin` headers (e.g. `my-box.tail1234.ts.net`). When `RH_ACCESS_TOKEN` is set, `*.ts.net` hosts (Tailscale Serve) are allowed automatically. |
 | `RH_OAUTH_REDIRECT_URI` | Optional | Override OAuth redirect URI (defaults to `http://127.0.0.1:41973/oauth/callback` for universal Robinhood MCP compatibility). |

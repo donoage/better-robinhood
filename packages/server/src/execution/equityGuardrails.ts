@@ -399,29 +399,39 @@ export function evaluateEquityOrderGuards(input: EvaluateEquityOrderGuardsInput)
           message: `Limit price ${formatSubCentsDisplay(intent.limitPriceSubCents)} violates equity tick increment (${formatSubCentsDisplay(tick)}).`,
         });
       } else {
-        // Tighter equity fat-finger collar: 5% beyond touch (min $0.25 for sub-$5 stocks)
+        // Tighter equity fat-finger collar: 5% beyond anchor (min $0.25 for sub-$5 stocks).
+        // For stop_limit, anchor to intent.stopPriceSubCents so protective Sell Stop-Limits or
+        // breakout Buy Stop-Limits away from spot NBBO are collared relative to the stop price.
         const collarPct = 0.05;
-        const maxBuy = Math.max(ask + 2_500, Math.round(ask * (1 + collarPct)));
-        const minSell = Math.max(1, Math.min(bid - 2_500, Math.round(bid * (1 - collarPct))));
-        const breached =
-          (intent.side === 'buy' && intent.limitPriceSubCents > maxBuy) ||
-          (intent.side === 'sell' && intent.limitPriceSubCents < minSell);
-        if (breached) {
-          if (!intent.ackCollarOverride) {
-            checks.push({
-              allowed: false,
-              code: GUARD_CHECK_CODES.COLLAR_BREACH,
-              severity: 'BLOCK',
-              message: `${intent.side.toUpperCase()} limit ${formatSubCentsDisplay(intent.limitPriceSubCents)} exceeds 5% equity collar vs NBBO (${formatSubCentsDisplay(bid)} / ${formatSubCentsDisplay(ask)}). Confirm override.`,
-              requiresAck: 'COLLAR',
-            });
-          } else {
-            checks.push({
-              allowed: true,
-              code: GUARD_CHECK_CODES.COLLAR_OVERRIDE_ACCEPTED,
-              severity: 'WARN',
-              message: 'Equity fat-finger collar override acknowledged.',
-            });
+        const isStopLimit = intent.orderType === 'stop_limit';
+        if (!isStopLimit || (intent.stopPriceSubCents !== undefined && intent.stopPriceSubCents > 0)) {
+          const buyAnchor = isStopLimit ? intent.stopPriceSubCents! : ask;
+          const sellAnchor = isStopLimit ? intent.stopPriceSubCents! : bid;
+          const maxBuy = Math.max(buyAnchor + 2_500, Math.round(buyAnchor * (1 + collarPct)));
+          const minSell = Math.max(1, Math.min(sellAnchor - 2_500, Math.round(sellAnchor * (1 - collarPct))));
+          const breached =
+            (intent.side === 'buy' && intent.limitPriceSubCents > maxBuy) ||
+            (intent.side === 'sell' && intent.limitPriceSubCents < minSell);
+          if (breached) {
+            if (!intent.ackCollarOverride) {
+              const anchorDesc = isStopLimit
+                ? `stop price (${formatSubCentsDisplay(intent.stopPriceSubCents!)})`
+                : `NBBO (${formatSubCentsDisplay(bid)} / ${formatSubCentsDisplay(ask)})`;
+              checks.push({
+                allowed: false,
+                code: GUARD_CHECK_CODES.COLLAR_BREACH,
+                severity: 'BLOCK',
+                message: `${intent.side.toUpperCase()} limit ${formatSubCentsDisplay(intent.limitPriceSubCents)} exceeds 5% equity collar vs ${anchorDesc}. Confirm override.`,
+                requiresAck: 'COLLAR',
+              });
+            } else {
+              checks.push({
+                allowed: true,
+                code: GUARD_CHECK_CODES.COLLAR_OVERRIDE_ACCEPTED,
+                severity: 'WARN',
+                message: 'Equity fat-finger collar override acknowledged.',
+              });
+            }
           }
         }
       }

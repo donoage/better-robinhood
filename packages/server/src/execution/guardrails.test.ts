@@ -564,6 +564,148 @@ describe('evaluateOrderGuards', () => {
       );
       expect(allowed.allowed).toBe(true);
     });
+
+    it('is one-sided on adverse pricing: allows favorable resting option limits while blocking adverse limits unless ackCollarOverride is true', () => {
+      // Mark/Mid = $2.00 (20,000) -> 15% collar band = $0.30 (3,000)
+      // Adverse BUY > $2.30, Adverse SELL < $1.70
+      const quote = makeQuote({
+        bidSubCents: 19_500,
+        askSubCents: 20_500,
+        markSubCents: 20_000,
+      });
+
+      // Favorable resting STC at $2.50 (above $2.00 mark) -> allowed without override
+      const favStc = evaluateOrderGuards(
+        makeBaseInput({
+          quote,
+          position: makePosition({ positionType: 'long', quantity: 2, availableQty: 2 }),
+          intent: makeIntent({
+            action: 'STC',
+            quantity: 2,
+            limitPriceSubCents: 25_000,
+            ackCollarOverride: false,
+          }),
+        }),
+      );
+      expect(favStc.allowed).toBe(true);
+      expect(favStc.checks.some((c) => c.code === 'COLLAR_BREACH')).toBe(false);
+
+      // Favorable resting STO at $2.50 (above $2.00 mark) -> allowed without override
+      const favSto = evaluateOrderGuards(
+        makeBaseInput({
+          quote,
+          policy: makeLivePolicy({ allowShortOptions: true }),
+          intent: makeIntent({
+            action: 'STO',
+            quantity: 1,
+            limitPriceSubCents: 25_000,
+            ackCollarOverride: false,
+          }),
+        }),
+      );
+      expect(favSto.allowed).toBe(true);
+      expect(favSto.checks.some((c) => c.code === 'COLLAR_BREACH')).toBe(false);
+
+      // Favorable resting BTO at $1.50 (below $2.00 mark) -> allowed without override
+      const favBto = evaluateOrderGuards(
+        makeBaseInput({
+          quote,
+          intent: makeIntent({
+            action: 'BTO',
+            quantity: 1,
+            limitPriceSubCents: 15_000,
+            ackCollarOverride: false,
+          }),
+        }),
+      );
+      expect(favBto.allowed).toBe(true);
+      expect(favBto.checks.some((c) => c.code === 'COLLAR_BREACH')).toBe(false);
+
+      // Favorable resting BTC at $1.50 (below $2.00 mark) -> allowed without override
+      const favBtc = evaluateOrderGuards(
+        makeBaseInput({
+          quote,
+          position: makePosition({ positionType: 'short', quantity: 2, availableQty: 2 }),
+          intent: makeIntent({
+            action: 'BTC',
+            quantity: 2,
+            limitPriceSubCents: 15_000,
+            ackCollarOverride: false,
+          }),
+        }),
+      );
+      expect(favBtc.allowed).toBe(true);
+      expect(favBtc.checks.some((c) => c.code === 'COLLAR_BREACH')).toBe(false);
+
+      // Adverse STC at $1.50 (< $1.70) -> blocked with COLLAR_BREACH unless ackCollarOverride: true
+      const adverseStcBlocked = evaluateOrderGuards(
+        makeBaseInput({
+          quote,
+          position: makePosition({ positionType: 'long', quantity: 2, availableQty: 2 }),
+          intent: makeIntent({
+            action: 'STC',
+            quantity: 2,
+            limitPriceSubCents: 15_000,
+            ackCollarOverride: false,
+          }),
+        }),
+      );
+      expect(adverseStcBlocked.allowed).toBe(false);
+      expect(
+        adverseStcBlocked.checks.some(
+          (c) => c.code === 'COLLAR_BREACH' && c.requiresAck === 'COLLAR',
+        ),
+      ).toBe(true);
+
+      const adverseStcOverridden = evaluateOrderGuards(
+        makeBaseInput({
+          quote,
+          position: makePosition({ positionType: 'long', quantity: 2, availableQty: 2 }),
+          intent: makeIntent({
+            action: 'STC',
+            quantity: 2,
+            limitPriceSubCents: 15_000,
+            ackCollarOverride: true,
+          }),
+        }),
+      );
+      expect(adverseStcOverridden.allowed).toBe(true);
+      expect(adverseStcOverridden.checks.some((c) => c.code === 'COLLAR_OVERRIDE_ACCEPTED')).toBe(
+        true,
+      );
+
+      // Adverse BTO at $2.50 (> $2.30) -> blocked with COLLAR_BREACH unless ackCollarOverride: true
+      const adverseBtoBlocked = evaluateOrderGuards(
+        makeBaseInput({
+          quote,
+          intent: makeIntent({
+            action: 'BTO',
+            quantity: 1,
+            limitPriceSubCents: 25_000,
+            ackCollarOverride: false,
+          }),
+        }),
+      );
+      expect(adverseBtoBlocked.allowed).toBe(false);
+      expect(
+        adverseBtoBlocked.checks.some(
+          (c) => c.code === 'COLLAR_BREACH' && c.requiresAck === 'COLLAR',
+        ),
+      ).toBe(true);
+
+      const adverseBtoOverridden = evaluateOrderGuards(
+        makeBaseInput({
+          quote,
+          intent: makeIntent({
+            action: 'BTO',
+            quantity: 1,
+            limitPriceSubCents: 25_000,
+            ackCollarOverride: true,
+          }),
+        }),
+      );
+      expect(adverseBtoOverridden.allowed).toBe(true);
+    });
   });
 
   describe('decoupled quote freshness, liquidity warnings, market hours, and 0DTE ack', () => {

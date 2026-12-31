@@ -55,9 +55,23 @@ COPY --from=builder /app/packages/server/dist ./packages/server/dist
 COPY --from=builder /app/packages/web/package.json ./packages/web/package.json
 COPY --from=builder /app/packages/web/dist ./packages/web/dist
 
-RUN mkdir -p /data && chown -R node:node /app /data
-
-USER node
+RUN mkdir -p /data && chown -R node:node /app /data \
+  && printf '%s\n' \
+    '#!/bin/sh' \
+    'set -eu' \
+    'DATA_DIR="${RH_DATA_DIR:-/data}"' \
+    'if [ "$(id -u)" = "0" ]; then' \
+    '  mkdir -p "$DATA_DIR"' \
+    '  chown -R node:node "$DATA_DIR"' \
+    '  if command -v setpriv >/dev/null 2>&1; then' \
+    '    HOME=/home/node exec setpriv --reuid=node --regid=node --init-groups -- "$@"' \
+    '  fi' \
+    '  HOME=/home/node exec su -s /bin/sh node -c '\''exec "$@"'\'' -- sh "$@"' \
+    'fi' \
+    'mkdir -p "$DATA_DIR" 2>/dev/null || true' \
+    'exec "$@"' \
+    > /usr/local/bin/docker-entrypoint.sh \
+  && chmod 755 /usr/local/bin/docker-entrypoint.sh
 
 VOLUME ["/data"]
 EXPOSE 41973
@@ -65,4 +79,5 @@ EXPOSE 41973
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
   CMD node -e "const p=process.env.RH_PORT||process.env.PORT||41973;fetch('http://127.0.0.1:'+p+'/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["node", "packages/server/dist/index.js"]

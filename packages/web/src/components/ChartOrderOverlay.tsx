@@ -4,6 +4,7 @@ import {
   getTickForPrice,
   parseDecimalToSubCents,
   PENNY_MIN_TICKS,
+  resolveIndexQuoteSymbol,
   resolveOptionSessionRouting,
   SUBCENTS_PER_DOLLAR,
   type BrokerOrder,
@@ -100,6 +101,8 @@ export interface ChartTradeContext {
 export interface ChartOrderOverlayProps {
   chartRef: React.MutableRefObject<IChartApi | null>;
   chartReadyNonce: number;
+  chartStyle?: 'candles' | 'area';
+  disableShiftClick?: boolean;
   getPriceSeries: () => ISeriesApi<'Candlestick'> | ISeriesApi<'Area'> | null;
   containerRef: React.MutableRefObject<HTMLDivElement | null>;
   barsLength: number;
@@ -114,9 +117,11 @@ interface PopoverDraftState {
   anchorClientX: number;
   anchorClientY: number;
   target: ChartTradeTarget;
+  selectedOptionId: string | null;
   action: ChartOrderActionId;
   priceInput: string;
   limitPriceInput: string;
+  limitManuallyEdited: boolean;
   tpPriceInput: string;
   slPriceInput: string;
   qtyInput: string;
@@ -125,6 +130,7 @@ interface PopoverDraftState {
   stopLimitSide: 'buy' | 'sell';
   exitStyle: TriggerExitStyle;
   exitPercent: 25 | 50 | 75 | 100;
+  ackCollarOverride: boolean;
 }
 
 interface ActiveDragState {
@@ -167,6 +173,26 @@ function toneToHoldTone(tone: 'bull' | 'bear' | 'warn'): HoldButtonTone {
   if (tone === 'bull') return 'emerald';
   if (tone === 'bear') return 'crimson';
   return 'amber';
+}
+
+function computeAutoStopLimitSubCents(
+  stopSubCents: number,
+  side: 'buy' | 'sell',
+  chartKind: ChartOrderKind,
+  minTicks?: MinTicks | null,
+): number {
+  const tick =
+    chartKind === 'option_contract'
+      ? getTickForPrice(stopSubCents, minTicks ?? PENNY_MIN_TICKS)
+      : 100;
+  const offset = Math.max(tick, Math.round(stopSubCents * 0.002));
+  return Math.max(
+    tick,
+    snapChartPriceSubCents(
+      (stopSubCents + (side === 'sell' ? -offset : offset)) / SUBCENTS_PER_DOLLAR,
+      { chartKind, minTicks },
+    ),
+  );
 }
 
 function computeDefaultOcoPrices(params: {
@@ -251,6 +277,8 @@ const MIN_QUICK_ADD_WIDTH_PX = 220;
 export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
   chartRef,
   chartReadyNonce,
+  chartStyle = 'candles',
+  disableShiftClick = false,
   getPriceSeries,
   containerRef,
   barsLength,
@@ -277,8 +305,40 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
   // Imperative refs for zero-rerender 60fps right-axis `+` button tracking
   const quickAddBtnRef = useRef<HTMLButtonElement | null>(null);
   const quickAddPriceLabelRef = useRef<HTMLSpanElement | null>(null);
+  const quickAddHoveredRef = useRef<boolean>(false);
   const hoverPriceSubCentsRef = useRef<number | null>(null);
   const hoverLocalYRef = useRef<number>(0);
+
+  const isQuickAddHovered = useCallback((): boolean => {
+    if (quickAddHoveredRef.current) return true;
+    const btn = quickAddBtnRef.current;
+    if (!btn) return false;
+    try {
+      return btn.matches(':hover');
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const showQuickAdd = useCallback((localY: number, snappedSubCents: number) => {
+    hoverPriceSubCentsRef.current = snappedSubCents;
+    hoverLocalYRef.current = localY;
+    if (quickAddBtnRef.current) {
+      quickAddBtnRef.current.style.transform = `translate3d(0, ${Math.round(localY - 11)}px, 0)`;
+      quickAddBtnRef.current.dataset.visible = 'true';
+    }
+    if (quickAddPriceLabelRef.current) {
+      quickAddPriceLabelRef.current.textContent = `$${subCentsToText(snappedSubCents)}`;
+    }
+  }, []);
+
+  const hideQuickAdd = useCallback(() => {
+    quickAddHoveredRef.current = false;
+    hoverPriceSubCentsRef.current = null;
+    if (quickAddBtnRef.current) {
+      quickAddBtnRef.current.dataset.visible = 'false';
+    }
+  }, []);
   const syncRafRef = useRef<number | null>(null);
   const popoverElRef = useRef<HTMLDivElement | null>(null);
   const dragCleanupRef = useRef<(() => void) | null>(null);
@@ -293,6 +353,8 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
   const liveSpotRef = useRef(liveSpotSubCents);
   liveSpotRef.current = liveSpotSubCents;
   const paneBoundsRef = useRef(paneBounds);
+  const positionedItemsRef = useRef<PositionedOverlayItem[]>(positionedItems);
+  positionedItemsRef.current = positionedItems;
   paneBoundsRef.current = paneBounds;
 
   const minTicks =
@@ -398,11 +460,7 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
     }
 
     if (bounds.width < MIN_QUICK_ADD_WIDTH_PX) {
-      hoverPriceSubCentsRef.current = null;
-      if (quickAddBtnRef.current) {
-        quickAddBtnRef.current.style.opacity = '0';
-        quickAddBtnRef.current.style.pointerEvents = 'none';
-      }
+      hideQuickAdd();
     }
 
     const raw: Array<{ item: ChartOrderOverlayItem; anchorY: number }> = [];
@@ -412,8 +470,21 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
       raw.push({ item, anchorY: coord });
     }
     const next = resolvePillCollisions(raw, bounds.height, 22, 3);
-    setPositionedItems(next);
-  }, [getPriceSeries, measurePane0]);
+    setPositionedItems((prev) => {
+      if (
+        prev.length === next.length &&
+        prev.every(
+          (entry, idx) =>
+            entry.item === next[idx]?.item &&
+            entry.anchorY === next[idx]?.anchorY &&
+            entry.pillY === next[idx]?.pillY,
+        )
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, [getPriceSeries, hideQuickAdd, measurePane0]);
 
   const scheduleRecompute = useCallback(() => {
     if (syncRafRef.current !== null) return;
@@ -439,14 +510,29 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
         preferredTarget: ctx.preferredTarget,
       });
 
+      const outsideRth = isEquitySessionOutsideRth(ctx.equityMarketSession);
       const isOption = plan.defaultTarget === 'option';
+      const optAvail = ctx.optionPosition
+        ? (ctx.optionPosition.availableQty ?? ctx.optionPosition.quantity)
+        : 0;
+      const optFallbackQty = optAvail > 0 ? optAvail : (ctx.optionPosition?.quantity ?? 1);
+      const eqAvail = ctx.equityPosition
+        ? (ctx.equityPosition.availableQty ?? ctx.equityPosition.quantity)
+        : 0;
+      const eqRawQty = eqAvail > 0 ? eqAvail : (ctx.equityPosition?.quantity ?? 0);
+      const eqDefaultQty =
+        eqRawQty > 0
+          ? outsideRth
+            ? Math.max(1, Math.floor(eqRawQty))
+            : floorShareQty(eqRawQty)
+          : 10;
       const defaultQty = isOption
-        ? ctx.optionPosition && ctx.optionPosition.quantity > 0
-          ? String(ctx.optionPosition.quantity)
-          : '1'
-        : ctx.equityPosition && ctx.equityPosition.quantity > 0
-          ? String(floorShareQty(ctx.equityPosition.quantity))
-          : '10';
+        ? String(Math.max(1, Math.round(optFallbackQty)))
+        : String(eqDefaultQty);
+
+      const hasShares = Boolean(ctx.equityPosition && ctx.equityPosition.quantity > 0);
+      const defaultStopLimitSide: 'buy' | 'sell' =
+        hasShares && (!spot || priceSubCents <= spot) ? 'sell' : 'buy';
 
       const tick =
         ctx.chartKind === 'option_contract'
@@ -459,7 +545,7 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
       const defaultLimitForStop = Math.max(
         tick,
         snapChartPriceSubCents(
-          (priceSubCents - (spot && priceSubCents < spot ? limitOffset : -limitOffset)) /
+          (priceSubCents + (defaultStopLimitSide === 'sell' ? -limitOffset : limitOffset)) /
             SUBCENTS_PER_DOLLAR,
           { chartKind: ctx.chartKind, minTicks: ctx.optionQuote?.minTicks ?? ctx.optionPosition?.minTicks },
         ),
@@ -474,19 +560,16 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
         minTicks: ctx.optionQuote?.minTicks ?? ctx.optionPosition?.minTicks,
       });
 
-      const outsideRth = isEquitySessionOutsideRth(ctx.equityMarketSession);
-      const hasShares = Boolean(ctx.equityPosition && ctx.equityPosition.quantity > 0);
-      const defaultStopLimitSide: 'buy' | 'sell' =
-        hasShares && (!spot || priceSubCents <= spot) ? 'sell' : 'buy';
-
       setFormError(null);
       setPopover({
         anchorClientX: clientX,
         anchorClientY: clientY,
         target: plan.defaultTarget,
+        selectedOptionId: ctx.optionPosition?.optionId ?? ctx.optionId ?? null,
         action: plan.defaultAction,
         priceInput: subCentsToText(priceSubCents),
         limitPriceInput: subCentsToText(defaultLimitForStop),
+        limitManuallyEdited: false,
         tpPriceInput: subCentsToText(
           plan.defaultAction === 'TAKE_PROFIT' ? priceSubCents : defaultTp,
         ),
@@ -499,6 +582,7 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
         stopLimitSide: defaultStopLimitSide,
         exitStyle: 'SMART',
         exitPercent: 100,
+        ackCollarOverride: false,
       });
       if (pickModeRef.current) {
         onPickModeChangeRef.current(false);
@@ -507,10 +591,21 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
     [],
   );
 
-  // Sync pill positions when items, bars, or live spot change
+  // Sync pill positions when items, bars, chartStyle (Candles/Area), or live spot change
   useEffect(() => {
     scheduleRecompute();
-  }, [items, barsLength, liveSpotSubCents, scheduleRecompute]);
+  }, [items, barsLength, chartStyle, liveSpotSubCents, scheduleRecompute]);
+
+  // Zero-bar fallback: if user clicks `+ Order` on a 0DTE/after-hours chart with 0 bars,
+  // open the popover immediately at liveSpotSubCents instead of silently dead-clicking.
+  useEffect(() => {
+    if (!pickMode || barsLength > 0) return;
+    const spot = liveSpotRef.current;
+    const container = containerRef.current;
+    if (!spot || spot <= 0 || !container) return;
+    const rect = container.getBoundingClientRect();
+    openPopoverAtPrice(spot, rect.right - 40, rect.top + Math.round(rect.height * 0.45));
+  }, [pickMode, barsLength, containerRef, openPopoverAtPrice]);
 
   // Subscribe to chart range/crosshair/resize + right-click & Shift+Click on Pane 0
   useEffect(() => {
@@ -518,32 +613,35 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
     const container = containerRef.current;
     if (!chart || !container) return;
 
-    const hideQuickAdd = () => {
-      hoverPriceSubCentsRef.current = null;
-      if (quickAddBtnRef.current) {
-        quickAddBtnRef.current.style.opacity = '0';
-        quickAddBtnRef.current.style.pointerEvents = 'none';
-      }
-    };
-
     const onVisibleRange = () => scheduleRecompute();
     const onCrosshair = (param: MouseEventParams<Time>) => {
       const series = getPriceSeries();
       const bounds = paneBoundsRef.current;
+      if (dragRef.current || bounds.width < MIN_QUICK_ADD_WIDTH_PX) {
+        hideQuickAdd();
+        return;
+      }
+      // Lightweight Charts clears the crosshair (`point === undefined`) the
+      // moment the pointer moves from the canvas onto the floating `+` button
+      // sibling. Keep the button visible and locked to its hovered price while
+      // the pointer is over it so hovering/clicking never flickers.
+      if (isQuickAddHovered()) {
+        return;
+      }
       // Only show the floating `+` button for real user pointer events on THIS chart,
       // never for programmatic synced-crosshair broadcasts from sibling tiles or narrow quad-grid tiles.
-      if (
-        !series ||
-        !param.point ||
-        param.sourceEvent === undefined ||
-        dragRef.current ||
-        bounds.width < MIN_QUICK_ADD_WIDTH_PX
-      ) {
+      if (!series || !param.point || param.sourceEvent === undefined) {
         hideQuickAdd();
         return;
       }
       const y = param.point.y;
       if (!Number.isFinite(y) || y < 8 || y > bounds.height - 8) {
+        hideQuickAdd();
+        return;
+      }
+      // Do not paint the floating `+ $price` pill on top of an existing order/stop
+      // pill's `×` cancel button at the same vertical lane.
+      if (positionedItemsRef.current.some((entry) => Math.abs(entry.pillY - y) < 16)) {
         hideQuickAdd();
         return;
       }
@@ -557,19 +655,11 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
         chartKind: ctx.chartKind,
         minTicks: ctx.optionQuote?.minTicks ?? ctx.optionPosition?.minTicks,
       });
-      hoverPriceSubCentsRef.current = snapped;
-      hoverLocalYRef.current = y;
-      if (quickAddBtnRef.current) {
-        quickAddBtnRef.current.style.transform = `translate3d(0, ${Math.round(y - 11)}px, 0)`;
-        quickAddBtnRef.current.style.opacity = '1';
-        quickAddBtnRef.current.style.pointerEvents = 'auto';
-      }
-      if (quickAddPriceLabelRef.current) {
-        quickAddPriceLabelRef.current.textContent = `$${subCentsToText(snapped)}`;
-      }
+      showQuickAdd(y, snapped);
     };
 
     const onShiftPointerDown = (e: PointerEvent) => {
+      if (disableShiftClick) return;
       if (e.button !== 0 || !e.shiftKey || e.defaultPrevented) return;
       if (
         e.target instanceof Element &&
@@ -624,6 +714,9 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
     const onWheel = () => scheduleRecompute();
     const onContainerPointerLeave = (e: PointerEvent) => {
       if (e.relatedTarget instanceof Node && quickAddBtnRef.current?.contains(e.relatedTarget)) {
+        // Set synchronously before Lightweight Charts' canvas `mouseleave`
+        // triggers `onCrosshair({ point: undefined })` on the same transition.
+        quickAddHoveredRef.current = true;
         return;
       }
       hideQuickAdd();
@@ -663,7 +756,34 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
       container.removeEventListener('pointerleave', onContainerPointerLeave);
       resizeObs?.disconnect();
     };
-  }, [chartRef, chartReadyNonce, containerRef, getPriceSeries, measurePane0, openPopoverAtPrice, scheduleRecompute]);
+  }, [
+    chartRef,
+    chartReadyNonce,
+    containerRef,
+    disableShiftClick,
+    getPriceSeries,
+    hideQuickAdd,
+    isQuickAddHovered,
+    measurePane0,
+    openPopoverAtPrice,
+    scheduleRecompute,
+    showQuickAdd,
+  ]);
+
+  // Exit pick mode on Escape even when no popover is open (ensures ChartCanvas/tiles never trap pick mode)
+  useEffect(() => {
+    if (!pickMode || popover) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        hideQuickAdd();
+        onPickModeChangeRef.current(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [pickMode, popover, hideQuickAdd]);
 
   // Close popover on Escape or outside click
   useEffect(() => {
@@ -894,6 +1014,35 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
     [busyIds],
   );
 
+  // Open option positions matching this symbol (supports multi-contract selector on underlying chart)
+  const symbolOptionPositions = useMemo(() => {
+    const canon = resolveIndexQuoteSymbol(context.symbol);
+    const list = (context.allOptionPositions ?? []).filter(
+      (p) =>
+        p.quantity > 0 &&
+        p.tradable &&
+        (!context.accountNumber || p.accountNumber === context.accountNumber) &&
+        resolveIndexQuoteSymbol(p.symbol) === canon,
+    );
+    if (
+      context.optionPosition &&
+      context.optionPosition.quantity > 0 &&
+      !list.some((p) => p.optionId === context.optionPosition!.optionId)
+    ) {
+      return [context.optionPosition, ...list];
+    }
+    return list;
+  }, [context.allOptionPositions, context.optionPosition, context.symbol, context.accountNumber]);
+
+  const activeOptionPosition = useMemo(() => {
+    if (context.chartKind === 'option_contract') return context.optionPosition ?? null;
+    if (popover?.selectedOptionId) {
+      const matched = symbolOptionPositions.find((p) => p.optionId === popover.selectedOptionId);
+      if (matched) return matched;
+    }
+    return context.optionPosition ?? symbolOptionPositions[0] ?? null;
+  }, [context.chartKind, context.optionPosition, popover?.selectedOptionId, symbolOptionPositions]);
+
   // Derived popover state & preview geometry
   const popoverTargetSubCents = popover ? parseInputSubCents(popover.priceInput) : null;
   const popoverLimitSubCents = popover ? parseInputSubCents(popover.limitPriceInput) : null;
@@ -909,7 +1058,7 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
       targetSubCents: popoverTargetSubCents ?? liveSpotSubCents ?? 100,
       spotSubCents: liveSpotSubCents,
       equityPosition: context.equityPosition,
-      optionPosition: context.optionPosition,
+      optionPosition: activeOptionPosition,
       optionQuote: context.optionQuote,
       preferredTarget: popover.target,
     });
@@ -919,7 +1068,7 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
     context.chartKind,
     context.symbol,
     context.equityPosition,
-    context.optionPosition,
+    activeOptionPosition,
     context.optionQuote,
     liveSpotSubCents,
   ]);
@@ -989,24 +1138,24 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
     const isOptContract = context.chartKind === 'option_contract';
     const isUnderlyingOpt = context.chartKind === 'underlying' && popover.target === 'option';
     const bullishOpt =
-      !context.optionPosition ||
-      (context.optionPosition.positionType === 'long' &&
-        context.optionPosition.optionType === 'call') ||
-      (context.optionPosition.positionType === 'short' &&
-        context.optionPosition.optionType === 'put');
+      !activeOptionPosition ||
+      (activeOptionPosition.positionType === 'long' &&
+        activeOptionPosition.optionType === 'call') ||
+      (activeOptionPosition.positionType === 'short' &&
+        activeOptionPosition.optionType === 'put');
     return computeOcoBracketMetrics({
       tpSubCents: popoverTpSubCents,
       slSubCents: popoverSlSubCents,
       spotSubCents: liveSpotSubCents,
       avgCostSubCents: isOptContract
-        ? (context.optionPosition?.averageCostPerShareSubCents ?? null)
+        ? (activeOptionPosition?.averageCostPerShareSubCents ?? null)
         : popover.target === 'equity'
           ? (context.equityPosition?.averageCostSubCents ?? null)
           : null,
       quantity: Number.isFinite(popoverQtyNum) && popoverQtyNum > 0 ? popoverQtyNum : 1,
-      multiplier: isOptContract ? (context.optionPosition?.multiplier ?? 100) : 1,
+      multiplier: isOptContract ? (activeOptionPosition?.multiplier ?? 100) : 1,
       isShort: isOptContract
-        ? context.optionPosition?.positionType === 'short'
+        ? activeOptionPosition?.positionType === 'short'
         : isUnderlyingOpt
           ? !bullishOpt
           : false,
@@ -1018,7 +1167,7 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
     popoverSlSubCents,
     popoverQtyNum,
     context.chartKind,
-    context.optionPosition,
+    activeOptionPosition,
     context.equityPosition,
     liveSpotSubCents,
   ]);
@@ -1060,6 +1209,10 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
 
   // Guardrail check for popover CTA
   const executionBlock = useMemo(() => {
+    const quoteMatchesActiveOpt =
+      context.chartKind === 'option_contract' ||
+      (Boolean(context.optionQuote?.optionId) &&
+        context.optionQuote?.optionId === activeOptionPosition?.optionId);
     const boundary = getExecutionBoundaryBlock({
       snapshot: toBoundarySnapshot(context),
       isFrozenQuotes: context.isFrozenQuotes,
@@ -1068,7 +1221,8 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
       tradable: context.isAccountTradable,
       overnightStaleRth: Boolean(
         popover?.target === 'option' &&
-          (context.optionQuote?.overnightStaleRth || context.optionPosition?.overnightStaleRth),
+          ((quoteMatchesActiveOpt && context.optionQuote?.overnightStaleRth) ||
+            activeOptionPosition?.overnightStaleRth),
       ),
     });
     if (boundary) {
@@ -1098,7 +1252,7 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
       }
     }
     return null;
-  }, [context, popover, effectiveAction]);
+  }, [context, activeOptionPosition, popover, effectiveAction]);
 
   // Submit handler for the On-Chart Order Popover
   const handleSubmitPopover = useCallback(async () => {
@@ -1130,6 +1284,29 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
       return;
     }
 
+    const outsideRth = isEquitySessionOutsideRth(context.equityMarketSession);
+    if (
+      popover.target === 'equity' &&
+      outsideRth &&
+      !isExitPercentTrigger &&
+      Number.isFinite(qty) &&
+      Math.abs(qty - Math.round(qty)) > 1e-9
+    ) {
+      setFormError('Fractional shares are RTH-only — enter whole shares during extended/24H hours.');
+      return;
+    }
+
+    if (
+      popover.target === 'equity' &&
+      outsideRth &&
+      (effectiveAction === 'STOP_LIMIT' ||
+        ((effectiveAction === 'STOP_LOSS' || effectiveAction === 'BUY_STOP') &&
+          popover.stopVia === 'broker'))
+    ) {
+      setFormError('Broker stops are RTH-only — switch Route via to Auto Trigger for extended/24H hours.');
+      return;
+    }
+
     if (
       effectiveAction === 'BUY_STOP' &&
       liveSpotSubCents &&
@@ -1153,6 +1330,72 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
       return;
     }
 
+    if (
+      popover.target === 'equity' &&
+      effectiveAction === 'OCO_BRACKET' &&
+      liveSpotSubCents &&
+      liveSpotSubCents > 0
+    ) {
+      if (snappedTp !== null && snappedTp <= liveSpotSubCents) {
+        setFormError(`Take Profit must be above current price ($${subCentsToText(liveSpotSubCents)})`);
+        return;
+      }
+      if (snappedSl !== null && snappedSl >= liveSpotSubCents) {
+        setFormError(`Stop Loss must be below current price ($${subCentsToText(liveSpotSubCents)})`);
+        return;
+      }
+    }
+
+    // Validate option trigger side-of-spot for STOP_LOSS, TAKE_PROFIT, and OCO_BRACKET
+    if (
+      popover.target === 'option' &&
+      (effectiveAction === 'STOP_LOSS' ||
+        effectiveAction === 'TAKE_PROFIT' ||
+        effectiveAction === 'OCO_BRACKET') &&
+      liveSpotSubCents &&
+      liveSpotSubCents > 0 &&
+      activeOptionPosition
+    ) {
+      const priceBasis = context.chartKind === 'option_contract' ? 'OPTION_MARK' : 'UNDERLYING';
+      const isShort = activeOptionPosition.positionType === 'short';
+      const profitsOnRise =
+        priceBasis === 'OPTION_MARK'
+          ? !isShort
+          : (activeOptionPosition.positionType === 'long' &&
+              activeOptionPosition.optionType === 'call') ||
+            (activeOptionPosition.positionType === 'short' &&
+              activeOptionPosition.optionType === 'put');
+      const tpCond: TriggerCondition = profitsOnRise ? 'GTE' : 'LTE';
+      const slCond: TriggerCondition = profitsOnRise ? 'LTE' : 'GTE';
+      const spotText = `$${subCentsToText(liveSpotSubCents)}`;
+      const checkCond = (label: string, val: number | null, cond: TriggerCondition): string | null => {
+        if (val === null) return null;
+        if (cond === 'GTE' && val <= liveSpotSubCents) return `${label} must be above current price (${spotText})`;
+        if (cond === 'LTE' && val >= liveSpotSubCents) return `${label} must be below current price (${spotText})`;
+        return null;
+      };
+      if (effectiveAction === 'OCO_BRACKET') {
+        const err =
+          checkCond('Take Profit', snappedTp, tpCond) ??
+          checkCond('Stop Loss', snappedSl, slCond);
+        if (err) {
+          setFormError(err);
+          return;
+        }
+      } else {
+        const cond = effectiveAction === 'TAKE_PROFIT' ? tpCond : slCond;
+        const err = checkCond(
+          effectiveAction === 'TAKE_PROFIT' ? 'Take Profit' : 'Stop Loss',
+          snappedTarget,
+          cond,
+        );
+        if (err) {
+          setFormError(err);
+          return;
+        }
+      }
+    }
+
     if (!isExitPercentTrigger && (!Number.isFinite(qty) || qty <= 0)) {
       setFormError('Enter a positive quantity.');
       return;
@@ -1169,7 +1412,7 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
         (effectiveAction === 'BUY_LIMIT' || effectiveAction === 'SELL_LIMIT')
       ) {
         const quote = context.optionQuote;
-        const pos = context.optionPosition;
+        const pos = activeOptionPosition;
         const optId = quote?.optionId ?? pos?.optionId ?? context.optionId;
         if (!optId || !context.onSubmitOrder) {
           setFormError('Option contract details unavailable.');
@@ -1184,6 +1427,7 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
           nowMs: Date.now(),
           symbol: quote?.symbol ?? pos?.symbol ?? context.symbol,
           expirationDate: quote?.expirationDate ?? pos?.expirationDate,
+          settleOnOpen: quote?.settleOnOpen ?? pos?.settleOnOpen,
           overnightMarkOnly: quote?.overnightMarkOnly ?? pos?.overnightMarkOnly,
           overnightStaleRth: quote?.overnightStaleRth ?? pos?.overnightStaleRth,
           markSubCents: quote?.markSubCents ?? pos?.markSubCents,
@@ -1204,15 +1448,23 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
           skipBrokerReview: true,
           ack0dte: false,
           ackWideSpread: false,
-          ackCollarOverride: false,
+          ackCollarOverride: popover.ackCollarOverride,
         });
-        if (ok) setPopover(null);
+        if (ok) {
+          setPopover(null);
+        } else {
+          setFormError(
+            popover.ackCollarOverride
+              ? 'Order was rejected — check banner/toast for details.'
+              : 'Order rejected — check details or enable Collar Override if price is far from market.',
+          );
+        }
         return;
       }
 
       // 2. Option Trigger (OPTION_MARK on contract chart OR UNDERLYING on underlying chart)
       if (popover.target === 'option') {
-        const pos = context.optionPosition;
+        const pos = activeOptionPosition;
         if (!pos || !context.onCreatePriceTrigger) {
           setFormError('Open an option position first to arm an auto-exit trigger.');
           return;
@@ -1361,10 +1613,18 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
             : 'regular_hours',
         skipBrokerReview: true,
         ackWideSpread: false,
-        ackCollarOverride: false,
+        ackCollarOverride: popover.ackCollarOverride,
       };
       const ok = await context.onSubmitEquityOrder(refId, intent);
-      if (ok) setPopover(null);
+      if (ok) {
+        setPopover(null);
+      } else {
+        setFormError(
+          popover.ackCollarOverride
+            ? 'Order was rejected — check banner/toast for details.'
+            : 'Order rejected — check details or enable Collar Override if price is far from market.',
+        );
+      }
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Order failed');
     } finally {
@@ -1406,14 +1666,29 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
     null;
 
   const contractHeaderTitle =
-    context.chartKind === 'option_contract' && (context.optionQuote || context.optionPosition)
+    (context.chartKind === 'option_contract' || popover?.target === 'option') &&
+    (context.optionQuote || activeOptionPosition)
       ? formatContractLabel({
-          symbol: context.optionQuote?.symbol ?? context.optionPosition!.symbol,
+          symbol:
+            (context.chartKind === 'option_contract' ? context.optionQuote?.symbol : null) ??
+            activeOptionPosition?.symbol ??
+            context.optionQuote!.symbol,
           strikeSubCents:
-            context.optionQuote?.strikeSubCents ?? context.optionPosition!.strikeSubCents,
-          optionType: context.optionQuote?.optionType ?? context.optionPosition!.optionType,
+            (context.chartKind === 'option_contract'
+              ? context.optionQuote?.strikeSubCents
+              : null) ??
+            activeOptionPosition?.strikeSubCents ??
+            context.optionQuote!.strikeSubCents,
+          optionType:
+            (context.chartKind === 'option_contract' ? context.optionQuote?.optionType : null) ??
+            activeOptionPosition?.optionType ??
+            context.optionQuote!.optionType,
           expirationDate:
-            context.optionQuote?.expirationDate ?? context.optionPosition!.expirationDate,
+            (context.chartKind === 'option_contract'
+              ? context.optionQuote?.expirationDate
+              : null) ??
+            activeOptionPosition?.expirationDate ??
+            context.optionQuote!.expirationDate,
         })
       : context.symbol;
 
@@ -1446,17 +1721,9 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
                 chartKind: ctx.chartKind,
                 minTicks: ctx.optionQuote?.minTicks ?? ctx.optionPosition?.minTicks,
               });
-              hoverPriceSubCentsRef.current = snapped;
-              hoverLocalYRef.current = localY;
-              if (quickAddBtnRef.current) {
-                quickAddBtnRef.current.style.transform = `translate3d(0, ${Math.round(localY - 11)}px, 0)`;
-                quickAddBtnRef.current.style.opacity = '1';
-                quickAddBtnRef.current.style.pointerEvents = 'auto';
-              }
-              if (quickAddPriceLabelRef.current) {
-                quickAddPriceLabelRef.current.textContent = `$${subCentsToText(snapped)}`;
-              }
+              showQuickAdd(localY, snapped);
             }}
+            onPointerLeave={hideQuickAdd}
             onPointerDown={(e) => {
               if (e.button !== 0) return;
               const series = getPriceSeries();
@@ -1605,7 +1872,7 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
                         ? `${item.tag} @ $${subCentsToText(item.priceSubCents)} — Cancel & re-place to adjust stop`
                         : `${item.tag} @ $${subCentsToText(item.priceSubCents)}`
                 }
-                className={`chart-order-pill pointer-events-auto absolute top-0 h-[22px] inline-flex items-center gap-1 pl-1 pr-1 rounded-[4px] font-mono-num text-[10px] leading-none whitespace-nowrap ${
+                className={`chart-order-pill pointer-events-auto absolute top-0 z-20 h-[22px] inline-flex items-center gap-1 pl-1 pr-1 rounded-[4px] font-mono-num text-[10px] leading-none whitespace-nowrap ${
                   canDrag ? 'cursor-ns-resize' : 'cursor-default'
                 } ${isBeingDragged ? 'opacity-40' : ''}`}
               >
@@ -1711,19 +1978,27 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
           data-testid="chart-quick-add-btn"
           style={{
             right: `${paneBounds.rightAxisWidth + 3}px`,
-            opacity: 0,
-            pointerEvents: 'none',
+          }}
+          onPointerEnter={() => {
+            quickAddHoveredRef.current = true;
           }}
           onPointerDown={(e) => e.stopPropagation()}
           onPointerLeave={(e) => {
-            if (e.relatedTarget instanceof Node && containerRef.current?.contains(e.relatedTarget)) {
-              return;
+            quickAddHoveredRef.current = false;
+            const container = containerRef.current;
+            if (e.relatedTarget instanceof Node && container?.contains(e.relatedTarget)) {
+              const rect = container.getBoundingClientRect();
+              const b = paneBoundsRef.current;
+              const localX = e.clientX - rect.left;
+              const localY = e.clientY - (rect.top + b.top);
+              const insidePlot =
+                localX >= 0 &&
+                localX <= b.width - b.rightAxisWidth &&
+                localY >= 8 &&
+                localY <= b.height - 8;
+              if (insidePlot) return;
             }
-            hoverPriceSubCentsRef.current = null;
-            if (quickAddBtnRef.current) {
-              quickAddBtnRef.current.style.opacity = '0';
-              quickAddBtnRef.current.style.pointerEvents = 'none';
-            }
+            hideQuickAdd();
           }}
           onClick={(e) => {
             e.stopPropagation();
@@ -1732,15 +2007,13 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
             if (!px || !container) return;
             const rect = container.getBoundingClientRect();
             const b = paneBoundsRef.current;
-            openPopoverAtPrice(
-              px,
-              rect.right - b.rightAxisWidth - 20,
-              rect.top + b.top + hoverLocalYRef.current,
-            );
+            const anchorY = rect.top + b.top + hoverLocalYRef.current;
+            hideQuickAdd();
+            openPopoverAtPrice(px, rect.right - b.rightAxisWidth - 20, anchorY);
           }}
           title="Place Stop or Limit order at this price level"
           aria-label={`Place Stop or Limit order on ${context.symbol}`}
-          className={`chart-quick-plus absolute top-0 h-[22px] ${
+          className={`chart-quick-plus absolute top-0 z-10 h-[22px] ${
             paneBounds.width > 0 && paneBounds.width < 280 ? 'w-[22px] justify-center px-0' : 'pl-1 pr-1.5'
           } rounded-[4px] font-mono-num text-[10px] font-bold inline-flex items-center gap-0.5 transition-opacity duration-75`}
         >
@@ -1810,7 +2083,7 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
                             targetSubCents: targetSc,
                             spotSubCents: liveSpotSubCents,
                             equityPosition: context.equityPosition,
-                            optionPosition: context.optionPosition,
+                            optionPosition: activeOptionPosition,
                             optionQuote: context.optionQuote,
                             preferredTarget: t,
                           });
@@ -1820,15 +2093,31 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
                             target: t,
                             chartKind: context.chartKind,
                             refSpot,
-                            optionPosition: context.optionPosition,
+                            optionPosition: activeOptionPosition,
                             minTicks,
                           });
+                          const outsideRthSwitch = isEquitySessionOutsideRth(
+                            context.equityMarketSession,
+                          );
+                          const optAvailSwitch = activeOptionPosition
+                            ? (activeOptionPosition.availableQty ?? activeOptionPosition.quantity)
+                            : 0;
+                          const eqAvailSwitch = context.equityPosition
+                            ? (context.equityPosition.availableQty ?? context.equityPosition.quantity)
+                            : 0;
+                          const eqSwitchQty =
+                            eqAvailSwitch > 0
+                              ? outsideRthSwitch
+                                ? Math.max(1, Math.floor(eqAvailSwitch))
+                                : floorShareQty(eqAvailSwitch)
+                              : 10;
                           setPopover((cur) =>
                             cur
                               ? {
                                   ...cur,
                                   target: t,
                                   action: nextPlan.defaultAction,
+                                  ackCollarOverride: false,
                                   tpPriceInput: subCentsToText(
                                     nextPlan.defaultAction === 'TAKE_PROFIT' ? targetSc : defaultTp,
                                   ),
@@ -1837,12 +2126,17 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
                                   ),
                                   qtyInput:
                                     t === 'option'
-                                      ? String(context.optionPosition?.quantity ?? 1)
-                                      : String(
-                                          context.equityPosition?.quantity
-                                            ? floorShareQty(context.equityPosition.quantity)
-                                            : 10,
-                                        ),
+                                      ? String(
+                                          Math.max(
+                                            1,
+                                            Math.round(
+                                              optAvailSwitch > 0
+                                                ? optAvailSwitch
+                                                : (activeOptionPosition?.quantity ?? 1),
+                                            ),
+                                          ),
+                                        )
+                                      : String(eqSwitchQty),
                                 }
                               : null,
                           );
@@ -1871,6 +2165,64 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
               </div>
             </div>
 
+            {/* Multi-contract selector when underlying chart has >1 open option position */}
+            {context.chartKind === 'underlying' &&
+              popover.target === 'option' &&
+              symbolOptionPositions.length > 1 && (
+                <select
+                  aria-label="Target option contract"
+                  data-testid="chart-option-contract-select"
+                  value={activeOptionPosition?.optionId ?? ''}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    const nextPos =
+                      symbolOptionPositions.find((p) => p.optionId === nextId) ?? null;
+                    const targetSc = popoverTargetSubCents ?? liveSpotSubCents ?? 100;
+                    const refSpot =
+                      liveSpotSubCents && liveSpotSubCents > 0 ? liveSpotSubCents : targetSc;
+                    const { defaultTp, defaultSl } = computeDefaultOcoPrices({
+                      target: 'option',
+                      chartKind: context.chartKind,
+                      refSpot,
+                      optionPosition: nextPos,
+                      minTicks: nextPos?.minTicks ?? minTicks,
+                    });
+                    setPopover((cur) =>
+                      cur
+                        ? {
+                            ...cur,
+                            selectedOptionId: nextId,
+                            ackCollarOverride: false,
+                            tpPriceInput: subCentsToText(
+                              effectiveAction === 'TAKE_PROFIT' ? targetSc : defaultTp,
+                            ),
+                            slPriceInput: subCentsToText(
+                              effectiveAction === 'STOP_LOSS' ? targetSc : defaultSl,
+                            ),
+                            qtyInput: nextPos
+                              ? String(
+                                  Math.max(
+                                    1,
+                                    Math.round(nextPos.availableQty ?? nextPos.quantity),
+                                  ),
+                                )
+                              : cur.qtyInput,
+                          }
+                        : null,
+                    );
+                    setFormError(null);
+                  }}
+                  className="w-full h-6 px-1.5 rounded-[5px] bg-[var(--arc-surface-0)] border border-[var(--om-border)] font-mono-num text-[10px] font-semibold text-[var(--om-text)] focus:outline-none"
+                >
+                  {symbolOptionPositions.map((pos) => (
+                    <option key={pos.optionId} value={pos.optionId}>
+                      {formatContractLabel(pos)} ({pos.positionType === 'short' ? '-' : '+'}
+                      {pos.quantity})
+                    </option>
+                  ))}
+                </select>
+              )}
+
             {/* Action Mode Pills */}
             <div
               role="group"
@@ -1894,7 +2246,28 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
                     title={act.description}
                     onClick={() => {
                       setFormError(null);
-                      setPopover((cur) => (cur ? { ...cur, action: act.id } : null));
+                      setPopover((cur) => {
+                        if (!cur) return null;
+                        let nextLimit = cur.limitPriceInput;
+                        if (act.id === 'STOP_LIMIT' && !cur.limitManuallyEdited) {
+                          const stopSc =
+                            parseInputSubCents(cur.priceInput) ?? liveSpotSubCents ?? 100;
+                          nextLimit = subCentsToText(
+                            computeAutoStopLimitSubCents(
+                              stopSc,
+                              cur.stopLimitSide,
+                              context.chartKind,
+                              minTicks,
+                            ),
+                          );
+                        }
+                        return {
+                          ...cur,
+                          action: act.id,
+                          ackCollarOverride: false,
+                          limitPriceInput: nextLimit,
+                        };
+                      });
                     }}
                     className={`h-[22px] px-2 rounded-[5px] border font-display text-[10px] font-semibold transition-colors ${
                       active
@@ -1997,9 +2370,20 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
                         chartKind: context.chartKind,
                         minTicks,
                       });
-                      setPopover((cur) =>
-                        cur ? { ...cur, priceInput: subCentsToText(nextSc) } : null,
-                      );
+                      setPopover((cur) => {
+                        if (!cur) return null;
+                        const nextLimit = cur.limitManuallyEdited
+                          ? cur.limitPriceInput
+                          : subCentsToText(
+                              computeAutoStopLimitSubCents(
+                                nextSc,
+                                cur.stopLimitSide,
+                                context.chartKind,
+                                minTicks,
+                              ),
+                            );
+                        return { ...cur, priceInput: subCentsToText(nextSc), limitPriceInput: nextLimit };
+                      });
                     }}
                     className="h-7 w-7 rounded-[5px] bg-[var(--arc-surface-1)] border border-[var(--om-border)] hover:bg-[var(--arc-surface-3)] inline-flex items-center justify-center text-[var(--om-text)] shrink-0"
                   >
@@ -2015,9 +2399,25 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
                       data-testid="chart-order-price-input"
                       aria-label="Order or stop price"
                       value={popover.priceInput}
-                      onChange={(e) =>
-                        setPopover((cur) => (cur ? { ...cur, priceInput: e.target.value } : null))
-                      }
+                      onChange={(e) => {
+                        const rawVal = e.target.value;
+                        const parsed = parseInputSubCents(rawVal);
+                        setPopover((cur) => {
+                          if (!cur) return null;
+                          const nextLimit =
+                            !parsed || cur.limitManuallyEdited
+                              ? cur.limitPriceInput
+                              : subCentsToText(
+                                  computeAutoStopLimitSubCents(
+                                    parsed,
+                                    cur.stopLimitSide,
+                                    context.chartKind,
+                                    minTicks,
+                                  ),
+                                );
+                          return { ...cur, priceInput: rawVal, limitPriceInput: nextLimit };
+                        });
+                      }}
                       className="w-full h-7 pl-5 pr-2 rounded-[5px] bg-[var(--arc-surface-0)] border border-[var(--om-border-strong)] font-mono-num text-xs font-bold text-[var(--om-text)] focus:outline-none focus:border-[var(--om-bull)]"
                     />
                   </div>
@@ -2030,9 +2430,20 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
                         chartKind: context.chartKind,
                         minTicks,
                       });
-                      setPopover((cur) =>
-                        cur ? { ...cur, priceInput: subCentsToText(nextSc) } : null,
-                      );
+                      setPopover((cur) => {
+                        if (!cur) return null;
+                        const nextLimit = cur.limitManuallyEdited
+                          ? cur.limitPriceInput
+                          : subCentsToText(
+                              computeAutoStopLimitSubCents(
+                                nextSc,
+                                cur.stopLimitSide,
+                                context.chartKind,
+                                minTicks,
+                              ),
+                            );
+                        return { ...cur, priceInput: subCentsToText(nextSc), limitPriceInput: nextLimit };
+                      });
                     }}
                     className="h-7 w-7 rounded-[5px] bg-[var(--arc-surface-1)] border border-[var(--om-border)] hover:bg-[var(--arc-surface-3)] inline-flex items-center justify-center text-[var(--om-text)] shrink-0"
                   >
@@ -2051,7 +2462,25 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
                             type="button"
                             data-testid={`chart-stop-limit-side-${s}`}
                             onClick={() =>
-                              setPopover((cur) => (cur ? { ...cur, stopLimitSide: s } : null))
+                              setPopover((cur) => {
+                                if (!cur) return null;
+                                const baseSc = parseInputSubCents(cur.priceInput) ?? liveSpotSubCents ?? 100;
+                                const nextLimit = cur.limitManuallyEdited
+                                  ? cur.limitPriceInput
+                                  : subCentsToText(
+                                      Math.max(
+                                        100,
+                                        snapChartPriceSubCents(
+                                          (baseSc +
+                                            (s === 'sell' ? -1 : 1) *
+                                              Math.max(100, Math.round(baseSc * 0.002))) /
+                                            SUBCENTS_PER_DOLLAR,
+                                          { chartKind: context.chartKind, minTicks },
+                                        ),
+                                      ),
+                                    );
+                                return { ...cur, stopLimitSide: s, limitPriceInput: nextLimit };
+                              })
                             }
                             className={`px-2 h-[18px] rounded-[3px] capitalize transition-colors ${
                               popover.stopLimitSide === s
@@ -2081,7 +2510,13 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
                           value={popover.limitPriceInput}
                           onChange={(e) =>
                             setPopover((cur) =>
-                              cur ? { ...cur, limitPriceInput: e.target.value } : null,
+                              cur
+                                ? {
+                                    ...cur,
+                                    limitPriceInput: e.target.value,
+                                    limitManuallyEdited: true,
+                                  }
+                                : null,
                             )
                           }
                           className="w-full h-6 pl-5 pr-2 rounded-[5px] bg-[var(--arc-surface-0)] border border-[var(--om-border)] font-mono-num text-data font-semibold text-[var(--om-text)] focus:outline-none"
@@ -2129,23 +2564,36 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
                         { id: 'broker' as const, label: 'Broker Stop' },
                         { id: 'trigger' as const, label: 'Auto Trigger' },
                       ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        data-testid={`chart-stop-via-${opt.id}`}
-                        onClick={() =>
-                          setPopover((cur) => (cur ? { ...cur, stopVia: opt.id } : null))
-                        }
-                        className={`px-1.5 h-[18px] rounded-[3px] transition-colors ${
-                          popover.stopVia === opt.id
-                            ? 'bg-[var(--om-text)] text-[var(--arc-surface-0)]'
-                            : 'text-[var(--om-text-secondary)] hover:text-[var(--om-text)]'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
+                    ).map((opt) => {
+                      const brokerDisabled =
+                        opt.id === 'broker' &&
+                        isEquitySessionOutsideRth(context.equityMarketSession);
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={brokerDisabled}
+                          title={
+                            brokerDisabled
+                              ? 'Broker Stop-Market is RTH only — use Auto Trigger for Extended/24H hours'
+                              : undefined
+                          }
+                          data-testid={`chart-stop-via-${opt.id}`}
+                          onClick={() =>
+                            setPopover((cur) => (cur ? { ...cur, stopVia: opt.id } : null))
+                          }
+                          className={`px-1.5 h-[18px] rounded-[3px] transition-colors ${
+                            brokerDisabled
+                              ? 'opacity-40 cursor-not-allowed text-[var(--om-text-muted)]'
+                              : popover.stopVia === opt.id
+                                ? 'bg-[var(--om-text)] text-[var(--arc-surface-0)]'
+                                : 'text-[var(--om-text-secondary)] hover:text-[var(--om-text)]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               )}
@@ -2222,15 +2670,26 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
                         context.equityPosition &&
                         context.equityPosition.quantity > 0) ||
                         (popover.target === 'option' &&
-                          context.optionPosition &&
-                          context.optionPosition.quantity > 0)) && (
+                          activeOptionPosition &&
+                          activeOptionPosition.quantity > 0)) && (
                         <button
                           type="button"
                           onClick={() => {
+                            const outsideRthAll = isEquitySessionOutsideRth(
+                              context.equityMarketSession,
+                            );
+                            const eqMaxRaw =
+                              context.equityPosition?.availableQty ??
+                              context.equityPosition?.quantity ??
+                              0;
                             const maxQ =
                               popover.target === 'equity'
-                                ? floorShareQty(context.equityPosition?.availableQty ?? context.equityPosition?.quantity ?? 0)
-                                : (context.optionPosition?.availableQty ?? context.optionPosition?.quantity ?? 0);
+                                ? outsideRthAll
+                                  ? Math.floor(eqMaxRaw)
+                                  : floorShareQty(eqMaxRaw)
+                                : (activeOptionPosition?.availableQty ??
+                                  activeOptionPosition?.quantity ??
+                                  0);
                             if (maxQ > 0) {
                               setPopover((cur) => (cur ? { ...cur, qtyInput: String(maxQ) } : null));
                             }
@@ -2300,12 +2759,30 @@ export const ChartOrderOverlay: React.FC<ChartOrderOverlayProps> = ({
                     Go LIVE
                   </button>
                 )}
+                {!executionBlock &&
+                  formError &&
+                  !popover.ackCollarOverride &&
+                  (effectiveAction === 'BUY_LIMIT' ||
+                    effectiveAction === 'SELL_LIMIT' ||
+                    effectiveAction === 'STOP_LIMIT') && (
+                    <button
+                      type="button"
+                      data-testid="chart-popover-collar-override"
+                      onClick={() => {
+                        setPopover((cur) => (cur ? { ...cur, ackCollarOverride: true } : null));
+                        setFormError(null);
+                      }}
+                      className="px-1.5 h-5 rounded bg-[var(--tone-warn-bg)] border border-[var(--tone-warn-border)] text-[var(--tone-warn-text)] font-display font-bold text-[10px] shrink-0"
+                    >
+                      Override Collar
+                    </button>
+                  )}
               </div>
             )}
 
             {/* Safety-Gated Primary Submit Button (Keyed on full order identity so edits reset SAFE/HOLD!) */}
             <HoldConfirmButton
-              key={`${context.accountNumber ?? ''}:${context.symbol}:${context.optionId ?? ''}:${popover.target}:${effectiveAction}:${popover.stopLimitSide}:${popover.priceInput}:${popover.limitPriceInput}:${popover.tpPriceInput}:${popover.slPriceInput}:${popover.qtyInput}:${popover.tif}:${popover.stopVia}:${popover.exitPercent}:${popover.exitStyle}:${context.safetyMode}`}
+              key={`${context.accountNumber ?? ''}:${context.symbol}:${context.optionId ?? ''}:${popover.selectedOptionId ?? ''}:${popover.target}:${effectiveAction}:${popover.stopLimitSide}:${popover.priceInput}:${popover.limitPriceInput}:${popover.tpPriceInput}:${popover.slPriceInput}:${popover.qtyInput}:${popover.tif}:${popover.stopVia}:${popover.exitPercent}:${popover.exitStyle}:${popover.ackCollarOverride ? '1' : '0'}:${context.safetyMode}`}
               mode={context.safetyMode}
               requireHoldEvenWhenOneClick={isOpeningShortOption}
               holdDurationMs={isOpeningShortOption ? 220 : undefined}

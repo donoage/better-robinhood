@@ -2834,14 +2834,15 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
           ) ?? null;
         const podOptPos =
           resolved?.position ??
-          optPositions.find(
-            (p) =>
-              normalizeSymbol(p.symbol) === podSym &&
-              p.tradable &&
-              p.quantity > 0 &&
-              (!activeAcct || p.accountNumber === activeAcct),
-          ) ??
-          null;
+          (pod.pickedOptionId
+            ? null
+            : optPositions.find(
+                (p) =>
+                  normalizeSymbol(p.symbol) === podSym &&
+                  p.tradable &&
+                  p.quantity > 0 &&
+                  (!activeAcct || p.accountNumber === activeAcct),
+              ) ?? null);
         return {
           chartKind: 'underlying',
           symbol: podSym,

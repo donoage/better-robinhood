@@ -204,9 +204,44 @@ test.describe('On-Chart Stops & Limits (Desk View + ToS Grid)', () => {
     await bffCtx.refreshAll(1 as RequestLane);
     await expect(limitPill).toHaveCount(0);
 
-    // Also verify side-by-side Option Contract chart (+ Ord pick mode opens option contract popover)
+    // Also verify side-by-side Option Contract chart: hover `+ $price` button does NOT flicker and opens popover,
+    // plus Limit Sell & Stop Loss work on both regular equity chart and option contract chart.
+    const spyQuickAdd = spyTile.getByTestId('chart-quick-add-btn');
+    await page.mouse.move(box!.x + box!.width * 0.4, box!.y + box!.height * 0.45);
+    await expect(spyQuickAdd).toHaveAttribute('data-visible', 'true');
+    const qaBox = await spyQuickAdd.boundingBox();
+    expect(qaBox).not.toBeNull();
+    // Move directly onto the floating `+ $price` button — must remain visible (zero flicker) and clickable!
+    await page.mouse.move(qaBox!.x + qaBox!.width / 2, qaBox!.y + qaBox!.height / 2);
+    await expect(spyQuickAdd).toHaveAttribute('data-visible', 'true');
+    await spyQuickAdd.click();
+    await expect(popover).toBeVisible();
+    await expect(page.getByTestId('chart-action-SELL_LIMIT')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(popover).toHaveCount(0);
+
     const contractTile = page.getByTestId('contract-chart-tile');
     if (await contractTile.isVisible()) {
+      const contractOverlay = contractTile.getByTestId('chart-order-overlay-contract');
+      const cOverlayBox = await contractOverlay.boundingBox();
+      if (cOverlayBox) {
+        const contractQuickAdd = contractTile.getByTestId('chart-quick-add-btn');
+        await page.mouse.move(
+          cOverlayBox.x + cOverlayBox.width * 0.45,
+          cOverlayBox.y + cOverlayBox.height * 0.45,
+        );
+        await expect(contractQuickAdd).toHaveAttribute('data-visible', 'true');
+        const cQaBox = await contractQuickAdd.boundingBox();
+        expect(cQaBox).not.toBeNull();
+        await page.mouse.move(cQaBox!.x + cQaBox!.width / 2, cQaBox!.y + cQaBox!.height / 2);
+        await expect(contractQuickAdd).toHaveAttribute('data-visible', 'true');
+        await contractQuickAdd.click();
+        await expect(popover).toBeVisible();
+        await expect(page.getByTestId('chart-action-SELL_LIMIT')).toBeVisible();
+        await page.keyboard.press('Escape');
+        await expect(popover).toHaveCount(0);
+      }
+
       const contractPickBtn = page.getByTestId('contract-chart-order-pick-btn');
       await expect(contractPickBtn).toBeVisible();
       await contractPickBtn.click();
@@ -217,6 +252,7 @@ test.describe('On-Chart Stops & Limits (Desk View + ToS Grid)', () => {
       await page.mouse.click(cBox!.x + cBox!.width * 0.45, cBox!.y + cBox!.height * 0.55);
       await expect(popover).toBeVisible();
       await expect(page.getByTestId('chart-action-BUY_LIMIT')).toBeVisible();
+      await expect(page.getByTestId('chart-action-SELL_LIMIT')).toBeVisible();
       await page.keyboard.press('Escape');
       await expect(popover).toHaveCount(0);
     }

@@ -70,6 +70,7 @@ import {
 } from '../lib/ladderChartSync';
 import { TickerLogo } from './TickerLogo';
 import { ChartOrderOverlay, type ChartTradeContext } from './ChartOrderOverlay';
+import { shallowEqualChartTradeContext } from '../lib/chartOrderOverlay';
 
 export type TosTimeframeId = NormalizedTimeframeId;
 
@@ -2597,7 +2598,7 @@ export const TosChartTile: React.FC<TosChartTileProps> = React.memo(
       prev.onCycleLinkGroup === next.onCycleLinkGroup &&
       prev.onRefresh === next.onRefresh &&
       prev.testId === next.testId &&
-      prev.chartTradeContext === next.chartTradeContext
+      shallowEqualChartTradeContext(prev.chartTradeContext, next.chartTradeContext)
     );
   },
 );

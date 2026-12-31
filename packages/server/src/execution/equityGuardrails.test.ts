@@ -812,4 +812,195 @@ describe('Shares (Equities) tick math, sessions & guardrails', () => {
     });
     expect(allowedRemainder.allowed).toBe(true);
   });
+
+  it('anchors stop_limit fat-finger collar to stopPriceSubCents while keeping limit orders anchored to NBBO', () => {
+    // Spot NBBO: $100.00 x $100.02
+    const quote = {
+      symbol: 'AAPL',
+      lastPriceSubCents: 1_000_000,
+      bidSubCents: 1_000_000,
+      askSubCents: 1_000_200,
+      quoteAsOfMs: RTH_NOW_MS - 200,
+    };
+    const pos: EquityPosition = {
+      accountNumber: 'RH-AG-4821',
+      symbol: 'AAPL',
+      quantity: 100,
+      availableQty: 100,
+      workingCloseQty: 0,
+      collateralHeldQty: 0,
+      pendingOptionsEventsQty: 0,
+      averageCostSubCents: 950_000,
+      lastPriceSubCents: 1_000_000,
+      bidSubCents: 1_000_000,
+      askSubCents: 1_000_200,
+      dayPnlCents: 0,
+      totalPnlCents: 0,
+      totalPnlPct: 0,
+      marketValueCents: 10_000_00,
+      tradable: true,
+    };
+
+    // 1. Protective Sell Stop-Limit at -7% below spot: stop $93.00, limit $92.50 (within 5% of $93 stop -> allowed)
+    const protectiveSell = evaluateEquityOrderGuards({
+      intent: {
+        accountNumber: 'RH-AG-4821',
+        symbol: 'AAPL',
+        side: 'sell',
+        orderType: 'stop_limit',
+        quantity: 10,
+        stopPriceSubCents: 930_000,
+        limitPriceSubCents: 925_000,
+        timeInForce: 'gtc',
+        marketHours: 'regular_hours',
+        skipBrokerReview: true,
+        ackWideSpread: false,
+        ackCollarOverride: false,
+      },
+      policy: { ...DEFAULT_RISK_POLICY, mode: 'LIVE' },
+      transportState: 'READY',
+      account: BASE_ACCOUNT,
+      portfolio: BASE_PORTFOLIO,
+      quote,
+      position: pos,
+      equityOrders: [],
+      lockingLocalOrders: [],
+      dailyOpenNotionalUsedCents: 0,
+      nowMs: RTH_NOW_MS,
+      hasPlaceEquityOrder: true,
+    });
+    expect(protectiveSell.allowed).toBe(true);
+    expect(protectiveSell.checks.some((c) => c.code === GUARD_CHECK_CODES.COLLAR_BREACH)).toBe(false);
+
+    // 2. Breakout Buy Stop-Limit at +6% above spot: stop $106.00, limit $107.00 (within 5% of $106 stop -> allowed)
+    const breakoutBuy = evaluateEquityOrderGuards({
+      intent: {
+        accountNumber: 'RH-AG-4821',
+        symbol: 'AAPL',
+        side: 'buy',
+        orderType: 'stop_limit',
+        quantity: 10,
+        stopPriceSubCents: 1_060_000,
+        limitPriceSubCents: 1_070_000,
+        timeInForce: 'gtc',
+        marketHours: 'regular_hours',
+        skipBrokerReview: true,
+        ackWideSpread: false,
+        ackCollarOverride: false,
+      },
+      policy: { ...DEFAULT_RISK_POLICY, mode: 'LIVE' },
+      transportState: 'READY',
+      account: BASE_ACCOUNT,
+      portfolio: BASE_PORTFOLIO,
+      quote,
+      position: pos,
+      equityOrders: [],
+      lockingLocalOrders: [],
+      dailyOpenNotionalUsedCents: 0,
+      nowMs: RTH_NOW_MS,
+      hasPlaceEquityOrder: true,
+    });
+    expect(breakoutBuy.allowed).toBe(true);
+    expect(breakoutBuy.checks.some((c) => c.code === GUARD_CHECK_CODES.COLLAR_BREACH)).toBe(false);
+
+    // 3. Fat-finger Sell Stop-Limit: stop $93.00, limit $85.00 (< $88.35 = 95% of stop) -> COLLAR_BREACH
+    const fatFingerSellStopLimit = evaluateEquityOrderGuards({
+      intent: {
+        accountNumber: 'RH-AG-4821',
+        symbol: 'AAPL',
+        side: 'sell',
+        orderType: 'stop_limit',
+        quantity: 10,
+        stopPriceSubCents: 930_000,
+        limitPriceSubCents: 850_000,
+        timeInForce: 'gtc',
+        marketHours: 'regular_hours',
+        skipBrokerReview: true,
+        ackWideSpread: false,
+        ackCollarOverride: false,
+      },
+      policy: { ...DEFAULT_RISK_POLICY, mode: 'LIVE' },
+      transportState: 'READY',
+      account: BASE_ACCOUNT,
+      portfolio: BASE_PORTFOLIO,
+      quote,
+      position: pos,
+      equityOrders: [],
+      lockingLocalOrders: [],
+      dailyOpenNotionalUsedCents: 0,
+      nowMs: RTH_NOW_MS,
+      hasPlaceEquityOrder: true,
+    });
+    expect(fatFingerSellStopLimit.allowed).toBe(false);
+    expect(
+      fatFingerSellStopLimit.checks.some(
+        (c) => c.code === GUARD_CHECK_CODES.COLLAR_BREACH && c.requiresAck === 'COLLAR',
+      ),
+    ).toBe(true);
+
+    // 4. Fat-finger Buy Stop-Limit: stop $106.00, limit $115.00 (> $111.30 = 105% of stop) -> COLLAR_BREACH
+    const fatFingerBuyStopLimit = evaluateEquityOrderGuards({
+      intent: {
+        accountNumber: 'RH-AG-4821',
+        symbol: 'AAPL',
+        side: 'buy',
+        orderType: 'stop_limit',
+        quantity: 10,
+        stopPriceSubCents: 1_060_000,
+        limitPriceSubCents: 1_150_000,
+        timeInForce: 'gtc',
+        marketHours: 'regular_hours',
+        skipBrokerReview: true,
+        ackWideSpread: false,
+        ackCollarOverride: false,
+      },
+      policy: { ...DEFAULT_RISK_POLICY, mode: 'LIVE' },
+      transportState: 'READY',
+      account: BASE_ACCOUNT,
+      portfolio: BASE_PORTFOLIO,
+      quote,
+      position: pos,
+      equityOrders: [],
+      lockingLocalOrders: [],
+      dailyOpenNotionalUsedCents: 0,
+      nowMs: RTH_NOW_MS,
+      hasPlaceEquityOrder: true,
+    });
+    expect(fatFingerBuyStopLimit.allowed).toBe(false);
+    expect(
+      fatFingerBuyStopLimit.checks.some(
+        (c) => c.code === GUARD_CHECK_CODES.COLLAR_BREACH && c.requiresAck === 'COLLAR',
+      ),
+    ).toBe(true);
+
+    // 5. Regular limit sell at $92.50 (-7.5% vs $100 NBBO) remains blocked by NBBO collar
+    const plainLimitSell = evaluateEquityOrderGuards({
+      intent: {
+        accountNumber: 'RH-AG-4821',
+        symbol: 'AAPL',
+        side: 'sell',
+        orderType: 'limit',
+        quantity: 10,
+        limitPriceSubCents: 925_000,
+        timeInForce: 'gfd',
+        marketHours: 'regular_hours',
+        skipBrokerReview: true,
+        ackWideSpread: false,
+        ackCollarOverride: false,
+      },
+      policy: { ...DEFAULT_RISK_POLICY, mode: 'LIVE' },
+      transportState: 'READY',
+      account: BASE_ACCOUNT,
+      portfolio: BASE_PORTFOLIO,
+      quote,
+      position: pos,
+      equityOrders: [],
+      lockingLocalOrders: [],
+      dailyOpenNotionalUsedCents: 0,
+      nowMs: RTH_NOW_MS,
+      hasPlaceEquityOrder: true,
+    });
+    expect(plainLimitSell.allowed).toBe(false);
+    expect(plainLimitSell.checks.some((c) => c.code === GUARD_CHECK_CODES.COLLAR_BREACH)).toBe(true);
+  });
 });

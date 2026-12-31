@@ -2422,12 +2422,19 @@ html[data-theme="paper"] .chart-order-pill[data-tone="warn"] {
 }
 
 .chart-quick-plus {
+  opacity: 0;
+  pointer-events: none;
   background: color-mix(in oklab, var(--arc-surface-2) 94%, transparent);
   color: var(--om-text);
   border: 1px solid var(--om-border-strong);
   box-shadow: var(--bevel-top), var(--shadow-raised);
   backdrop-filter: blur(var(--backdrop-blur-sm));
   -webkit-backdrop-filter: blur(var(--backdrop-blur-sm));
+}
+
+.chart-quick-plus[data-visible='true'] {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .chart-quick-plus:hover {

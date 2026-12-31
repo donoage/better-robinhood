@@ -1595,6 +1595,15 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
         eqBySym.set(resolveIndexQuoteSymbol(ep.symbol), ep);
       }
       const optBySym = new Map<string, OptionPosition>();
+      // Prefer the currently selected option contract if it is an open tradable position.
+      if (selectedQuote?.optionId) {
+        const selectedPos = optionPositions.find(
+          (op) => op.optionId === selectedQuote.optionId && op.tradable && op.quantity > 0,
+        );
+        if (selectedPos) {
+          optBySym.set(resolveIndexQuoteSymbol(selectedPos.symbol), selectedPos);
+        }
+      }
       for (const op of optionPositions) {
         const canon = resolveIndexQuoteSymbol(op.symbol);
         if (!optBySym.has(canon) && op.tradable && op.quantity > 0) {
@@ -1646,6 +1655,7 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
       equityMarketSession,
       equityPositions,
       optionPositions,
+      selectedQuote?.optionId,
       equityOrders,
       priceTriggers,
       onSubmitOrder,
@@ -2273,7 +2283,19 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
               bounds={bounds}
               bars={contractBars}
               liveSpotSubCents={
-                !quote.overnightStaleRth && quote.markSubCents > 0 ? quote.markSubCents : null
+                quote.overnightStaleRth
+                  ? null
+                  : quote.markSubCents > 0
+                    ? quote.markSubCents
+                    : quote.bidSubCents > 0 && quote.askSubCents > 0
+                      ? Math.round((quote.bidSubCents + quote.askSubCents) / 2)
+                      : (quote.lastTradeSubCents ?? 0) > 0
+                        ? quote.lastTradeSubCents
+                        : quote.askSubCents > 0
+                          ? quote.askSubCents
+                          : quote.bidSubCents > 0
+                            ? quote.bidSubCents
+                            : null
               }
               isLinkedActive={isMaximized}
               isMaximized={isMaximized}

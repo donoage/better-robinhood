@@ -519,6 +519,7 @@ function useDeadlineActive(untilMs: number | null | undefined): boolean {
 export const App: React.FC = () => {
   const [authState, setAuthState] = useState<'loading' | 'authenticated' | 'unauthorized'>('loading');
   const [authError, setAuthError] = useState<string | null>(null);
+  const [accessTokenEnabled, setAccessTokenEnabled] = useState<boolean>(false);
   const [accessTokenDraft, setAccessTokenDraft] = useState<string>('');
   const [unlockingToken, setUnlockingToken] = useState<boolean>(false);
   const [snapshot, setSnapshot] = useState<CockpitSnapshot | null>(null);
@@ -1313,6 +1314,7 @@ export const App: React.FC = () => {
         try {
           const res = await cockpitApi.initSession();
           if (aborted()) return;
+          setAccessTokenEnabled(Boolean(res.accessTokenEnabled));
           if (!res.authenticated) {
             chainCacheRef.current.clear();
             setAuthState('unauthorized');
@@ -3471,6 +3473,8 @@ export const App: React.FC = () => {
       window.location.hostname === '[::1]' ||
       window.location.hostname.endsWith('.localhost');
 
+    const showAccessTokenForm = accessTokenEnabled || !isLoopbackHost;
+
     return (
       <div className="h-full w-full flex items-center justify-center bg-[var(--bg-void)] p-6">
         <div className="max-w-md w-full rounded-xl arc-modal p-6 text-center space-y-4">
@@ -3479,9 +3483,9 @@ export const App: React.FC = () => {
           </div>
           <div>
             <h1 className="font-display font-bold text-lg text-[var(--text-primary)]">
-              {isLoopbackHost ? 'Local Session Required' : 'Session Expired'}
+              {showAccessTokenForm ? 'Access Token Required' : 'Local Session Required'}
             </h1>
-            {isLoopbackHost ? (
+            {!showAccessTokenForm ? (
               <p className="text-xs text-[var(--text-secondary)] mt-1.5 leading-relaxed">
                 For execution security, open Better Robinhood using the one-time launch URL printed by the
                 local CLI (<code className="font-mono-num text-[var(--tone-bull-text)]">#code=...</code>) so an
@@ -3493,7 +3497,7 @@ export const App: React.FC = () => {
                 to unlock this dashboard, or reload / retry the session check.
               </p>
             )}
-            {!isLoopbackHost && (
+            {showAccessTokenForm && (
               <form
                 onSubmit={async (e) => {
                   e.preventDefault();
@@ -3503,6 +3507,7 @@ export const App: React.FC = () => {
                   setAuthError(null);
                   try {
                     const res = await cockpitApi.unlockWithAccessToken(trimmed);
+                    setAccessTokenEnabled(true);
                     setAccessTokenDraft('');
                     if (res.snapshot) {
                       setSnapshot(res.snapshot);
@@ -4269,6 +4274,13 @@ export const App: React.FC = () => {
                 onCancelOptionOrder={handleCancelOrder}
                 onCancelEquityOrder={handleCancelEquityOrder}
                 onCancelTrigger={handleCancelPriceTrigger}
+                onSubmitOrder={handleSubmitOrder}
+                onWalkOrder={handleWalkOrder}
+                onSubmitEquityOrder={handleSubmitEquityOrder}
+                onWalkEquityOrder={handleWalkEquityOrder}
+                onCreatePriceTrigger={handleCreatePriceTrigger}
+                onMovePriceTrigger={handleMovePriceTrigger}
+                onToggleTradingMode={handleToggleTradingMode}
                 onFlattenOption={async (pos) => {
                   await handleFlattenPosition(pos);
                 }}

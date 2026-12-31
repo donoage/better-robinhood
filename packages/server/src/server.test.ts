@@ -731,8 +731,11 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       ),
     ).toBe(true);
 
-    // C2 Part 1: Collar-breaching walkOrder MUST be rejected BEFORE cancelling resting broker order!
-    const wayTooHighPx = stepPriceByTicks(qqqPos.askSubCents, 500, qqqPos.minTicks);
+    // C2 Part 1: Adverse collar-breaching walkOrder (selling far below bid) MUST be rejected BEFORE cancelling resting broker order!
+    const wayTooLowPx = Math.max(
+      qqqPos.minTicks.belowTickSubCents,
+      stepPriceByTicks(Math.max(qqqPos.minTicks.belowTickSubCents, Math.floor(qqqPos.bidSubCents * 0.25)), 0, qqqPos.minTicks),
+    );
     const badWalk = await settleClock(
       ctx.app.inject({
         method: 'POST',
@@ -740,7 +743,7 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
         headers: authHeaders,
         payload: {
           brokerOrderId: stc1Order.brokerOrderId,
-          newLimitPriceSubCents: wayTooHighPx,
+          newLimitPriceSubCents: wayTooLowPx,
           ackCollarOverride: false,
         },
       }),
@@ -9879,6 +9882,181 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
     for (const inst of hydrated) {
       expect(inst.symbol).not.toBe('UNKNOWN');
       expect(inst.strikeSubCents).toBeGreaterThan(0);
+    }
+  });
+
+  it('P0/P1: headless rotation clears/restores account cache without cross-account leakage and restores persisted account on WS reconnect', async () => {
+    const rthMs = Date.UTC(2026, 11, 17, 15, 30, 0); // Thu 10:30 ET RTH
+    const sim = new FakeRobinhoodMcpServer({ port: 0, nowMs: rthMs, devBypassToken: 'rot-leak-tok' });
+    const addr = await sim.start();
+    stopCallbacks.push(() => sim.stop());
+
+    const tokenStore = new InMemoryTokenStore({
+      accessToken: 'rot-leak-tok',
+      refreshToken: null,
+      expiresAtMs: rthMs + 86_400_000,
+      clientId: 'sim-client',
+      redirectUri: 'http://127.0.0.1:41973/oauth/callback',
+      issuer: addr.baseUrl,
+    });
+    const clock = new FakeClock(rthMs);
+    const ctx = createApp({
+      port: 0,
+      mcpUrl: addr.mcpUrl,
+      isSimServer: true,
+      dbPath: ':memory:',
+      tokenStore,
+      clock,
+      staticDir: null,
+      disableBackgroundPolling: false,
+      pollIntervalMs: 1_500,
+      ignoreMarketClosed: true,
+      logLevel: 'silent',
+    });
+    stopCallbacks.push(() => ctx.close());
+
+    const settleClock = <T>(promise: Promise<T>): Promise<T> => settleWithFakeClock(clock, promise);
+    await settleClock(ctx.initializeConnection());
+
+    await ctx.app.listen({ host: '127.0.0.1', port: 0 });
+    const listenAddr = ctx.app.server.address();
+    const port = typeof listenAddr === 'object' && listenAddr ? listenAddr.port : 0;
+
+    const bootRes = await ctx.app.inject({
+      method: 'POST',
+      url: '/api/v1/bootstrap',
+      headers: { host: `127.0.0.1:${port}` },
+      payload: { code: ctx.getInitialBootCode() },
+    });
+    const bootJson = bootRes.json() as {
+      csrfToken: string;
+      snapshot: {
+        accounts: Array<{ accountNumber: string }>;
+        activeAccountNumber: string;
+        optionPositions: Array<{ accountNumber: string; optionId: string }>;
+        equityPositions: Array<{ accountNumber: string; symbol: string }>;
+      };
+    };
+    const setCookie = bootRes.headers['set-cookie'];
+    const sessionCookie = (Array.isArray(setCookie) ? setCookie[0]! : String(setCookie)).split(';')[0]!;
+    expect(bootJson.snapshot.accounts.length).toBeGreaterThanOrEqual(2);
+
+    const acct1 = bootJson.snapshot.accounts[0]!.accountNumber;
+    const acct2 = bootJson.snapshot.accounts[1]!.accountNumber;
+
+    // 1. Explicitly select acct1 so ui_preferences.activeAccountNumber is persisted as acct1
+    const sel1 = await settleClock(
+      ctx.app.inject({
+        method: 'POST',
+        url: '/api/v1/account/select',
+        headers: {
+          host: `127.0.0.1:${port}`,
+          origin: `http://127.0.0.1:${port}`,
+          cookie: sessionCookie,
+          'x-csrf-token': bootJson.csrfToken,
+        },
+        payload: { accountNumber: acct1 },
+      }),
+    );
+    expect(sel1.statusCode).toBe(200);
+    expect(ctx.ledger.getUiPreferences().activeAccountNumber).toBe(acct1);
+
+    // 2. Seed an armed trigger on acct2 (while wsClients.size === 0, headless)
+    const now = clock.now();
+    ctx.ledger.insertPriceTrigger({
+      id: 'trig-acct2-headless',
+      accountNumber: acct2,
+      assetClass: 'equity',
+      optionId: 'eq:AAPL',
+      underlyingSymbol: 'AAPL',
+      contractLabel: 'AAPL Shares',
+      positionType: 'long',
+      triggerRole: 'EXIT',
+      priceBasis: 'UNDERLYING',
+      condition: 'LTE',
+      targetUnderlyingSubCents: 100_000, // far below market so it stays ARMED
+      trailOffsetSubCents: null,
+      trailPercentBps: null,
+      trailWatermarkSubCents: null,
+      exitPercent: 100,
+      quantity: null,
+      exitStyle: 'SMART',
+      confirmTicks: 1,
+      consecutiveHits: 0,
+      lastObservedUnderlyingSubCents: null,
+      ocoGroupId: null,
+      status: 'ARMED',
+      firedOrderId: null,
+      firedRefId: null,
+      statusReason: null,
+      createdAtMs: now,
+      updatedAtMs: now,
+    });
+
+    // 3. Advance clock to trigger headless maybeRotateToArmedAccount() -> switches to acct2
+    for (let step = 0; step < 40; step++) {
+      await clock.advance(250);
+      await new Promise<void>((r) => setImmediate(r));
+      const snap = ctx.buildSnapshot();
+      if (snap.activeAccountNumber === acct2) break;
+    }
+
+    const snapAfterRotRes = await ctx.app.inject({
+      method: 'GET',
+      url: '/api/v1/snapshot',
+      headers: { host: `127.0.0.1:${port}`, cookie: sessionCookie },
+    });
+    const snapAfterRot = snapAfterRotRes.json() as {
+      activeAccountNumber: string;
+      optionPositions: Array<{ accountNumber: string }>;
+      equityPositions: Array<{ accountNumber: string }>;
+    };
+    expect(snapAfterRot.activeAccountNumber).toBe(acct2);
+    // Zero cross-account position leakage from acct1 into acct2!
+    for (const op of snapAfterRot.optionPositions) {
+      expect(op.accountNumber).toBe(acct2);
+    }
+    for (const ep of snapAfterRot.equityPositions) {
+      expect(ep.accountNumber).toBe(acct2);
+    }
+
+    // 4. Connect a browser WebSocket client (wsClients.size: 0 -> 1):
+    // must immediately restore persisted acct1 from ui_preferences without acct2 position leakage!
+    const { WebSocket } = await import('ws');
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, {
+      headers: { cookie: sessionCookie, origin: `http://127.0.0.1:${port}` },
+    });
+    stopCallbacks.push(async () => {
+      ws.terminate();
+    });
+
+    const firstSnapshot = await new Promise<{
+      activeAccountNumber: string;
+      optionPositions: Array<{ accountNumber: string }>;
+      equityPositions: Array<{ accountNumber: string }>;
+    }>((resolve, reject) => {
+      ws.once('error', reject);
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(String(raw)) as {
+          type: string;
+          data: {
+            activeAccountNumber: string;
+            optionPositions: Array<{ accountNumber: string }>;
+            equityPositions: Array<{ accountNumber: string }>;
+          };
+        };
+        if (msg.type === 'SNAPSHOT') {
+          resolve(msg.data);
+        }
+      });
+    });
+
+    expect(firstSnapshot.activeAccountNumber).toBe(acct1);
+    for (const op of firstSnapshot.optionPositions) {
+      expect(op.accountNumber).toBe(acct1);
+    }
+    for (const ep of firstSnapshot.equityPositions) {
+      expect(ep.accountNumber).toBe(acct1);
     }
   });
 });

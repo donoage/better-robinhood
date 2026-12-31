@@ -84,6 +84,7 @@ import {
 import { isHigherTimeframeInterval } from '../lib/chartTimeframes';
 import { formatCompactDollars, formatPct, formatSubCentsPlain } from '../utils/format';
 import { TickerLogo } from './TickerLogo';
+import { ChartOrderOverlay, type ChartTradeContext } from './ChartOrderOverlay';
 
 export type ChartSeriesStyle = 'candles' | 'hollow' | 'area' | 'heikin_ashi';
 export type ChartScaleMode = 'normal' | 'log' | 'percent';
@@ -147,6 +148,7 @@ export interface ChartCanvasProps {
   equityPositionForSymbol: EquityPosition | null;
   workingOrdersForSymbol: readonly (BrokerOrder | EquityBrokerOrder)[];
   triggersForSymbol: readonly PriceTrigger[];
+  chartTradeContext?: ChartTradeContext | null;
   onRefresh: () => void;
 }
 
@@ -475,14 +477,20 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
     equityPositionForSymbol,
     workingOrdersForSymbol,
     triggersForSymbol,
+    chartTradeContext,
     onRefresh,
   }) => {
     const isPaper = useIsPaperTheme();
     const privacyMode = usePrivacyMode();
     const containerRef = useRef<HTMLDivElement | null>(null);
     const [chartEpoch, setChartEpoch] = useState(0);
+    const [orderPickMode, setOrderPickMode] = useState(false);
     const chartRef = useRef<IChartApi | null>(null);
     const mainSeriesRef = useRef<ISeriesApi<'Candlestick' | 'Area'> | null>(null);
+    const getMainPriceSeries = useCallback(
+      () => mainSeriesRef.current as ISeriesApi<'Candlestick'> | ISeriesApi<'Area'> | null,
+      [],
+    );
     const volumeSeriesRef = useRef<ISeriesApi<'Histogram'> | null>(null);
     const gexPrimitiveRef = useRef<GexProfilePrimitive | null>(null);
     const drawingsPrimitiveRef = useRef<DrawingsPrimitive | null>(null);
@@ -1226,6 +1234,8 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
       syncDrawingsPrimitive();
     }, [drawings, selectedDrawingId, drawingsVisible, isPaper, syncDrawingsPrimitive, chartEpoch]);
 
+    const hasChartTradeContext = Boolean(chartTradeContext);
+
     // Sync Position Avg, Working Orders, & Armed Price Triggers as PriceLines on Pane 0 (respects Privacy Mode & chartEpoch)
     useEffect(() => {
       const series = mainSeriesRef.current;
@@ -1240,7 +1250,7 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
       priceLinesRef.current = [];
 
       const created: IPriceLine[] = [];
-      if (equityPositionForSymbol && equityPositionForSymbol.averageCostSubCents > 0) {
+      if (!hasChartTradeContext && equityPositionForSymbol && equityPositionForSymbol.averageCostSubCents > 0) {
         created.push(
           series.createPriceLine({
             price: equityPositionForSymbol.averageCostSubCents / SUBCENTS_PER_DOLLAR,
@@ -1267,45 +1277,60 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
         );
       }
 
-      const posByOptionId = new Map<string, OptionPosition>();
-      for (const pos of positionsForSymbol) {
-        posByOptionId.set(pos.optionId, pos);
-      }
+      if (!hasChartTradeContext) {
+        const posByOptionId = new Map<string, OptionPosition>();
+        for (const pos of positionsForSymbol) {
+          posByOptionId.set(pos.optionId, pos);
+        }
 
-      for (const trig of triggersForSymbol.slice(0, 6)) {
-        const spec = classifyTriggerPriceLine({
-          trigger: trig,
-          matchedPosition: posByOptionId.get(trig.optionId),
-          isPaper,
-          privacyMode,
-        });
-        if (!spec) continue;
-        created.push(
-          series.createPriceLine({
-            price: spec.price,
-            color: spec.color,
-            lineWidth: 1,
-            lineStyle: LineStyle.Dashed,
-            axisLabelVisible: true,
-            title: spec.title,
-          }),
-        );
-      }
-
-      for (const ord of workingOrdersForSymbol.slice(0, 4)) {
-        if (
-          'symbol' in ord &&
-          typeof ord.limitPriceSubCents === 'number' &&
-          ord.limitPriceSubCents > 0
-        ) {
+        for (const trig of triggersForSymbol.slice(0, 6)) {
+          const spec = classifyTriggerPriceLine({
+            trigger: trig,
+            matchedPosition: posByOptionId.get(trig.optionId),
+            isPaper,
+            privacyMode,
+          });
+          if (!spec) continue;
           created.push(
             series.createPriceLine({
-              price: ord.limitPriceSubCents / SUBCENTS_PER_DOLLAR,
-              color: ord.side === 'buy' ? '#38BDF8' : '#F472B6',
+              price: spec.price,
+              color: spec.color,
               lineWidth: 1,
-              lineStyle: LineStyle.Solid,
+              lineStyle: LineStyle.Dashed,
               axisLabelVisible: true,
-              title: `${ord.side.toUpperCase()} LMT ${privacyMode ? PRIVACY_MASK_QTY : ord.remainingQuantity}`,
+              title: spec.title,
+            }),
+          );
+        }
+
+        for (const ord of workingOrdersForSymbol.slice(0, 4)) {
+          if (!('symbol' in ord)) continue;
+          const ordType = ord.orderType.trim().toLowerCase();
+          const isStop = ordType === 'stop' || ordType === 'stop_limit';
+          const priceSubCents = isStop
+            ? (ord.stopPriceSubCents ?? ord.limitPriceSubCents ?? 0)
+            : (ord.limitPriceSubCents ?? 0);
+          if (typeof priceSubCents !== 'number' || priceSubCents <= 0) continue;
+          const tag =
+            ordType === 'stop_limit'
+              ? 'STP LMT'
+              : ordType === 'stop'
+                ? 'STP'
+                : 'LMT';
+          created.push(
+            series.createPriceLine({
+              price: priceSubCents / SUBCENTS_PER_DOLLAR,
+              color: isStop
+                ? ord.side === 'buy'
+                  ? '#D4A14B'
+                  : '#D1594D'
+                : ord.side === 'buy'
+                  ? '#38BDF8'
+                  : '#F472B6',
+              lineWidth: 1,
+              lineStyle: isStop ? LineStyle.Dashed : LineStyle.Solid,
+              axisLabelVisible: true,
+              title: `${ord.side.toUpperCase()} ${tag} ${privacyMode ? PRIVACY_MASK_QTY : ord.remainingQuantity}`,
             }),
           );
         }
@@ -1313,6 +1338,7 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
 
       priceLinesRef.current = created;
     }, [
+      hasChartTradeContext,
       equityPositionForSymbol,
       positionsForSymbol,
       triggersForSymbol,
@@ -1703,7 +1729,7 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
           }`}
         >
           {/* Floating Top-Left HUD Legend (matching OpenMarket aesthetic) */}
-          <div className="pointer-events-none absolute top-2 left-2.5 z-10 flex flex-col gap-1 max-w-[calc(100%-150px)]">
+          <div className="pointer-events-none absolute top-2 left-2.5 z-30 flex flex-col gap-1 max-w-[calc(100%-150px)]">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
               <span className="inline-flex items-center gap-1.5 font-display font-bold text-[#F4F5F7]">
                 <TickerLogo symbol={symbol} size={15} />
@@ -1719,6 +1745,22 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
                 lastBarTimeSec={(scopedLiveLastBar ?? latestBar)?.timeSec ?? null}
                 isPaper={isPaper}
               />
+              {chartTradeContext && (
+                <button
+                  type="button"
+                  data-testid={`chart-canvas-order-pick-btn-${symbol}`}
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={() => setOrderPickMode((p) => !p)}
+                  title={`Click any price on ${symbol} chart to place Limit, Stop, or OCO (or Right-Click / Shift+Click anytime)`}
+                  className={`pointer-events-auto h-5 px-1.5 rounded-[3px] font-mono-num text-[10px] font-semibold inline-flex items-center whitespace-nowrap transition-colors ${
+                    orderPickMode
+                      ? 'bg-[#C9A255]/25 text-[#E8CE96] border border-[#C9A255]/50'
+                      : 'text-[#C9A255] hover:bg-[#C9A255]/15 border border-[#C9A255]/30'
+                  }`}
+                >
+                  {orderPickMode ? 'Cancel' : '+ Order'}
+                </button>
+              )}
               {activeReadout && (
                 <span className="font-mono-num tabular-nums text-compact text-[#9BA1AE] inline-flex flex-wrap items-center gap-1.5">
                   <span>
@@ -1907,6 +1949,23 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
                 <X className="w-3 h-3" />
               </button>
             </form>
+          )}
+
+          {chartTradeContext && (
+            <ChartOrderOverlay
+              chartRef={chartRef}
+              chartReadyNonce={chartEpoch}
+              chartStyle={chartStyle === 'area' ? 'area' : 'candles'}
+              disableShiftClick
+              getPriceSeries={getMainPriceSeries}
+              containerRef={containerRef}
+              barsLength={displayBars.length}
+              liveSpotSubCents={liveSpotSubCents}
+              isPaper={isPaper}
+              pickMode={orderPickMode}
+              onPickModeChange={setOrderPickMode}
+              context={chartTradeContext}
+            />
           )}
 
           {/* Loading / Error State Overlay */}

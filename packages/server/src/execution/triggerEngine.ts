@@ -24,7 +24,10 @@ import {
   type TriggerRole,
 } from '@better-robinhood/shared';
 import { defaultClock, type Clock } from '../clock.js';
+import { OAuthFlowError } from '../auth/oauthManager.js';
 import type { SqliteLedger } from '../ledger/sqliteLedger.js';
+import { McpToolError } from '../mcp/officialMcpClient.js';
+import { RateLimitError } from '../mcp/rateGovernor.js';
 import type { EquityExecutionEngine } from './equityExecutionEngine.js';
 import {
   sumOpenWorkingEquitySellQty,
@@ -66,6 +69,35 @@ const OPTION_EXCEEDS_AVAILABLE_CODES: ReadonlySet<string> = new Set([
   GUARD_CHECK_CODES.EXCEEDS_AVAILABLE_LONG_QTY,
   GUARD_CHECK_CODES.EXCEEDS_AVAILABLE_SHORT_QTY,
 ]);
+
+const MAX_NOT_FOUND_EXPIRED_RETRIES = 3;
+
+function buildTriggerRefId(triggerId: string, retryAttempt = 0): string {
+  return retryAttempt <= 0
+    ? deriveDeterministicUuidV4(`price-trigger:${triggerId}`)
+    : deriveDeterministicUuidV4(`price-trigger:${triggerId}:retry:${retryAttempt}`);
+}
+
+function isTransientTransportOrAuthError(err: unknown): boolean {
+  if (err instanceof RateLimitError) return true;
+  if (err instanceof OAuthFlowError) return true;
+  if (err instanceof McpToolError && !err.isDeterministicReject) return true;
+  return false;
+}
+
+function getTransientRearmKey(
+  err: unknown,
+  blockingGuardChecks: readonly { code: string }[],
+): string {
+  if (err instanceof ExecutionError) return err.code;
+  if (err instanceof RateLimitError) return 'RATE_LIMIT_ERROR';
+  if (err instanceof OAuthFlowError) return 'OAUTH_FLOW_ERROR';
+  if (err instanceof McpToolError) return `MCP_TOOL_ERROR:${err.toolName}`;
+  return blockingGuardChecks
+    .map((c) => c.code)
+    .sort()
+    .join(',');
+}
 
 function isOnlyGuardBlockCode(err: unknown, allowedCodes: ReadonlySet<string>): boolean {
   if (!(err instanceof GuardRejectedError)) return false;
@@ -178,6 +210,7 @@ export class TriggerEngine {
   private readonly warnedMarketDisabledIds = new Set<string>();
   private readonly warnedFractionalExtendedIds = new Set<string>();
   private readonly warnedTransientRearmByTrigger = new Map<string, string>();
+  private readonly notFoundExpiredRetryCount = new Map<string, number>();
   private readonly lastObservedOptionQty = new Map<string, number>();
   private readonly lastObservedEquityQty = new Map<string, number>();
 
@@ -952,31 +985,58 @@ export class TriggerEngine {
   }
 
   cancelTrigger(triggerId: string, cancelGroup = false): PriceTrigger[] {
-    const existing = this.ledger.findPriceTriggerById(triggerId);
-    if (!existing) {
-      throw new ExecutionError(`Trigger ${triggerId} not found`, 'TRIGGER_NOT_FOUND', 404);
-    }
-
     const now = this.clock.now();
     const cancelled: PriceTrigger[] = [];
 
     this.ledger.runImmediateTransaction(() => {
-      const targets =
-        cancelGroup && existing.ocoGroupId
-          ? this.ledger
-              .findArmedPriceTriggers()
-              .filter((t) => t.ocoGroupId === existing.ocoGroupId)
-          : [existing];
+      const existing = this.ledger.findPriceTriggerById(triggerId);
+      if (!existing) {
+        throw new ExecutionError(`Trigger ${triggerId} not found`, 'TRIGGER_NOT_FOUND', 404);
+      }
 
-      for (const t of targets) {
-        if (t.status !== 'ARMED') continue;
+      const hasInFlightOrFiredOrder = (t: PriceTrigger): boolean =>
+        Boolean(
+          t.firedOrderId ||
+            this.executingTriggerIds.has(t.id) ||
+            (t.firedRefId && this.ledger.findOrderByRefId(t.firedRefId)),
+        );
+
+      const isCancellable = (t: PriceTrigger): boolean =>
+        t.status === 'ARMED' || (t.status === 'TRIGGERED' && !hasInFlightOrFiredOrder(t));
+
+      const cancellableTargets =
+        cancelGroup && existing.ocoGroupId
+          ? [
+              ...this.ledger.findArmedPriceTriggers(),
+              ...this.ledger.findTriggeredPriceTriggers().filter((t) => !hasInFlightOrFiredOrder(t)),
+            ].filter((t) => t.ocoGroupId === existing.ocoGroupId)
+          : isCancellable(existing)
+            ? [existing]
+            : [];
+
+      if (
+        existing.status === 'TRIGGERED' &&
+        hasInFlightOrFiredOrder(existing) &&
+        cancellableTargets.length === 0
+      ) {
+        throw new ExecutionError(
+          `Trigger ${triggerId} has already fired order ${existing.firedOrderId ?? existing.firedRefId ?? 'in-flight'} and cannot be cancelled`,
+          'TRIGGER_ALREADY_FIRED',
+          409,
+        );
+      }
+
+      const cancelledTriggeredOco = cancelled;
+      let cancelledPreOrderTriggeredLeg = false;
+      for (const t of cancellableTargets) {
+        if (t.status === 'TRIGGERED') cancelledPreOrderTriggeredLeg = true;
         const updated = this.ledger.updatePriceTrigger(t.id, {
           status: 'CANCELLED',
           statusReason: 'Cancelled by trader',
           updatedAtMs: now,
         });
         if (updated) {
-          cancelled.push(updated);
+          cancelledTriggeredOco.push(updated);
           this.lastEvalPriceMap.delete(t.id);
           this.warnedMarketDisabledIds.delete(t.id);
           this.warnedTransientRearmByTrigger.delete(t.id);
@@ -988,6 +1048,36 @@ export class TriggerEngine {
             orderId: null,
             payload: { triggerId: t.id, contractLabel: t.contractLabel },
           });
+        }
+      }
+
+      if (existing.ocoGroupId && cancellableTargets.length > 0) {
+        const ocoSiblings = this.ledger
+          .findCancelledOcoPriceTriggersForContract(existing.accountNumber, existing.optionId)
+          .filter((t) => t.ocoGroupId === existing.ocoGroupId);
+        if (cancelGroup) {
+          // Seal any CANCELLED_OCO siblings to CANCELLED so in-flight failure recovery cannot resurrect them.
+          for (const sib of ocoSiblings) {
+            const sealed = this.ledger.updatePriceTrigger(sib.id, {
+              status: 'CANCELLED',
+              statusReason: 'Cancelled by trader',
+              updatedAtMs: now,
+            });
+            if (sealed) {
+              this.lastEvalPriceMap.delete(sib.id);
+              this.warnedMarketDisabledIds.delete(sib.id);
+              this.warnedTransientRearmByTrigger.delete(sib.id);
+            }
+          }
+        } else if (cancelledPreOrderTriggeredLeg) {
+          // Single-leg cancel of a pre-order TRIGGERED OCO leg: restore its CANCELLED_OCO siblings back to ARMED.
+          for (const sib of ocoSiblings) {
+            this.ledger.updatePriceTrigger(sib.id, {
+              status: 'ARMED',
+              statusReason: null,
+              updatedAtMs: now,
+            });
+          }
         }
       }
     });
@@ -1593,10 +1683,25 @@ export class TriggerEngine {
     }
   }
 
+  private getNotFoundExpiredRetryCount(triggerId: string): number {
+    let count = this.notFoundExpiredRetryCount.get(triggerId) ?? 0;
+    while (count <= MAX_NOT_FOUND_EXPIRED_RETRIES) {
+      const candidateRef = buildTriggerRefId(triggerId, count);
+      const existing = this.ledger.findOrderByRefId(candidateRef);
+      if (existing?.state === 'NOT_FOUND_EXPIRED') {
+        count += 1;
+      } else {
+        break;
+      }
+    }
+    return count;
+  }
+
   /**
    * Reconciles any triggers left in `TRIGGERED` state from an unexpected server crash.
    * Checks whether the deterministic `refId` order exists in the SQLite orders ledger and finalizes
-   * the trigger as `EXECUTED` or `FAILED` so no trigger stays orphaned as `TRIGGERED`.
+   * the trigger as `EXECUTED`, `FAILED`, or re-armed `ARMED` (bounded retry on `NOT_FOUND_EXPIRED`
+   * exit orders) so no trigger stays orphaned as `TRIGGERED`.
    */
   reconcileOnStartup(): PriceTrigger[] {
     const orphaned = this.ledger.findTriggeredPriceTriggers();
@@ -1610,7 +1715,7 @@ export class TriggerEngine {
         continue;
       }
 
-      const fallbackRefId = deriveDeterministicUuidV4(`price-trigger:${trigger.id}`);
+      const fallbackRefId = buildTriggerRefId(trigger.id, 0);
 
       const txResult = this.ledger.runImmediateTransaction(() => {
         const freshTrigger = this.ledger.findPriceTriggerById(trigger.id);
@@ -1634,9 +1739,12 @@ export class TriggerEngine {
           return null;
         }
 
-        let resolvedStatus: 'EXECUTED' | 'FAILED';
+        let resolvedStatus: 'EXECUTED' | 'FAILED' | 'ARMED';
         let statusReason: string;
-        const firedOrderId: string | null = order?.id ?? freshTrigger.firedOrderId ?? null;
+        let firedOrderId: string | null = order?.id ?? freshTrigger.firedOrderId ?? null;
+        let firedRefIdUpdate: string | null | undefined = undefined;
+        let consecutiveHitsUpdate: number | undefined = undefined;
+        let nextNotFoundRetry: number | null = null;
 
         if (!order) {
           resolvedStatus = 'FAILED';
@@ -1651,6 +1759,23 @@ export class TriggerEngine {
         ) {
           resolvedStatus = 'EXECUTED';
           statusReason = `Recovered after server restart: order ${order.state} (${order.filledQuantity}/${order.quantity})`;
+        } else if (order.state === 'NOT_FOUND_EXPIRED' && freshTrigger.triggerRole === 'EXIT') {
+          const priorRetries = this.getNotFoundExpiredRetryCount(freshTrigger.id);
+          const nextRetry = Math.max(
+            priorRetries,
+            (this.notFoundExpiredRetryCount.get(freshTrigger.id) ?? 0) + 1,
+          );
+          if (nextRetry <= MAX_NOT_FOUND_EXPIRED_RETRIES) {
+            resolvedStatus = 'ARMED';
+            firedOrderId = null;
+            firedRefIdUpdate = null;
+            consecutiveHitsUpdate = 0;
+            nextNotFoundRetry = nextRetry;
+            statusReason = `Recovered after server restart: exit order NOT_FOUND_EXPIRED — re-armed (retry ${nextRetry}/${MAX_NOT_FOUND_EXPIRED_RETRIES})`;
+          } else {
+            resolvedStatus = 'FAILED';
+            statusReason = `Recovered after server restart: exit order NOT_FOUND_EXPIRED after ${MAX_NOT_FOUND_EXPIRED_RETRIES} retries${order.rejectReason ? ` (${order.rejectReason})` : ''}`;
+          }
         } else {
           resolvedStatus = 'FAILED';
           statusReason = `Recovered after server restart: linked order ${order.state}${order.rejectReason ? ` (${order.rejectReason})` : ''}`;
@@ -1659,12 +1784,14 @@ export class TriggerEngine {
         const row = this.ledger.updatePriceTrigger(freshTrigger.id, {
           status: resolvedStatus,
           firedOrderId,
+          ...(firedRefIdUpdate !== undefined ? { firedRefId: firedRefIdUpdate } : {}),
+          ...(consecutiveHitsUpdate !== undefined ? { consecutiveHits: consecutiveHitsUpdate } : {}),
           statusReason,
           updatedAtMs: now,
         });
 
         const restoredSiblings: PriceTrigger[] = [];
-        if (row && resolvedStatus === 'FAILED' && freshTrigger.ocoGroupId) {
+        if (row && (resolvedStatus === 'FAILED' || resolvedStatus === 'ARMED') && freshTrigger.ocoGroupId) {
           const siblings = this.ledger
             .findPriceTriggersByOcoGroup(freshTrigger.ocoGroupId)
             .filter(
@@ -1702,19 +1829,26 @@ export class TriggerEngine {
             },
           });
         }
-        return row ? { row, restoredSiblings } : null;
+        return row ? { row, restoredSiblings, nextNotFoundRetry } : null;
       });
 
       if (txResult) {
         this.lastEvalPriceMap.delete(txResult.row.id);
         this.warnedMarketDisabledIds.delete(txResult.row.id);
         this.warnedTransientRearmByTrigger.delete(txResult.row.id);
+        if (txResult.nextNotFoundRetry !== null) {
+          this.notFoundExpiredRetryCount.set(txResult.row.id, txResult.nextNotFoundRetry);
+        } else {
+          this.notFoundExpiredRetryCount.delete(txResult.row.id);
+        }
         recovered.push(txResult.row);
         if (txResult.restoredSiblings.length > 0) {
           this.emitToast(
             'warning',
             `OCO Sibling Restored · ${txResult.row.contractLabel}`,
-            `Recovered failed trigger and re-armed ${txResult.restoredSiblings.length} OCO sibling trigger(s).`,
+            txResult.row.status === 'ARMED'
+              ? `Re-armed exit trigger after NOT_FOUND_EXPIRED and restored ${txResult.restoredSiblings.length} OCO sibling trigger(s).`
+              : `Recovered failed trigger and re-armed ${txResult.restoredSiblings.length} OCO sibling trigger(s).`,
           );
         }
       }
@@ -2450,9 +2584,10 @@ export class TriggerEngine {
       }
     }
 
-    const refId = deriveDeterministicUuidV4(`price-trigger:${trigger.id}`);
-    const sym = trigger.underlyingSymbol.trim().toUpperCase();
     const isEntry = trigger.triggerRole === 'ENTRY_BUY' || trigger.triggerRole === 'ENTRY_SELL';
+    const retryAttempt = !isEntry ? this.getNotFoundExpiredRetryCount(trigger.id) : 0;
+    const refId = buildTriggerRefId(trigger.id, retryAttempt);
+    const sym = trigger.underlyingSymbol.trim().toUpperCase();
     let armedSiblingIds: string[] = [];
     const claimedExtraTriggers: PriceTrigger[] = [];
     let claimed = false;
@@ -2476,10 +2611,14 @@ export class TriggerEngine {
             this.warnedMarketDisabledIds.delete(t.id);
             this.warnedFractionalExtendedIds.delete(t.id);
             this.warnedTransientRearmByTrigger.delete(t.id);
+            this.notFoundExpiredRetryCount.delete(t.id);
           }
           continue;
         }
         this.ledger.updatePriceTrigger(t.id, updates);
+        if (clearEvalState) {
+          this.notFoundExpiredRetryCount.delete(t.id);
+        }
         if (clearEvalState) {
           this.lastEvalPriceMap.delete(t.id);
           this.warnedMarketDisabledIds.delete(t.id);
@@ -2815,6 +2954,30 @@ export class TriggerEngine {
         return claimedExtraIdSet;
       }
 
+      if (orderState === 'NOT_FOUND_EXPIRED' && !isEntry) {
+        const nextRetry = retryAttempt + 1;
+        if (nextRetry <= MAX_NOT_FOUND_EXPIRED_RETRIES) {
+          for (const t of [trigger, ...claimedExtraTriggers]) {
+            this.notFoundExpiredRetryCount.set(t.id, nextRetry);
+          }
+          finalizeAllClaimedTriggers({
+            status: 'ARMED',
+            consecutiveHits: 0,
+            firedOrderId: null,
+            firedRefId: null,
+            statusReason: `Re-armed after NOT_FOUND_EXPIRED (retry ${nextRetry}/${MAX_NOT_FOUND_EXPIRED_RETRIES}) — order not found at broker`,
+            updatedAtMs: doneNow,
+          });
+          this.restoreCancelledOcoSiblings(armedSiblingIds, doneNow);
+          this.emitToast(
+            'warning',
+            `Equity Trigger Re-Armed · ${sym}`,
+            `Order not found at broker (NOT_FOUND_EXPIRED) — re-armed retry ${nextRetry}/${MAX_NOT_FOUND_EXPIRED_RETRIES}.`,
+          );
+          return claimedExtraIdSet;
+        }
+      }
+
       if (isDeterministicFail) {
         const reason = submittedOrder.rejectReason ?? `Equity order ${orderState}`;
         finalizeAllClaimedTriggers(
@@ -2889,6 +3052,30 @@ export class TriggerEngine {
           return claimedExtraIdSet;
         }
 
+        if (existingOrder?.state === 'NOT_FOUND_EXPIRED' && !isEntry) {
+          const nextRetry = retryAttempt + 1;
+          if (nextRetry <= MAX_NOT_FOUND_EXPIRED_RETRIES) {
+            for (const t of [trigger, ...claimedExtraTriggers]) {
+              this.notFoundExpiredRetryCount.set(t.id, nextRetry);
+            }
+            finalizeAllClaimedTriggers({
+              status: 'ARMED',
+              consecutiveHits: 0,
+              firedOrderId: null,
+              firedRefId: null,
+              statusReason: `Re-armed after NOT_FOUND_EXPIRED (retry ${nextRetry}/${MAX_NOT_FOUND_EXPIRED_RETRIES}): ${msg}`,
+              updatedAtMs: errNow,
+            });
+            this.restoreCancelledOcoSiblings(armedSiblingIds, errNow);
+            this.emitToast(
+              'warning',
+              `Equity Trigger Re-Armed · ${sym}`,
+              `Order not found at broker (NOT_FOUND_EXPIRED) — re-armed retry ${nextRetry}/${MAX_NOT_FOUND_EXPIRED_RETRIES}.`,
+            );
+            return claimedExtraIdSet;
+          }
+        }
+
         const transientExecCodes = new Set([
           'CONTRACT_LOCKED',
           'FLATTEN_IN_PROGRESS',
@@ -2923,7 +3110,8 @@ export class TriggerEngine {
         const isTransientGuardError =
           blockingGuardChecks.length > 0 &&
           blockingGuardChecks.every((c) => transientGuardCodes.has(c.code));
-        if (!existingOrder && (isTransientExecError || isTransientGuardError)) {
+        const isTransientInfraError = isTransientTransportOrAuthError(err);
+        if (!existingOrder && (isTransientExecError || isTransientGuardError || isTransientInfraError)) {
           finalizeAllClaimedTriggers({
             status: 'ARMED',
             consecutiveHits: 0,
@@ -2932,12 +3120,7 @@ export class TriggerEngine {
             updatedAtMs: errNow,
           });
           this.restoreCancelledOcoSiblings(armedSiblingIds, errNow);
-          const rearmKey = isTransientExecError
-            ? (err as ExecutionError).code
-            : blockingGuardChecks
-                .map((c) => c.code)
-                .sort()
-                .join(',');
+          const rearmKey = getTransientRearmKey(err, blockingGuardChecks);
           const claimedTriggers = [trigger, ...claimedExtraTriggers];
           const shouldToast = claimedTriggers.some(
             (t) => this.warnedTransientRearmByTrigger.get(t.id) !== rearmKey,
@@ -3047,7 +3230,8 @@ export class TriggerEngine {
       }
     }
 
-    const refId = deriveDeterministicUuidV4(`price-trigger:${trigger.id}`);
+    const retryAttempt = this.getNotFoundExpiredRetryCount(trigger.id);
+    const refId = buildTriggerRefId(trigger.id, retryAttempt);
     let armedSiblingIds: string[] = [];
     const claimedExtraTriggers: PriceTrigger[] = [];
     let claimedTrigger = false;
@@ -3069,12 +3253,14 @@ export class TriggerEngine {
           if (clearEvalState) {
             this.lastEvalPriceMap.delete(t.id);
             this.warnedMarketDisabledIds.delete(t.id);
+            this.notFoundExpiredRetryCount.delete(t.id);
           }
           continue;
         }
         this.ledger.updatePriceTrigger(t.id, updates);
         if (clearEvalState) {
           this.lastEvalPriceMap.delete(t.id);
+          this.notFoundExpiredRetryCount.delete(t.id);
           this.warnedMarketDisabledIds.delete(t.id);
         }
       }
@@ -3295,6 +3481,29 @@ export class TriggerEngine {
           );
           return claimedExtraIdSet;
         }
+        if (flatOrderState === 'NOT_FOUND_EXPIRED' && !flatRes.haltedForManual) {
+          const nextRetry = retryAttempt + 1;
+          if (nextRetry <= MAX_NOT_FOUND_EXPIRED_RETRIES) {
+            for (const t of [trigger, ...claimedExtraTriggers]) {
+              this.notFoundExpiredRetryCount.set(t.id, nextRetry);
+            }
+            finalizeAllClaimedTriggers({
+              status: 'ARMED',
+              consecutiveHits: 0,
+              firedOrderId: null,
+              firedRefId: null,
+              statusReason: `Re-armed after flatten NOT_FOUND_EXPIRED (retry ${nextRetry}/${MAX_NOT_FOUND_EXPIRED_RETRIES}) — order not found at broker`,
+              updatedAtMs: doneNow,
+            });
+            this.restoreCancelledOcoSiblings(armedSiblingIds, doneNow);
+            this.emitToast(
+              'warning',
+              `Trigger Re-Armed · ${trigger.contractLabel}`,
+              `Flatten order not found at broker (NOT_FOUND_EXPIRED) — re-armed retry ${nextRetry}/${MAX_NOT_FOUND_EXPIRED_RETRIES}.`,
+            );
+            return claimedExtraIdSet;
+          }
+        }
         finalizeAllClaimedTriggers(
           {
             status: flatFailed ? 'FAILED' : 'EXECUTED',
@@ -3431,6 +3640,29 @@ export class TriggerEngine {
         );
         return claimedExtraIdSet;
       }
+      if (res.order.state === 'NOT_FOUND_EXPIRED') {
+        const nextRetry = retryAttempt + 1;
+        if (nextRetry <= MAX_NOT_FOUND_EXPIRED_RETRIES) {
+          for (const t of [trigger, ...claimedExtraTriggers]) {
+            this.notFoundExpiredRetryCount.set(t.id, nextRetry);
+          }
+          finalizeAllClaimedTriggers({
+            status: 'ARMED',
+            consecutiveHits: 0,
+            firedOrderId: null,
+            firedRefId: null,
+            statusReason: `Re-armed after NOT_FOUND_EXPIRED (retry ${nextRetry}/${MAX_NOT_FOUND_EXPIRED_RETRIES}) — order not found at broker`,
+            updatedAtMs: doneNow,
+          });
+          this.restoreCancelledOcoSiblings(armedSiblingIds, doneNow);
+          this.emitToast(
+            'warning',
+            `Trigger Re-Armed · ${trigger.contractLabel}`,
+            `Exit order not found at broker (NOT_FOUND_EXPIRED) — re-armed retry ${nextRetry}/${MAX_NOT_FOUND_EXPIRED_RETRIES}.`,
+          );
+          return claimedExtraIdSet;
+        }
+      }
       if (orderRejected) {
         const reason = res.order.rejectReason ?? `Exit order ${res.order.state}`;
         finalizeAllClaimedTriggers(
@@ -3483,6 +3715,30 @@ export class TriggerEngine {
           return claimedExtraIdSet;
         }
 
+        if (existingOrder?.state === 'NOT_FOUND_EXPIRED') {
+          const nextRetry = retryAttempt + 1;
+          if (nextRetry <= MAX_NOT_FOUND_EXPIRED_RETRIES) {
+            for (const t of [trigger, ...claimedExtraTriggers]) {
+              this.notFoundExpiredRetryCount.set(t.id, nextRetry);
+            }
+            finalizeAllClaimedTriggers({
+              status: 'ARMED',
+              consecutiveHits: 0,
+              firedOrderId: null,
+              firedRefId: null,
+              statusReason: `Re-armed after NOT_FOUND_EXPIRED (retry ${nextRetry}/${MAX_NOT_FOUND_EXPIRED_RETRIES}): ${msg}`,
+              updatedAtMs: errNow,
+            });
+            this.restoreCancelledOcoSiblings(armedSiblingIds, errNow);
+            this.emitToast(
+              'warning',
+              `Trigger Re-Armed · ${trigger.contractLabel}`,
+              `Exit order not found at broker (NOT_FOUND_EXPIRED) — re-armed retry ${nextRetry}/${MAX_NOT_FOUND_EXPIRED_RETRIES}.`,
+            );
+            return claimedExtraIdSet;
+          }
+        }
+
         const permanentExecCode =
           err instanceof ExecutionError &&
           (err.code === 'CONTRACT_EXPIRED' ||
@@ -3501,11 +3757,12 @@ export class TriggerEngine {
           err.evaluation.checks.some(
             (c) => (c.severity === 'BLOCK' || !c.allowed) && permanentGuardCodes.has(c.code),
           );
+        const isTransientInfraError = isTransientTransportOrAuthError(err);
         const isTransientPreSubmitError =
           !existingOrder &&
           !permanentExecCode &&
           !permanentGuardReject &&
-          (err instanceof ExecutionError || err instanceof GuardRejectedError);
+          (err instanceof ExecutionError || err instanceof GuardRejectedError || isTransientInfraError);
 
         if (isTransientPreSubmitError) {
           finalizeAllClaimedTriggers({
@@ -3554,7 +3811,7 @@ export class TriggerEngine {
     if (this.executingTriggerIds.has(trigger.id)) return;
     this.executingTriggerIds.add(trigger.id);
 
-    const refId = deriveDeterministicUuidV4(`price-trigger:${trigger.id}`);
+    const refId = buildTriggerRefId(trigger.id, 0);
     let armedSiblingIds: string[] = [];
     let claimedTrigger = false;
 
@@ -3867,8 +4124,9 @@ export class TriggerEngine {
         const isTransientGuardError =
           blockingGuardChecks.length > 0 &&
           blockingGuardChecks.every((c) => transientGuardCodes.has(c.code));
+        const isTransientInfraError = isTransientTransportOrAuthError(err);
         const isTransientPreSubmitError =
-          !existingOrder && (isTransientExecError || isTransientGuardError);
+          !existingOrder && (isTransientExecError || isTransientGuardError || isTransientInfraError);
 
         if (isTransientPreSubmitError) {
           this.ledger.updatePriceTrigger(trigger.id, {
@@ -3879,12 +4137,7 @@ export class TriggerEngine {
             updatedAtMs: errNow,
           });
           this.restoreCancelledOcoSiblings(armedSiblingIds, errNow);
-          const rearmKey = isTransientExecError
-            ? (err as ExecutionError).code
-            : blockingGuardChecks
-                .map((c) => c.code)
-                .sort()
-                .join(',');
+          const rearmKey = getTransientRearmKey(err, blockingGuardChecks);
           if (this.warnedTransientRearmByTrigger.get(trigger.id) !== rearmKey) {
             this.warnedTransientRearmByTrigger.set(trigger.id, rearmKey);
             this.emitToast(

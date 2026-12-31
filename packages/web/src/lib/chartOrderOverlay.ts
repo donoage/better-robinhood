@@ -706,7 +706,7 @@ export function buildChartOrderItems(params: {
         tone,
         lineStyle: 'dashed',
         draggable: tr.status === 'ARMED' && !isTrail,
-        cancellable: true,
+        cancellable: tr.status === 'ARMED' || !tr.firedOrderId,
         ocoGroupId: tr.ocoGroupId,
         trigger: tr,
       });
@@ -842,7 +842,7 @@ export function buildChartOrderItems(params: {
       tone,
       lineStyle: 'dashed',
       draggable: tr.status === 'ARMED' && !isTrail,
-      cancellable: true,
+      cancellable: tr.status === 'ARMED' || !tr.firedOrderId,
       ocoGroupId: tr.ocoGroupId,
       trigger: tr,
     });
@@ -903,4 +903,26 @@ export function resolvePillCollisions(
   }
 
   return result;
+}
+
+/**
+ * Shallow equality check for `ChartTradeContext`-shaped objects so memoized
+ * chart tiles (`MultiChartTile`, `TosChartTile`) avoid re-rendering on every
+ * WS tick when the tile's own trading fields are unchanged.
+ */
+export function shallowEqualChartTradeContext<T extends object>(
+  a: T | null | undefined,
+  b: T | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const aRec = a as Record<string, unknown>;
+  const bRec = b as Record<string, unknown>;
+  const aKeys = Object.keys(aRec);
+  const bKeys = Object.keys(bRec);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const k of aKeys) {
+    if (!Object.is(aRec[k], bRec[k])) return false;
+  }
+  return true;
 }

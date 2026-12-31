@@ -60,6 +60,7 @@ import {
 import { Maximize2, Minimize2 } from 'lucide-react';
 import { TickerLogo } from './TickerLogo';
 import { ChartOrderOverlay, type ChartTradeContext } from './ChartOrderOverlay';
+import { shallowEqualChartTradeContext } from '../lib/chartOrderOverlay';
 
 export interface ChartSyncPeer {
   applyTimeRange: (
@@ -2524,6 +2525,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
           <ChartOrderOverlay
             chartRef={chartRef}
             chartReadyNonce={chartReadyNonce}
+            chartStyle={chartStyle}
             getPriceSeries={getActivePriceSeries}
             containerRef={containerRef}
             barsLength={sanitizedBars.length}
@@ -2639,7 +2641,7 @@ export const MultiChartTile = React.memo(MultiChartTileInner, (prev, next) => {
     prev.onLinkToChain === next.onLinkToChain &&
     prev.onPickChartTrigger === next.onPickChartTrigger &&
     prev.onToggleMaximize === next.onToggleMaximize &&
-    prev.chartTradeContext === next.chartTradeContext
+    shallowEqualChartTradeContext(prev.chartTradeContext, next.chartTradeContext)
   );
 });
 MultiChartTile.displayName = 'MultiChartTile';

@@ -3079,4 +3079,129 @@ describe('EquityExecutionEngine Round-2 P1 fixes', () => {
     engine.close();
     ledger.close();
   });
+
+  it('evicts replaced brokerOrderId atomically inside upsertBrokerOrderAndPositionCache during native replace so workingCloseQty and availableQty stay accurate', async () => {
+    const clock = new FakeClock(1_700_000_000_000);
+    const ledger = createLiveLedger(clock.now());
+    const quote: EquityQuoteSnapshot = {
+      symbol: 'AAPL',
+      lastPriceSubCents: 2_000_000,
+      bidSubCents: 1_999_500,
+      askSubCents: 2_000_500,
+      quoteAsOfMs: clock.now(),
+    };
+
+    // Hold 100 shares with a 60-share open sell limit order (workingCloseQty=60, availableQty=40)
+    let eqPositions: EquityPosition[] = [
+      makeEquityPos({
+        symbol: 'AAPL',
+        quantity: 100,
+        workingCloseQty: 60,
+        availableQty: 40,
+      }),
+    ];
+    const origSell = makeBrokerOrder({
+      brokerOrderId: 'eq-sell-old-1',
+      symbol: 'AAPL',
+      side: 'sell',
+      orderType: 'limit',
+      isReplaceable: true,
+      quantity: 60,
+      processedQuantity: 0,
+      remainingQuantity: 60,
+      state: 'confirmed',
+      limitPriceSubCents: 2_010_000,
+    });
+    let eqOrders: EquityBrokerOrder[] = [origSell];
+
+    ledger.insertOrder({
+      id: 'local-sell-walk-1',
+      refId: origSell.refId!,
+      payloadHash: 'h-sell-walk-1',
+      brokerOrderId: 'eq-sell-old-1',
+      parentOrderId: null,
+      sagaId: null,
+      accountNumber: TEST_ACCOUNT.accountNumber,
+      assetClass: 'equity',
+      symbol: 'AAPL',
+      optionId: 'eq:AAPL',
+      contractLabel: 'AAPL 60sh',
+      action: 'STC',
+      orderType: 'limit',
+      side: 'sell',
+      positionEffect: 'close',
+      quantity: 60,
+      filledQuantity: 0,
+      limitPriceSubCents: 2_010_000,
+      multiplier: 1,
+      state: 'ACCEPTED_WORKING',
+      rejectReason: null,
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    });
+
+    // Native replace returns a NEW brokerOrderId ('eq-sell-new-2')
+    const replaceEquityOrder = vi.fn(async (): Promise<EquityBrokerOrder> =>
+      makeBrokerOrder({
+        brokerOrderId: 'eq-sell-new-2',
+        symbol: 'AAPL',
+        side: 'sell',
+        orderType: 'limit',
+        isReplaceable: true,
+        quantity: 60,
+        processedQuantity: 0,
+        remainingQuantity: 60,
+        state: 'confirmed',
+        limitPriceSubCents: 2_005_000,
+      }),
+    );
+
+    const mcpClient = {
+      getTransportState: () => 'READY',
+      getCapabilities: () => ({
+        hasPlaceEquityOrder: true,
+        hasReplaceEquityOrder: true,
+        hasGetEquityOrders: true,
+      }),
+      replaceEquityOrder,
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const engine = new EquityExecutionEngine({
+      mcpClient,
+      ledger,
+      clock,
+      ignoreMarketClosed: true,
+      getAccount: () => TEST_ACCOUNT,
+      getPortfolio: () => TEST_PORTFOLIO,
+      getEquityQuote: () => quote,
+      fetchFreshEquityQuote: async () => quote,
+      getEquityPositions: () => eqPositions,
+      getEquityOrders: () => eqOrders,
+      setEquityOrders: (o) => {
+        eqOrders = o;
+      },
+      setEquityPositions: (p) => {
+        eqPositions = p;
+      },
+    });
+
+    await engine.walkEquityOrder(
+      {
+        brokerOrderId: 'eq-sell-old-1',
+        newLimitPriceSubCents: 2_005_000,
+        ackWideSpread: false,
+        ackCollarOverride: false,
+      },
+      TEST_ACCOUNT.accountNumber,
+    );
+
+    // Ghost order 'eq-sell-old-1' must be evicted; only 'eq-sell-new-2' remains
+    expect(eqOrders.map((o) => o.brokerOrderId)).toEqual(['eq-sell-new-2']);
+    // workingCloseQty must stay 60 (not 120!) and availableQty must stay 40 (not 0!)
+    expect(eqPositions[0]?.workingCloseQty).toBe(60);
+    expect(eqPositions[0]?.availableQty).toBe(40);
+
+    engine.close();
+    ledger.close();
+  });
 });

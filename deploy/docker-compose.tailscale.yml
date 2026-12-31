@@ -24,6 +24,7 @@ services:
     ports: !reset []
     environment:
       RH_HOST: "127.0.0.1"
+      RH_PORT: "41973"
 
 volumes:
   better-robinhood-ts:

@@ -15,10 +15,10 @@ services:
     container_name: better-robinhood
     restart: unless-stopped
     ports:
-      - "${RH_BIND_ADDR:-127.0.0.1}:${RH_BIND_PORT:-41973}:41973"
+      - "${RH_BIND_ADDR:-127.0.0.1}:${RH_BIND_PORT:-41973}:${RH_BIND_PORT:-41973}"
     environment:
       RH_HOST: "0.0.0.0"
-      RH_PORT: "41973"
+      RH_PORT: "${RH_BIND_PORT:-41973}"
       RH_DATA_DIR: "/data"
       RH_ACCESS_TOKEN: "${RH_ACCESS_TOKEN:?Set RH_ACCESS_TOKEN to a random 24+ char secret}"
       RH_PUBLIC_URL: "${RH_PUBLIC_URL:-}"

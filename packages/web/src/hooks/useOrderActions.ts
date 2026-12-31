@@ -17,7 +17,7 @@ import {
   type OrderExecutionType,
   type SingleLegOrderIntent,
 } from '@better-robinhood/shared';
-import { cockpitApi } from '../api/client';
+import { ApiError, cockpitApi } from '../api/client';
 import type { ExitPeg, RowFlashKind } from '../components/HoldingsPanel';
 import type { ToastItem } from '../components/ModalsAndDrawers';
 import {
@@ -1295,7 +1295,21 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
   const handleCancelPriceTrigger = useCallback(
     async (triggerId: string, cancelGroup = false) => {
       try {
-        await cockpitApi.cancelPriceTrigger(triggerId, cancelGroup);
+        const res = await cockpitApi.cancelPriceTrigger(triggerId, cancelGroup);
+        const cancelledResult = res?.cancelled;
+        const nothingCancelled =
+          res?.ok === false ||
+          cancelledResult === false ||
+          cancelledResult === 0 ||
+          (Array.isArray(cancelledResult) && cancelledResult.length === 0);
+        if (nothingCancelled) {
+          pushToast(
+            'warning',
+            'Trigger Not Cancelled',
+            'Trigger already fired or is no longer armed — check Orders for the resulting order.',
+          );
+          return;
+        }
         soundEngine.playCancel();
         setSnapshot((cur) => {
           if (!cur) return cur;
@@ -1316,6 +1330,17 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
         );
       } catch (err) {
         soundEngine.playReject();
+        if (
+          err instanceof ApiError &&
+          (err.code === 'TRIGGER_ALREADY_FIRED' || (err.status === 409 && /already fired/i.test(err.message)))
+        ) {
+          pushToast(
+            'warning',
+            'Trigger Already Fired',
+            'The trigger fired before it could be cancelled — check Orders for the resulting order.',
+          );
+          return;
+        }
         pushToast('error', 'Cancel Trigger Failed', formatErrorDetail(err));
       }
     },
@@ -1394,13 +1419,30 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
       });
       try {
         soundEngine.playCancel();
-        await cockpitApi.cancelEquityOrder(brokerOrderId);
+        const res = await cockpitApi.cancelEquityOrder(brokerOrderId);
+        const rawBrokerState = res?.brokerOrder?.state?.toLowerCase() ?? null;
+        const terminalState =
+          rawBrokerState === 'cancelled' || rawBrokerState === 'canceled'
+            ? 'cancelled'
+            : rawBrokerState === 'filled'
+              ? 'filled'
+              : rawBrokerState === 'rejected' || rawBrokerState === 'failed'
+                ? 'rejected'
+                : rawBrokerState === 'expired'
+                  ? 'expired'
+                  : null;
         setSnapshot((cur) => {
           if (!cur) return cur;
           return {
             ...cur,
             equityOrders: (cur.equityOrders ?? []).map((o) => {
               if (o.brokerOrderId !== brokerOrderId) return o;
+              if (terminalState === 'filled') {
+                return { ...o, state: 'filled', processedQuantity: o.quantity, remainingQuantity: 0 };
+              }
+              if (terminalState) {
+                return { ...o, state: terminalState, remainingQuantity: 0 };
+              }
               if (!WORKING_STATES.has(o.state.toLowerCase()) || o.remainingQuantity <= 0) {
                 return o;
               }
@@ -1408,7 +1450,13 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
             }),
           };
         });
-        pushToast('info', 'Equity Order Cancelled', `Order ${brokerOrderId.slice(0, 8)}… settling`);
+        if (terminalState === 'cancelled') {
+          pushToast('info', 'Equity Order Cancelled', `Order ${brokerOrderId.slice(0, 8)}…`);
+        } else if (terminalState) {
+          pushToast('info', `Equity Order Already ${terminalState}`, `Order ${brokerOrderId.slice(0, 8)}…`);
+        } else {
+          pushToast('info', 'Cancel Requested', `Order ${brokerOrderId.slice(0, 8)}… settling`);
+        }
       } catch (err) {
         soundEngine.playReject();
         pushToast('error', 'Cancel Equity Order Failed', formatErrorDetail(err));

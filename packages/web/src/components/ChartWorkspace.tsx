@@ -58,6 +58,7 @@ import {
   type ChartIndicatorConfig,
   type ChartSeriesStyle,
 } from './ChartCanvas';
+import type { ChartTradeContext } from './ChartOrderOverlay';
 import { ChartDrawingRail } from './ChartDrawingRail';
 import { ChartRightDock, type LiveTapePrint } from './ChartRightDock';
 import { TickerLogo } from './TickerLogo';
@@ -239,9 +240,16 @@ export interface ChartWorkspaceProps {
   onSelectContractById?: (optionId: string, symbol: string) => void;
   onCancelOptionOrder?: (brokerOrderId: string) => Promise<void> | void;
   onCancelEquityOrder?: (brokerOrderId: string) => Promise<void> | void;
-  onCancelTrigger?: (triggerId: string) => Promise<void> | void;
+  onCancelTrigger?: (triggerId: string, cancelGroup?: boolean) => Promise<void> | void;
   onFlattenOption?: (pos: OptionPosition) => Promise<void> | void;
   onArmTriggerAtPrice?: (symbol: string, priceDollars: number) => void;
+  onSubmitOrder?: ChartTradeContext['onSubmitOrder'];
+  onWalkOrder?: ChartTradeContext['onWalkOrder'];
+  onSubmitEquityOrder?: ChartTradeContext['onSubmitEquityOrder'];
+  onWalkEquityOrder?: ChartTradeContext['onWalkEquityOrder'];
+  onCreatePriceTrigger?: ChartTradeContext['onCreatePriceTrigger'];
+  onMovePriceTrigger?: ChartTradeContext['onMovePriceTrigger'];
+  onToggleTradingMode?: ChartTradeContext['onToggleTradingMode'];
   renderTradeDrawer?: (opts: {
     symbol: string;
     assetClass: 'option' | 'equity';
@@ -371,6 +379,13 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   onCancelTrigger,
   onFlattenOption,
   onArmTriggerAtPrice,
+  onSubmitOrder,
+  onWalkOrder,
+  onSubmitEquityOrder,
+  onWalkEquityOrder,
+  onCreatePriceTrigger,
+  onMovePriceTrigger,
+  onToggleTradingMode,
   renderTradeDrawer,
 }) => {
   const isPaper = useIsPaperTheme();
@@ -882,6 +897,98 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     const q = symbolQuery.trim().toUpperCase();
     return [...set].filter((s) => !q || s.includes(q)).slice(0, 14);
   }, [watchlistSymbols, snapshot?.optionPositions, snapshot?.equityPositions, symbolQuery]);
+
+  const handleCancelOptionOrderAsync = useMemo(
+    () =>
+      onCancelOptionOrder
+        ? async (id: string) => {
+            await onCancelOptionOrder(id);
+          }
+        : undefined,
+    [onCancelOptionOrder],
+  );
+  const handleCancelEquityOrderAsync = useMemo(
+    () =>
+      onCancelEquityOrder
+        ? async (id: string) => {
+            await onCancelEquityOrder(id);
+          }
+        : undefined,
+    [onCancelEquityOrder],
+  );
+  const handleCancelTriggerAsync = useMemo(
+    () =>
+      onCancelTrigger
+        ? async (id: string, cancelGroup?: boolean) => {
+            await onCancelTrigger(id, cancelGroup);
+          }
+        : undefined,
+    [onCancelTrigger],
+  );
+  const activeAccountNumber = snapshot?.activeAccountNumber ?? null;
+  const isActiveAccountTradable = Boolean(
+    snapshot?.accounts.find((a) => a.accountNumber === activeAccountNumber)?.agenticAllowed ?? true,
+  );
+  const equityMarketSession = snapshot?.equityMarketSession ?? null;
+  const allOptionPositions = snapshot?.optionPositions;
+  const allBrokerOrders = snapshot?.brokerOrders;
+  const allEquityOrders = snapshot?.equityOrders;
+  const allPriceTriggers = snapshot?.priceTriggers;
+  const primaryOptionPosition = positionsForSymbol[0] ?? null;
+
+  const chartTradeContext = useMemo<ChartTradeContext | null>(() => {
+    if (!onSubmitEquityOrder && !onCreatePriceTrigger && !onSubmitOrder) return null;
+    return {
+      chartKind: 'underlying',
+      symbol: currentSymbol,
+      accountNumber: activeAccountNumber,
+      isAccountTradable: isActiveAccountTradable,
+      safetyMode,
+      isLiveMode: Boolean(isLiveMode),
+      isFrozenQuotes,
+      equityMarketSession,
+      equityPosition: equityPositionForSymbol,
+      optionPosition: primaryOptionPosition,
+      allOptionPositions: allOptionPositions ?? [],
+      workingOptionOrders: allBrokerOrders ?? [],
+      workingEquityOrders: allEquityOrders ?? [],
+      priceTriggers: allPriceTriggers ?? [],
+      onSubmitOrder,
+      onWalkOrder,
+      onCancelOrder: handleCancelOptionOrderAsync,
+      onSubmitEquityOrder,
+      onWalkEquityOrder,
+      onCancelEquityOrder: handleCancelEquityOrderAsync,
+      onCreatePriceTrigger,
+      onMovePriceTrigger,
+      onCancelPriceTrigger: handleCancelTriggerAsync,
+      onToggleTradingMode,
+    };
+  }, [
+    currentSymbol,
+    activeAccountNumber,
+    isActiveAccountTradable,
+    safetyMode,
+    isLiveMode,
+    isFrozenQuotes,
+    equityMarketSession,
+    equityPositionForSymbol,
+    primaryOptionPosition,
+    allOptionPositions,
+    allBrokerOrders,
+    allEquityOrders,
+    allPriceTriggers,
+    onSubmitOrder,
+    onWalkOrder,
+    handleCancelOptionOrderAsync,
+    onSubmitEquityOrder,
+    onWalkEquityOrder,
+    handleCancelEquityOrderAsync,
+    onCreatePriceTrigger,
+    onMovePriceTrigger,
+    handleCancelTriggerAsync,
+    onToggleTradingMode,
+  ]);
 
   return (
     <div
@@ -1446,6 +1553,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             equityPositionForSymbol={equityPositionForSymbol}
             workingOrdersForSymbol={workingOrdersForSymbol}
             triggersForSymbol={triggersForSymbol}
+            chartTradeContext={chartTradeContext}
             onRefresh={() => setRefreshNonce((n) => n + 1)}
           />
 

@@ -1001,11 +1001,16 @@ export class EquityExecutionEngine {
   private upsertBrokerOrderAndPositionCache(
     brokerOrder: EquityBrokerOrder,
     previousFilledQty = 0,
+    replacedBrokerOrderId?: string,
   ): void {
     const existing = this.getEquityOrders(brokerOrder.accountNumber);
     const nextOrders = [
       brokerOrder,
-      ...existing.filter((o) => o.brokerOrderId !== brokerOrder.brokerOrderId),
+      ...existing.filter(
+        (o) =>
+          o.brokerOrderId !== brokerOrder.brokerOrderId &&
+          (!replacedBrokerOrderId || o.brokerOrderId !== replacedBrokerOrderId),
+      ),
     ];
     this.setEquityOrders(nextOrders, brokerOrder.accountNumber);
 
@@ -2155,7 +2160,15 @@ export class EquityExecutionEngine {
               hopBrokerBefore,
               nextBroker,
             );
-            this.upsertBrokerOrderAndPositionCache(nextBroker, fillAccounting.cachePreviousFilledQty);
+            const replacedBrokerOrderId =
+              nextBroker.brokerOrderId !== hopBrokerBefore.brokerOrderId
+                ? hopBrokerBefore.brokerOrderId
+                : undefined;
+            this.upsertBrokerOrderAndPositionCache(
+              nextBroker,
+              fillAccounting.cachePreviousFilledQty,
+              replacedBrokerOrderId,
+            );
             currentBroker = nextBroker;
             prevFilled = nextBroker.processedQuantity;
             const nowMs = this.clock.now();
@@ -3049,7 +3062,15 @@ export class EquityExecutionEngine {
           existing,
           nextBroker,
         );
-        this.upsertBrokerOrderAndPositionCache(nextBroker, fillAccounting.cachePreviousFilledQty);
+        const replacedBrokerOrderId =
+          nextBroker.brokerOrderId !== existing.brokerOrderId
+            ? existing.brokerOrderId
+            : undefined;
+        this.upsertBrokerOrderAndPositionCache(
+          nextBroker,
+          fillAccounting.cachePreviousFilledQty,
+          replacedBrokerOrderId,
+        );
         const mappedState = mapBrokerStateToLocal(nextBroker.state);
         if (existingLocal) {
           const updated = this.ledger.updateOrder(existingLocal.id, {

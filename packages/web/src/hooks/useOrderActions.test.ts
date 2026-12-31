@@ -88,3 +88,26 @@ describe('[P1-W5] useOrderActions handleWalkEquityOrder abort handling', () => {
     expect(block).toContain('redactSensitiveMessage(outcome.detail)');
   });
 });
+
+describe('useOrderActions cancel terminal-state handling', () => {
+  it('handleCancelEquityOrder patches terminal broker state and zero remaining immediately', () => {
+    const start = source.indexOf('const handleCancelEquityOrder = useCallback(');
+    const end = source.indexOf('const handleWalkEquityOrder = useCallback(', start);
+    const block = source.slice(start, end);
+    expect(block).toContain('const res = await cockpitApi.cancelEquityOrder(brokerOrderId);');
+    expect(block).toContain('res?.brokerOrder?.state');
+    expect(block).toContain("'expired'");
+    expect(block).toContain('remainingQuantity: 0');
+    expect(block).toContain("state: 'pending_cancel'");
+  });
+
+  it('handleCancelPriceTrigger does not falsely mark cancelled when nothing was cancelled or already fired', () => {
+    const start = source.indexOf('const handleCancelPriceTrigger = useCallback(');
+    const end = source.indexOf('const handleSubmitEquityOrder = useCallback(', start);
+    const block = source.slice(start, end);
+    expect(block).toContain('const res = await cockpitApi.cancelPriceTrigger(');
+    expect(block).toContain('nothingCancelled');
+    expect(block).toContain("'TRIGGER_ALREADY_FIRED'");
+    expect(block.indexOf('nothingCancelled')).toBeLessThan(block.indexOf("status: 'CANCELLED'"));
+  });
+});

@@ -78,6 +78,14 @@ export interface LoopbackSecurityConfig {
   allowedDevPorts: ReadonlySet<number>;
   getActualBoundPort: () => number;
   configuredPort: number;
+  /** When true (remote access token configured), *.ts.net (Tailscale Serve) hosts/origins are allowed. */
+  allowTailscaleHosts?: boolean;
+}
+
+const TAILSCALE_HOST_RE = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ts\.net(?::\d{1,5})?$/;
+
+export function isTailscaleHost(host: string): boolean {
+  return TAILSCALE_HOST_RE.test(host.trim().toLowerCase());
 }
 
 export function createLoopbackSecurityValidators(cfg: LoopbackSecurityConfig) {
@@ -91,6 +99,9 @@ export function createLoopbackSecurityValidators(cfg: LoopbackSecurityConfig) {
     if (!hostHeader) return false;
     const trimmed = hostHeader.trim().toLowerCase();
     if (cfg.allowedHostSet.has(normalizeHttpHost(trimmed))) {
+      return true;
+    }
+    if (cfg.allowTailscaleHosts && isTailscaleHost(trimmed)) {
       return true;
     }
     const actualBoundPort = cfg.getActualBoundPort();
@@ -114,6 +125,7 @@ export function createLoopbackSecurityValidators(cfg: LoopbackSecurityConfig) {
         ? `${parsed.hostname.toLowerCase()}:${parsed.port}`
         : parsed.hostname.toLowerCase();
       if (cfg.allowedHostSet.has(normalizeHttpHost(hostWithPort))) return true;
+      if (cfg.allowTailscaleHosts && isTailscaleHost(hostWithPort)) return true;
       if (parsed.protocol !== 'http:') return false;
       const hostname = parsed.hostname.toLowerCase();
       if (hostname !== '127.0.0.1' && hostname !== 'localhost') return false;

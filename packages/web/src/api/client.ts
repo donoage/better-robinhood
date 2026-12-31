@@ -57,6 +57,8 @@ export class ApiError extends Error {
 export interface SessionInitResult {
   authenticated: boolean;
   csrfToken: string | null;
+  /** True when the server has RH_ACCESS_TOKEN configured (show the unlock form). */
+  accessTokenEnabled?: boolean;
   bootstrappedFromHash: boolean;
   snapshot?: CockpitSnapshot;
 }
@@ -350,6 +352,7 @@ export class CockpitApiClient {
         return {
           authenticated: true,
           csrfToken: token,
+          accessTokenEnabled: typeof data?.accessTokenEnabled === 'boolean' ? data.accessTokenEnabled : undefined,
           bootstrappedFromHash: true,
           snapshot: parsedSnap?.success ? parsedSnap.data : undefined,
         };
@@ -371,19 +374,28 @@ export class CockpitApiClient {
     return {
       authenticated,
       csrfToken: token,
+      accessTokenEnabled: typeof data?.accessTokenEnabled === 'boolean' ? data.accessTokenEnabled : undefined,
       bootstrappedFromHash: false,
       snapshot: parsedSnap?.success ? parsedSnap.data : undefined,
     };
   }
 
-  public async refreshSession(): Promise<{ authenticated: boolean; csrfToken: string | null }> {
+  public async refreshSession(): Promise<{
+    authenticated: boolean;
+    csrfToken: string | null;
+    accessTokenEnabled?: boolean;
+  }> {
     const data = await this.request<Record<string, unknown>>('/api/v1/session', {
       method: 'GET',
     });
     const token = typeof data?.csrfToken === 'string' ? data.csrfToken : null;
     this.csrfToken = token ?? null;
     const authenticated = Boolean(data?.authenticated ?? data?.ok ?? token);
-    return { authenticated, csrfToken: token };
+    return {
+      authenticated,
+      csrfToken: token,
+      accessTokenEnabled: typeof data?.accessTokenEnabled === 'boolean' ? data.accessTokenEnabled : undefined,
+    };
   }
 
   public async getSnapshot(): Promise<CockpitSnapshot> {
@@ -427,6 +439,7 @@ export class CockpitApiClient {
     return {
       authenticated: true,
       csrfToken: token,
+      accessTokenEnabled: typeof data?.accessTokenEnabled === 'boolean' ? data.accessTokenEnabled : undefined,
       bootstrappedFromHash: false,
       snapshot: parsedSnap?.success ? parsedSnap.data : undefined,
     };
@@ -959,7 +972,12 @@ export class CockpitApiClient {
 
   public async cancelEquityOrder(
     brokerOrderId: string,
-  ): Promise<{ ok?: boolean; cancelled?: boolean; brokerOrderId: string }> {
+  ): Promise<{
+    ok?: boolean;
+    cancelled?: boolean;
+    brokerOrderId: string;
+    brokerOrder?: EquityBrokerOrder | null;
+  }> {
     return this.request('/api/v1/equity-orders/cancel', {
       method: 'POST',
       body: { brokerOrderId },
@@ -1019,8 +1037,11 @@ export class CockpitApiClient {
     return parsed;
   }
 
-  public async cancelPriceTrigger(triggerId: string, cancelGroup?: boolean): Promise<void> {
-    await this.request(
+  public async cancelPriceTrigger(
+    triggerId: string,
+    cancelGroup?: boolean,
+  ): Promise<{ ok?: boolean; cancelled?: unknown } | undefined> {
+    return this.request<{ ok?: boolean; cancelled?: unknown }>(
       `/api/v1/triggers/${encodeURIComponent(triggerId)}${cancelGroup ? '?cancelGroup=1' : ''}`,
       {
         method: 'DELETE',

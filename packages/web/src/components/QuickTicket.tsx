@@ -1012,7 +1012,7 @@ export const QuickTicket = React.memo(
           effectiveCaps?.maxContractsPerOrder != null &&
           quantity > effectiveCaps.maxContractsPerOrder
         ) {
-          return `Exceeds max contracts per order (${effectiveCaps.maxContractsPerOrder})`;
+          return `Exceeds max contracts per order (${privacyMode ? PRIVACY_MASK_QTY : effectiveCaps.maxContractsPerOrder})`;
         }
         if (
           (action === 'BTO' || action === 'STO') &&
@@ -1103,7 +1103,7 @@ export const QuickTicket = React.memo(
           effectiveCaps?.maxContractsPerOrder != null &&
           quantity > effectiveCaps.maxContractsPerOrder
         ) {
-          return `Exceeds max contracts per order (${effectiveCaps.maxContractsPerOrder})`;
+          return `Exceeds max contracts per order (${privacyMode ? PRIVACY_MASK_QTY : effectiveCaps.maxContractsPerOrder})`;
         }
         if (
           (action === 'BTO' || action === 'STO') &&
@@ -2378,7 +2378,7 @@ export const QuickTicket = React.memo(
                   ref={qtyInputRef}
                   type="text"
                   inputMode="numeric"
-                  value={qtyInputText}
+                  value={privacyMode && !isEditingQty ? PRIVACY_MASK_QTY : qtyInputText}
                   onFocus={() => {
                     cancelQtyOnBlurRef.current = false;
                     qtyBeforeEditRef.current = quantity;
@@ -2948,6 +2948,9 @@ export const QuickTicket = React.memo(
               )}
 
             {/* Hero Full-Width Execution Bar: Primary CTA + Compact ⚡ MKT Override */}
+            {(() => {
+              const qtyDisplay = privacyMode ? PRIVACY_MASK_QTY : String(quantity);
+              return (
             <div className="h-10 flex items-center gap-1.5" onMouseEnter={handleHoverWarmQuote}>
               <HoldConfirmButton
                 key={`primary:${activeAccountNumber}:${qOptionId}:${action}:${orderType}:${quantity}:${pinnedLimitForKey}:${effectiveTimeInForce}:${effectiveMarketHours}`}
@@ -2982,7 +2985,7 @@ export const QuickTicket = React.memo(
                     <span className="inline-flex items-center gap-1 min-w-0 max-w-full">
                       <CheckCircle2 className="w-3 h-3 shrink-0" />
                       <span className="truncate">
-                        ⌘↵ Confirm {action} {quantity}× {quote.symbol}
+                        ⌘↵ Confirm {action} {qtyDisplay}× {quote.symbol}
                       </span>
                     </span>
                   ) : (
@@ -2996,7 +2999,7 @@ export const QuickTicket = React.memo(
                           : orderType === 'smart_chase'
                             ? 'SMART '
                             : ''}
-                        {actionMeta.verb.toUpperCase()} {quantity}× {quote.symbol}{' '}
+                        {actionMeta.verb.toUpperCase()} {qtyDisplay}× {quote.symbol}{' '}
                         {orderType === 'market'
                           ? `~$${formatSubCentsPlain(liveTouchSubCents)}`
                           : orderType === 'smart_chase'
@@ -3006,7 +3009,7 @@ export const QuickTicket = React.memo(
                     </span>
                   )
                 }
-                confirmLabel={`CONFIRM ${action} ${quantity}× ${quote.symbol}`}
+                confirmLabel={`CONFIRM ${action} ${qtyDisplay}× ${quote.symbol}`}
                 onWarmStart={handleIntentWarmQuote}
                 onExecute={() => handleExecute()}
               />
@@ -3022,7 +3025,7 @@ export const QuickTicket = React.memo(
                   holdDurationMs={220}
                   disabled={secondaryDisabled}
                   disabledTitle={secondaryBlockReason ?? undefined}
-                  idleTitle={`Override with an immediate Market ${actionMeta.verb.toLowerCase()} order for ${quantity}× ${quote.symbol}`}
+                  idleTitle={`Override with an immediate Market ${actionMeta.verb.toLowerCase()} order for ${qtyDisplay}× ${quote.symbol}`}
                   executingLabel="MKT…"
                   dataTestId="ticket-mkt-btn"
                   className="w-[70px] shrink-0 !h-10 !px-1.5 !rounded-[6px] font-mono-num font-bold !text-data"
@@ -3050,7 +3053,7 @@ export const QuickTicket = React.memo(
                   holdDurationMs={action === 'STO' ? 220 : 160}
                   disabled={secondaryDisabled}
                   disabledTitle={secondaryBlockReason ?? undefined}
-                  idleTitle={`Override with a SMART Auto-Walk ${actionMeta.verb.toLowerCase()} order for ${quantity}× ${quote.symbol}`}
+                  idleTitle={`Override with a SMART Auto-Walk ${actionMeta.verb.toLowerCase()} order for ${qtyDisplay}× ${quote.symbol}`}
                   executingLabel="SMART…"
                   dataTestId="ticket-mkt-btn"
                   className="w-[84px] shrink-0 !h-10 !px-1.5 !rounded-[6px] font-mono-num font-bold !text-data"
@@ -3070,6 +3073,8 @@ export const QuickTicket = React.memo(
                 />
               )}
             </div>
+              );
+            })()}
           </div>
         </section>
       );

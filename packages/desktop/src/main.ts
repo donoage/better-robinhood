@@ -169,7 +169,7 @@ function spawnLocalBff(): Promise<ReadyIpcMessage> {
     const { env: childEnv, safeMasterKeyB64 } = buildSanitizedChildEnv();
     const child = spawn(process.execPath, [serverEntry], {
       env: childEnv,
-      stdio: ['pipe', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
       windowsHide: true,
     });
     bffChild = child;

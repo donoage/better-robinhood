@@ -5107,5 +5107,257 @@ describe('TriggerEngine (Underlying Price Exits & OCO Brackets)', () => {
 
       ledger.close();
     });
+
+    it('P1-S6: re-arms equity EXIT and option ENTRY triggers on transient CROSSED_QUOTE / session-boundary rejections with deduplicated warning toasts', async () => {
+      const clock = new FakeClock(Date.UTC(2026, 5, 16, 15, 0, 0));
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+
+      const eqPos = {
+        accountNumber: 'RH-AG-4821',
+        symbol: 'AAPL',
+        quantity: 20,
+        availableQty: 20,
+        workingCloseQty: 0,
+        collateralHeldQty: 0,
+        pendingOptionsEventsQty: 0,
+        averageCostSubCents: 2_000_000,
+        lastPriceSubCents: 2_050_000,
+        bidSubCents: 2_049_500,
+        askSubCents: 2_050_500,
+        dayPnlCents: 0,
+        totalPnlCents: 100_000,
+        totalPnlPct: 2.5,
+        marketValueCents: 410_000,
+        tradable: true,
+      };
+
+      const makeGuardErr = (code: string) =>
+        new GuardRejectedError({
+          allowed: false,
+          checks: [
+            {
+              allowed: false,
+              code,
+              severity: 'BLOCK',
+              message: `Transient reject: ${code}`,
+            },
+          ],
+          estimatedNotionalCents: 0,
+          estimatedCollateralCents: 0,
+          spreadBps: 0,
+          quoteAgeMs: 0,
+          effectiveMaxOrderNotionalCents: 1_000_000,
+        });
+
+      const toasts: Array<{ level: string; title: string; detail?: string }> = [];
+      const submitEquityOrder = vi.fn();
+      const mockExec = makeMockExec();
+
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: mockExec.engine,
+        equityExecutionEngine: {
+          submitEquityOrder,
+          flattenEquityPosition: vi.fn(),
+        } as unknown as EquityExecutionEngine,
+        clock,
+        ignoreMarketClosed: true,
+        getEquityPositions: () => [eqPos],
+        getQuote: () => ({
+          optionId: 'opt-entry-crossed',
+          chainId: 'chain-spy',
+          symbol: 'SPY',
+          expirationDate: '2026-12-18',
+          strikeSubCents: 6_000_000,
+          optionType: 'call',
+          multiplier: 100,
+          minTicks: PENNY_MIN_TICKS,
+          bidSubCents: 20_000,
+          askSubCents: 20_500,
+          markSubCents: 20_250,
+          lastTradeSubCents: 20_250,
+          priorCloseSubCents: 20_000,
+          quoteAsOfMs: clock.now(),
+        }),
+        onToast: (t) => toasts.push({ level: t.level, title: t.title, detail: t.detail }),
+      });
+
+      const [eqTp, eqSl] = te.createTriggers(
+        {
+          accountNumber: eqPos.accountNumber,
+          assetClass: 'equity',
+          symbol: 'AAPL',
+          exitStyle: 'SMART',
+          quantity: 20,
+          exitPercent: 100,
+          confirmTicks: 1,
+          takeProfitUnderlyingSubCents: 2_200_000,
+          stopLossUnderlyingSubCents: 1_950_000,
+        },
+        [],
+        2_050_000,
+      );
+
+      // 1. Equity EXIT: CROSSED_QUOTE twice in a row -> re-arms + restores OCO sibling BOTH times,
+      //    but emits only ONE deduplicated warning toast!
+      submitEquityOrder
+        .mockRejectedValueOnce(makeGuardErr('CROSSED_QUOTE'))
+        .mockRejectedValueOnce(makeGuardErr('CROSSED_QUOTE'))
+        .mockRejectedValueOnce(new ExecutionError('Crossed quote', 'CROSSED_QUOTE', 422))
+        .mockRejectedValueOnce(makeGuardErr('EQUITY_MARKET_CLOSED'))
+        .mockRejectedValueOnce(makeGuardErr('EXTENDED_HOURS_LIMIT_ONLY'))
+        .mockRejectedValueOnce(makeGuardErr('FRACTIONAL_EXTENDED_HOURS_BLOCKED'));
+
+      for (let i = 0; i < 6; i++) {
+        await te.evaluateTick(
+          new Map([['AAPL', 1_900_000]]),
+          [],
+          livePolicy,
+          eqPos.accountNumber,
+          `tick-eq-transient-${i}`,
+        );
+        expect(ledger.findPriceTriggerById(eqSl!.id)?.status).toBe('ARMED');
+        expect(ledger.findPriceTriggerById(eqSl!.id)?.firedRefId ?? null).toBeNull();
+        expect(ledger.findPriceTriggerById(eqTp!.id)?.status).toBe('ARMED');
+      }
+
+      const eqRearmToasts = toasts.filter((t) => t.title.includes('Equity Trigger Re-Armed'));
+      // 3 consecutive CROSSED_QUOTE hits deduplicated to 1 toast + 3 distinct session codes = 4 total toasts (not 6!)
+      expect(eqRearmToasts).toHaveLength(4);
+
+      // 2. Option ENTRY_BUY: re-arms on option transient codes with deduplicated warning toasts
+      const [optEntry] = te.createTriggers(
+        {
+          accountNumber: eqPos.accountNumber,
+          optionId: 'opt-entry-crossed',
+          triggerRole: 'ENTRY_BUY',
+          condition: 'LTE',
+          targetUnderlyingSubCents: 5_900_000,
+          exitStyle: 'SMART',
+          quantity: 1,
+          exitPercent: 100,
+          confirmTicks: 1,
+          contract: {
+            symbol: 'SPY',
+            expirationDate: '2026-12-18',
+            strikeSubCents: 6_000_000,
+            optionType: 'call',
+          },
+        },
+        [],
+        6_000_000,
+      );
+
+      mockExec.submitOrder
+        .mockRejectedValueOnce(makeGuardErr('CROSSED_QUOTE'))
+        .mockRejectedValueOnce(makeGuardErr('CROSSED_QUOTE'))
+        .mockRejectedValueOnce(makeGuardErr('MARKET_CLOSED'))
+        .mockRejectedValueOnce(makeGuardErr('EXTENDED_HOURS_MARKET_ORDER_BLOCKED'));
+
+      for (let i = 0; i < 4; i++) {
+        await te.evaluateTick(
+          new Map([['SPY', 5_850_000]]),
+          [],
+          livePolicy,
+          eqPos.accountNumber,
+          `tick-opt-entry-transient-${i}`,
+        );
+        expect(ledger.findPriceTriggerById(optEntry!.id)?.status).toBe('ARMED');
+        expect(ledger.findPriceTriggerById(optEntry!.id)?.firedRefId ?? null).toBeNull();
+      }
+
+      const optRearmToasts = toasts.filter((t) => t.title.startsWith('Trigger Re-Armed'));
+      // 2 consecutive CROSSED_QUOTE hits deduplicated to 1 + 2 distinct option session codes = 3 total toasts (not 4!)
+      expect(optRearmToasts).toHaveLength(3);
+
+      ledger.close();
+    });
+
+    it('S4: re-arms option ENTRY trigger on MARKET_CLOSED and EXTENDED_HOURS_MARKET_ORDER_BLOCKED (guard and execution errors)', async () => {
+      const clock = new FakeClock(Date.UTC(2026, 5, 16, 15, 0, 0));
+      const ledger = new SqliteLedger(':memory:');
+      ledger.saveRiskPolicy(livePolicy, clock.now());
+
+      const makeGuardErr = (code: string) =>
+        new GuardRejectedError({
+          allowed: false,
+          checks: [{ allowed: false, code, severity: 'BLOCK', message: `Transient: ${code}` }],
+          estimatedNotionalCents: 0,
+          estimatedCollateralCents: 0,
+          spreadBps: 0,
+          quoteAgeMs: 0,
+          effectiveMaxOrderNotionalCents: 1_000_000,
+        });
+
+      const mockExec = makeMockExec();
+      const te = new TriggerEngine({
+        ledger,
+        executionEngine: mockExec.engine,
+        clock,
+        ignoreMarketClosed: true,
+        getQuote: () => ({
+          optionId: 'opt-s4-entry',
+          chainId: 'chain-spy',
+          symbol: 'SPY',
+          expirationDate: '2026-12-18',
+          strikeSubCents: 6_000_000,
+          optionType: 'call',
+          multiplier: 100,
+          minTicks: PENNY_MIN_TICKS,
+          bidSubCents: 20_000,
+          askSubCents: 20_500,
+          markSubCents: 20_250,
+          lastTradeSubCents: 20_250,
+          priorCloseSubCents: 20_000,
+          quoteAsOfMs: clock.now(),
+        }),
+      });
+
+      const [entryTrigger] = te.createTriggers(
+        {
+          accountNumber: 'RH-AG-4821',
+          optionId: 'opt-s4-entry',
+          triggerRole: 'ENTRY_BUY',
+          condition: 'LTE',
+          targetUnderlyingSubCents: 5_900_000,
+          exitStyle: 'SMART',
+          quantity: 1,
+          exitPercent: 100,
+          confirmTicks: 1,
+          contract: {
+            symbol: 'SPY',
+            expirationDate: '2026-12-18',
+            strikeSubCents: 6_000_000,
+            optionType: 'call',
+          },
+        },
+        [],
+        6_000_000,
+      );
+
+      mockExec.submitOrder
+        .mockRejectedValueOnce(makeGuardErr('MARKET_CLOSED'))
+        .mockRejectedValueOnce(makeGuardErr('EXTENDED_HOURS_MARKET_ORDER_BLOCKED'))
+        .mockRejectedValueOnce(new ExecutionError('Market closed', 'MARKET_CLOSED', 422))
+        .mockRejectedValueOnce(
+          new ExecutionError('Extended hours market order blocked', 'EXTENDED_HOURS_MARKET_ORDER_BLOCKED', 422),
+        );
+
+      for (let i = 0; i < 4; i++) {
+        await te.evaluateTick(
+          new Map([['SPY', 5_850_000]]),
+          [],
+          livePolicy,
+          'RH-AG-4821',
+          `tick-s4-opt-entry-${i}`,
+        );
+        const persisted = ledger.findPriceTriggerById(entryTrigger!.id);
+        expect(persisted?.status).toBe('ARMED');
+        expect(persisted?.firedRefId ?? null).toBeNull();
+      }
+
+      ledger.close();
+    });
   });
 });

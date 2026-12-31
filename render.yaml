@@ -1,0 +1,22 @@
+# Render Blueprint — 1-Click 24/7 Self-Hosted Better Robinhood
+# Click "Deploy to Render" in README.md to spin up your own private always-on instance.
+# Persistent disk keeps SQLite triggers, OCO brackets, and AES-256-GCM encrypted tokens safe across restarts.
+
+services:
+  - type: web
+    name: better-robinhood
+    runtime: docker
+    plan: starter
+    autoDeploy: false
+    healthCheckPath: /healthz
+    disk:
+      name: better-robinhood-data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: RH_HOST
+        value: 0.0.0.0
+      - key: RH_DATA_DIR
+        value: /data
+      - key: RH_ACCESS_TOKEN
+        generateValue: true

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AreaSeries,
   CandlestickSeries,
@@ -57,7 +57,9 @@ import {
   publishChartHover,
   subscribeLadderHover,
 } from '../lib/ladderChartSync';
+import { Maximize2, Minimize2 } from 'lucide-react';
 import { TickerLogo } from './TickerLogo';
+import { ChartOrderOverlay, type ChartTradeContext } from './ChartOrderOverlay';
 
 export interface ChartSyncPeer {
   applyTimeRange: (
@@ -140,6 +142,7 @@ export interface MultiChartTileProps {
   onLinkToChain: (symbol: string, openBlade?: boolean) => void;
   onPickChartTrigger: (symbol: string, targetSubCents: number) => void;
   onToggleMaximize: (slotIndex: number) => void;
+  chartTradeContext?: ChartTradeContext | null;
 }
 
 function findBarAtOrBefore(bars: readonly CandleBar[], timeSec: number): CandleBar | null {
@@ -206,6 +209,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
   onLinkToChain,
   onPickChartTrigger,
   onToggleMaximize,
+  chartTradeContext = null,
 }) => {
   const effectiveSeriesKey = seriesKey ?? symbol;
   const effectiveLabel = displayLabel ?? symbol;
@@ -216,6 +220,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
   const [showVwap, setShowVwap] = useState(true);
   const [showEma, setShowEma] = useState(false);
   const [pickMode, setPickMode] = useState(false);
+  const [chartReadyNonce, setChartReadyNonce] = useState(0);
   const [isScrolledBackFromLive, setIsScrolledBackFromLive] = useState(false);
   const [tileWidth, setTileWidth] = useState<number>(600);
   const isPaper = useIsPaperTheme();
@@ -297,6 +302,15 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
   hasTradablePosRef.current = hasTradablePosition;
   const onPickChartTriggerRef = useRef(onPickChartTrigger);
   onPickChartTriggerRef.current = onPickChartTrigger;
+  const hasInteractiveTradeRef = useRef(Boolean(chartTradeContext));
+  hasInteractiveTradeRef.current = Boolean(chartTradeContext);
+  const getActivePriceSeries = useCallback(
+    () =>
+      chartStyleRef.current === 'area' && areaSeriesRef.current
+        ? areaSeriesRef.current
+        : candleSeriesRef.current,
+    [],
+  );
   const priceLinesPropRef = useRef(priceLines);
   priceLinesPropRef.current = priceLines;
   const liveSpotRef = useRef(liveSpotSubCents);
@@ -308,8 +322,8 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
   }, [symbol]);
 
   useEffect(() => {
-    if (!hasTradablePosition) setPickMode(false);
-  }, [hasTradablePosition]);
+    if (!hasTradablePosition && !chartTradeContext) setPickMode(false);
+  }, [hasTradablePosition, chartTradeContext]);
 
   // Allow Esc to cancel chart price-pick mode cleanly (capture phase so it fires before global useHotkeys)
   useEffect(() => {
@@ -502,6 +516,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     vwapSeriesRef.current = vwapSeries;
     ema9SeriesRef.current = null;
     ema20SeriesRef.current = null;
+    setChartReadyNonce((n) => n + 1);
 
     const handleCrosshairMove = (param: MouseEventParams<Time>) => {
       const targetEl = ohlcvRef.current;
@@ -789,6 +804,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
     el.addEventListener('dblclick', handleDoubleClick);
 
     const handleClick = (param: MouseEventParams<Time>) => {
+      if (hasInteractiveTradeRef.current) return;
       const wantPick = pickModeRef.current || Boolean(param.sourceEvent?.shiftKey);
       if (!wantPick || !hasTradablePosRef.current || !param.point) return;
       const activePriceSeries =
@@ -1331,6 +1347,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       visible: isArea,
       autoscaleInfoProvider: isArea ? null : EXCLUDE_FROM_PRICE_AUTOSCALE,
     });
+    setChartReadyNonce((n) => n + 1);
   }, [chartStyle]);
 
   // Dynamically tint AreaSeries teal-jade (>=0%) vs terracotta-coral (<0%) for active theme
@@ -2428,7 +2445,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
             </>
           )}
 
-          {!readOnlySymbol && !isUltraCompactTile && (
+          {!readOnlySymbol && !isCompactTile && (
             <button
               type="button"
               onClick={() => onLinkToChain(symbol, true)}
@@ -2448,12 +2465,17 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
             </button>
           )}
 
-          {!readOnlySymbol && !isUltraCompactTile && hasTradablePosition && (
+          {(Boolean(chartTradeContext) || (!readOnlySymbol && !isUltraCompactTile && hasTradablePosition)) && (
             <button
               type="button"
+              data-testid={readOnlySymbol ? 'contract-chart-order-pick-btn' : `chart-order-pick-btn-${symbol}`}
               onClick={() => setPickMode((p) => !p)}
-              title={`Click any price on ${symbol} chart to set automated TP/SL exit order (or Shift+Click anytime)`}
-              aria-label={`Pick trigger price on ${symbol} chart`}
+              title={
+                chartTradeContext
+                  ? `Click any price on ${effectiveLabel} chart to place Limit, Stop, or OCO (or Right-Click / Shift+Click anytime)`
+                  : `Click any price on ${symbol} chart to set automated TP/SL exit order (or Shift+Click anytime)`
+              }
+              aria-label={`Place stop or limit on ${effectiveLabel} chart`}
               className={`h-5 px-1.5 rounded-[3px] font-mono-num text-compact font-semibold inline-flex items-center whitespace-nowrap transition-colors ${
                 pickMode
                   ? isPaper
@@ -2464,7 +2486,7 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
                     : 'text-[#C9A255]/85 hover:text-[#C9A255] hover:bg-[#C9A255]/[0.12]'
               }`}
             >
-              {pickMode ? 'Cancel' : 'TP/SL'}
+              {pickMode ? 'Cancel' : chartTradeContext ? (isUltraCompactTile ? '+ Ord' : '+ Order') : 'TP/SL'}
             </button>
           )}
 
@@ -2479,7 +2501,17 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
                 : 'text-[#7E8591] hover:text-[#E8EAEE] hover:bg-white/[0.08]'
             }`}
           >
-            {isMaximized ? 'Grid' : 'Expand'}
+            {isUltraCompactTile ? (
+              isMaximized ? (
+                <Minimize2 className="w-3 h-3" aria-hidden="true" />
+              ) : (
+                <Maximize2 className="w-3 h-3" aria-hidden="true" />
+              )
+            ) : isMaximized ? (
+              'Grid'
+            ) : (
+              'Expand'
+            )}
           </button>
         </div>
       </div>
@@ -2487,6 +2519,21 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
       {/* Chart Canvas Surface */}
       <div className={`relative flex-1 min-h-0 w-full overscroll-x-none [contain:layout_style_paint] ${pickMode ? 'cursor-crosshair' : ''}`}>
         <div ref={containerRef} className="absolute inset-0 overscroll-x-none touch-pan-y" />
+
+        {chartTradeContext && (
+          <ChartOrderOverlay
+            chartRef={chartRef}
+            chartReadyNonce={chartReadyNonce}
+            getPriceSeries={getActivePriceSeries}
+            containerRef={containerRef}
+            barsLength={sanitizedBars.length}
+            liveSpotSubCents={liveSpotSubCents}
+            isPaper={isPaper}
+            pickMode={pickMode}
+            onPickModeChange={setPickMode}
+            context={chartTradeContext}
+          />
+        )}
 
         {/* Pick-on-chart active banner */}
         {pickMode && (
@@ -2497,7 +2544,9 @@ const MultiChartTileInner: React.FC<MultiChartTileProps> = ({
                 : 'bg-[#181A1E]/95 border-[#C9A255]/50 text-[#E8CE96]'
             }`}
           >
-            Click any price level on {symbol} to set automated TP/SL exit · Esc to cancel
+            {chartTradeContext
+              ? `Click any price level on ${effectiveLabel} to set Stop, Limit, or OCO · Esc to cancel`
+              : `Click any price level on ${symbol} to set automated TP/SL exit · Esc to cancel`}
           </div>
         )}
 
@@ -2589,7 +2638,8 @@ export const MultiChartTile = React.memo(MultiChartTileInner, (prev, next) => {
     prev.onChangeSymbol === next.onChangeSymbol &&
     prev.onLinkToChain === next.onLinkToChain &&
     prev.onPickChartTrigger === next.onPickChartTrigger &&
-    prev.onToggleMaximize === next.onToggleMaximize
+    prev.onToggleMaximize === next.onToggleMaximize &&
+    prev.chartTradeContext === next.chartTradeContext
   );
 });
 MultiChartTile.displayName = 'MultiChartTile';

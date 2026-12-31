@@ -282,6 +282,8 @@ function buildDefaultToolDefinitions(): McpToolDefinition[] {
           expiration_dates: { type: 'array', items: { type: 'string' } },
           type: { type: 'string', enum: ['call', 'put'] },
           option_type: { type: 'string', enum: ['call', 'put'] },
+          ids: { type: 'string' },
+          option_ids: { type: 'array', items: { type: 'string' } },
           instrument_ids: { type: 'array', items: { type: 'string' } },
           state: { type: 'string' },
         },
@@ -2180,10 +2182,82 @@ export class FakeRobinhoodMcpServer {
       mhRaw === 'extended_hours' || mhRaw === 'all_day_hours' ? mhRaw : 'regular_hours';
     const refId = asString(args['ref_id']) ?? `sim-eq-ref-${++this.state.orderSeq}`;
 
+    const parseOptionalDecimalSubCents = (
+      val: unknown,
+      fieldName: string,
+    ): { ok: true; value: number | null } | { ok: false; error: string; message: string } => {
+      if (val === undefined || val === null || String(val).trim() === '') {
+        return { ok: true, value: null };
+      }
+      try {
+        const parsed = parseDecimalToSubCents(String(val)) as number;
+        if (!Number.isInteger(parsed) || parsed <= 0) {
+          return {
+            ok: false,
+            error: 'INVALID_PRICE',
+            message: `${fieldName} must be a positive decimal.`,
+          };
+        }
+        return { ok: true, value: parsed };
+      } catch {
+        return {
+          ok: false,
+          error: 'INVALID_PRICE',
+          message: `Invalid ${fieldName}: ${String(val)}`,
+        };
+      }
+    };
+
+    const parsedLimit = parseOptionalDecimalSubCents(args['price'], 'price');
+    if (!parsedLimit.ok) {
+      return { isError: true, payload: { error: parsedLimit.error, message: parsedLimit.message } };
+    }
+    const parsedStop = parseOptionalDecimalSubCents(args['stop_price'], 'stop_price');
+    if (!parsedStop.ok) {
+      return { isError: true, payload: { error: parsedStop.error, message: parsedStop.message } };
+    }
+    const limitPriceSubCents = parsedLimit.value;
+    const stopPriceSubCents = parsedStop.value;
+
+    const rawQty = Number(args['quantity'] ?? 0);
+    const rawDollar = Number(args['dollar_amount'] ?? 0);
+    const notionalCents = rawDollar > 0 ? Math.round(rawDollar * 100) : null;
+
     const existingId = this.state.equityOrdersByRefId.get(refId);
     if (existingId) {
       const existing = this.state.equityOrders.get(existingId);
       if (existing) {
+        const qtyMatches =
+          notionalCents !== null
+            ? existing.notionalCents === notionalCents
+            : existing.notionalCents === null &&
+              Number.isFinite(rawQty) &&
+              Math.abs(Number(rawQty.toFixed(6)) - existing.quantity) <= 1e-6;
+        const priceMatches =
+          orderType === 'market' || orderType === 'stop'
+            ? true
+            : existing.limitPriceSubCents === limitPriceSubCents;
+        const stopMatches =
+          orderType === 'stop' || orderType === 'stop_limit'
+            ? existing.stopPriceSubCents === stopPriceSubCents
+            : true;
+        const samePayload =
+          existing.accountNumber === accountNumber &&
+          existing.symbol === symbol &&
+          existing.side === side &&
+          existing.orderType === orderType &&
+          qtyMatches &&
+          priceMatches &&
+          stopMatches;
+        if (!samePayload) {
+          return {
+            isError: true,
+            payload: {
+              error: 'DUPLICATE_REF_ID_CONFLICT',
+              message: `ref_id ${refId} was already used for a different equity order payload`,
+            },
+          };
+        }
         return { isError: false, payload: { order: this.serializeEquityOrder(existing) } };
       }
     }
@@ -2214,18 +2288,6 @@ export class FakeRobinhoodMcpServer {
       this.state.equityQuotes.set(symbol, q);
     }
 
-    const limitPriceSubCents =
-      args['price'] !== undefined && args['price'] !== null && String(args['price']).trim() !== ''
-        ? parseDecimalToSubCents(String(args['price']))
-        : null;
-    const stopPriceSubCents =
-      args['stop_price'] !== undefined && args['stop_price'] !== null && String(args['stop_price']).trim() !== ''
-        ? parseDecimalToSubCents(String(args['stop_price']))
-        : null;
-
-    const rawQty = Number(args['quantity'] ?? 0);
-    const rawDollar = Number(args['dollar_amount'] ?? 0);
-    const notionalCents = rawDollar > 0 ? Math.round(rawDollar * 100) : null;
     const refPriceSub =
       limitPriceSubCents && limitPriceSubCents > 0
         ? limitPriceSubCents
@@ -2344,37 +2406,178 @@ export class FakeRobinhoodMcpServer {
 
   private toolCancelEquityOrder(args: Record<string, unknown>): { isError: boolean; payload: unknown } {
     const orderId = asString(args['order_id']) ?? asString(args['id']) ?? '';
+    const accountNumber = asString(args['account_number']);
+    if (!orderId) {
+      return { isError: true, payload: { error: 'INVALID_PARAMS', message: 'order_id is required' } };
+    }
     const ord = this.state.equityOrders.get(orderId);
     if (!ord) {
       return { isError: true, payload: { error: 'ORDER_NOT_FOUND', message: `Equity order not found: ${orderId}` } };
     }
-    if (isWorkingOrderState(ord.state)) {
-      ord.canceledQuantity = ord.remainingQuantity;
-      ord.remainingQuantity = 0;
-      ord.state = 'cancelled';
-      ord.isReplaceable = false;
-      ord.updatedAtMs = this.state.nowMs;
+    if (accountNumber && ord.accountNumber !== accountNumber) {
+      return {
+        isError: true,
+        payload: {
+          error: 'ACCOUNT_MISMATCH',
+          message: `Equity order ${orderId} does not belong to account ${accountNumber}`,
+        },
+      };
     }
+    const owningAcct = this.state.accounts.get(ord.accountNumber);
+    if (owningAcct && !owningAcct.agenticAllowed) {
+      return {
+        isError: true,
+        payload: {
+          error: 'ACCOUNT_NOT_AGENTIC',
+          message: `Account ${ord.accountNumber} is read-only and cannot cancel equity orders`,
+        },
+      };
+    }
+    if (!isWorkingOrderState(ord.state)) {
+      return {
+        isError: true,
+        payload: {
+          error: 'ORDER_NOT_CANCELLABLE',
+          message: `Equity order ${orderId} is already in terminal state "${ord.state}"`,
+          state: ord.state,
+        },
+      };
+    }
+    ord.canceledQuantity = ord.remainingQuantity;
+    ord.remainingQuantity = 0;
+    ord.state = 'cancelled';
+    ord.isReplaceable = false;
+    ord.updatedAtMs = this.state.nowMs;
     return { isError: false, payload: { order: this.serializeEquityOrder(ord) } };
   }
 
   private toolReplaceEquityOrder(args: Record<string, unknown>): { isError: boolean; payload: unknown } {
     const orderId = asString(args['order_id']) ?? asString(args['id']) ?? '';
+    const accountNumber = asString(args['account_number']);
+    if (!orderId) {
+      return { isError: true, payload: { error: 'INVALID_PARAMS', message: 'order_id is required' } };
+    }
     const ord = this.state.equityOrders.get(orderId);
     if (!ord) {
       return { isError: true, payload: { error: 'ORDER_NOT_FOUND', message: `Equity order not found: ${orderId}` } };
     }
+    if (accountNumber && ord.accountNumber !== accountNumber) {
+      return {
+        isError: true,
+        payload: {
+          error: 'ACCOUNT_MISMATCH',
+          message: `Equity order ${orderId} does not belong to account ${accountNumber}`,
+        },
+      };
+    }
+    const owningAcct = this.state.accounts.get(ord.accountNumber);
+    if (owningAcct && !owningAcct.agenticAllowed) {
+      return {
+        isError: true,
+        payload: {
+          error: 'ACCOUNT_NOT_AGENTIC',
+          message: `Account ${ord.accountNumber} is read-only and cannot replace equity orders`,
+        },
+      };
+    }
     if (!isWorkingOrderState(ord.state)) {
       return { isError: true, payload: { error: 'ORDER_NOT_OPEN', message: `Cannot replace order in state ${ord.state}` } };
     }
-    const newLimit = parseDecimalToSubCents(String(args['price'] ?? '0'));
-    if (newLimit <= 0) {
+
+    let newLimit: number;
+    try {
+      if (args['price'] === undefined || args['price'] === null || String(args['price']).trim() === '') {
+        throw new Error('missing price');
+      }
+      newLimit = parseDecimalToSubCents(String(args['price'])) as number;
+    } catch {
+      return { isError: true, payload: { error: 'INVALID_PRICE', message: 'Replacement price must be a valid positive decimal.' } };
+    }
+    if (!Number.isInteger(newLimit) || newLimit <= 0) {
       return { isError: true, payload: { error: 'INVALID_PRICE', message: 'Replacement price must be > 0.' } };
     }
-    ord.limitPriceSubCents = newLimit;
-    if (args['stop_price'] !== undefined && String(args['stop_price']).trim() !== '') {
-      ord.stopPriceSubCents = parseDecimalToSubCents(String(args['stop_price']));
+
+    let newStop: number | null = null;
+    if (args['stop_price'] !== undefined && args['stop_price'] !== null && String(args['stop_price']).trim() !== '') {
+      try {
+        const parsedStop = parseDecimalToSubCents(String(args['stop_price'])) as number;
+        if (!Number.isInteger(parsedStop) || parsedStop <= 0) {
+          return { isError: true, payload: { error: 'INVALID_PRICE', message: 'Replacement stop_price must be > 0.' } };
+        }
+        newStop = parsedStop;
+      } catch {
+        return { isError: true, payload: { error: 'INVALID_PRICE', message: `Invalid stop_price: ${String(args['stop_price'])}` } };
+      }
     }
+
+    let newQty = ord.quantity;
+    let newRemaining = ord.remainingQuantity;
+    if (args['quantity'] !== undefined && args['quantity'] !== null && String(args['quantity']).trim() !== '') {
+      const parsedQty = Number(args['quantity']);
+      if (!Number.isFinite(parsedQty) || parsedQty <= 0) {
+        return { isError: true, payload: { error: 'INVALID_QUANTITY', message: 'Replacement quantity must be positive.' } };
+      }
+      newQty = Number(parsedQty.toFixed(6));
+      if (newQty <= ord.processedQuantity) {
+        return {
+          isError: true,
+          payload: {
+            error: 'INVALID_QUANTITY',
+            message: `Replacement quantity (${newQty}) must exceed already processed quantity (${ord.processedQuantity}).`,
+          },
+        };
+      }
+      newRemaining = Number((newQty - ord.processedQuantity).toFixed(6));
+    }
+
+    let newTif = ord.timeInForce;
+    if (args['time_in_force'] !== undefined && args['time_in_force'] !== null && String(args['time_in_force']).trim() !== '') {
+      const tifRaw = String(args['time_in_force']).trim().toLowerCase();
+      if (tifRaw !== 'gfd' && tifRaw !== 'gtc') {
+        return { isError: true, payload: { error: 'INVALID_PARAMS', message: `Invalid time_in_force: ${tifRaw}` } };
+      }
+      newTif = tifRaw;
+    }
+
+    if (ord.side === 'sell') {
+      const pos = this.state.equityPositions.find(
+        (p) => p.accountNumber === ord.accountNumber && p.symbol === ord.symbol,
+      );
+      const heldForOtherSells = Math.max(
+        0,
+        Number((this.computeWorkingEquitySellQty(ord.accountNumber, ord.symbol) - ord.remainingQuantity).toFixed(6)),
+      );
+      const heldForCollateral = pos?.sharesHeldForOptionsCollateral ?? 0;
+      const available = pos ? Math.max(0, Number((pos.quantity - heldForOtherSells - heldForCollateral).toFixed(6))) : 0;
+      if (newRemaining > available + 1e-6) {
+        return {
+          isError: true,
+          payload: {
+            error: 'INSUFFICIENT_SHARES',
+            message: `Insufficient available ${ord.symbol} shares for replacement (${available} available).`,
+          },
+        };
+      }
+    } else if (owningAcct) {
+      const estCostCents = Math.round((newLimit * newRemaining) / 100);
+      if (estCostCents > owningAcct.buyingPowerCents) {
+        return {
+          isError: true,
+          payload: {
+            error: 'INSUFFICIENT_BUYING_POWER',
+            message: `Replacement notional ($${(estCostCents / 100).toFixed(2)}) exceeds buying power ($${(owningAcct.buyingPowerCents / 100).toFixed(2)}).`,
+          },
+        };
+      }
+    }
+
+    ord.limitPriceSubCents = newLimit;
+    if (newStop !== null) {
+      ord.stopPriceSubCents = newStop;
+    }
+    ord.quantity = newQty;
+    ord.remainingQuantity = newRemaining;
+    ord.timeInForce = newTif;
     ord.updatedAtMs = this.state.nowMs;
 
     const q = this.state.equityQuotes.get(ord.symbol);
@@ -2385,9 +2588,14 @@ export class FakeRobinhoodMcpServer {
       if (fillsNow) {
         const fillPrice = ord.side === 'buy' ? Math.min(newLimit, q.askSubCents) : Math.max(newLimit, q.bidSubCents);
         const fillQty = ord.remainingQuantity;
+        const prevFilled = ord.processedQuantity;
+        const prevAvg = ord.averageFillPriceSubCents ?? fillPrice;
         ord.processedQuantity = ord.quantity;
         ord.remainingQuantity = 0;
-        ord.averageFillPriceSubCents = fillPrice;
+        ord.averageFillPriceSubCents =
+          prevFilled > 0
+            ? Math.round((prevFilled * prevAvg + fillQty * fillPrice) / ord.quantity)
+            : fillPrice;
         ord.state = 'filled';
         ord.isReplaceable = false;
         this.applyEquityFill(ord, fillQty, fillPrice);
@@ -2400,11 +2608,10 @@ export class FakeRobinhoodMcpServer {
     let total = 0;
     for (const ord of this.state.orders.values()) {
       if (ord.accountNumber !== accountNumber || !isWorkingOrderState(ord.state)) continue;
-      if (ord.legs.length !== 1) continue;
-      const leg = ord.legs[0];
-      if (!leg) continue;
-      if (leg.optionId === optionId && leg.positionEffect === 'close' && leg.side === side) {
-        total += ord.remainingQuantity;
+      for (const leg of ord.legs) {
+        if (leg.optionId === optionId && leg.positionEffect === 'close' && leg.side === side) {
+          total += ord.remainingQuantity * leg.ratioQuantity;
+        }
       }
     }
     return total;
@@ -2620,8 +2827,22 @@ export class FakeRobinhoodMcpServer {
     const expList = asStringArray(args['expiration_dates']);
     const expSet = new Set<string>([...(expSingle ? [expSingle] : []), ...(expList ?? [])]);
     const optionType = asString(args['type']) ?? asString(args['option_type']);
-    const instrumentIds = asStringArray(args['instrument_ids']);
-    const idSet = instrumentIds ? new Set(instrumentIds) : null;
+    const parseCsvOrArray = (val: unknown): string[] | null => {
+      const arr = asStringArray(val);
+      if (arr && arr.length > 0) return arr;
+      const csv = asString(val);
+      if (!csv) return null;
+      const parts = csv
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      return parts.length > 0 ? parts : null;
+    };
+    const requestedIds =
+      parseCsvOrArray(args['ids']) ??
+      parseCsvOrArray(args['option_ids']) ??
+      parseCsvOrArray(args['instrument_ids']);
+    const idSet = requestedIds ? new Set(requestedIds) : null;
     const stateFilter = asString(args['state']);
 
     const results = Array.from(this.state.instruments.values())
@@ -3689,12 +3910,14 @@ export class FakeRobinhoodMcpServer {
           collateralHeldQty: 0,
           pendingExerciseQty: 0,
         });
-      } else {
+      } else if (existing.type === 'long') {
         const newQty = existing.quantity + qty;
         existing.averageCostPerShareSubCents = Math.round(
           (existing.quantity * existing.averageCostPerShareSubCents + qty * fillPriceSubCents) / newQty,
         );
         existing.quantity = newQty;
+      } else {
+        return;
       }
       account.cashCents -= notionalCents;
       account.buyingPowerCents -= notionalCents;
@@ -3740,12 +3963,14 @@ export class FakeRobinhoodMcpServer {
           collateralHeldQty: 0,
           pendingExerciseQty: 0,
         });
-      } else {
+      } else if (existing.type === 'short') {
         const newQty = existing.quantity + qty;
         existing.averageCostPerShareSubCents = Math.round(
           (existing.quantity * existing.averageCostPerShareSubCents + qty * fillPriceSubCents) / newQty,
         );
         existing.quantity = newQty;
+      } else {
+        return;
       }
       const collateralCents = computeEstimatedShortCollateralCents({
         optionType: instrument.optionType,
@@ -4143,17 +4368,52 @@ export class FakeRobinhoodMcpServer {
         };
       }
 
+      const key = positionKey(account.accountNumber, instrument.optionId);
+      const pos = this.state.optionPositions.get(key);
       if (leg.positionEffect === 'close') {
-        const key = positionKey(account.accountNumber, instrument.optionId);
-        const pos = this.state.optionPositions.get(key);
         const requiredType = leg.side === 'sell' ? 'long' : 'short';
         const neededQty = quantity * leg.ratioQuantity;
-        if (!pos || pos.type !== requiredType || pos.quantity < neededQty) {
+        if (!pos || pos.type !== requiredType) {
           return {
             isError: true,
             payload: {
               error: 'INSUFFICIENT_POSITION',
               message: `Insufficient ${requiredType} position to close ${neededQty}x ${instrument.optionId}`,
+            },
+          };
+        }
+        const workingCloseQty = this.computeWorkingCloseQty(
+          account.accountNumber,
+          instrument.optionId,
+          leg.side,
+        );
+        const available =
+          pos.quantity - workingCloseQty - pos.collateralHeldQty - pos.pendingExerciseQty;
+        if (neededQty > available) {
+          return {
+            isError: true,
+            payload: {
+              error: 'INSUFFICIENT_POSITION',
+              message: `Requested close qty ${neededQty} exceeds available qty ${available} (held=${pos.quantity}, working=${workingCloseQty})`,
+            },
+          };
+        }
+      } else if (pos) {
+        if (leg.side === 'buy' && pos.type === 'short') {
+          return {
+            isError: true,
+            payload: {
+              error: 'CONFLICTING_POSITION_DIRECTION',
+              message: `Cannot BTO ${instrument.optionId} while holding a short position; use BTC to close`,
+            },
+          };
+        }
+        if (leg.side === 'sell' && pos.type === 'long') {
+          return {
+            isError: true,
+            payload: {
+              error: 'CONFLICTING_POSITION_DIRECTION',
+              message: `Cannot STO ${instrument.optionId} while holding a long position; use STC to close`,
             },
           };
         }
@@ -4164,6 +4424,20 @@ export class FakeRobinhoodMcpServer {
         instrument,
         quote: this.state.quotes.get(instrument.optionId),
       });
+    }
+
+    const firstInst = resolvedLegs[0]!.instrument;
+    if (!isValidTickPrice(limitPriceSubCents, firstInst.minTicks)) {
+      const below = (firstInst.minTicks.belowTickSubCents / SUBCENTS_PER_DOLLAR).toFixed(2);
+      const above = (firstInst.minTicks.aboveTickSubCents / SUBCENTS_PER_DOLLAR).toFixed(2);
+      const cutoff = (firstInst.minTicks.cutoffPriceSubCents / SUBCENTS_PER_DOLLAR).toFixed(2);
+      return {
+        isError: true,
+        payload: {
+          error: 'INVALID_TICK_INCREMENT',
+          message: `Price $${(limitPriceSubCents / SUBCENTS_PER_DOLLAR).toFixed(2)} violates min_ticks (below $${cutoff}: $${below}, >= $${cutoff}: $${above}) for ${firstInst.symbol}`,
+        },
+      };
     }
 
     // 3. Determine immediate fill vs working order based on natural combo market

@@ -122,6 +122,7 @@ export interface TosActiveTraderCellProps {
   onCancelEquityOrder?: (brokerOrderId: string) => Promise<void>;
   onFlattenEquityPosition?: (pos: EquityPosition, maxQuantity?: number) => Promise<boolean | void>;
   onCreatePriceTrigger?: (req: CreatePriceTriggerRequest) => Promise<void>;
+  onCancelPriceTrigger?: (triggerId: string, cancelGroup?: boolean) => Promise<void>;
   onLinkSymbol?: (symbol: string) => void;
   linkGroup?: number;
   onCycleLinkGroup?: () => void;
@@ -216,6 +217,29 @@ function formatCompactTelemetryDollars(cents: number, signed = false): string {
   return formatCompactDollars(cents, signed);
 }
 
+export function buildTosFlattenButtonKey(params: {
+  mode: 'option' | 'equity';
+  accountNumber: string;
+  optionId?: string | null;
+  equitySymbol?: string | null;
+  positionType?: 'long' | 'short' | null;
+  quantity?: number | null;
+  safetyMode: ExecutionSafetyMode;
+}): string {
+  const target =
+    params.mode === 'equity'
+      ? `${(params.equitySymbol ?? '').trim().toUpperCase()}:long:${params.quantity ?? 0}`
+      : `${params.optionId ?? ''}:${params.positionType ?? 'none'}:${params.quantity ?? 0}`;
+  return `flatten:${params.accountNumber}:${params.mode}:${target}:${params.safetyMode}`;
+}
+
+export function isOvernightStaleStopTriggerBlocked(
+  quote: Pick<OptionContractQuote, 'overnightStaleRth'> | null | undefined,
+  position: Pick<OptionPosition, 'overnightStaleRth'> | null | undefined,
+): boolean {
+  return Boolean(quote?.overnightStaleRth || position?.overnightStaleRth);
+}
+
 export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.memo(
   ({
     slotId,
@@ -248,6 +272,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
     onCancelEquityOrder,
     onFlattenEquityPosition,
     onCreatePriceTrigger,
+    onCancelPriceTrigger,
     onLinkSymbol,
     linkGroup = 0,
     onCycleLinkGroup,
@@ -482,6 +507,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       setPendingConfirm(null);
     }, [
       quote?.optionId,
+      quote?.overnightStaleRth,
       equitySymbol,
       mode,
       safetyMode,
@@ -492,6 +518,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       position?.positionType,
       position?.quantity,
       position?.availableQty,
+      position?.overnightStaleRth,
       equityPosition?.symbol,
       equityPosition?.accountNumber,
       equityPosition?.quantity,
@@ -1730,6 +1757,8 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         checkLiveOrderGates,
         equityPriceSubCents,
         equityPosition,
+        equityBestAsk,
+        equityBestBid,
         stageOrSendEquityOrder,
         template,
         allowMarketOrders,
@@ -1784,9 +1813,13 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       busyRef.current = true;
       setBusy(true);
       try {
+        const cancelTrigger =
+          onCancelPriceTrigger ??
+          ((triggerId: string, cancelGroup?: boolean) =>
+            cockpitApi.cancelPriceTrigger(triggerId, cancelGroup));
         const results = await Promise.allSettled([
           ...contractWorkingOrders.map((order) => onCancelOrder(order.brokerOrderId)),
-          ...armedOptionTriggers.map((t) => cockpitApi.cancelPriceTrigger(t.id, false)),
+          ...armedOptionTriggers.map((t) => cancelTrigger(t.id, false)),
         ]);
         const okCount = results.filter((r) => r.status === 'fulfilled').length;
         const failCount = results.length - okCount;
@@ -1810,6 +1843,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       contractWorkingOrders,
       armedOptionTriggers,
       onCancelOrder,
+      onCancelPriceTrigger,
     ]);
 
     const handleCancelSingleOrder = useCallback(
@@ -1869,7 +1903,11 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         busyRef.current = true;
         setBusy(true);
         try {
-          await cockpitApi.cancelPriceTrigger(triggerId, false);
+          if (onCancelPriceTrigger) {
+            await onCancelPriceTrigger(triggerId, false);
+          } else {
+            await cockpitApi.cancelPriceTrigger(triggerId, false);
+          }
           flashStatus('ok', 'Trigger disarmed');
         } catch {
           flashStatus('error', 'Failed to disarm trigger');
@@ -1878,7 +1916,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           setBusy(false);
         }
       },
-      [isAccountTradable, flashStatus],
+      [isAccountTradable, onCancelPriceTrigger, flashStatus],
     );
 
     const executeFlattenNow = useCallback(
@@ -1981,6 +2019,10 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
           const gateErr = checkLiveOrderGates();
           if (gateErr) {
             flashStatus('warn', gateErr);
+            return;
+          }
+          if (isOvernightStaleStopTriggerBlocked(quote, position)) {
+            flashStatus('warn', 'Stale RTH quote — stop trigger blocked awaiting live 24/5 mark');
             return;
           }
           const condition = position.positionType === 'long' ? 'LTE' : 'GTE';
@@ -2132,6 +2174,10 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
         }
         await executeFlattenNow(position);
       } else if (item.kind === 'TRIGGER' && onCreatePriceTrigger) {
+        if (isOvernightStaleStopTriggerBlocked(quote, position)) {
+          flashStatus('warn', 'Stale RTH quote — stop trigger blocked awaiting live 24/5 mark');
+          return;
+        }
         if (
           item.request.accountNumber !== activeAccountNumber ||
           item.request.optionId !== quote?.optionId ||
@@ -2165,7 +2211,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       equityPosition,
       executeEquityIntentNow,
       onFlattenEquityPosition,
-      quote?.optionId,
+      quote,
       position,
       executeIntentNow,
       executeFlattenNow,
@@ -2550,6 +2596,15 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
               }
             </button>
             <HoldConfirmButton
+              key={buildTosFlattenButtonKey({
+                mode,
+                accountNumber: activeAccountNumber,
+                optionId: quote?.optionId ?? position?.optionId ?? '',
+                equitySymbol,
+                positionType: mode === 'option' ? position?.positionType : 'long',
+                quantity: mode === 'option' ? position?.quantity : equityPosition?.quantity,
+                safetyMode,
+              })}
               mode={safetyMode}
               tone="amber"
               size="xs"
@@ -3931,6 +3986,7 @@ export const TosActiveTraderCell: React.FC<TosActiveTraderCellProps> = React.mem
       prev.onCancelEquityOrder !== next.onCancelEquityOrder ||
       prev.onFlattenEquityPosition !== next.onFlattenEquityPosition ||
       prev.onCreatePriceTrigger !== next.onCreatePriceTrigger ||
+      prev.onCancelPriceTrigger !== next.onCancelPriceTrigger ||
       prev.onLinkSymbol !== next.onLinkSymbol
     ) {
       return false;

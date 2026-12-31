@@ -3,6 +3,7 @@ import {
   getUsEquityRegularSessionWindowMs,
   resolveIndexQuoteSymbol,
   SUBCENTS_PER_DOLLAR,
+  type BrokerOrder,
   type CockpitSnapshot,
   type CreatePriceTriggerRequest,
   type EquityOrderIntentInput,
@@ -34,9 +35,10 @@ import {
   normalizeTimeframeId,
   type NormalizedChartInterval,
 } from '../lib/chartTimeframes';
-import { isUsEquityExtendedSessionOpen, sanitizeTickerSymbol } from '../lib/chartUtils';
+import { CASH_INDEX_SYMBOLS, isUsEquityExtendedSessionOpen, sanitizeTickerSymbol } from '../lib/chartUtils';
 import { formatPct } from '../utils/format';
 import { TickerLogo } from './TickerLogo';
+import type { ChartTradeContext } from './ChartOrderOverlay';
 import { TosActiveTraderCell, type TosTapePrint } from './TosActiveTraderCell';
 import { TosChartTile, type TosTimeframeId } from './TosChartTile';
 import { TosLeftRail } from './TosLeftRail';
@@ -56,12 +58,25 @@ export interface TosWorkspaceProps {
   onPersistPreference?: (patch: Record<string, unknown>) => void;
   onSelectSymbol: (symbol: string) => void;
   onSubmitOrder: (refId: string, intent: SingleLegOrderIntent) => Promise<boolean>;
+  onWalkOrder?: (
+    order: BrokerOrder,
+    newLimitPriceSubCents: number,
+    ackCollarOverride?: boolean,
+  ) => Promise<void>;
   onCancelOrder: (brokerOrderId: string) => Promise<void>;
   onFlattenPosition: (pos: OptionPosition) => Promise<boolean | void>;
   onSubmitEquityOrder?: (refId: string, intent: EquityOrderIntentInput) => Promise<boolean>;
+  onWalkEquityOrder?: (
+    brokerOrderId: string,
+    newLimitPriceSubCents: number,
+    ackCollarOverride?: boolean,
+  ) => Promise<void>;
   onCancelEquityOrder?: (brokerOrderId: string) => Promise<void>;
   onFlattenEquityPosition?: (pos: EquityPosition, maxQuantity?: number) => Promise<boolean | void>;
   onCreatePriceTrigger: (req: CreatePriceTriggerRequest) => Promise<void>;
+  onMovePriceTrigger?: (triggerId: string, newTargetSubCents: number) => Promise<void>;
+  onCancelPriceTrigger?: (triggerId: string, cancelGroup?: boolean) => Promise<void>;
+  onToggleTradingMode?: (mode: 'READ_ONLY' | 'LIVE') => Promise<void>;
   onVisibleOptionIdsChange?: (optionIds: string[]) => void;
   timeframeRequest?: { timeframeId: TosTimeframeId; seq: number } | null;
   onConsumeTimeframeRequest?: () => void;
@@ -117,18 +132,6 @@ const MAX_TAPE_TRACKED_KEYS = 64;
 
 const QUICK_TICKER_SYMBOLS = ['SPY', 'QQQ', 'IWM', 'NVDA', 'TSLA', 'AAPL', 'SPX'] as const;
 const DEFAULT_TAPE_SYMBOLS = ['SPY', 'QQQ', 'NVDA'];
-
-const CASH_INDEX_SYMBOLS: ReadonlySet<string> = new Set([
-  'SPX',
-  'XSP',
-  'NDX',
-  'RUT',
-  'VIX',
-  'DJX',
-  'OEX',
-  'XEO',
-  'MRUT',
-]);
 
 const VALID_BOUNDS: ReadonlySet<ChartBounds> = new Set(['regular', 'extended', '24_5']);
 const VALID_POD_COUNTS: ReadonlySet<PodCount> = new Set([1, 2, 4, 6]);
@@ -473,12 +476,17 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
     onPersistPreference,
     onSelectSymbol,
     onSubmitOrder,
+    onWalkOrder,
     onCancelOrder,
     onFlattenPosition,
     onSubmitEquityOrder,
+    onWalkEquityOrder,
     onCancelEquityOrder,
     onFlattenEquityPosition,
     onCreatePriceTrigger,
+    onMovePriceTrigger,
+    onCancelPriceTrigger,
+    onToggleTradingMode,
     onVisibleOptionIdsChange,
     timeframeRequest,
     onConsumeTimeframeRequest,
@@ -2794,6 +2802,102 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
 
     const linkedMeta = focusedMeta;
 
+    const activeAccountNumber = snapshot?.activeAccountNumber ?? null;
+    const isAccountTradable = Boolean(
+      snapshot?.accounts.find((a) => a.accountNumber === activeAccountNumber)?.agenticAllowed,
+    );
+
+    const podTradeContexts = useMemo<Array<ChartTradeContext | null>>(() => {
+      const activeAcct = snapshot?.activeAccountNumber ?? null;
+      const eqPositions = snapshot?.equityPositions ?? [];
+      const optPositions = (snapshot?.optionPositions ?? []).filter(
+        (p) => !activeAcct || p.accountNumber === activeAcct,
+      );
+      const optOrders = (snapshot?.brokerOrders ?? []).filter(
+        (o) => !activeAcct || o.accountNumber === activeAcct,
+      );
+      const eqOrders = (snapshot?.equityOrders ?? []).filter(
+        (o) => !activeAcct || o.accountNumber === activeAcct,
+      );
+      const triggers = (snapshot?.priceTriggers ?? []).filter(
+        (t) => !activeAcct || t.accountNumber === activeAcct,
+      );
+
+      return pods.map((pod, idx) => {
+        const podSym = normalizeSymbol(pod.symbol) || linkedSymbol;
+        const resolved = resolvedPods[idx];
+        const podEqPos =
+          eqPositions.find(
+            (p) =>
+              normalizeSymbol(p.symbol) === podSym &&
+              (!activeAcct || p.accountNumber === activeAcct),
+          ) ?? null;
+        const podOptPos =
+          resolved?.position ??
+          optPositions.find(
+            (p) =>
+              normalizeSymbol(p.symbol) === podSym &&
+              p.tradable &&
+              p.quantity > 0 &&
+              (!activeAcct || p.accountNumber === activeAcct),
+          ) ??
+          null;
+        return {
+          chartKind: 'underlying',
+          symbol: podSym,
+          accountNumber: activeAcct,
+          isAccountTradable,
+          safetyMode,
+          isLiveMode,
+          isFrozenQuotes,
+          equityMarketSession: snapshot?.equityMarketSession ?? null,
+          preferredTarget: pod.mode === 'option' && podOptPos ? 'option' : 'equity',
+          equityPosition: podEqPos,
+          optionPosition: podOptPos,
+          allOptionPositions: optPositions,
+          optionQuote: resolved?.quote ?? null,
+          workingOptionOrders: optOrders,
+          workingEquityOrders: eqOrders,
+          priceTriggers: triggers,
+          onSubmitOrder,
+          onWalkOrder,
+          onCancelOrder,
+          onSubmitEquityOrder,
+          onWalkEquityOrder,
+          onCancelEquityOrder,
+          onCreatePriceTrigger,
+          onMovePriceTrigger,
+          onCancelPriceTrigger,
+          onToggleTradingMode,
+        };
+      });
+    }, [
+      pods,
+      linkedSymbol,
+      resolvedPods,
+      snapshot?.activeAccountNumber,
+      snapshot?.equityMarketSession,
+      snapshot?.equityPositions,
+      snapshot?.optionPositions,
+      snapshot?.brokerOrders,
+      snapshot?.equityOrders,
+      snapshot?.priceTriggers,
+      isAccountTradable,
+      safetyMode,
+      isLiveMode,
+      isFrozenQuotes,
+      onSubmitOrder,
+      onWalkOrder,
+      onCancelOrder,
+      onSubmitEquityOrder,
+      onWalkEquityOrder,
+      onCancelEquityOrder,
+      onCreatePriceTrigger,
+      onMovePriceTrigger,
+      onCancelPriceTrigger,
+      onToggleTradingMode,
+    ]);
+
     const renderPodChart = (idx: number, isMaximized: boolean) => {
       const pod = pods[idx]!;
       const podSym = normalizeSymbol(pod.symbol) || linkedSymbol;
@@ -2839,6 +2943,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
           onChangeSymbol={podChangeSymbolHandlers[idx]!}
           onCycleLinkGroup={podCycleLinkGroupHandlers[idx]!}
           onRefresh={handleManualRefreshAll}
+          chartTradeContext={podTradeContexts[idx] ?? null}
         />
       );
     };
@@ -2896,6 +3001,7 @@ export const TosWorkspace: React.FC<TosWorkspaceProps> = React.memo(
           onCancelEquityOrder={onCancelEquityOrder}
           onFlattenEquityPosition={onFlattenEquityPosition}
           onCreatePriceTrigger={onCreatePriceTrigger}
+          onCancelPriceTrigger={onCancelPriceTrigger}
           linkGroup={pod.linkGroup}
           onCycleLinkGroup={podCycleLinkGroupHandlers[idx]!}
           onLinkSymbol={podChangeSymbolHandlers[idx]!}

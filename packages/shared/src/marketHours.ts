@@ -578,31 +578,29 @@ export function getMostRecentRegularSessionCloseMs(nowMs: number): number {
 
 /**
  * Returns true during Robinhood's 24-Hour Market session: Sun 20:00 ET through Fri 20:00 ET,
- * respecting US market holidays (closed until 20:00 ET reopen on Mon-Thu holidays, and closed
- * through the weekend until Sun 20:00 ET on Friday holidays such as Good Friday).
+ * respecting US market holidays (closed on the eve of any US market holiday from 20:00 ET since
+ * the overnight session belongs to the next calendar day's trade date, closed until 20:00 ET
+ * reopen on Mon-Thu holidays, and closed through the weekend until Sun 20:00 ET on Friday
+ * holidays such as Good Friday).
  */
 export function is24HourMarketOpen(nowMs: number): boolean {
   const et = getEasternParts(nowMs);
   const twentyHundred = 20 * 60;
   if (et.dayOfWeek === 6) return false; // Saturday
-  if (et.dayOfWeek === 0) {
-    if (et.minutesFromMidnight < twentyHundred) return false;
-    // Sunday night preceding a Monday US market holiday stays closed until Monday 20:00 ET
-    const [y, m, d] = et.dateStr.split('-').map(Number);
-    if (y && m && d) {
-      const nextDayEt = getEasternParts(Date.UTC(y, m - 1, d + 1, 17, 0, 0)).dateStr;
-      if (US_MARKET_HOLIDAYS.has(nextDayEt)) return false;
-    }
-    return true;
-  }
   if (et.dayOfWeek === 5) {
     if (US_MARKET_HOLIDAYS.has(et.dateStr)) return false; // Friday holiday stays closed until Sun 20:00 ET
     return et.minutesFromMidnight < twentyHundred; // Fri < 20:00 ET
   }
-  if (US_MARKET_HOLIDAYS.has(et.dateStr)) {
-    return et.minutesFromMidnight >= twentyHundred; // Mon-Thu holiday reopens at 20:00 ET
+  // Sun–Thu >= 20:00 ET opens the overnight session for the next calendar day (T+1).
+  // Stay closed whenever that next calendar day is a US market holiday (Sun eve of Mon holiday,
+  // or Mon–Thu eve of a Tue–Fri holiday such as Good Friday, Thanksgiving, or Christmas).
+  if (et.minutesFromMidnight >= twentyHundred) {
+    const nextDay = getNextEtDateParts(et.dateStr);
+    if (nextDay && US_MARKET_HOLIDAYS.has(nextDay.dateStr)) return false;
+    return true;
   }
-  return true; // Mon-Thu
+  if (et.dayOfWeek === 0) return false; // Sun < 20:00 ET
+  return !US_MARKET_HOLIDAYS.has(et.dateStr); // Mon-Thu < 20:00 ET
 }
 
 export interface EquityMarketSessionStatus {

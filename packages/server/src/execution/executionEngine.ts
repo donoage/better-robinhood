@@ -1551,11 +1551,13 @@ export class ExecutionEngine {
         const nowMs = this.clock.now();
         const fillPriceSubCents = Math.max(
           0,
-          brokerOrder.averageFillPriceSubCents && brokerOrder.averageFillPriceSubCents > 0
-            ? brokerOrder.averageFillPriceSubCents
-            : brokerOrder.limitPriceSubCents > 0
-              ? brokerOrder.limitPriceSubCents
-              : fallbackLimitPriceSubCents,
+          brokerOrder.isMultiLeg
+            ? fallbackLimitPriceSubCents
+            : brokerOrder.averageFillPriceSubCents && brokerOrder.averageFillPriceSubCents > 0
+              ? brokerOrder.averageFillPriceSubCents
+              : brokerOrder.limitPriceSubCents > 0
+                ? brokerOrder.limitPriceSubCents
+                : fallbackLimitPriceSubCents,
         );
         const multiplier = resolvedQuote?.multiplier ?? instHint?.multiplier ?? 100;
         const minTicks = resolvedQuote?.minTicks ?? instHint?.minTicks ?? PENNY_MIN_TICKS;
@@ -2569,6 +2571,7 @@ export class ExecutionEngine {
 
         const boundBrokerIds = this.ledger.getBoundBrokerOrderIds(order.id);
         let brokerOrders: BrokerOrder[];
+        let fetchedFullRecentList = false;
         try {
           const single = order.brokerOrderId
             ? await this.fetchSingleBrokerOrder(order.brokerOrderId, order.accountNumber, {
@@ -2584,6 +2587,7 @@ export class ExecutionEngine {
               RequestLane.URGENT_TRADING,
               { maxPages: 2 },
             );
+            fetchedFullRecentList = true;
             this.stateProvider.updateBrokerOrders(brokerOrders, order.accountNumber);
           }
         } catch {
@@ -2686,6 +2690,57 @@ export class ExecutionEngine {
             multiLegPreempted ||
             (recordedSubmitEpoch !== undefined &&
               this.getEffectiveCancelEpoch(order.optionId) !== recordedSubmitEpoch);
+
+          // Startup crash recovery safety (P1-S1): when a recovered REPLACING order's old
+          // brokerOrderId shows CANCELLED, inspect recent broker orders (open + filled) for a
+          // matching replacement brk-new before finalizing to CANCELLED and unlocking the contract.
+          const sagaForOrder = order.sagaId ? this.ledger.getSaga(order.sagaId) : null;
+          const isRecoveredReplace =
+            matchStrategy === 'broker_order_id' &&
+            nextState === 'CANCELLED' &&
+            ((typeof order.rejectReason === 'string' &&
+              order.rejectReason.includes('Recovered in-flight REPLACING')) ||
+              (sagaForOrder?.sagaType === 'REPLACE' &&
+                sagaForOrder.state !== 'COMPLETED' &&
+                !(
+                  typeof order.rejectReason === 'string' &&
+                  (order.rejectReason.includes('Recovered in-flight CANCEL_REQUESTED') ||
+                    order.rejectReason.includes('Recovered in-flight SUBMITTING'))
+                )));
+          if (isRecoveredReplace) {
+            const replaceRecovery = await this.recoverCancelledReplaceOrder({
+              current: order,
+              cancelledOldOrder: matched,
+              accountNumber: order.accountNumber,
+              saga: sagaForOrder,
+              correlationId,
+              prefetchedRecentOrders: fetchedFullRecentList ? brokerOrders : undefined,
+            });
+            if (replaceRecovery.handled) {
+              let recoveredOrder = replaceRecovery.order;
+              if (
+                preemptedByCancel &&
+                recoveredOrder &&
+                recoveredOrder.brokerOrderId &&
+                !TERMINAL_ORDER_STATES.has(recoveredOrder.state) &&
+                recoveredOrder.state !== 'NEEDS_MANUAL_INTERVENTION'
+              ) {
+                try {
+                  const cancelRes = await this.cancelOrder(recoveredOrder.brokerOrderId, {
+                    suppressStateMutated: true,
+                    enforceAccountNumber: order.accountNumber,
+                  });
+                  if (cancelRes.order) recoveredOrder = cancelRes.order;
+                } catch {
+                  // cancelOrder already routes recovery on failure
+                }
+              }
+              this.clearOrderSubmitEpochIfTerminal(recoveredOrder);
+              this.onStateMutated?.(order.accountNumber);
+              return recoveredOrder;
+            }
+          }
+
           const isOpenNextState =
             nextState === 'ACCEPTED_WORKING' ||
             nextState === 'PARTIALLY_FILLED' ||
@@ -2995,6 +3050,261 @@ export class ExecutionEngine {
   // Best-effort Deadlock Recovery after Failed/Aborted Cancel or Replace
   // -------------------------------------------------------------------------
 
+  /**
+   * Shared unbound replacement-candidate lookup & rebind for a `REPLACING` (or startup-recovered
+   * `RECONCILING` from `REPLACING`) order whose old `brokerOrderId` shows `CANCELLED`.
+   * Queries recent option orders (open + filled/closed) without restricting to open-only so an
+   * already-filled replacement `brk-new` is discovered, bound, audited with `ORDER_FILLED`, and
+   * reflected in optimistic option positions instead of falsely finalizing to `CANCELLED`.
+   */
+  private async recoverCancelledReplaceOrder(params: {
+    current: LocalOrderRecord;
+    cancelledOldOrder: BrokerOrder;
+    accountNumber: string;
+    saga: ReturnType<SqliteLedger['getSaga']>;
+    correlationId: string;
+    prefetchedRecentOrders?: BrokerOrder[];
+  }): Promise<{ handled: boolean; order: LocalOrderRecord | null }> {
+    const { current, cancelledOldOrder: bo, accountNumber, saga, correlationId } = params;
+    let recentOrders: BrokerOrder[];
+    if (params.prefetchedRecentOrders) {
+      recentOrders = params.prefetchedRecentOrders;
+    } else {
+      try {
+        recentOrders = await this.mcpClient.getOptionOrders(
+          accountNumber,
+          RequestLane.URGENT_TRADING,
+          { maxPages: 2 },
+        );
+      } catch (fetchErr) {
+        const fetchErrMsg = fetchErr instanceof Error ? fetchErr.message : String(fetchErr);
+        const manualReason = `Native replace recovery failed to verify recent orders after ${bo.brokerOrderId} cancelled: ${fetchErrMsg}`;
+        if (OrderFSM.canTransition(current.state, 'NEEDS_MANUAL_INTERVENTION')) {
+          const manual = this.ledger.updateOrder(current.id, {
+            state: 'NEEDS_MANUAL_INTERVENTION',
+            rejectReason: manualReason,
+            updatedAtMs: this.clock.now(),
+          });
+          if (manual) {
+            this.onOrderUpdate?.(manual);
+            this.emitToast('error', `Manual Intervention Needed: ${manual.contractLabel}`, manualReason);
+          }
+          return { handled: true, order: manual };
+        }
+        return { handled: true, order: current };
+      }
+      const recentIds = new Set(recentOrders.map((o) => o.brokerOrderId));
+      const preservedCached = this.stateProvider
+        .getBrokerOrders(accountNumber)
+        .filter((o) => !recentIds.has(o.brokerOrderId));
+      this.stateProvider.updateBrokerOrders([...recentOrders, ...preservedCached], accountNumber);
+    }
+
+    const clockOffsetMs = this.mcpClient.getServerClockOffsetMs();
+    const calibratedAnchorMs =
+      saga?.createdAtMs !== undefined
+        ? saga.createdAtMs + clockOffsetMs
+        : bo.updatedAtMs > 0
+          ? bo.updatedAtMs
+          : current.updatedAtMs + clockOffsetMs;
+    const boundBrokerIds = this.ledger.getBoundBrokerOrderIds(current.id);
+    const targetOptLower = current.optionId.trim().toLowerCase();
+
+    const boCumulativeFilled =
+      bo.quantity > 0 && bo.quantity < current.quantity
+        ? Math.min(current.quantity, current.quantity - bo.quantity + bo.processedQuantity)
+        : bo.processedQuantity;
+    const expectedRemainingQty = Math.max(
+      0,
+      current.quantity - Math.max(current.filledQuantity, boCumulativeFilled),
+    );
+    let candidates = recentOrders.filter((cand) => {
+      if (cand.brokerOrderId === bo.brokerOrderId) return false;
+      if (boundBrokerIds.has(cand.brokerOrderId)) return false;
+      if (cand.accountNumber !== current.accountNumber) return false;
+      const candMapped = OrderFSM.mapBrokerOrderState(cand);
+      if (!isBrokerOrderOpen(cand) && candMapped !== 'FILLED' && candMapped !== 'PARTIALLY_FILLED') {
+        return false;
+      }
+      if (cand.isMultiLeg || cand.legs.length !== 1) return false;
+      const candLeg = cand.legs[0]!;
+      if (candLeg.optionId.trim().toLowerCase() !== targetOptLower) return false;
+      if (candLeg.side !== current.side || candLeg.positionEffect !== current.positionEffect) {
+        return false;
+      }
+      const matchesTotal = cand.quantity === current.quantity;
+      const matchesRemaining = expectedRemainingQty > 0 && cand.quantity === expectedRemainingQty;
+      if (!matchesTotal && !matchesRemaining) {
+        return false;
+      }
+      if (
+        cand.createdAtMs < calibratedAnchorMs - 15_000 ||
+        cand.createdAtMs > calibratedAnchorMs + 60_000
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    if (candidates.length > 1 && typeof saga?.context?.['newLimitPriceSubCents'] === 'number') {
+      const targetPx = saga.context['newLimitPriceSubCents'] as number;
+      const byPrice = candidates.filter((c) => c.limitPriceSubCents === targetPx);
+      if (byPrice.length === 1) {
+        candidates = byPrice;
+      }
+    }
+
+    if (candidates.length === 1) {
+      const brkNew = candidates[0]!;
+      const candMapped = OrderFSM.mapBrokerOrderState(brkNew);
+      const brkNewProcessed =
+        candMapped === 'FILLED'
+          ? Math.max(brkNew.processedQuantity, brkNew.quantity)
+          : brkNew.processedQuantity;
+      const priorFilled = Math.max(current.filledQuantity, boCumulativeFilled);
+      const reboundFilled =
+        brkNew.quantity > 0 && brkNew.quantity < current.quantity
+          ? Math.max(
+              priorFilled,
+              Math.min(
+                current.quantity,
+                current.quantity - brkNew.quantity + brkNewProcessed,
+              ),
+            )
+          : Math.max(priorFilled, brkNewProcessed);
+      const reboundState: OrderState =
+        candMapped === 'FILLED'
+          ? 'FILLED'
+          : candMapped === 'PARTIALLY_FILLED' ||
+              (candMapped === 'ACCEPTED_WORKING' && reboundFilled > 0)
+            ? 'PARTIALLY_FILLED'
+            : candMapped === 'AWAITING_BROKER_APPROVAL'
+              ? 'AWAITING_BROKER_APPROVAL'
+              : 'ACCEPTED_WORKING';
+      const nowMs = this.clock.now();
+      const rebound = this.ledger.updateOrderWithAudit(
+        current.id,
+        {
+          brokerOrderId: brkNew.brokerOrderId,
+          state: reboundState,
+          filledQuantity: reboundFilled,
+          limitPriceSubCents:
+            brkNew.limitPriceSubCents > 0
+              ? brkNew.limitPriceSubCents
+              : current.limitPriceSubCents,
+          rejectReason: null,
+          updatedAtMs: nowMs,
+        },
+        {
+          tsMs: nowMs,
+          eventType: 'ORDER_REPLACE_REBOUND',
+          correlationId,
+          refId: current.refId,
+          orderId: current.id,
+          payload: {
+            oldBrokerOrderId: bo.brokerOrderId,
+            newBrokerOrderId: brkNew.brokerOrderId,
+            state: reboundState,
+            filledQuantity: reboundFilled,
+          },
+        },
+      ).order;
+
+      if (reboundState === 'FILLED' && rebound) {
+        const fillTelemetry = this.buildFillTelemetryPayload(rebound, brkNew, nowMs);
+        this.ledger.appendAuditEvent({
+          tsMs: nowMs,
+          eventType: 'ORDER_FILLED',
+          correlationId,
+          refId: rebound.refId,
+          orderId: rebound.id,
+          payload: {
+            brokerOrderId: brkNew.brokerOrderId,
+            filledQuantity: reboundFilled,
+            quantity: brkNew.quantity,
+            ...fillTelemetry,
+          },
+        });
+      }
+
+      const optimisticFillDelta = Math.max(0, reboundFilled - current.filledQuantity);
+      if (optimisticFillDelta > 0) {
+        const brkLeg = brkNew.legs[0];
+        const quote = this.stateProvider.getQuote(current.optionId);
+        const existingPos = this.stateProvider
+          .getOptionPositions(accountNumber)
+          .find(
+            (p) =>
+              p.optionId.trim().toLowerCase() === targetOptLower &&
+              p.accountNumber === accountNumber,
+          );
+        const instHint = this.stateProvider.getInstrumentHint?.(current.optionId);
+        this.applyOptimisticReplaceFillPosition({
+          accountNumber,
+          optionId: current.optionId,
+          symbol:
+            brkNew.chainSymbol ||
+            current.symbol ||
+            quote?.symbol ||
+            existingPos?.symbol ||
+            instHint?.symbol ||
+            '',
+          strikeSubCents:
+            brkLeg?.strikeSubCents ??
+            quote?.strikeSubCents ??
+            existingPos?.strikeSubCents ??
+            instHint?.strikeSubCents ??
+            0,
+          expirationDate:
+            brkLeg?.expirationDate ??
+            quote?.expirationDate ??
+            existingPos?.expirationDate ??
+            instHint?.expirationDate ??
+            '',
+          optionType:
+            brkLeg?.optionType ??
+            quote?.optionType ??
+            existingPos?.optionType ??
+            instHint?.optionType ??
+            'call',
+          side: current.side,
+          positionEffect: current.positionEffect,
+          filledDelta: optimisticFillDelta,
+          brokerOrder: brkNew,
+          fallbackLimitPriceSubCents:
+            brkNew.limitPriceSubCents > 0
+              ? brkNew.limitPriceSubCents
+              : current.limitPriceSubCents,
+          quote,
+        });
+        this.notifyOptimisticStateChanged();
+      }
+
+      if (rebound) this.onOrderUpdate?.(rebound);
+      this.clearOrderSubmitEpochIfTerminal(rebound);
+      return { handled: true, order: rebound };
+    }
+
+    if (candidates.length > 1) {
+      const manualReason = `Native replace recovery found ${candidates.length} replacement candidates (${candidates.map((c) => c.brokerOrderId).join(', ')}) after ${bo.brokerOrderId} cancelled`;
+      if (OrderFSM.canTransition(current.state, 'NEEDS_MANUAL_INTERVENTION')) {
+        const manual = this.ledger.updateOrder(current.id, {
+          state: 'NEEDS_MANUAL_INTERVENTION',
+          rejectReason: manualReason,
+          updatedAtMs: this.clock.now(),
+        });
+        if (manual) {
+          this.onOrderUpdate?.(manual);
+          this.emitToast('error', `Manual Intervention Needed: ${manual.contractLabel}`, manualReason);
+        }
+        return { handled: true, order: manual };
+      }
+      return { handled: true, order: current };
+    }
+
+    return { handled: false, order: null };
+  }
+
   private async recoverOrderAfterFailedCancelOrReplace(
     localOrderId: string,
     brokerOrderId: string,
@@ -3017,12 +3327,14 @@ export class ExecutionEngine {
               skipListFallback: true,
             })
           : null;
+        let prefetchedRecentOrders: BrokerOrder[] | undefined;
         if (!bo) {
           const orders = await this.mcpClient.getOptionOrders(
             accountNumber,
             RequestLane.URGENT_TRADING,
             { maxPages: 2 },
           );
+          prefetchedRecentOrders = orders;
           this.stateProvider.updateBrokerOrders(orders, accountNumber);
           bo =
             orders.find((o) => o.brokerOrderId === brokerOrderId) ??
@@ -3031,148 +3343,22 @@ export class ExecutionEngine {
         }
         if (bo) {
           const mapped = OrderFSM.mapBrokerOrderState(bo);
-          // Native replace timeout/5xx safety (H-4): when recovering a REPLACING order whose old
-          // brokerOrderId shows CANCELLED, the broker may have atomically created brk-new before the
-          // timeout/5xx. ALWAYS inspect open broker orders for this contract before unlocking!
+          // Native replace timeout/5xx safety (H-4 / P0-1): when recovering a REPLACING order whose
+          // old brokerOrderId shows CANCELLED, the broker may have atomically created (and even
+          // already filled) brk-new before the timeout/5xx. ALWAYS inspect recent broker orders
+          // (open + filled) before finalizing to CANCELLED and unlocking!
           if (current.state === 'REPLACING' && mapped === 'CANCELLED') {
-            let openOrders: BrokerOrder[];
-            try {
-              openOrders = await this.mcpClient.getOptionOrders(
-                accountNumber,
-                RequestLane.URGENT_TRADING,
-                { stateGroup: 'open', maxPages: 2 },
-              );
-            } catch (openErr) {
-              const openErrMsg = openErr instanceof Error ? openErr.message : String(openErr);
-              const manualReason = `Native replace recovery failed to verify open orders after ${bo.brokerOrderId} cancelled: ${openErrMsg}`;
-              if (OrderFSM.canTransition(current.state, 'NEEDS_MANUAL_INTERVENTION')) {
-                const manual = this.ledger.updateOrder(current.id, {
-                  state: 'NEEDS_MANUAL_INTERVENTION',
-                  rejectReason: manualReason,
-                  updatedAtMs: this.clock.now(),
-                });
-                if (manual) {
-                  this.onOrderUpdate?.(manual);
-                  this.emitToast('error', `Manual Intervention Needed: ${manual.contractLabel}`, manualReason);
-                }
-                return manual;
-              }
-              return current;
-            }
-
-            this.mergeOpenBrokerOrdersIntoCache(openOrders, accountNumber);
             const saga = current.sagaId ? this.ledger.getSaga(current.sagaId) : null;
-            const replaceAnchorMs = saga?.createdAtMs ?? current.updatedAtMs;
-            const clockOffsetMs = this.mcpClient.getServerClockOffsetMs();
-            const calibratedAnchorMs = replaceAnchorMs + clockOffsetMs;
-            const boundBrokerIds = this.ledger.getBoundBrokerOrderIds(current.id);
-            const targetOptLower = current.optionId.trim().toLowerCase();
-
-            const boCumulativeFilled =
-              bo.quantity > 0 && bo.quantity < current.quantity
-                ? Math.min(current.quantity, current.quantity - bo.quantity + bo.processedQuantity)
-                : bo.processedQuantity;
-            const expectedRemainingQty = Math.max(
-              0,
-              current.quantity - Math.max(current.filledQuantity, boCumulativeFilled),
-            );
-            let candidates = openOrders.filter((cand) => {
-              if (cand.brokerOrderId === bo.brokerOrderId) return false;
-              if (boundBrokerIds.has(cand.brokerOrderId)) return false;
-              if (cand.accountNumber !== current.accountNumber) return false;
-              if (!isBrokerOrderOpen(cand)) return false;
-              if (cand.isMultiLeg || cand.legs.length !== 1) return false;
-              const candLeg = cand.legs[0]!;
-              if (candLeg.optionId.trim().toLowerCase() !== targetOptLower) return false;
-              if (candLeg.side !== current.side || candLeg.positionEffect !== current.positionEffect) {
-                return false;
-              }
-              const matchesTotal = cand.quantity === current.quantity;
-              const matchesRemaining =
-                expectedRemainingQty > 0 && cand.quantity === expectedRemainingQty;
-              if (!matchesTotal && !matchesRemaining) {
-                return false;
-              }
-              if (
-                cand.createdAtMs < calibratedAnchorMs - 15_000 ||
-                cand.createdAtMs > calibratedAnchorMs + 60_000
-              ) {
-                return false;
-              }
-              return true;
+            const replaceRecovery = await this.recoverCancelledReplaceOrder({
+              current,
+              cancelledOldOrder: bo,
+              accountNumber,
+              saga,
+              correlationId: randomUUID(),
+              prefetchedRecentOrders,
             });
-
-            if (candidates.length > 1 && typeof saga?.context?.['newLimitPriceSubCents'] === 'number') {
-              const targetPx = saga.context['newLimitPriceSubCents'] as number;
-              const byPrice = candidates.filter((c) => c.limitPriceSubCents === targetPx);
-              if (byPrice.length === 1) {
-                candidates = byPrice;
-              }
-            }
-
-            if (candidates.length === 1) {
-              const brkNew = candidates[0]!;
-              const candMapped = OrderFSM.mapBrokerOrderState(brkNew);
-              const reboundState: OrderState =
-                candMapped === 'PARTIALLY_FILLED' ? 'PARTIALLY_FILLED' : 'ACCEPTED_WORKING';
-              const priorFilled = Math.max(current.filledQuantity, bo.processedQuantity);
-              const reboundFilled =
-                brkNew.quantity > 0 && brkNew.quantity < current.quantity
-                  ? Math.max(
-                      priorFilled,
-                      Math.min(
-                        current.quantity,
-                        current.quantity - brkNew.quantity + brkNew.processedQuantity,
-                      ),
-                    )
-                  : Math.max(priorFilled, brkNew.processedQuantity);
-              const nowMs = this.clock.now();
-              const rebound = this.ledger.updateOrderWithAudit(
-                current.id,
-                {
-                  brokerOrderId: brkNew.brokerOrderId,
-                  state: reboundState,
-                  filledQuantity: reboundFilled,
-                  limitPriceSubCents:
-                    brkNew.limitPriceSubCents > 0
-                      ? brkNew.limitPriceSubCents
-                      : current.limitPriceSubCents,
-                  rejectReason: null,
-                  updatedAtMs: nowMs,
-                },
-                {
-                  tsMs: nowMs,
-                  eventType: 'ORDER_REPLACE_REBOUND',
-                  correlationId: randomUUID(),
-                  refId: current.refId,
-                  orderId: current.id,
-                  payload: {
-                    oldBrokerOrderId: bo.brokerOrderId,
-                    newBrokerOrderId: brkNew.brokerOrderId,
-                    state: reboundState,
-                    filledQuantity: reboundFilled,
-                  },
-                },
-              ).order;
-              if (rebound) this.onOrderUpdate?.(rebound);
-              return rebound;
-            }
-
-            if (candidates.length > 1) {
-              const manualReason = `Native replace recovery found ${candidates.length} open replacement candidates (${candidates.map((c) => c.brokerOrderId).join(', ')}) after ${bo.brokerOrderId} cancelled`;
-              if (OrderFSM.canTransition(current.state, 'NEEDS_MANUAL_INTERVENTION')) {
-                const manual = this.ledger.updateOrder(current.id, {
-                  state: 'NEEDS_MANUAL_INTERVENTION',
-                  rejectReason: manualReason,
-                  updatedAtMs: this.clock.now(),
-                });
-                if (manual) {
-                  this.onOrderUpdate?.(manual);
-                  this.emitToast('error', `Manual Intervention Needed: ${manual.contractLabel}`, manualReason);
-                }
-                return manual;
-              }
-              return current;
+            if (replaceRecovery.handled) {
+              return replaceRecovery.order;
             }
           }
 
@@ -7633,21 +7819,61 @@ export class ExecutionEngine {
       });
 
       const mappedState = OrderFSM.mapBrokerOrderState(brokerOrder);
+      const filledSpreadQty = Math.max(
+        0,
+        mappedState === 'FILLED'
+          ? Math.max(brokerOrder.processedQuantity, brokerOrder.quantity)
+          : brokerOrder.processedQuantity,
+      );
+      const workingSpreadQty = isBrokerOrderOpen(brokerOrder)
+        ? Math.max(0, brokerOrder.remainingQuantity)
+        : 0;
       let updated: LocalOrderRecord =
         this.ledger.updateOrder(submittingOrder.id, {
           brokerOrderId: brokerOrder.brokerOrderId,
-          filledQuantity: brokerOrder.processedQuantity,
+          filledQuantity: filledSpreadQty,
           state: mappedState,
           rejectReason: brokerOrder.rejectReason ?? null,
           updatedAtMs: this.clock.now(),
         }) ?? {
           ...submittingOrder,
           brokerOrderId: brokerOrder.brokerOrderId,
-          filledQuantity: brokerOrder.processedQuantity,
+          filledQuantity: filledSpreadQty,
           state: mappedState,
           rejectReason: brokerOrder.rejectReason ?? null,
           updatedAtMs: this.clock.now(),
         };
+      // Synchronously apply per-leg optimistic position deltas on ACK/fill so rapid follow-up
+      // closes cannot double-close/flip during the async post-ACK refresh window, and so
+      // stateProvider.updateOptionPositions synchronously triggers reconcileOptionExitTriggers.
+      // NOTE: upsertBrokerOrderInCache MUST run AFTER this loop so Leg 1's updateOptionPositions
+      // -> reconcileOptionPositionsWorkingClose does not pre-add workingCloseQty to Leg 2..N
+      // before their loop iterations add workingDelta again.
+      if (filledSpreadQty > 0 || workingSpreadQty > 0) {
+        for (const leg of intent.legs) {
+          const { side, positionEffect } = actionToSideEffect(leg.action);
+          const legQuote = this.stateProvider.getQuote(leg.optionId);
+          this.applyOptimisticPositionDelta({
+            mode: 'submit',
+            accountNumber: intent.accountNumber,
+            optionId: leg.optionId,
+            symbol: leg.symbol,
+            strikeSubCents: leg.strikeSubCents,
+            expirationDate: leg.expirationDate,
+            optionType: leg.optionType,
+            side,
+            positionEffect,
+            filledDelta: filledSpreadQty * leg.ratioQuantity,
+            workingDelta: workingSpreadQty * leg.ratioQuantity,
+            brokerOrder,
+            fallbackLimitPriceSubCents:
+              legQuote?.markSubCents ||
+              legQuote?.lastTradeSubCents ||
+              intent.limitPriceSubCents,
+            quote: legQuote,
+          });
+        }
+      }
       this.upsertBrokerOrderInCache(brokerOrder, intent.accountNumber);
       this.ledger.appendAuditEvent({
         tsMs: this.clock.now(),

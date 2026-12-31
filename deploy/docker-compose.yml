@@ -1,0 +1,32 @@
+# Self-Hosted 24/7 Better Robinhood — Docker Compose (+ Optional Private Tailscale Sidecar)
+#
+# Quick Start (local / LAN / Coolify / VPS):
+#   RH_ACCESS_TOKEN="$(openssl rand -hex 24)" docker compose -f deploy/docker-compose.yml up -d --build
+#
+# Private Tailscale-only mode (zero public ports exposed!):
+#   TS_AUTHKEY="tskey-auth-..." RH_ACCESS_TOKEN="$(openssl rand -hex 24)" \
+#     docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.tailscale.yml up -d --build
+
+services:
+  better-robinhood:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: better-robinhood
+    restart: unless-stopped
+    ports:
+      - "${RH_BIND_ADDR:-127.0.0.1}:${RH_BIND_PORT:-41973}:41973"
+    environment:
+      RH_HOST: "0.0.0.0"
+      RH_PORT: "41973"
+      RH_DATA_DIR: "/data"
+      RH_ACCESS_TOKEN: "${RH_ACCESS_TOKEN:?Set RH_ACCESS_TOKEN to a random 24+ char secret}"
+      RH_PUBLIC_URL: "${RH_PUBLIC_URL:-}"
+      RH_ALLOWED_HOSTS: "${RH_ALLOWED_HOSTS:-}"
+      # Optional: pass DATABASE_URL for Postgres settings/candle persistence
+      DATABASE_URL: "${DATABASE_URL:-}"
+    volumes:
+      - better-robinhood-data:/data
+
+volumes:
+  better-robinhood-data:

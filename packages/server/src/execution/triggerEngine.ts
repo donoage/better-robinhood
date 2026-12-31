@@ -177,6 +177,7 @@ export class TriggerEngine {
   >();
   private readonly warnedMarketDisabledIds = new Set<string>();
   private readonly warnedFractionalExtendedIds = new Set<string>();
+  private readonly warnedTransientRearmByTrigger = new Map<string, string>();
   private readonly lastObservedOptionQty = new Map<string, number>();
   private readonly lastObservedEquityQty = new Map<string, number>();
 
@@ -902,6 +903,7 @@ export class TriggerEngine {
           cancelled.push(updated);
           this.lastEvalPriceMap.delete(t.id);
           this.warnedMarketDisabledIds.delete(t.id);
+          this.warnedTransientRearmByTrigger.delete(t.id);
         }
       }
       // Also permanently seal any CANCELLED_OCO siblings on this contract to CANCELLED so
@@ -924,6 +926,7 @@ export class TriggerEngine {
           sealedOcoCount += 1;
           this.lastEvalPriceMap.delete(sib.id);
           this.warnedMarketDisabledIds.delete(sib.id);
+          this.warnedTransientRearmByTrigger.delete(sib.id);
         }
       }
       if (cancelled.length > 0) {
@@ -976,6 +979,7 @@ export class TriggerEngine {
           cancelled.push(updated);
           this.lastEvalPriceMap.delete(t.id);
           this.warnedMarketDisabledIds.delete(t.id);
+          this.warnedTransientRearmByTrigger.delete(t.id);
           this.ledger.appendAuditEvent({
             tsMs: now,
             eventType: 'TRIGGER_CANCELLED',
@@ -1099,6 +1103,7 @@ export class TriggerEngine {
             });
             this.lastEvalPriceMap.delete(t.id);
             this.warnedMarketDisabledIds.delete(t.id);
+            this.warnedTransientRearmByTrigger.delete(t.id);
             cancelledFlat.push({ id: t.id, contractLabel: t.contractLabel });
           }
         }
@@ -1299,6 +1304,7 @@ export class TriggerEngine {
             });
             this.lastEvalPriceMap.delete(t.id);
             this.warnedMarketDisabledIds.delete(t.id);
+            this.warnedTransientRearmByTrigger.delete(t.id);
             cancelledFlat.push({ id: t.id, contractLabel: t.contractLabel });
           }
           continue;
@@ -1460,6 +1466,7 @@ export class TriggerEngine {
         });
         this.lastEvalPriceMap.delete(t.id);
         this.warnedMarketDisabledIds.delete(t.id);
+        this.warnedTransientRearmByTrigger.delete(t.id);
         cancelledExcess.push({
           id: t.id,
           contractLabel: t.contractLabel,
@@ -1701,6 +1708,7 @@ export class TriggerEngine {
       if (txResult) {
         this.lastEvalPriceMap.delete(txResult.row.id);
         this.warnedMarketDisabledIds.delete(txResult.row.id);
+        this.warnedTransientRearmByTrigger.delete(txResult.row.id);
         recovered.push(txResult.row);
         if (txResult.restoredSiblings.length > 0) {
           this.emitToast(
@@ -1935,6 +1943,7 @@ export class TriggerEngine {
           );
           this.lastEvalPriceMap.delete(trigger.id);
           this.warnedMarketDisabledIds.delete(trigger.id);
+          this.warnedTransientRearmByTrigger.delete(trigger.id);
           changed = true;
           continue;
         }
@@ -2466,6 +2475,7 @@ export class TriggerEngine {
             this.lastEvalPriceMap.delete(t.id);
             this.warnedMarketDisabledIds.delete(t.id);
             this.warnedFractionalExtendedIds.delete(t.id);
+            this.warnedTransientRearmByTrigger.delete(t.id);
           }
           continue;
         }
@@ -2474,6 +2484,7 @@ export class TriggerEngine {
           this.lastEvalPriceMap.delete(t.id);
           this.warnedMarketDisabledIds.delete(t.id);
           this.warnedFractionalExtendedIds.delete(t.id);
+          this.warnedTransientRearmByTrigger.delete(t.id);
         }
       }
     };
@@ -2484,6 +2495,7 @@ export class TriggerEngine {
       if (freshTrigger?.status !== 'ARMED') {
         this.lastEvalPriceMap.delete(trigger.id);
         this.warnedMarketDisabledIds.delete(trigger.id);
+        this.warnedTransientRearmByTrigger.delete(trigger.id);
         return claimedExtraIdSet;
       }
       if (freshTrigger.targetUnderlyingSubCents !== trigger.targetUnderlyingSubCents) {
@@ -2535,6 +2547,7 @@ export class TriggerEngine {
           });
           this.lastEvalPriceMap.delete(trigger.id);
           this.warnedMarketDisabledIds.delete(trigger.id);
+          this.warnedTransientRearmByTrigger.delete(trigger.id);
           return claimedExtraIdSet;
         }
         if (!eqPos.tradable) {
@@ -2674,11 +2687,14 @@ export class TriggerEngine {
           targetQty >= eqPos.quantity - 1e-6 ||
           allClaimed.some((t) => t.exitPercent === 100 && t.quantity == null);
         const liveEquityOrders = this.getEquityOrders(activeEqTrigger.accountNumber);
+        const eqSellRefPx =
+          eqPos.bidSubCents && eqPos.bidSubCents > 0 ? eqPos.bidSubCents : eqPos.lastPriceSubCents;
         const openBrokerSells = sumOpenWorkingEquitySellQty(
           liveEquityOrders,
           sym,
           undefined,
           activeEqTrigger.accountNumber,
+          eqSellRefPx,
         );
         const collateralHeld = Math.max(0, eqPos.collateralHeldQty ?? 0);
         const effectiveWorkingSells = Math.max(
@@ -2771,6 +2787,7 @@ export class TriggerEngine {
         for (const t of [trigger, ...claimedExtraTriggers]) {
           this.lastEvalPriceMap.delete(t.id);
           this.warnedMarketDisabledIds.delete(t.id);
+          this.warnedTransientRearmByTrigger.delete(t.id);
         }
         return claimedExtraIdSet;
       }
@@ -2833,6 +2850,10 @@ export class TriggerEngine {
           ? `Observed ${fmtDollars(observedPx)} — coalesced ${1 + claimedExtraTriggers.length} exit triggers into one order`
           : `Observed ${fmtDollars(observedPx)} — order routed`,
       );
+      this.warnedTransientRearmByTrigger.delete(trigger.id);
+      for (const extra of claimedExtraTriggers) {
+        this.warnedTransientRearmByTrigger.delete(extra.id);
+      }
       return claimedExtraIdSet;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -2874,6 +2895,10 @@ export class TriggerEngine {
           'QUOTE_UNAVAILABLE',
           'QUOTE_STALE',
           'QUOTE_FROZEN',
+          'CROSSED_QUOTE',
+          'EQUITY_MARKET_CLOSED',
+          'EXTENDED_HOURS_LIMIT_ONLY',
+          'FRACTIONAL_EXTENDED_HOURS_BLOCKED',
           'TRANSPORT_NOT_READY',
           'RATE_LIMITED',
           'STARTUP_RECONCILING',
@@ -2883,16 +2908,21 @@ export class TriggerEngine {
           'QUOTE_UNAVAILABLE',
           'QUOTE_STALE',
           'QUOTE_FROZEN',
+          'CROSSED_QUOTE',
+          'EQUITY_MARKET_CLOSED',
+          'EXTENDED_HOURS_LIMIT_ONLY',
+          'FRACTIONAL_EXTENDED_HOURS_BLOCKED',
           'TRANSPORT_NOT_READY',
         ]);
         const isTransientExecError =
           err instanceof ExecutionError && transientExecCodes.has(err.code);
+        const blockingGuardChecks =
+          err instanceof GuardRejectedError
+            ? err.evaluation.checks.filter((c) => c.severity === 'BLOCK' || !c.allowed)
+            : [];
         const isTransientGuardError =
-          err instanceof GuardRejectedError &&
-          err.evaluation.checks.some((c) => c.severity === 'BLOCK' || !c.allowed) &&
-          err.evaluation.checks
-            .filter((c) => c.severity === 'BLOCK' || !c.allowed)
-            .every((c) => transientGuardCodes.has(c.code));
+          blockingGuardChecks.length > 0 &&
+          blockingGuardChecks.every((c) => transientGuardCodes.has(c.code));
         if (!existingOrder && (isTransientExecError || isTransientGuardError)) {
           finalizeAllClaimedTriggers({
             status: 'ARMED',
@@ -2902,11 +2932,26 @@ export class TriggerEngine {
             updatedAtMs: errNow,
           });
           this.restoreCancelledOcoSiblings(armedSiblingIds, errNow);
-          this.emitToast(
-            'warning',
-            `Equity Trigger Re-Armed · ${sym}`,
-            `${msg} — trigger and OCO bracket remain armed.`,
+          const rearmKey = isTransientExecError
+            ? (err as ExecutionError).code
+            : blockingGuardChecks
+                .map((c) => c.code)
+                .sort()
+                .join(',');
+          const claimedTriggers = [trigger, ...claimedExtraTriggers];
+          const shouldToast = claimedTriggers.some(
+            (t) => this.warnedTransientRearmByTrigger.get(t.id) !== rearmKey,
           );
+          for (const t of claimedTriggers) {
+            this.warnedTransientRearmByTrigger.set(t.id, rearmKey);
+          }
+          if (shouldToast) {
+            this.emitToast(
+              'warning',
+              `Equity Trigger Re-Armed · ${sym}`,
+              `${msg} — trigger and OCO bracket remain armed.`,
+            );
+          }
           return claimedExtraIdSet;
         }
 
@@ -2919,6 +2964,10 @@ export class TriggerEngine {
           },
           true,
         );
+        this.warnedTransientRearmByTrigger.delete(trigger.id);
+        for (const extra of claimedExtraTriggers) {
+          this.warnedTransientRearmByTrigger.delete(extra.id);
+        }
         this.restoreCancelledOcoSiblings(armedSiblingIds, errNow);
       }
       this.emitToast('error', `Equity Trigger Failed · ${sym}`, msg);
@@ -3040,6 +3089,7 @@ export class TriggerEngine {
       if (freshTrigger?.status !== 'ARMED') {
         this.lastEvalPriceMap.delete(trigger.id);
         this.warnedMarketDisabledIds.delete(trigger.id);
+        this.warnedTransientRearmByTrigger.delete(trigger.id);
         return claimedExtraIdSet;
       }
       if (freshTrigger.targetUnderlyingSubCents !== trigger.targetUnderlyingSubCents) {
@@ -3515,6 +3565,7 @@ export class TriggerEngine {
       if (freshTrigger?.status !== 'ARMED') {
         this.lastEvalPriceMap.delete(trigger.id);
         this.warnedMarketDisabledIds.delete(trigger.id);
+        this.warnedTransientRearmByTrigger.delete(trigger.id);
         return;
       }
       if (freshTrigger.targetUnderlyingSubCents !== trigger.targetUnderlyingSubCents) {
@@ -3545,6 +3596,7 @@ export class TriggerEngine {
         });
         this.lastEvalPriceMap.delete(trigger.id);
         this.warnedMarketDisabledIds.delete(trigger.id);
+        this.warnedTransientRearmByTrigger.delete(trigger.id);
         return;
       }
 
@@ -3604,6 +3656,7 @@ export class TriggerEngine {
         });
         this.lastEvalPriceMap.delete(trigger.id);
         this.warnedMarketDisabledIds.delete(trigger.id);
+        this.warnedTransientRearmByTrigger.delete(trigger.id);
         this.restoreCancelledOcoSiblings(armedSiblingIds, failNow);
         this.emitToast('error', `Trigger Entry Failed · ${trigger.contractLabel}`, reason);
         return;
@@ -3699,6 +3752,7 @@ export class TriggerEngine {
       if (latestEntryRow?.status === 'CANCELLED') {
         this.lastEvalPriceMap.delete(trigger.id);
         this.warnedMarketDisabledIds.delete(trigger.id);
+        this.warnedTransientRearmByTrigger.delete(trigger.id);
         return;
       }
 
@@ -3735,6 +3789,7 @@ export class TriggerEngine {
         });
         this.lastEvalPriceMap.delete(trigger.id);
         this.warnedMarketDisabledIds.delete(trigger.id);
+        this.warnedTransientRearmByTrigger.delete(trigger.id);
         this.restoreCancelledOcoSiblings(armedSiblingIds, doneNow);
         this.emitToast('error', `Trigger Entry Rejected · ${trigger.contractLabel}`, reason);
         return;
@@ -3748,6 +3803,7 @@ export class TriggerEngine {
       });
       this.lastEvalPriceMap.delete(trigger.id);
       this.warnedMarketDisabledIds.delete(trigger.id);
+      this.warnedTransientRearmByTrigger.delete(trigger.id);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const errNow = this.clock.now();
@@ -3780,22 +3836,37 @@ export class TriggerEngine {
 
         // Only re-arm entry triggers for genuinely transient pre-submit conditions
         // (never spin-loop every 750ms on buying-power, risk-cap, collar, or account rejections).
-        const transientExecCodes = new Set(['CONTRACT_LOCKED', 'RATE_LIMITED', 'STARTUP_RECONCILING']);
+        const transientExecCodes = new Set([
+          'CONTRACT_LOCKED',
+          'QUOTE_UNAVAILABLE',
+          'QUOTE_STALE',
+          'QUOTE_FROZEN',
+          'CROSSED_QUOTE',
+          'MARKET_CLOSED',
+          'EXTENDED_HOURS_MARKET_ORDER_BLOCKED',
+          'TRANSPORT_NOT_READY',
+          'RATE_LIMITED',
+          'STARTUP_RECONCILING',
+        ]);
         const transientGuardCodes = new Set([
           'CONTRACT_LOCKED',
           'QUOTE_UNAVAILABLE',
           'QUOTE_STALE',
           'QUOTE_FROZEN',
+          'CROSSED_QUOTE',
+          'MARKET_CLOSED',
+          'EXTENDED_HOURS_MARKET_ORDER_BLOCKED',
           'TRANSPORT_NOT_READY',
         ]);
         const isTransientExecError =
           err instanceof ExecutionError && transientExecCodes.has(err.code);
+        const blockingGuardChecks =
+          err instanceof GuardRejectedError
+            ? err.evaluation.checks.filter((c) => c.severity === 'BLOCK' || !c.allowed)
+            : [];
         const isTransientGuardError =
-          err instanceof GuardRejectedError &&
-          err.evaluation.checks
-            .filter((c) => c.severity === 'BLOCK' || !c.allowed)
-            .every((c) => transientGuardCodes.has(c.code)) &&
-          err.evaluation.checks.some((c) => c.severity === 'BLOCK' || !c.allowed);
+          blockingGuardChecks.length > 0 &&
+          blockingGuardChecks.every((c) => transientGuardCodes.has(c.code));
         const isTransientPreSubmitError =
           !existingOrder && (isTransientExecError || isTransientGuardError);
 
@@ -3803,15 +3874,25 @@ export class TriggerEngine {
           this.ledger.updatePriceTrigger(trigger.id, {
             status: 'ARMED',
             consecutiveHits: 0,
+            firedRefId: null,
             statusReason: `Re-armed after pre-submit error: ${msg}`,
             updatedAtMs: errNow,
           });
           this.restoreCancelledOcoSiblings(armedSiblingIds, errNow);
-          this.emitToast(
-            'warning',
-            `Trigger Re-Armed · ${trigger.contractLabel}`,
-            `${msg} — entry trigger remains armed.`,
-          );
+          const rearmKey = isTransientExecError
+            ? (err as ExecutionError).code
+            : blockingGuardChecks
+                .map((c) => c.code)
+                .sort()
+                .join(',');
+          if (this.warnedTransientRearmByTrigger.get(trigger.id) !== rearmKey) {
+            this.warnedTransientRearmByTrigger.set(trigger.id, rearmKey);
+            this.emitToast(
+              'warning',
+              `Trigger Re-Armed · ${trigger.contractLabel}`,
+              `${msg} — entry trigger remains armed.`,
+            );
+          }
         } else {
           this.ledger.updatePriceTrigger(trigger.id, {
             status: 'FAILED',
@@ -3821,6 +3902,7 @@ export class TriggerEngine {
           });
           this.lastEvalPriceMap.delete(trigger.id);
           this.warnedMarketDisabledIds.delete(trigger.id);
+          this.warnedTransientRearmByTrigger.delete(trigger.id);
           this.restoreCancelledOcoSiblings(armedSiblingIds, errNow);
           this.emitToast('error', `Trigger Entry Failed · ${trigger.contractLabel}`, msg);
         }

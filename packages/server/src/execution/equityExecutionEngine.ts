@@ -765,6 +765,8 @@ export class EquityExecutionEngine {
 
           matches = fetched.filter((b) => {
             if (boundBrokerIds.has(b.brokerOrderId)) return false;
+            const brokerRefId = b.refId?.trim();
+            if (brokerRefId && brokerRefId !== order.refId) return false;
             if (b.accountNumber !== order.accountNumber) return false;
             if (b.symbol.trim().toUpperCase() !== sym) return false;
             if (b.side !== order.side) return false;
@@ -783,6 +785,16 @@ export class EquityExecutionEngine {
               b.limitPriceSubCents != null &&
               b.limitPriceSubCents > 0 &&
               b.limitPriceSubCents !== order.limitPriceSubCents
+            ) {
+              return false;
+            }
+            if (
+              (expectedBrokerOrderType === 'stop' || expectedBrokerOrderType === 'stop_limit') &&
+              order.stopPriceSubCents != null &&
+              order.stopPriceSubCents > 0 &&
+              b.stopPriceSubCents != null &&
+              b.stopPriceSubCents > 0 &&
+              b.stopPriceSubCents !== order.stopPriceSubCents
             ) {
               return false;
             }
@@ -998,17 +1010,28 @@ export class EquityExecutionEngine {
     this.setEquityOrders(nextOrders, brokerOrder.accountNumber);
 
     const sym = brokerOrder.symbol.trim().toUpperCase();
+    const currentPositions = this.getEquityPositions(brokerOrder.accountNumber);
+    const idx = currentPositions.findIndex(
+      (p) => p.accountNumber === brokerOrder.accountNumber && p.symbol.trim().toUpperCase() === sym,
+    );
+    const symQuote = this.getEquityQuote(sym);
+    const curPosForRef = idx >= 0 ? currentPositions[idx] : undefined;
+    const sellRefPriceSubCents =
+      symQuote?.bidSubCents && symQuote.bidSubCents > 0
+        ? symQuote.bidSubCents
+        : symQuote?.lastPriceSubCents && symQuote.lastPriceSubCents > 0
+          ? symQuote.lastPriceSubCents
+          : curPosForRef?.bidSubCents && curPosForRef.bidSubCents > 0
+            ? curPosForRef.bidSubCents
+            : curPosForRef?.lastPriceSubCents;
     const workingCloseQty = sumOpenWorkingEquitySellQty(
       nextOrders,
       sym,
       undefined,
       brokerOrder.accountNumber,
+      sellRefPriceSubCents,
     );
     const deltaFill = Number(Math.max(0, brokerOrder.processedQuantity - previousFilledQty).toFixed(6));
-    const currentPositions = this.getEquityPositions(brokerOrder.accountNumber);
-    const idx = currentPositions.findIndex(
-      (p) => p.accountNumber === brokerOrder.accountNumber && p.symbol.trim().toUpperCase() === sym,
-    );
 
     if (deltaFill > 0) {
       const fillPx =
@@ -1227,10 +1250,17 @@ export class EquityExecutionEngine {
         throw new AbortError(`Equity order for ${sym} cancelled while fetching quote`);
       }
 
-      if (this.ledger.hasRunningFlattenSaga(key, internalOpts?.flattenSagaId, intent.accountNumber)) {
+      if (this.ledger.hasRunningSaga(key, internalOpts?.flattenSagaId, intent.accountNumber)) {
+        const isFlatten = this.ledger.hasRunningFlattenSaga(
+          key,
+          internalOpts?.flattenSagaId,
+          intent.accountNumber,
+        );
         throw new ExecutionError(
-          `Flatten in progress for ${sym}; wait for flatten to finish before submitting new orders`,
-          'FLATTEN_IN_PROGRESS',
+          isFlatten
+            ? `Flatten in progress for ${sym}; wait for flatten to finish before submitting new orders`
+            : `Equity symbol ${sym} is locked by an active saga`,
+          isFlatten ? 'FLATTEN_IN_PROGRESS' : 'CONTRACT_LOCKED',
           409,
         );
       }
@@ -2873,6 +2903,13 @@ export class EquityExecutionEngine {
     }
     if (!WORKING_ORDER_STATE_SET.has(existing.state.toLowerCase())) {
       throw new ExecutionError(`Equity order is not open (${existing.state})`, 'ORDER_NOT_OPEN', 409);
+    }
+    if (existing.orderType.trim().toLowerCase() !== 'limit') {
+      throw new ExecutionError(
+        'Only resting limit equity orders can be walked; cancel and place a new stop/stop-limit order instead.',
+        'ORDER_NOT_WALKABLE',
+        422,
+      );
     }
 
     const sym = existing.symbol.trim().toUpperCase();

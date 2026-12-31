@@ -75,17 +75,42 @@ async function readDesktopStdinSecrets(): Promise<{ safeStorageMasterKeyB64?: st
   });
 }
 
+const PLACEHOLDER_ACCESS_TOKEN = 'CHANGE_ME_TO_A_32_CHAR_RANDOM_SECRET';
+
+function resolvePlatformPublicUrl(): string {
+  const explicit = (process.env.RH_PUBLIC_URL ?? '').trim().replace(/\/+$/, '');
+  if (explicit) return explicit;
+  const renderUrl = (process.env.RENDER_EXTERNAL_URL ?? '').trim().replace(/\/+$/, '');
+  if (renderUrl) return renderUrl;
+  const railwayDomain = (process.env.RAILWAY_PUBLIC_DOMAIN ?? '').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  if (railwayDomain) return `https://${railwayDomain}`;
+  const flyApp = (process.env.FLY_APP_NAME ?? '').trim();
+  if (flyApp) return `https://${flyApp}.fly.dev`;
+  const doAppUrl = (process.env.APP_URL ?? '').trim().replace(/\/+$/, '');
+  if (doAppUrl) return doAppUrl;
+  return '';
+}
+
 async function main(): Promise<void> {
   const host = (process.env.RH_HOST ?? DEFAULT_BFF_HOST).trim();
-  const allowNonLoopback = process.env.RH_ALLOW_NON_LOOPBACK_DEV === '1';
-  if (!allowNonLoopback && !LOOPBACK_HOSTS.has(host.toLowerCase())) {
+  const isLoopbackBind = LOOPBACK_HOSTS.has(host.toLowerCase());
+  const rawAccessToken = (process.env.RH_ACCESS_TOKEN ?? '').trim();
+  if (rawAccessToken && (rawAccessToken.length < 16 || rawAccessToken === PLACEHOLDER_ACCESS_TOKEN)) {
     throw new Error(
-      `Refusing to bind non-loopback RH_HOST="${host}". Use 127.0.0.1, ::1, or localhost (or set RH_ALLOW_NON_LOOPBACK_DEV=1 for explicit dev override).`,
+      'Invalid RH_ACCESS_TOKEN: must be a strong random secret at least 16 characters long (not the template placeholder).',
     );
   }
-  const requestedPort = Number(process.env.RH_PORT ?? DEFAULT_BFF_PORT);
+  const allowNonLoopback =
+    process.env.RH_ALLOW_NON_LOOPBACK_DEV === '1' || rawAccessToken.length >= 16;
+  if (!allowNonLoopback && !isLoopbackBind) {
+    throw new Error(
+      `Refusing to bind non-loopback RH_HOST="${host}". Use 127.0.0.1, ::1, or localhost — or set RH_ACCESS_TOKEN (16+ chars) for self-hosted remote mode (or RH_ALLOW_NON_LOOPBACK_DEV=1 for explicit dev override).`,
+    );
+  }
+  const rawPort = process.env.RH_PORT ?? process.env.PORT;
+  const requestedPort = rawPort !== undefined && rawPort.trim() !== '' ? Number(rawPort) : DEFAULT_BFF_PORT;
   if (!Number.isInteger(requestedPort) || requestedPort < 0 || requestedPort > 65535) {
-    throw new Error(`Invalid RH_PORT="${process.env.RH_PORT}": must be an integer between 0 and 65535.`);
+    throw new Error(`Invalid RH_PORT/PORT="${rawPort}": must be an integer between 0 and 65535.`);
   }
   const desktopIpc = process.env.RH_DESKTOP_IPC === '1';
   const expectedSafeStorageStdin = desktopIpc && process.env.RH_SAFE_STORAGE_MASTER_KEY_STDIN === '1';
@@ -140,17 +165,35 @@ async function main(): Promise<void> {
     .split(',')
     .map((h) => h.trim())
     .filter(Boolean);
-  const publicUrl = (process.env.RH_PUBLIC_URL ?? '').trim().replace(/\/+$/, '');
+  const publicUrl = resolvePlatformPublicUrl();
+  if (publicUrl) {
+    try {
+      const parsedPublic = new URL(publicUrl);
+      if (parsedPublic.host && !allowedHosts.includes(parsedPublic.host)) {
+        allowedHosts.push(parsedPublic.host);
+      }
+    } catch {
+      // ignore malformed public URL
+    }
+  }
 
   const allowLoopbackAutoSession =
-    simMode ||
-    (process.env.RH_ALLOW_LOOPBACK_SESSION === '1' && LOOPBACK_HOSTS.has(host.toLowerCase()));
+    isLoopbackBind &&
+    !rawAccessToken &&
+    (simMode || process.env.RH_ALLOW_LOOPBACK_SESSION === '1');
+
+  const explicitOAuthRedirect = (process.env.RH_OAUTH_REDIRECT_URI ?? '').trim();
+  const oauthRedirectUri =
+    explicitOAuthRedirect ||
+    (isLoopbackBind
+      ? `http://${host}:${requestedPort}/oauth/callback`
+      : `http://127.0.0.1:${DEFAULT_BFF_PORT}/oauth/callback`);
 
   const ctx = createApp({
     host,
     port: requestedPort,
     mcpUrl,
-    redirectUri: `http://${host}:${requestedPort}/oauth/callback`,
+    redirectUri: oauthRedirectUri,
     isSimServer: simMode,
     dbPath,
     dataDir,
@@ -158,6 +201,7 @@ async function main(): Promise<void> {
     allowedDevPorts: simMode ? [41974] : [],
     allowedHosts,
     publicUrl: publicUrl || undefined,
+    accessToken: rawAccessToken || undefined,
     allowLoopbackAutoSession,
     ignoreMarketClosed: simMode,
     isDesktopApp: desktopIpc,
@@ -226,6 +270,15 @@ async function main(): Promise<void> {
 
   process.on('SIGINT', () => void shutdown('SIGINT'));
   process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  if (desktopIpc && typeof process.send === 'function') {
+    if (process.connected === false) {
+      void shutdown('PARENT_DISCONNECT');
+    } else {
+      process.once('disconnect', () => {
+        void shutdown('PARENT_DISCONNECT');
+      });
+    }
+  }
 
   const displayBaseUrl = publicUrl || bound.url;
   const effectiveBootstrapUrl = publicUrl

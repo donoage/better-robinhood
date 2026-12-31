@@ -47,6 +47,10 @@ export function getChartDockFlattenGuard(
   return getOptionFlattenGuard(params);
 }
 
+export function formatActivityOrderLabel(contractLabel: string, privacyMode: boolean): string {
+  return privacyMode ? redactSensitiveMessage(contractLabel) : contractLabel;
+}
+
 export interface ChartBottomDockProps {
   snapshot: CockpitSnapshot | null;
   safetyMode?: ExecutionSafetyMode;
@@ -1106,7 +1110,7 @@ export const ChartBottomDock: React.FC<ChartBottomDockProps> = React.memo(
                                 onClick={() => sym && onSelectSymbol(sym)}
                                 className="font-medium text-[#E8EAEE] hover:text-[#26A69A] truncate transition-colors"
                               >
-                                {order.contractLabel}
+                                {formatActivityOrderLabel(order.contractLabel, privacyMode)}
                               </button>
                             </div>
                           </td>

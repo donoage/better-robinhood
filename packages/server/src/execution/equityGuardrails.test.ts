@@ -21,7 +21,13 @@ import { FakeRobinhoodMcpServer } from '@better-robinhood/fake-mcp';
 import { createApp } from '../api/createApp.js';
 import { InMemoryTokenStore } from '../auth/tokenStore.js';
 import { FakeClock } from '../clock.js';
-import { evaluateEquityOrderGuards, isEquityBrokerOrderOpen } from './equityGuardrails.js';
+import {
+  evaluateEquityOrderGuards,
+  isEquityBrokerOrderOpen,
+  reconcileEquityPositionsWorkingClose,
+  sumOpenWorkingEquitySellQty,
+  sumUnmatchedLocalEquitySellQty,
+} from './equityGuardrails.js';
 
 async function settleWithFakeClock<T>(
   clock: FakeClock,
@@ -640,5 +646,170 @@ describe('Shares (Equities) tick math, sessions & guardrails', () => {
     });
     expect(res.allowed).toBe(false);
     expect(res.checks.some((c) => c.code === GUARD_CHECK_CODES.EXCEEDS_AVAILABLE_SHARES)).toBe(true);
+  });
+
+  it('P1-S5: reserves conservative shares for open dollar-notional equity sell orders without double-counting matched local orders', () => {
+    const pos: EquityPosition = {
+      accountNumber: 'RH-AG-4821',
+      symbol: 'AAPL',
+      quantity: 2,
+      availableQty: 2,
+      workingCloseQty: 0,
+      collateralHeldQty: 0,
+      averageCostPerShareSubCents: 1_900_000,
+      lastPriceSubCents: 2_000_000, // $200.00
+      bidSubCents: 2_000_000,
+      askSubCents: 2_000_100,
+      marketValueCents: 40_000,
+      unrealizedPnlCents: 2_000,
+      unrealizedPnlPct: 5.26,
+      tradable: true,
+    };
+
+    const openNotionalBrokerSell = {
+      brokerOrderId: 'eq-notional-sell-1',
+      refId: 'ref-notional-sell-1',
+      accountNumber: 'RH-AG-4821',
+      symbol: 'AAPL',
+      side: 'sell' as const,
+      orderType: 'market' as const,
+      quantity: 0,
+      processedQuantity: 0,
+      remainingQuantity: 0,
+      notionalCents: 25_000, // $250 / $200 = 1.25 shares
+      limitPriceSubCents: null,
+      timeInForce: 'gfd' as const,
+      marketHours: 'regular_hours' as const,
+      state: 'confirmed',
+      isReplaceable: false,
+      createdAtMs: RTH_NOW_MS,
+      updatedAtMs: RTH_NOW_MS,
+    };
+
+    const matchingLocalOrder = {
+      id: 'loc-notional-sell-1',
+      refId: 'ref-notional-sell-1',
+      payloadHash: 'hash',
+      brokerOrderId: 'eq-notional-sell-1',
+      parentOrderId: null,
+      sagaId: null,
+      accountNumber: 'RH-AG-4821',
+      assetClass: 'equity' as const,
+      symbol: 'AAPL',
+      optionId: 'eq:AAPL',
+      contractLabel: 'AAPL $250',
+      action: 'STC' as const,
+      orderType: 'market' as const,
+      side: 'sell' as const,
+      positionEffect: 'close' as const,
+      quantity: 1.25,
+      filledQuantity: 0,
+      limitPriceSubCents: 0,
+      notionalCents: 25_000,
+      timeInForce: 'gfd' as const,
+      multiplier: 1,
+      state: 'ACCEPTED_WORKING' as const,
+      rejectReason: null,
+      createdAtMs: RTH_NOW_MS,
+      updatedAtMs: RTH_NOW_MS,
+    };
+
+    // 1. Direct helper estimates 1.25 shares at $200 reference price
+    expect(
+      sumOpenWorkingEquitySellQty([openNotionalBrokerSell], 'AAPL', undefined, 'RH-AG-4821', 2_000_000),
+    ).toBe(1.25);
+
+    // 2. When reference price is omitted, sumUnmatchedLocalEquitySellQty preserves local qty (does not suppress it)
+    expect(
+      sumUnmatchedLocalEquitySellQty([matchingLocalOrder], [openNotionalBrokerSell], 'AAPL', undefined, 'RH-AG-4821'),
+    ).toBe(1.25);
+    // When reference price IS provided (broker side already counted 1.25), matched local is NOT double-counted
+    expect(
+      sumUnmatchedLocalEquitySellQty(
+        [matchingLocalOrder],
+        [openNotionalBrokerSell],
+        'AAPL',
+        undefined,
+        'RH-AG-4821',
+        2_000_000,
+      ),
+    ).toBe(0);
+
+    // 3. Unmatched local SUBMITTING notional sell with quantity=0 estimates locked shares from notionalCents
+    expect(
+      sumUnmatchedLocalEquitySellQty(
+        [{ ...matchingLocalOrder, id: 'loc-sub-notional', brokerOrderId: null, refId: 'ref-sub-notional', quantity: 0, state: 'SUBMITTING' }],
+        [],
+        'AAPL',
+        undefined,
+        'RH-AG-4821',
+        2_000_000,
+      ),
+    ).toBe(1.25);
+
+    // 4. reconcileEquityPositionsWorkingClose updates workingCloseQty=1.25, availableQty=0.75
+    const reconciledPos = reconcileEquityPositionsWorkingClose([pos], [openNotionalBrokerSell])[0]!;
+    expect(reconciledPos.workingCloseQty).toBe(1.25);
+    expect(reconciledPos.availableQty).toBe(0.75);
+
+    // 5. evaluateEquityOrderGuards blocks selling 2 shares (only 0.75 available) and allows selling 0.75 shares
+    const oversell = evaluateEquityOrderGuards({
+      intent: {
+        accountNumber: 'RH-AG-4821',
+        symbol: 'AAPL',
+        side: 'sell',
+        orderType: 'limit',
+        quantity: 2,
+        limitPriceSubCents: 2_000_000,
+        timeInForce: 'gfd',
+        marketHours: 'regular_hours',
+        skipBrokerReview: true,
+        ackWideSpread: false,
+        ackCollarOverride: false,
+      },
+      policy: { ...DEFAULT_RISK_POLICY, mode: 'LIVE' },
+      transportState: 'READY',
+      account: BASE_ACCOUNT,
+      portfolio: BASE_PORTFOLIO,
+      quote: { symbol: 'AAPL', lastPriceSubCents: 2_000_000, bidSubCents: 2_000_000, askSubCents: 2_000_100, quoteAsOfMs: RTH_NOW_MS },
+      position: pos,
+      equityOrders: [openNotionalBrokerSell],
+      lockingLocalOrders: [],
+      localClosingOrders: [matchingLocalOrder],
+      dailyOpenNotionalUsedCents: 0,
+      nowMs: RTH_NOW_MS,
+      hasPlaceEquityOrder: true,
+    });
+    expect(oversell.allowed).toBe(false);
+    expect(oversell.checks.some((c) => c.code === GUARD_CHECK_CODES.EXCEEDS_AVAILABLE_SHARES)).toBe(true);
+
+    const allowedRemainder = evaluateEquityOrderGuards({
+      intent: {
+        accountNumber: 'RH-AG-4821',
+        symbol: 'AAPL',
+        side: 'sell',
+        orderType: 'limit',
+        quantity: 0.75,
+        limitPriceSubCents: 2_000_000,
+        timeInForce: 'gfd',
+        marketHours: 'regular_hours',
+        skipBrokerReview: true,
+        ackWideSpread: false,
+        ackCollarOverride: false,
+      },
+      policy: { ...DEFAULT_RISK_POLICY, mode: 'LIVE' },
+      transportState: 'READY',
+      account: BASE_ACCOUNT,
+      portfolio: BASE_PORTFOLIO,
+      quote: { symbol: 'AAPL', lastPriceSubCents: 2_000_000, bidSubCents: 2_000_000, askSubCents: 2_000_100, quoteAsOfMs: RTH_NOW_MS },
+      position: pos,
+      equityOrders: [openNotionalBrokerSell],
+      lockingLocalOrders: [],
+      localClosingOrders: [matchingLocalOrder],
+      dailyOpenNotionalUsedCents: 0,
+      nowMs: RTH_NOW_MS,
+      hasPlaceEquityOrder: true,
+    });
+    expect(allowedRemainder.allowed).toBe(true);
   });
 });

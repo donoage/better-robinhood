@@ -2,6 +2,20 @@
 
 All notable changes to **Better Robinhood** are documented in this file.
 
+## [0.2.38] — 2026-12-31
+
+- **Interactive On-Chart Stops & Limits (Desk View & ToS Grid):**
+  - Place Limits, Broker Stops, Auto-Trigger Stops (with automatic `EXT`/`24H` session routing), Stop-Limits with explicit Buy/Sell side, Take-Profit/Stop-Loss triggers, and OCO Brackets with shaded TP/SL R:R bands directly on both Desk View charts (underlying and side-by-side option contract charts) and ToS Grid charts (scoped to Pane 0 above RSI/MACD studies).
+  - Supports vertical drag-to-move/walk on active order and trigger pills, 1-click inline cancel, floating right-axis `+` quick-add rail, right-click, `Shift+Click`, and header `+ Order` pick mode with full Arc UI Dark and Warm Paper theme parity.
+  - Enforces unified execution guardrails (`READ_ONLY`, `FROZEN` quotes, read-only accounts, overnight stale GTH marks, cash-index equity blocks, flat-equity sell guards, mandatory 220ms `STO` hold in 1-Click mode, and exact tick-snapping) plus full Playwright E2E coverage (`tests/e2e/chart-orders.spec.ts`).
+- **1-Click Self-Hosted 24/7 Server Deployment Kit:**
+  - Add multi-stage `Dockerfile`, `.dockerignore`, `render.yaml`, `fly.toml`, `.do/deploy.template.yaml`, `deploy/railway.toml`, `deploy/docker-compose.yml`, and private Tailscale Serve override (`deploy/docker-compose.tailscale.yml` + `deploy/tailscale-serve.json`) alongside `docs/SELF-HOSTING.md` and README 1-click deploy buttons.
+  - Add `PORT` fallback, PaaS public URL auto-detection (`RENDER_EXTERNAL_URL`, `RAILWAY_PUBLIC_DOMAIN`, `FLY_APP_NAME`, `APP_URL`), fail-closed `RH_ACCESS_TOKEN` (>=16 chars) remote unlock, scoped remote `/healthz` probe handling, and in-app `POST /api/v1/oauth/complete` callback-URL paste flow.
+- **P0/P1 Execution, Trigger, Auth & UI Reliability Sweep:**
+  - Harden failed cancel/replace recovery across open+closed broker orders, block non-limit equity walks (`ORDER_NOT_WALKABLE` 422), recover `REPLACING` orders on startup, fix multi-leg optimistic position deltas without double-counting `workingCloseQty`, fix `is24HourMarketOpen` holiday-eve handling, reserve dollar-notional sell working quantity, and re-arm transient quote/session trigger rejections (including option `MARKET_CLOSED` and `EXTENDED_HOURS_MARKET_ORDER_BLOCKED`).
+  - Transition proactive token refresh `AuthRequiredError` to `AUTH_REQUIRED`, merge explicit open broker orders on poll and post-trade refresh so older GTC orders never drop, ensure immediate local logout teardown, wire Electron IPC `PARENT_DISCONNECT` clean BFF shutdown, and align `fake-robinhood-mcp` validation parity.
+  - Harden web execution tickets and charts (keyed Flatten `HoldConfirmButton` in ToS Active Trader, limit-only equity walk UI, Buy-to-Sell auto-stop direction, floored fractional Sell All, privacy masking, account-switch disarm, DOM limit forwarding with cash-index guard, live wick preservation, and listener cleanup) and sync all documentation (`README.md`, `SECURITY.md`, `docs/architecture.md`, `docs/execution-architecture.md`, `docs/SELF-HOSTING.md`).
+
 ## [0.2.37] — 2026-12-27
 
 - **Packaging Fix:** Remove accidental root `node_modules` symlink from `v0.2.36` so clean builds and desktop releases succeed.

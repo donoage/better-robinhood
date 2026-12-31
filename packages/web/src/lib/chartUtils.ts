@@ -450,7 +450,7 @@ export function getEasternChartTimeOptions(params: {
   };
 }
 
-const CASH_INDEX_SYMBOLS = new Set<string>([
+export const CASH_INDEX_SYMBOLS: ReadonlySet<string> = new Set<string>([
   'SPX',
   'XSP',
   'NDX',

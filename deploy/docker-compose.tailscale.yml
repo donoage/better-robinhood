@@ -1,0 +1,29 @@
+# Docker Compose override for Private Tailscale-only mode (zero public ports exposed).
+# Usage:
+#   TS_AUTHKEY="tskey-auth-..." RH_ACCESS_TOKEN="$(openssl rand -hex 24)" \
+#     docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.tailscale.yml up -d --build
+
+services:
+  tailscale:
+    image: tailscale/tailscale:latest
+    hostname: better-robinhood
+    restart: unless-stopped
+    environment:
+      TS_AUTHKEY: "${TS_AUTHKEY:?Set TS_AUTHKEY for Tailscale mode}"
+      TS_STATE_DIR: "/var/lib/tailscale"
+      TS_SERVE_CONFIG: "/config/tailscale-serve.json"
+      TS_USERSPACE: "true"
+    volumes:
+      - better-robinhood-ts:/var/lib/tailscale
+      - ./tailscale-serve.json:/config/tailscale-serve.json:ro
+
+  better-robinhood:
+    depends_on:
+      - tailscale
+    network_mode: "service:tailscale"
+    ports: !reset []
+    environment:
+      RH_HOST: "127.0.0.1"
+
+volumes:
+  better-robinhood-ts:

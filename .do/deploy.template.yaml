@@ -1,0 +1,28 @@
+spec:
+  name: better-robinhood
+  services:
+    - name: cockpit
+      dockerfile_path: Dockerfile
+      source_dir: /
+      git:
+        repo_clone_url: https://github.com/donoage/better-robinhood.git
+        branch: main
+      http_port: 41973
+      instance_count: 1
+      instance_size_slug: basic-xxs
+      health_check:
+        http_path: /healthz
+      envs:
+        - key: RH_HOST
+          value: "0.0.0.0"
+          scope: RUN_TIME
+        - key: RH_DATA_DIR
+          value: "/data"
+          scope: RUN_TIME
+        - key: RH_PUBLIC_URL
+          value: "${APP_URL}"
+          scope: RUN_TIME
+        - key: RH_ACCESS_TOKEN
+          value: "CHANGE_ME_TO_A_32_CHAR_RANDOM_SECRET"
+          scope: RUN_TIME
+          type: SECRET

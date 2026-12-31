@@ -127,8 +127,17 @@ export function createLoopbackSecurityValidators(cfg: LoopbackSecurityConfig) {
 
   function validateRequestOriginSecurity(
     req: FastifyRequest,
-    optsCheck: { isExemptCrossSite: boolean; isWebSocket: boolean; isApiPath: boolean },
+    optsCheck: {
+      isExemptCrossSite: boolean;
+      isWebSocket: boolean;
+      isApiPath: boolean;
+      skipHostCheck?: boolean;
+    },
   ): { ok: true } | { ok: false; reason: string } {
+    if (optsCheck.skipHostCheck && optsCheck.isExemptCrossSite) {
+      return { ok: true };
+    }
+
     if (!isAllowedHostHeader(req.headers.host)) {
       return { ok: false, reason: `Forbidden Host header: ${req.headers.host ?? 'missing'}` };
     }

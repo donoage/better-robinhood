@@ -407,6 +407,31 @@ export class CockpitApiClient {
     });
   }
 
+  public async completeOAuthCallback(
+    callbackUrl: string,
+  ): Promise<{ ok: boolean; transportState?: string }> {
+    return this.request<{ ok: boolean; transportState?: string }>('/api/v1/oauth/complete', {
+      method: 'POST',
+      body: { callbackUrl: callbackUrl.trim() },
+    });
+  }
+
+  public async unlockWithAccessToken(code: string): Promise<SessionInitResult> {
+    const data = await this.request<Record<string, unknown>>('/api/v1/bootstrap', {
+      method: 'POST',
+      body: { code: code.trim() },
+    });
+    const token = typeof data?.csrfToken === 'string' ? data.csrfToken : null;
+    this.csrfToken = token;
+    const parsedSnap = data?.snapshot ? CockpitSnapshotSchema.safeParse(data.snapshot) : null;
+    return {
+      authenticated: true,
+      csrfToken: token,
+      bootstrappedFromHash: false,
+      snapshot: parsedSnap?.success ? parsedSnap.data : undefined,
+    };
+  }
+
   public async selectAccount(accountNumber: string): Promise<CockpitSnapshot | null> {
     const raw = await this.request<unknown>('/api/v1/account/select', {
       method: 'POST',

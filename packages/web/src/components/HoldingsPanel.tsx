@@ -106,6 +106,40 @@ export interface RowFlashEntry {
   key: number;
 }
 
+export function isWalkableEquityOrderType(orderType: string): boolean {
+  return orderType.trim().toLowerCase() === 'limit';
+}
+
+export function canWalkWorkingEquityOrder(params: {
+  orderType: string;
+  hasWalkHandler: boolean;
+  currentLimitSubCents: number;
+  isLiveMode: boolean;
+  isAccountTradable: boolean;
+  isFrozenQuotes: boolean;
+  isCancelling: boolean;
+  hasPendingWalk: boolean;
+}): boolean {
+  return (
+    params.hasWalkHandler &&
+    isWalkableEquityOrderType(params.orderType) &&
+    params.currentLimitSubCents > 0 &&
+    params.isLiveMode &&
+    params.isAccountTradable &&
+    !params.isFrozenQuotes &&
+    !params.isCancelling &&
+    !params.hasPendingWalk
+  );
+}
+
+export function reconcileTriggerPopoverOptionId(
+  currentOptionId: string | null,
+  positionsByOptionId: ReadonlyMap<string, OptionPosition>,
+): string | null {
+  if (currentOptionId === null) return null;
+  return positionsByOptionId.has(currentOptionId) ? currentOptionId : null;
+}
+
 export interface HoldingsPanelProps {
   snapshot: CockpitSnapshot | null;
   safetyMode: ExecutionSafetyMode;
@@ -1260,14 +1294,17 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                     eoStateLower === 'canceling';
                   const pendingEqWalkSub = pendingWalks.get(eo.brokerOrderId);
                   const currentEqLimitSub = pendingEqWalkSub ?? eo.limitPriceSubCents ?? 0;
-                  const canWalkEq =
-                    Boolean(onWalkEquityOrder) &&
-                    currentEqLimitSub > 0 &&
-                    isLiveMode &&
-                    isAccountTradable &&
-                    !isFrozenQuotes &&
-                    !isCancellingEq &&
-                    pendingEqWalkSub === undefined;
+                  const isWalkableEqOrderType = isWalkableEquityOrderType(eo.orderType);
+                  const canWalkEq = canWalkWorkingEquityOrder({
+                    orderType: eo.orderType,
+                    hasWalkHandler: Boolean(onWalkEquityOrder),
+                    currentLimitSubCents: currentEqLimitSub,
+                    isLiveMode,
+                    isAccountTradable,
+                    isFrozenQuotes,
+                    isCancelling: isCancellingEq,
+                    hasPendingWalk: pendingEqWalkSub !== undefined,
+                  });
                   return (
                     <div
                       key={eo.brokerOrderId}
@@ -1312,7 +1349,7 @@ const HoldingsContentPane = React.memo<HoldingsContentPaneProps>(
                         className="flex items-center gap-1 shrink-0"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        {onWalkEquityOrder && currentEqLimitSub > 0 && (
+                        {onWalkEquityOrder && isWalkableEqOrderType && currentEqLimitSub > 0 && (
                           <div className="inline-flex items-center gap-0.5">
                             {(
                               [
@@ -2316,6 +2353,18 @@ export const HoldingsPanel = React.memo<HoldingsPanelProps>(
     const triggerPopoverPos = triggerPopoverOptionId
       ? posByOptionId.get(triggerPopoverOptionId) ?? null
       : null;
+
+    // Clear trigger popover state on account switch so another account's same optionId never phantom-opens
+    useEffect(() => {
+      setTriggerPopoverOptionId(null);
+    }, [activeAccountNumber]);
+
+    // Clear trigger popover state when the targeted option position closes/disappears
+    useEffect(() => {
+      setTriggerPopoverOptionId((cur) =>
+        reconcileTriggerPopoverOptionId(cur, posByOptionId),
+      );
+    }, [posByOptionId]);
 
     const triggerPopoverTriggers = useMemo(() => {
       if (!triggerPopoverPos) return EMPTY_TRIGGERS;

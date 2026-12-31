@@ -131,6 +131,47 @@ export interface FreshnessStore {
   subscribe: (listener: () => void) => () => void;
 }
 
+export interface TopBarEscapeContext {
+  openMenu: 'account' | 'mode' | 'presets' | 'tools' | 'settings' | 'armed' | null;
+  target: EventTarget | null;
+  hasOpenCockpitSelectMenu: boolean;
+  hasMountedPresetsPopover: boolean;
+}
+
+/**
+ * Returns true when TopBar's capture-phase Escape listener should defer to an inner
+ * control (open CockpitSelect listbox, native <select>, or WorkspacePresetsPopover's
+ * own Escape handler for inline rename/import/close) rather than immediately closing
+ * the parent popover.
+ */
+export function shouldDeferTopBarEscape(ctx: TopBarEscapeContext): boolean {
+  if (ctx.hasOpenCockpitSelectMenu) return true;
+  if (ctx.openMenu === 'presets' && ctx.hasMountedPresetsPopover) return true;
+  type ClosestLike = { tagName?: string; closest: (selector: string) => unknown };
+  const target = ctx.target as
+    | { tagName?: string; closest?: (selector: string) => unknown; parentElement?: { tagName?: string; closest?: (selector: string) => unknown } | null }
+    | null;
+  const el: ClosestLike | null =
+    target && typeof target.closest === 'function'
+      ? (target as ClosestLike)
+      : target?.parentElement && typeof target.parentElement.closest === 'function'
+        ? (target.parentElement as ClosestLike)
+        : null;
+  if (!el) return false;
+  const tag = (el.tagName ?? '').toUpperCase();
+  if (tag === 'SELECT') return true;
+  if (el.closest('select, [data-cockpit-select-menu="true"], [role="listbox"]') !== null) {
+    return true;
+  }
+  if (
+    (tag === 'INPUT' || tag === 'TEXTAREA') &&
+    el.closest('[data-testid="workspace-presets-popover"]') !== null
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export interface TopBarProps {
   snapshot: CockpitSnapshot | null;
   freshnessStore?: FreshnessStore;
@@ -498,6 +539,18 @@ export const TopBar: React.FC<TopBarProps> = React.memo(
       };
       const onEsc = (e: KeyboardEvent) => {
         if (e.key === 'Escape' && !e.defaultPrevented) {
+          if (
+            shouldDeferTopBarEscape({
+              openMenu,
+              target: e.target,
+              hasOpenCockpitSelectMenu:
+                document.querySelector('[data-cockpit-select-menu="true"]') !== null,
+              hasMountedPresetsPopover:
+                document.querySelector('[data-testid="workspace-presets-popover"]') !== null,
+            })
+          ) {
+            return;
+          }
           e.preventDefault();
           e.stopPropagation();
           setConfirmCancelReadOnly(false);

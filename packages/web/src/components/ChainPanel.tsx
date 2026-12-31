@@ -65,6 +65,31 @@ export interface ChainPanelProps {
   isActive?: boolean;
 }
 
+export function computeChainDirectFireState(params: {
+  snapshot: Pick<CockpitSnapshot, 'accounts' | 'activeAccountNumber'> | null;
+  isLiveMode: boolean;
+  safetyMode: ExecutionSafetyMode;
+  directFireEnabled: boolean;
+}): {
+  isAccountTradable: boolean;
+  canArmDirectFire: boolean;
+  effectiveDirectFire: boolean;
+} {
+  const activeAcct = params.snapshot?.activeAccountNumber
+    ? (params.snapshot.accounts.find(
+        (a) => a.accountNumber === params.snapshot?.activeAccountNumber,
+      ) ?? null)
+    : null;
+  const isAccountTradable = Boolean(activeAcct?.agenticAllowed);
+  const canArmDirectFire =
+    params.isLiveMode && isAccountTradable && params.safetyMode !== 'SAFE';
+  return {
+    isAccountTradable,
+    canArmDirectFire,
+    effectiveDirectFire: params.directFireEnabled && canArmDirectFire,
+  };
+}
+
 export const ChainPanel = React.memo<ChainPanelProps>(
   ({
     snapshot,
@@ -127,8 +152,17 @@ export const ChainPanel = React.memo<ChainPanelProps>(
     const dteRefMs = snapshot?.serverNowMs
       ? Math.floor(snapshot.serverNowMs / 60_000) * 60_000
       : Date.now();
-    const canArmDirectFire = isLiveMode && safetyMode !== 'SAFE';
-    const effectiveDirectFire = directFireEnabled && canArmDirectFire;
+    const activeAccountNumber = snapshot?.activeAccountNumber ?? null;
+    const { isAccountTradable, canArmDirectFire, effectiveDirectFire } = useMemo(
+      () =>
+        computeChainDirectFireState({
+          snapshot,
+          isLiveMode,
+          safetyMode,
+          directFireEnabled,
+        }),
+      [snapshot, isLiveMode, safetyMode, directFireEnabled],
+    );
 
     const isSwitchingSymbol =
       isChainLoading &&
@@ -153,7 +187,6 @@ export const ChainPanel = React.memo<ChainPanelProps>(
     }, [isSwitchingSymbol, pendingSymbol, isSwitchingExpiration, pendingExpiration, dteRefMs]);
 
     // Expirations where the user currently holds a position in the active symbol -> green dot •
-    const activeAccountNumber = snapshot?.activeAccountNumber ?? null;
     const normActiveSymbol = resolveIndexQuoteSymbol(activeSymbol);
     const heldExpirations = useMemo(() => {
       const set = new Set<string>();
@@ -369,7 +402,9 @@ export const ChainPanel = React.memo<ChainPanelProps>(
           onClick={onToggleDirectFire}
           title={
             !canArmDirectFire
-              ? 'Switch to LIVE and ARM execution in top bar to enable instant Direct Fire from chain Bid/Ask cells'
+              ? !isAccountTradable
+                ? 'Active account is read-only — switch to an Agentic account to enable Direct Fire'
+                : 'Switch to LIVE and ARM execution in top bar to enable instant Direct Fire from chain Bid/Ask cells'
               : effectiveDirectFire
                 ? 'Direct Fire ACTIVE — clicking Bid/Ask in chain sends orders directly (click to disable)'
                 : 'Enable Direct Fire: click Bid/Ask in chain to send order immediately instead of loading ticket (STO & opening MKT always require Hold 220ms)'
@@ -833,6 +868,7 @@ export const ChainPanel = React.memo<ChainPanelProps>(
     const ps = prev.snapshot;
     const ns = next.snapshot;
     return (
+      ps.accounts === ns.accounts &&
       ps.activeAccountNumber === ns.activeAccountNumber &&
       ps.activeChain === ns.activeChain &&
       ps.activeEarnings === ns.activeEarnings &&

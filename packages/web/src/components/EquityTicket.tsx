@@ -90,6 +90,71 @@ const SELL_PCT_PRESETS = [
   { label: 'All', pct: 1 },
 ] as const;
 
+export function computeSeededEquityStopPriceSubCents(
+  spotSubCents: number,
+  side: OptionSide,
+): number {
+  if (!Number.isFinite(spotSubCents) || spotSubCents <= 0) return 0;
+  return roundToTick(
+    side === 'buy' ? Math.round(spotSubCents * 1.01) : Math.round(spotSubCents * 0.99),
+    EQUITY_MIN_TICKS,
+    'nearest',
+  );
+}
+
+/**
+ * Floors a fractional share quantity to at most `decimals` places without ever rounding up
+ * past `maxShares` (prevents `EXCEEDS_AVAILABLE_SHARES` on 5-6 decimal fractional holdings).
+ */
+export function floorEquityShares(
+  qty: number,
+  decimals = 6,
+  maxShares?: number,
+): number {
+  if (!Number.isFinite(qty) || qty <= 0) return 0;
+  const factor = 10 ** decimals;
+  let floored = Math.floor(qty * factor + 1e-9) / factor;
+  floored = Number(floored.toFixed(decimals));
+  if (floored > qty) {
+    floored = Number((Math.floor(qty * factor) / factor).toFixed(decimals));
+  }
+  if (maxShares !== undefined && Number.isFinite(maxShares) && floored > maxShares) {
+    floored = Number((Math.floor(maxShares * factor) / factor).toFixed(decimals));
+  }
+  return Math.max(0, floored);
+}
+
+export function computeSellPresetEquityShares(availableShares: number, pct: number): number {
+  if (!Number.isFinite(availableShares) || availableShares <= 0 || pct <= 0) return 0;
+  if (pct >= 1) {
+    return floorEquityShares(availableShares, 6, availableShares);
+  }
+  return floorEquityShares(availableShares * pct, 4, availableShares);
+}
+
+export function computeMaxSellEquityNotionalCents(
+  refPriceSubCents: number,
+  availableShares: number,
+  pct = 1,
+): number {
+  if (
+    !Number.isFinite(refPriceSubCents) ||
+    refPriceSubCents <= 0 ||
+    !Number.isFinite(availableShares) ||
+    availableShares <= 0 ||
+    pct <= 0
+  ) {
+    return 0;
+  }
+  const rawMaxCents = (refPriceSubCents * availableShares) / 100;
+  let maxCents = Math.floor(rawMaxCents + 1e-9);
+  while (maxCents > 0 && (maxCents * 100) / refPriceSubCents > availableShares + 1e-9) {
+    maxCents -= 1;
+  }
+  if (pct >= 1) return Math.max(0, maxCents);
+  return Math.max(0, Math.floor(maxCents * pct + 1e-9));
+}
+
 export const EquityTicket = React.memo(
   React.forwardRef<EquityTicketHandle, EquityTicketProps>(
     (
@@ -118,6 +183,9 @@ export const EquityTicket = React.memo(
   const [stopPriceSubCents, setStopPriceSubCents] = useState<number>(0);
   const [stopPriceDraft, setStopPriceDraft] = useState<string>('');
   const seededSymRef = useRef<string | null>(null);
+  const seededStopSideRef = useRef<OptionSide | null>(null);
+  const userEditedStopRef = useRef<boolean>(false);
+  const userEditedStopBeforeEditRef = useRef<boolean>(false);
   const formatPriceDraft = useCallback(
     (subCents: number) =>
       subCents > 0
@@ -246,10 +314,13 @@ export const EquityTicket = React.memo(
     [side, bidSub, askSub, spotSubCents],
   );
 
-  // Seed limit & stop price on symbol switch AND when async quote first arrives (spotSubCents > 0)
+  // Seed limit & stop price on symbol switch AND when async quote first arrives (spotSubCents > 0);
+  // re-seed untouched auto-populated stop price when switching Buy/Sell so Sell stops stay below spot.
   useEffect(() => {
     if (seededSymRef.current !== sym) {
       seededSymRef.current = null;
+      seededStopSideRef.current = null;
+      userEditedStopRef.current = false;
       setAckCollarOverride(false);
       if (spotSubCents <= 0) {
         updateLimitPrice(0);
@@ -258,14 +329,17 @@ export const EquityTicket = React.memo(
     }
     if (seededSymRef.current === null && spotSubCents > 0) {
       seededSymRef.current = sym;
+      seededStopSideRef.current = side;
       updateLimitPrice(roundToTick(spotSubCents, EQUITY_MIN_TICKS, 'nearest'));
-      updateStopPrice(
-        roundToTick(
-          side === 'buy' ? Math.round(spotSubCents * 1.01) : Math.round(spotSubCents * 0.99),
-          EQUITY_MIN_TICKS,
-          'nearest',
-        ),
-      );
+      updateStopPrice(computeSeededEquityStopPriceSubCents(spotSubCents, side));
+    } else if (
+      seededSymRef.current === sym &&
+      spotSubCents > 0 &&
+      !userEditedStopRef.current &&
+      seededStopSideRef.current !== side
+    ) {
+      seededStopSideRef.current = side;
+      updateStopPrice(computeSeededEquityStopPriceSubCents(spotSubCents, side));
     }
   }, [sym, spotSubCents, side, updateLimitPrice, updateStopPrice]);
 
@@ -600,7 +674,7 @@ export const EquityTicket = React.memo(
           setDollarText('0');
           return;
         }
-        const maxCents = computeNotionalCents(effectiveRefPriceSub, availableShares, 1);
+        const maxCents = computeMaxSellEquityNotionalCents(effectiveRefPriceSub, availableShares, 1);
         setDollarText(maxCents > 0 ? (maxCents / 100).toFixed(2) : '0');
       } else {
         if (eqBpCents <= 0) {
@@ -616,7 +690,7 @@ export const EquityTicket = React.memo(
         setQtyText('0');
         return;
       }
-      setQtyText(String(Number(availableShares.toFixed(4))));
+      setQtyText(String(floorEquityShares(availableShares, 6, availableShares)));
     } else if (effectiveRefPriceSub > 0 && eqBpCents > 0) {
       const maxSh = Math.floor((eqBpCents * 100) / effectiveRefPriceSub);
       setQtyText(String(Math.max(0, maxSh)));
@@ -895,8 +969,11 @@ export const EquityTicket = React.memo(
           <div className="grid grid-cols-4 gap-1" data-testid="equity-sell-pct-presets">
             {SELL_PCT_PRESETS.map(({ label, pct }) => {
               if (sizingMode === 'dollars' && effectiveRefPriceSub > 0) {
-                const maxSellCents = computeNotionalCents(effectiveRefPriceSub, availableShares, 1);
-                const targetCents = Math.round(maxSellCents * pct);
+                const targetCents = computeMaxSellEquityNotionalCents(
+                  effectiveRefPriceSub,
+                  availableShares,
+                  pct,
+                );
                 const isSelected = Math.abs(parsedNotionalCents - targetCents) <= 1;
                 return (
                   <button
@@ -913,8 +990,8 @@ export const EquityTicket = React.memo(
                   </button>
                 );
               }
-              const targetShares = Number((availableShares * pct).toFixed(4));
-              const isSelected = Math.abs(parsedShares - targetShares) < 1e-4;
+              const targetShares = computeSellPresetEquityShares(availableShares, pct);
+              const isSelected = Math.abs(parsedShares - targetShares) < 1e-6;
               return (
                 <button
                   key={label}
@@ -1104,7 +1181,10 @@ export const EquityTicket = React.memo(
           <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={() => updateStopPrice(stepPriceByTicks(stopPriceSubCents, -1, EQUITY_MIN_TICKS))}
+              onClick={() => {
+                userEditedStopRef.current = true;
+                updateStopPrice(stepPriceByTicks(stopPriceSubCents, -1, EQUITY_MIN_TICKS));
+              }}
               className="p-1.5 rounded bg-[#181A1E] border border-white/[0.08] text-[#9BA1AE] hover:text-white"
             >
               <Minus className="w-3 h-3" />
@@ -1117,9 +1197,11 @@ export const EquityTicket = React.memo(
               onFocus={() => {
                 cancelStopOnBlurRef.current = false;
                 stopBeforeEditRef.current = stopPriceSubCents;
+                userEditedStopBeforeEditRef.current = userEditedStopRef.current;
               }}
               onChange={(e) => {
                 const raw = e.target.value;
+                userEditedStopRef.current = true;
                 setStopPriceDraft(raw);
                 if (raw.trim() === '') {
                   setStopPriceSubCents(0);
@@ -1134,6 +1216,7 @@ export const EquityTicket = React.memo(
               onBlur={() => {
                 if (cancelStopOnBlurRef.current) {
                   cancelStopOnBlurRef.current = false;
+                  userEditedStopRef.current = userEditedStopBeforeEditRef.current;
                   updateStopPrice(stopBeforeEditRef.current);
                   return;
                 }
@@ -1145,6 +1228,7 @@ export const EquityTicket = React.memo(
                 if (e.key === 'Escape') {
                   e.preventDefault();
                   cancelStopOnBlurRef.current = true;
+                  userEditedStopRef.current = userEditedStopBeforeEditRef.current;
                   updateStopPrice(stopBeforeEditRef.current);
                   e.currentTarget.blur();
                 }
@@ -1153,7 +1237,10 @@ export const EquityTicket = React.memo(
             />
             <button
               type="button"
-              onClick={() => updateStopPrice(stepPriceByTicks(stopPriceSubCents, 1, EQUITY_MIN_TICKS))}
+              onClick={() => {
+                userEditedStopRef.current = true;
+                updateStopPrice(stepPriceByTicks(stopPriceSubCents, 1, EQUITY_MIN_TICKS));
+              }}
               className="p-1.5 rounded bg-[#181A1E] border border-white/[0.08] text-[#9BA1AE] hover:text-white"
             >
               <Plus className="w-3 h-3" />

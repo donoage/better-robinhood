@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   CandlestickSeries,
   ColorType,
@@ -69,6 +69,7 @@ import {
   subscribeLadderHover,
 } from '../lib/ladderChartSync';
 import { TickerLogo } from './TickerLogo';
+import { ChartOrderOverlay, type ChartTradeContext } from './ChartOrderOverlay';
 
 export type TosTimeframeId = NormalizedTimeframeId;
 
@@ -98,6 +99,7 @@ export interface TosChartTileProps {
   onCycleLinkGroup?: () => void;
   onRefresh?: () => void;
   testId?: string;
+  chartTradeContext?: ChartTradeContext | null;
 }
 
 const RIGHT_OFFSET_BARS = 6;
@@ -192,9 +194,13 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
   onCycleLinkGroup,
   onRefresh,
   testId,
+  chartTradeContext = null,
 }) => {
   const [editingSymbol, setEditingSymbol] = useState(false);
   const [symbolDraft, setSymbolDraft] = useState(symbol);
+  const [pickMode, setPickMode] = useState(false);
+  const [chartReadyNonce, setChartReadyNonce] = useState(0);
+  const getCandleSeries = useCallback(() => candleSeriesRef.current, []);
   const isPaper = useIsPaperTheme();
   const isPaperRef = useRef(isPaper);
   isPaperRef.current = isPaper;
@@ -287,6 +293,23 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       setEditingSymbol(false);
     }
   }, [onChangeSymbol, editingSymbol]);
+
+  useEffect(() => {
+    setPickMode(false);
+  }, [symbol]);
+
+  useEffect(() => {
+    if (!pickMode) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        e.preventDefault();
+        e.stopPropagation();
+        setPickMode(false);
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [pickMode]);
 
   const sanitizedBars = useMemo(() => sanitizeCandleBars(bars), [bars]);
 
@@ -573,6 +596,7 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
     macdHistSeriesRef.current = macdHistSeries;
     macdLineSeriesRef.current = macdLineSeries;
     macdSignalSeriesRef.current = macdSignalSeries;
+    setChartReadyNonce((n) => n + 1);
 
     const syncStudyOverlayPositions = () => {
       if (!showStudies || chartRef.current !== chart) return;
@@ -2326,6 +2350,27 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
             </span>
           )}
 
+          {chartTradeContext && (
+            <button
+              type="button"
+              data-testid={`${testId ?? `tos-chart-tile-${timeframeId}`}-order-pick-btn`}
+              onClick={() => setPickMode((p) => !p)}
+              title={`Click any price on ${symbol} chart to set Stop, Limit, or OCO (or Right-Click / Shift+Click anytime)`}
+              aria-label={`Place stop or limit on ${symbol} chart`}
+              className={`h-[20px] px-1.5 rounded-[3px] border font-mono-num text-compact font-semibold leading-none inline-flex items-center justify-center whitespace-nowrap shrink-0 transition-colors ${
+                pickMode
+                  ? isPaper
+                    ? 'bg-[#A88132]/20 text-[#7A5B1A] border-[#A88132]/45'
+                    : 'bg-[#C9A255]/22 text-[#E8CE96] border-[#C9A255]/45'
+                  : isPaper
+                    ? 'border-[#A88132]/30 bg-[#A88132]/[0.08] text-[#8C6820] hover:bg-[#A88132]/[0.16]'
+                    : 'border-[#C9A255]/30 bg-[#C9A255]/[0.08] text-[#E6C27D] hover:bg-[#C9A255]/[0.16]'
+              }`}
+            >
+              {pickMode ? 'Cancel' : '+ Order'}
+            </button>
+          )}
+
           <button
             type="button"
             onClick={() => onToggleMaximize(timeframeId)}
@@ -2383,8 +2428,35 @@ const TosChartTileInner: React.FC<TosChartTileProps> = ({
       </div>
 
       {/* Multi-Pane Chart Canvas Surface */}
-      <div className="relative flex-1 min-h-0 w-full overscroll-x-none [contain:layout_style_paint]">
+      <div className={`relative flex-1 min-h-0 w-full overscroll-x-none [contain:layout_style_paint] ${pickMode ? 'cursor-crosshair' : ''}`}>
         <div ref={containerRef} className="absolute inset-0 overscroll-x-none touch-pan-y" />
+
+        {chartTradeContext && (
+          <ChartOrderOverlay
+            chartRef={chartRef}
+            chartReadyNonce={chartReadyNonce}
+            getPriceSeries={getCandleSeries}
+            containerRef={containerRef}
+            barsLength={sanitizedBars.length}
+            liveSpotSubCents={liveSpotSubCents}
+            isPaper={isPaper}
+            pickMode={pickMode}
+            onPickModeChange={setPickMode}
+            context={chartTradeContext}
+          />
+        )}
+
+        {pickMode && (
+          <div
+            className={`pointer-events-none absolute top-2 left-2 z-20 px-2 py-1 rounded-[4px] border font-mono-num text-compact font-semibold ${
+              isPaper
+                ? 'bg-[#EFECE4]/95 border-[#A88132]/50 text-[#7A5B1A]'
+                : 'bg-[#181A1E]/95 border-[#C9A255]/50 text-[#E8CE96]'
+            }`}
+          >
+            Click any price on {symbol} to set Stop, Limit, or OCO · Esc to cancel
+          </div>
+        )}
 
         {/* Study Pane Overlay Labels (imperatively positioned & updated — zero hover re-renders) */}
         {showStudies && sanitizedBars.length > 0 && (
@@ -2524,7 +2596,8 @@ export const TosChartTile: React.FC<TosChartTileProps> = React.memo(
       prev.onChangeTimeframe === next.onChangeTimeframe &&
       prev.onCycleLinkGroup === next.onCycleLinkGroup &&
       prev.onRefresh === next.onRefresh &&
-      prev.testId === next.testId
+      prev.testId === next.testId &&
+      prev.chartTradeContext === next.chartTradeContext
     );
   },
 );

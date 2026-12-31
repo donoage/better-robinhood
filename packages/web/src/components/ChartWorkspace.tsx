@@ -3,11 +3,14 @@ import {
   SUBCENTS_PER_DOLLAR,
   WORKING_ORDER_STATE_SET,
   resolveIndexQuoteSymbol,
+  type BrokerOrder,
   type ChainSnapshot,
   type CockpitSnapshot,
+  type EquityBrokerOrder,
   type GexProfileResponse,
   type OptionContractQuote,
   type OptionPosition,
+  type PriceTrigger,
 } from '@better-robinhood/shared';
 import {
   Activity,
@@ -46,7 +49,7 @@ import {
   type ChartBounds,
   type ChartInterval,
 } from '../lib/chartsAndAnalytics';
-import { sanitizeTickerSymbol } from '../lib/chartUtils';
+import { isCashIndexSymbol, sanitizeTickerSymbol } from '../lib/chartUtils';
 import { formatPct, formatSubCentsPlain } from '../utils/format';
 import { ChartBottomDock } from './ChartBottomDock';
 import {
@@ -66,6 +69,7 @@ interface ChartTabTimeframeSpec {
   label: string;
   fetchInterval: ChartInterval;
   aggregate12h?: boolean;
+  barDurationSec?: number;
 }
 
 const CHART_TIMEFRAMES: readonly ChartTabTimeframeSpec[] = [
@@ -75,10 +79,136 @@ const CHART_TIMEFRAMES: readonly ChartTabTimeframeSpec[] = [
   { id: '30m', label: '30m', fetchInterval: '30minute' },
   { id: '1h', label: '1h', fetchInterval: 'hour' },
   { id: '4h', label: '4h', fetchInterval: '4hour' },
-  { id: '12h', label: '12h', fetchInterval: '4hour', aggregate12h: true },
+  { id: '12h', label: '12h', fetchInterval: '4hour', aggregate12h: true, barDurationSec: 43_200 },
   { id: '1d', label: '1d', fetchInterval: 'day' },
   { id: '1w', label: '1w', fetchInterval: 'week' },
 ];
+
+export function mergePolledBarsState(
+  prev: { scopeKey: string; bars: CandleBar[] },
+  scopeKey: string,
+  finalBars: CandleBar[],
+  silent: boolean,
+): { scopeKey: string; bars: CandleBar[] } {
+  if (finalBars.length === 0 && prev.scopeKey === scopeKey && prev.bars.length > 0) {
+    return prev;
+  }
+  if (silent && finalBars.length === 0 && prev.scopeKey === scopeKey) {
+    return prev;
+  }
+  return { scopeKey, bars: finalBars };
+}
+
+export function mergeGexProfileOnError(
+  prev: GexProfileResponse | null,
+  currentSymbol: string,
+  silent: boolean,
+): GexProfileResponse | null {
+  if (prev && prev.symbol.toUpperCase() === currentSymbol.toUpperCase()) {
+    return prev;
+  }
+  return silent ? prev : null;
+}
+
+export function filterTriggersForChartSymbol(
+  priceTriggers: readonly PriceTrigger[],
+  currentSymbol: string,
+  accountNumber: string | null,
+): PriceTrigger[] {
+  const curUpper = currentSymbol.toUpperCase();
+  const normCur = resolveIndexQuoteSymbol(curUpper);
+  return priceTriggers.filter(
+    (t) =>
+      t.status === 'ARMED' &&
+      (!accountNumber || t.accountNumber === accountNumber) &&
+      (t.underlyingSymbol.toUpperCase() === curUpper ||
+        resolveIndexQuoteSymbol(t.underlyingSymbol) === normCur),
+  );
+}
+
+export function filterWorkingOrdersForChartSymbol(
+  equityOrders: readonly EquityBrokerOrder[],
+  brokerOrders: readonly BrokerOrder[],
+  currentSymbol: string,
+  accountNumber: string | null,
+): (EquityBrokerOrder | BrokerOrder)[] {
+  const curUpper = currentSymbol.toUpperCase();
+  const normCur = resolveIndexQuoteSymbol(curUpper);
+  const eq = equityOrders.filter(
+    (o) =>
+      WORKING_ORDER_STATE_SET.has(o.state.toLowerCase()) &&
+      (!accountNumber || o.accountNumber === accountNumber) &&
+      o.symbol.toUpperCase() === curUpper,
+  );
+  const opt = brokerOrders.filter(
+    (o) =>
+      WORKING_ORDER_STATE_SET.has(o.state.toLowerCase()) &&
+      (!accountNumber || o.accountNumber === accountNumber) &&
+      (o.chainSymbol.toUpperCase() === curUpper ||
+        resolveIndexQuoteSymbol(o.chainSymbol) === normCur),
+  );
+  return [...eq, ...opt];
+}
+
+export function attachDockResizeListeners(params: {
+  targetWindow: Pick<Window, 'addEventListener' | 'removeEventListener'>;
+  onMove: (ev: PointerEvent) => void;
+  onCleanup?: () => void;
+}): () => void {
+  const { targetWindow, onMove, onCleanup } = params;
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    targetWindow.removeEventListener('pointermove', onMove);
+    targetWindow.removeEventListener('pointerup', cleanup);
+    targetWindow.removeEventListener('pointercancel', cleanup);
+    targetWindow.removeEventListener('blur', cleanup);
+    onCleanup?.();
+  };
+  targetWindow.addEventListener('pointermove', onMove);
+  targetWindow.addEventListener('pointerup', cleanup);
+  targetWindow.addEventListener('pointercancel', cleanup);
+  targetWindow.addEventListener('blur', cleanup);
+  return cleanup;
+}
+
+export interface ChartTradeDrawerState {
+  symbol: string;
+  assetClass: 'option' | 'equity';
+  limitPriceDollars?: number;
+  side?: 'buy' | 'sell';
+  seq: number;
+}
+
+export function resolveTradeDrawerProps(
+  tradeDrawer: ChartTradeDrawerState,
+  currentSymbol: string,
+): {
+  symbol: string;
+  assetClass: 'option' | 'equity';
+  limitPriceDollars?: number;
+  side?: 'buy' | 'sell';
+  requestSeq?: number;
+} {
+  const sameSymbol = tradeDrawer.symbol.toUpperCase() === currentSymbol.toUpperCase();
+  const effectiveAssetClass: 'option' | 'equity' = isCashIndexSymbol(currentSymbol)
+    ? 'option'
+    : tradeDrawer.assetClass;
+  if (!sameSymbol || effectiveAssetClass !== 'equity') {
+    return {
+      symbol: currentSymbol,
+      assetClass: effectiveAssetClass,
+    };
+  }
+  return {
+    symbol: currentSymbol,
+    assetClass: effectiveAssetClass,
+    limitPriceDollars: tradeDrawer.limitPriceDollars,
+    side: tradeDrawer.side,
+    requestSeq: tradeDrawer.seq,
+  };
+}
 
 interface ChartTabState {
   id: string;
@@ -116,6 +246,8 @@ export interface ChartWorkspaceProps {
     symbol: string;
     assetClass: 'option' | 'equity';
     limitPriceDollars?: number;
+    side?: 'buy' | 'sell';
+    requestSeq?: number;
     onClose: () => void;
   }) => React.ReactNode;
 }
@@ -292,10 +424,16 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
   // Popover / Drawer states
   const [openMenu, setOpenMenu] = useState<'symbol' | 'indicators' | 'gex' | 'style' | null>(null);
   const [symbolQuery, setSymbolQuery] = useState('');
-  const [tradeDrawer, setTradeDrawer] = useState<{
-    assetClass: 'option' | 'equity';
-    limitPriceDollars?: number;
-  } | null>(null);
+  const tradeDrawerSeqRef = useRef(0);
+  const [tradeDrawer, setTradeDrawer] = useState<ChartTradeDrawerState | null>(null);
+  const activeDockDragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      activeDockDragCleanupRef.current?.();
+      activeDockDragCleanupRef.current = null;
+    };
+  }, []);
 
   // Drawing tool state (per-symbol persistence + undo stack)
   const [activeTool, setActiveTool] = useState<DrawingToolId>('cursor');
@@ -393,7 +531,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         const chartData = res.charts[currentSymbol] ?? Object.values(res.charts)[0];
         const rawBars = chartData?.bars ?? [];
         const finalBars = activeTfSpec.aggregate12h ? aggregateTo12HourBars(rawBars) : rawBars;
-        setBarsState({ scopeKey, bars: finalBars });
+        setBarsState((prev) => mergePolledBarsState(prev, scopeKey, finalBars, silent));
         setBarsError(null);
       } catch (err) {
         if (!active || controller.signal.aborted) return;
@@ -433,8 +571,10 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
     }
     const controller = new AbortController();
     let active = true;
-    const loadGex = async () => {
-      setGexLoading(true);
+    const loadGex = async (silent: boolean) => {
+      if (!silent) {
+        setGexLoading(true);
+      }
       try {
         const profile = await cockpitApi.getGexProfile(currentSymbol, {
           expirations: prefs.gexExpirations,
@@ -446,18 +586,18 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
         }
       } catch {
         if (active && !controller.signal.aborted) {
-          setGexProfile(null);
+          setGexProfile((prev) => mergeGexProfileOnError(prev, currentSymbol, silent));
         }
       } finally {
-        if (active && !controller.signal.aborted) {
+        if (active && !controller.signal.aborted && !silent) {
           setGexLoading(false);
         }
       }
     };
-    void loadGex();
+    void loadGex(false);
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') {
-        void loadGex();
+        void loadGex(true);
       }
     }, 45_000);
     return () => {
@@ -567,29 +707,18 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
       ) ?? null,
     [snapshot?.equityPositions, acct, currentSymbol],
   );
-  const workingOrdersForSymbol = useMemo(() => {
-    const eq = (snapshot?.equityOrders ?? []).filter(
-      (o) =>
-        WORKING_ORDER_STATE_SET.has(o.state.toLowerCase()) &&
-        (!acct || o.accountNumber === acct) &&
-        o.symbol.toUpperCase() === currentSymbol,
-    );
-    const opt = (snapshot?.brokerOrders ?? []).filter(
-      (o) =>
-        WORKING_ORDER_STATE_SET.has(o.state.toLowerCase()) &&
-        (!acct || o.accountNumber === acct) &&
-        o.chainSymbol.toUpperCase() === currentSymbol,
-    );
-    return [...eq, ...opt];
-  }, [snapshot?.equityOrders, snapshot?.brokerOrders, acct, currentSymbol]);
-  const triggersForSymbol = useMemo(
+  const workingOrdersForSymbol = useMemo(
     () =>
-      (snapshot?.priceTriggers ?? []).filter(
-        (t) =>
-          t.status === 'ARMED' &&
-          (!acct || t.accountNumber === acct) &&
-          t.underlyingSymbol.toUpperCase() === currentSymbol,
+      filterWorkingOrdersForChartSymbol(
+        snapshot?.equityOrders ?? [],
+        snapshot?.brokerOrders ?? [],
+        currentSymbol,
+        acct,
       ),
+    [snapshot?.equityOrders, snapshot?.brokerOrders, acct, currentSymbol],
+  );
+  const triggersForSymbol = useMemo(
+    () => filterTriggersForChartSymbol(snapshot?.priceTriggers ?? [], currentSymbol, acct),
     [snapshot?.priceTriggers, acct, currentSymbol],
   );
 
@@ -642,35 +771,41 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
 
   // Drag splitters for Right Dock & Bottom Dock
   const handleStartRightDrag = (e: React.PointerEvent) => {
+    if (e.button !== 0) return;
     e.preventDefault();
+    activeDockDragCleanupRef.current?.();
     const startX = e.clientX;
     const startW = prefs.rightDockWidthPx;
     const onMove = (ev: PointerEvent) => {
       const next = Math.max(240, Math.min(440, startW - (ev.clientX - startX)));
       setPrefs((p) => ({ ...p, rightDockWidthPx: next }));
     };
-    const onUp = () => {
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-    };
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
+    activeDockDragCleanupRef.current = attachDockResizeListeners({
+      targetWindow: window,
+      onMove,
+      onCleanup: () => {
+        activeDockDragCleanupRef.current = null;
+      },
+    });
   };
 
   const handleStartBottomDrag = (e: React.PointerEvent) => {
+    if (e.button !== 0) return;
     e.preventDefault();
+    activeDockDragCleanupRef.current?.();
     const startY = e.clientY;
     const startH = prefs.bottomDockHeightPx;
     const onMove = (ev: PointerEvent) => {
       const next = Math.max(120, Math.min(340, startH - (ev.clientY - startY)));
       setPrefs((p) => ({ ...p, bottomDockHeightPx: next }));
     };
-    const onUp = () => {
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-    };
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
+    activeDockDragCleanupRef.current = attachDockResizeListeners({
+      targetWindow: window,
+      onMove,
+      onCleanup: () => {
+        activeDockDragCleanupRef.current = null;
+      },
+    });
   };
 
   // Close menus on outside Escape
@@ -1192,7 +1327,12 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                   if (activeChain?.symbol.toUpperCase() !== currentSymbol) {
                     onSelectSymbol(currentSymbol);
                   }
-                  return { assetClass: 'option' };
+                  tradeDrawerSeqRef.current += 1;
+                  return {
+                    symbol: currentSymbol,
+                    assetClass: 'option',
+                    seq: tradeDrawerSeqRef.current,
+                  };
                 });
               }}
               className={`h-6 px-2.5 rounded font-display text-compact font-bold inline-flex items-center gap-1 transition-colors ${
@@ -1267,6 +1407,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             symbol={currentSymbol}
             timeframeLabel={activeTfSpec.label}
             interval={activeTfSpec.fetchInterval}
+            barDurationSec={activeTfSpec.barDurationSec}
             bounds={activeTab.bounds}
             chartStyle={activeTab.chartStyle}
             bars={bars}
@@ -1333,11 +1474,23 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                   liveTapePrints={liveTapePrints}
                   onSelectContract={(quote, side) => {
                     onSelectContractFromChart?.(quote, side);
-                    setTradeDrawer({ assetClass: 'option' });
+                    tradeDrawerSeqRef.current += 1;
+                    setTradeDrawer({
+                      symbol: currentSymbol,
+                      assetClass: 'option',
+                      seq: tradeDrawerSeqRef.current,
+                    });
                   }}
-                  onOpenTradeDrawer={(assetClass, limitPriceDollars) => {
+                  onOpenTradeDrawer={(assetClass, limitPriceDollars, side) => {
                     onSelectSymbol(currentSymbol);
-                    setTradeDrawer({ assetClass, limitPriceDollars });
+                    tradeDrawerSeqRef.current += 1;
+                    setTradeDrawer({
+                      symbol: currentSymbol,
+                      assetClass,
+                      limitPriceDollars,
+                      side,
+                      seq: tradeDrawerSeqRef.current,
+                    });
                   }}
                   onClose={() => setPrefs((p) => ({ ...p, rightDockOpen: false }))}
                   onLoadChain={(sym) => onSelectSymbol(sym)}
@@ -1371,9 +1524,15 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
                 flattenLockedOptionIds={flattenLockedOptionIds}
                 onSelectSymbol={(sym) => handleJumpSymbol(sym)}
                 onSelectContract={(optionId, sym) => {
+                  const cleanSym = sanitizeTickerSymbol(sym) || currentSymbol;
                   handleJumpSymbol(sym);
                   onSelectContractById?.(optionId, sym);
-                  setTradeDrawer({ assetClass: 'option' });
+                  tradeDrawerSeqRef.current += 1;
+                  setTradeDrawer({
+                    symbol: cleanSym,
+                    assetClass: 'option',
+                    seq: tradeDrawerSeqRef.current,
+                  });
                 }}
                 onCancelOptionOrder={onCancelOptionOrder}
                 onCancelEquityOrder={onCancelEquityOrder}
@@ -1408,9 +1567,7 @@ export const ChartWorkspace: React.FC<ChartWorkspaceProps> = ({
             className="absolute top-2 right-2 bottom-2 z-30 w-[340px] max-w-[calc(100vw-16px)] rounded-md shadow-2xl border border-white/[0.12] bg-[#141517] overflow-hidden flex flex-col"
           >
             {renderTradeDrawer({
-              symbol: currentSymbol,
-              assetClass: tradeDrawer.assetClass,
-              limitPriceDollars: tradeDrawer.limitPriceDollars,
+              ...resolveTradeDrawerProps(tradeDrawer, currentSymbol),
               onClose: () => setTradeDrawer(null),
             })}
           </div>

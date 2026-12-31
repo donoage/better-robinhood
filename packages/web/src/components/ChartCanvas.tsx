@@ -32,7 +32,11 @@ import {
 } from '@better-robinhood/shared';
 import { Eye, EyeOff, RefreshCw, X } from 'lucide-react';
 import { useIsPaperTheme } from '../hooks/useIsPaperTheme';
-import { PRIVACY_MASK_QTY, usePrivacyMode } from '../state/privacyMode';
+import {
+  PRIVACY_MASK_QTY,
+  redactSensitiveMessage,
+  usePrivacyMode,
+} from '../state/privacyMode';
 import {
   computeBollingerBands,
   computeEstimatedCvd,
@@ -72,6 +76,7 @@ import {
   EXCLUDE_FROM_PRICE_AUTOSCALE,
   getEasternChartTimeOptions,
   getEasternTzAbbrev,
+  getLiveRolloverBucketSec,
   getOpenMarketChartPalette,
   getYtdStartTimeSec,
   isTickInCandleBucket,
@@ -113,6 +118,7 @@ export interface ChartCanvasProps {
   symbol: string;
   timeframeLabel: string;
   interval: ChartInterval;
+  barDurationSec?: number;
   bounds: ChartBounds;
   chartStyle: ChartSeriesStyle;
   bars: readonly CandleBar[];
@@ -196,32 +202,204 @@ function formatCountdown(remainingSec: number): string {
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+export function resolveEffectiveBarStepSec(
+  interval: ChartInterval,
+  barDurationSec?: number,
+): number {
+  if (typeof barDurationSec === 'number' && Number.isFinite(barDurationSec) && barDurationSec > 0) {
+    return barDurationSec;
+  }
+  return INTERVAL_DURATION_SEC[interval] ?? 300;
+}
+
+export function computeBarCountdownLabel(params: {
+  interval: ChartInterval;
+  barDurationSec?: number;
+  lastBarTimeSec: number | null;
+  nowSec: number;
+}): string {
+  const { interval, barDurationSec, lastBarTimeSec, nowSec } = params;
+  if (!barDurationSec && (interval === 'day' || interval === 'week' || interval === 'month')) {
+    return '';
+  }
+  const stepSec = resolveEffectiveBarStepSec(interval, barDurationSec);
+  const bucketStart =
+    lastBarTimeSec && lastBarTimeSec > 0 && nowSec < lastBarTimeSec + stepSec
+      ? lastBarTimeSec
+      : Math.floor(nowSec / stepSec) * stepSec;
+  const remaining = bucketStart + stepSec - nowSec;
+  return formatCountdown(remaining);
+}
+
+export interface LiveCandleTickResult {
+  bar: CandleBar;
+  rolledOver: boolean;
+}
+
+export function applyLiveSpotTickToBar(params: {
+  prevBar: CandleBar;
+  spot: number;
+  interval: ChartInterval;
+  barDurationSec?: number;
+  nowMs: number;
+}): LiveCandleTickResult | null {
+  const { prevBar, spot, interval, barDurationSec, nowMs } = params;
+  if (!Number.isFinite(spot) || spot <= 0) return null;
+
+  if (isTickInCandleBucket(prevBar.timeSec, interval, nowMs, barDurationSec)) {
+    return {
+      rolledOver: false,
+      bar: {
+        ...prevBar,
+        high: Math.max(prevBar.high, spot),
+        low: Math.min(prevBar.low, spot),
+        close: spot,
+      },
+    };
+  }
+
+  const rolloverSec = getLiveRolloverBucketSec(
+    prevBar.timeSec,
+    interval,
+    nowMs,
+    barDurationSec,
+  );
+  if (rolloverSec !== null && rolloverSec > prevBar.timeSec) {
+    return {
+      rolledOver: true,
+      bar: {
+        timeSec: rolloverSec,
+        open: spot,
+        high: spot,
+        low: spot,
+        close: spot,
+        volume: 0,
+      },
+    };
+  }
+
+  return null;
+}
+
+export function computeActiveHudReadout(params: {
+  hoverReadout: HoverReadout | null;
+  latestBar: CandleBar | null;
+  liveLastBar: CandleBar | null;
+  liveSpotSubCents: number | null;
+  changePct: number | null;
+}): HoverReadout | null {
+  if (params.hoverReadout) return params.hoverReadout;
+  if (!params.latestBar) return null;
+  const bar =
+    params.liveLastBar && params.liveLastBar.timeSec >= params.latestBar.timeSec
+      ? params.liveLastBar
+      : params.latestBar;
+  const spot =
+    params.liveSpotSubCents && params.liveSpotSubCents > 0
+      ? params.liveSpotSubCents / SUBCENTS_PER_DOLLAR
+      : null;
+  const close = spot !== null && Number.isFinite(spot) ? spot : bar.close;
+  const high = Math.max(bar.high, close);
+  const low = Math.min(bar.low, close);
+  return {
+    open: bar.open,
+    high,
+    low,
+    close,
+    volume: bar.volume,
+    changePct: params.changePct ?? (bar.open > 0 ? ((close - bar.open) / bar.open) * 100 : 0),
+  };
+}
+
+export interface TriggerPriceLineSpec {
+  price: number;
+  tag: 'TRL' | 'ENTRY BUY' | 'ENTRY SELL' | 'TP' | 'SL';
+  title: string;
+  color: string;
+}
+
+export function classifyTriggerPriceLine(params: {
+  trigger: PriceTrigger;
+  matchedPosition: OptionPosition | undefined;
+  isPaper: boolean;
+  privacyMode?: boolean;
+}): TriggerPriceLineSpec | null {
+  const { trigger: trig, matchedPosition, isPaper, privacyMode = false } = params;
+  if (trig.priceBasis === 'OPTION_MARK' || trig.targetUnderlyingSubCents <= 0) {
+    return null;
+  }
+  const price = trig.targetUnderlyingSubCents / SUBCENTS_PER_DOLLAR;
+  if (!Number.isFinite(price) || price <= 0) return null;
+
+  const isTrail = trig.trailOffsetSubCents != null || trig.trailPercentBps != null;
+  const isEntryBuy = trig.triggerRole === 'ENTRY_BUY';
+  const isEntrySell = trig.triggerRole === 'ENTRY_SELL';
+  const isEntry = isEntryBuy || isEntrySell;
+  const bullishExposure = matchedPosition
+    ? (matchedPosition.positionType === 'long' && matchedPosition.optionType === 'call') ||
+      (matchedPosition.positionType === 'short' && matchedPosition.optionType === 'put')
+    : true;
+  const isTp =
+    !isEntry && !isTrail && (bullishExposure ? trig.condition === 'GTE' : trig.condition === 'LTE');
+  const op = trig.condition === 'GTE' ? '≥' : '≤';
+  const tag: TriggerPriceLineSpec['tag'] = isTrail
+    ? 'TRL'
+    : isEntryBuy
+      ? 'ENTRY BUY'
+      : isEntrySell
+        ? 'ENTRY SELL'
+        : isTp
+          ? 'TP'
+          : 'SL';
+  const color =
+    isTrail || isEntry
+      ? isPaper
+        ? '#A88132'
+        : '#D4A14B'
+      : isTp
+        ? isPaper
+          ? '#1E8A7E'
+          : '#26A69A'
+        : isPaper
+          ? '#C44E43'
+          : '#D1594D';
+  const label = privacyMode ? redactSensitiveMessage(trig.contractLabel) : trig.contractLabel;
+  return {
+    price,
+    tag,
+    title: `${tag} ${op} ${label}`,
+    color,
+  };
+}
+
 const BarCountdownBadge: React.FC<{
   interval: ChartInterval;
+  barDurationSec?: number;
   lastBarTimeSec: number | null;
   isPaper: boolean;
-}> = React.memo(({ interval, lastBarTimeSec, isPaper }) => {
+}> = React.memo(({ interval, barDurationSec, lastBarTimeSec, isPaper }) => {
   const [label, setLabel] = useState<string>('');
 
   useEffect(() => {
-    if (interval === 'day' || interval === 'week' || interval === 'month') {
+    if (!barDurationSec && (interval === 'day' || interval === 'week' || interval === 'month')) {
       setLabel('');
       return;
     }
-    const stepSec = INTERVAL_DURATION_SEC[interval] ?? 300;
     const update = () => {
       const nowSec = Math.floor(Date.now() / 1000);
-      const bucketStart =
-        lastBarTimeSec && lastBarTimeSec > 0 && nowSec < lastBarTimeSec + stepSec
-          ? lastBarTimeSec
-          : Math.floor(nowSec / stepSec) * stepSec;
-      const remaining = bucketStart + stepSec - nowSec;
-      setLabel(formatCountdown(remaining));
+      setLabel(
+        computeBarCountdownLabel({
+          interval,
+          barDurationSec,
+          lastBarTimeSec,
+          nowSec,
+        }),
+      );
     };
     update();
     const id = window.setInterval(update, 1_000);
     return () => window.clearInterval(id);
-  }, [interval, lastBarTimeSec]);
+  }, [interval, barDurationSec, lastBarTimeSec]);
 
   if (!label) return null;
   return (
@@ -268,6 +446,7 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
     symbol,
     timeframeLabel,
     interval,
+    barDurationSec,
     bounds,
     chartStyle,
     bars,
@@ -364,6 +543,16 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
     const barsByTimeRef = useRef<Map<number, CandleBar>>(new Map());
     const displayBarsRef = useRef<readonly CandleBar[]>(displayBars);
     displayBarsRef.current = displayBars;
+    const currentScopeKey = `${symbol}:${interval}:${barDurationSec ?? ''}:${bounds}:${chartStyle}`;
+    const liveLastBarRef = useRef<{ scopeKey: string; bar: CandleBar } | null>(null);
+    const [liveLastBarState, setLiveLastBarState] = useState<{
+      scopeKey: string;
+      bar: CandleBar;
+    } | null>(null);
+    const scopedLiveLastBar =
+      liveLastBarState && liveLastBarState.scopeKey === currentScopeKey
+        ? liveLastBarState.bar
+        : null;
 
     useEffect(() => {
       const m = new Map<number, CandleBar>();
@@ -418,8 +607,7 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
             const last = allBars[allBars.length - 1]!;
             const step =
               allBars[allBars.length - 1]!.timeSec - allBars[allBars.length - 2]!.timeSec ||
-              INTERVAL_DURATION_SEC[interval] ||
-              300;
+              resolveEffectiveBarStepSec(interval, barDurationSec);
             timeSec = last.timeSec + (idx - (allBars.length - 1)) * step;
           }
         }
@@ -440,7 +628,7 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
         }
       }
       return { timeSec, price: finalPrice };
-    }, [interval]);
+    }, [interval, barDurationSec]);
 
     // Build / rebuild chart whenever theme, series style, or sub-pane configuration changes
     const subPaneSignature = `${indicators.cvd ? '1' : '0'}:${indicators.rsi ? '1' : '0'}:${indicators.macd ? '1' : '0'}`;
@@ -815,23 +1003,75 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
 
       const palette = getOpenMarketChartPalette(isPaper);
       const prevLogical = chart.timeScale().getVisibleLogicalRange();
-      const scopeKey = `${symbol}:${interval}:${bounds}:${chartStyle}`;
+      const scopeKey = currentScopeKey;
       const isSameScope = prevSymbolIntervalKeyRef.current === scopeKey;
 
+      const rawLastBar = displayBars.length > 0 ? displayBars[displayBars.length - 1]! : null;
+      const prevLiveEntry =
+        liveLastBarRef.current && liveLastBarRef.current.scopeKey === scopeKey
+          ? liveLastBarRef.current.bar
+          : null;
+      const preserveRolledOverBar =
+        rawLastBar !== null &&
+        isSameScope &&
+        chartStyle !== 'heikin_ashi' &&
+        prevLiveEntry !== null &&
+        prevLiveEntry.timeSec > rawLastBar.timeSec &&
+        isTickInCandleBucket(prevLiveEntry.timeSec, interval, Date.now(), barDurationSec);
+      const nextLiveBar: CandleBar | null = preserveRolledOverBar
+        ? prevLiveEntry
+        : rawLastBar &&
+            isSameScope &&
+            chartStyle !== 'heikin_ashi' &&
+            prevLiveEntry &&
+            prevLiveEntry.timeSec === rawLastBar.timeSec
+          ? {
+              ...rawLastBar,
+              high: Math.max(rawLastBar.high, prevLiveEntry.high),
+              low: Math.min(rawLastBar.low, prevLiveEntry.low),
+            }
+          : rawLastBar;
+      liveLastBarRef.current = nextLiveBar ? { scopeKey, bar: nextLiveBar } : null;
+      setLiveLastBarState(nextLiveBar ? { scopeKey, bar: nextLiveBar } : null);
+      if (nextLiveBar) {
+        barsByTimeRef.current.set(nextLiveBar.timeSec, nextLiveBar);
+      }
+
       if (chartStyle === 'area') {
-        const lineData: LineData<Time>[] = displayBars.map((b) => ({
+        const lineData: LineData<Time>[] = displayBars.map((b, idx) => ({
           time: b.timeSec as UTCTimestamp,
-          value: b.close,
+          value:
+            !preserveRolledOverBar && idx === displayBars.length - 1 && nextLiveBar
+              ? nextLiveBar.close
+              : b.close,
         }));
+        if (preserveRolledOverBar && nextLiveBar) {
+          lineData.push({ time: nextLiveBar.timeSec as UTCTimestamp, value: nextLiveBar.close });
+        }
         (mainSeries as ISeriesApi<'Area'>).setData(lineData);
       } else {
-        const candleData: CandlestickData<Time>[] = displayBars.map((b) => ({
-          time: b.timeSec as UTCTimestamp,
-          open: b.open,
-          high: b.high,
-          low: b.low,
-          close: b.close,
-        }));
+        const candleData: CandlestickData<Time>[] = displayBars.map((b, idx) => {
+          const src =
+            !preserveRolledOverBar && idx === displayBars.length - 1 && nextLiveBar
+              ? nextLiveBar
+              : b;
+          return {
+            time: src.timeSec as UTCTimestamp,
+            open: src.open,
+            high: src.high,
+            low: src.low,
+            close: src.close,
+          };
+        });
+        if (preserveRolledOverBar && nextLiveBar) {
+          candleData.push({
+            time: nextLiveBar.timeSec as UTCTimestamp,
+            open: nextLiveBar.open,
+            high: nextLiveBar.high,
+            low: nextLiveBar.low,
+            close: nextLiveBar.close,
+          });
+        }
         (mainSeries as ISeriesApi<'Candlestick'>).setData(candleData);
       }
 
@@ -927,35 +1167,54 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
       }
       prevSymbolIntervalKeyRef.current = scopeKey;
       prevBarsCountRef.current = displayBars.length;
-    }, [displayBars, sanitizedBars, indicators, cvdData, chartStyle, isPaper, symbol, interval, bounds]);
+    }, [displayBars, sanitizedBars, indicators, cvdData, chartStyle, isPaper, symbol, interval, barDurationSec, bounds, currentScopeKey]);
 
-    // Live spot tick update onto active rightmost bar (zero full setData!)
+    // Live spot tick update onto active rightmost bar (preserves intraday wicks + supports bar rollover)
     useEffect(() => {
       const mainSeries = mainSeriesRef.current;
       if (!mainSeries || !liveSpotSubCents || liveSpotSubCents <= 0) return;
       if (chartStyle === 'heikin_ashi') return;
       const allBars = displayBarsRef.current;
-      if (allBars.length === 0) return;
+      const scopedBase =
+        liveLastBarRef.current && liveLastBarRef.current.scopeKey === currentScopeKey
+          ? liveLastBarRef.current.bar
+          : null;
+      const baseBar = scopedBase ?? allBars[allBars.length - 1];
+      if (!baseBar) return;
       const nowMs = Date.now();
       if (!canMutateLiveCandle(symbol, interval, bounds, nowMs)) return;
-      const lastBar = allBars[allBars.length - 1]!;
-      if (!isTickInCandleBucket(lastBar.timeSec, interval, nowMs)) return;
       const spot = liveSpotSubCents / SUBCENTS_PER_DOLLAR;
-      if (chartStyle === 'area') {
-        (mainSeries as ISeriesApi<'Area'>).update({
-          time: lastBar.timeSec as UTCTimestamp,
-          value: spot,
-        });
-      } else {
-        (mainSeries as ISeriesApi<'Candlestick'>).update({
-          time: lastBar.timeSec as UTCTimestamp,
-          open: lastBar.open,
-          high: Math.max(lastBar.high, spot),
-          low: Math.min(lastBar.low, spot),
-          close: spot,
-        });
+      const tickResult = applyLiveSpotTickToBar({
+        prevBar: baseBar,
+        spot,
+        interval,
+        barDurationSec,
+        nowMs,
+      });
+      if (!tickResult) return;
+      const nextBar = tickResult.bar;
+      liveLastBarRef.current = { scopeKey: currentScopeKey, bar: nextBar };
+      barsByTimeRef.current.set(nextBar.timeSec, nextBar);
+      setLiveLastBarState({ scopeKey: currentScopeKey, bar: nextBar });
+      try {
+        if (chartStyle === 'area') {
+          (mainSeries as ISeriesApi<'Area'>).update({
+            time: nextBar.timeSec as UTCTimestamp,
+            value: nextBar.close,
+          });
+        } else {
+          (mainSeries as ISeriesApi<'Candlestick'>).update({
+            time: nextBar.timeSec as UTCTimestamp,
+            open: nextBar.open,
+            high: nextBar.high,
+            low: nextBar.low,
+            close: nextBar.close,
+          });
+        }
+      } catch {
+        // ignore transient series update errors during chart teardown/rebuild
       }
-    }, [liveSpotSubCents, symbol, bounds, interval, chartStyle]);
+    }, [liveSpotSubCents, symbol, bounds, interval, barDurationSec, chartStyle, currentScopeKey]);
 
     // Sync GEX Profile primitive (re-hydrates on chartEpoch rebuild)
     useEffect(() => {
@@ -1008,16 +1267,27 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
         );
       }
 
+      const posByOptionId = new Map<string, OptionPosition>();
+      for (const pos of positionsForSymbol) {
+        posByOptionId.set(pos.optionId, pos);
+      }
+
       for (const trig of triggersForSymbol.slice(0, 6)) {
-        if (trig.priceBasis === 'OPTION_MARK' || trig.targetUnderlyingSubCents <= 0) continue;
+        const spec = classifyTriggerPriceLine({
+          trigger: trig,
+          matchedPosition: posByOptionId.get(trig.optionId),
+          isPaper,
+          privacyMode,
+        });
+        if (!spec) continue;
         created.push(
           series.createPriceLine({
-            price: trig.targetUnderlyingSubCents / SUBCENTS_PER_DOLLAR,
-            color: '#D4A14B',
+            price: spec.price,
+            color: spec.color,
             lineWidth: 1,
             lineStyle: LineStyle.Dashed,
             axisLabelVisible: true,
-            title: `${trig.condition === 'GTE' ? 'TP ≥' : 'SL ≤'} ${trig.contractLabel}`,
+            title: spec.title,
           }),
         );
       }
@@ -1048,6 +1318,7 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
       triggersForSymbol,
       workingOrdersForSymbol,
       privacyMode,
+      isPaper,
       chartEpoch,
     ]);
 
@@ -1258,7 +1529,7 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
         // Live measure ruler drag
         if (measureDraftRef.current && draftAnchorRef.current.length === 1) {
           const p1 = draftAnchorRef.current[0]!;
-          const stepSec = INTERVAL_DURATION_SEC[interval] || 300;
+          const stepSec = resolveEffectiveBarStepSec(interval, barDurationSec);
           const barsCount = Math.abs(Math.round((pt.timeSec - p1.timeSec) / stepSec));
           measureDraftRef.current = { p1, p2: pt, barsCount };
           syncDrawingsPrimitive();
@@ -1317,7 +1588,7 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
           onUpdateDrawing(updated);
         }
       },
-      [resolveChartPoint, interval, onUpdateDrawing, syncDrawingsPrimitive],
+      [resolveChartPoint, interval, barDurationSec, onUpdateDrawing, syncDrawingsPrimitive],
     );
 
     const handlePointerUp = useCallback(() => {
@@ -1395,18 +1666,15 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
       });
     }, [interval]);
 
-    // Latest bar fallback when crosshair isn't hovering
+    // Latest bar fallback when crosshair isn't hovering (uses live-merged bar so H >= C >= L always holds)
     const latestBar = displayBars.length > 0 ? displayBars[displayBars.length - 1]! : null;
-    const activeReadout: HoverReadout | null = hoverReadout ?? (latestBar
-      ? {
-          open: latestBar.open,
-          high: latestBar.high,
-          low: latestBar.low,
-          close: liveSpotSubCents && liveSpotSubCents > 0 ? liveSpotSubCents / SUBCENTS_PER_DOLLAR : latestBar.close,
-          volume: latestBar.volume,
-          changePct: changePct ?? (latestBar.open > 0 ? ((latestBar.close - latestBar.open) / latestBar.open) * 100 : 0),
-        }
-      : null);
+    const activeReadout = computeActiveHudReadout({
+      hoverReadout,
+      latestBar,
+      liveLastBar: scopedLiveLastBar,
+      liveSpotSubCents,
+      changePct,
+    });
 
     const activeIndicatorPills: Array<{ key: keyof ChartIndicatorConfig; label: string; color: string }> = [
       ...(indicators.vwap ? [{ key: 'vwap' as const, label: 'VWAP', color: '#E6C27D' }] : []),
@@ -1447,7 +1715,8 @@ export const ChartCanvas: React.FC<ChartCanvasProps> = React.memo(
               </span>
               <BarCountdownBadge
                 interval={interval}
-                lastBarTimeSec={latestBar?.timeSec ?? null}
+                barDurationSec={barDurationSec}
+                lastBarTimeSec={(scopedLiveLastBar ?? latestBar)?.timeSec ?? null}
                 isPaper={isPaper}
               />
               {activeReadout && (

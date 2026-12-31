@@ -837,6 +837,11 @@ export class OfficialRobinhoodMcpClient {
     return this.availableToolNames.has(toolName) || this.toolSchemasByName.has(toolName);
   }
 
+  supportsToolProperty(toolName: string, propName: string): boolean {
+    const props = this.toolSchemasByName.get(toolName);
+    return Boolean(props && propName in props);
+  }
+
   getLastSchemaValidation(): SchemaValidationResult | null {
     return this.lastSchemaValidation;
   }
@@ -930,7 +935,7 @@ export class OfficialRobinhoodMcpClient {
     return OfficialRobinhoodMcpClient.FAST_TOOL_TIMEOUT_MS;
   }
 
-  private createAuthenticatedFetch(): typeof fetch {
+  private createAuthenticatedFetch(connectEpoch: number): typeof fetch {
     return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
       const executeAttempt = async (token: string): Promise<Response> => {
         const headers = new Headers(init?.headers);
@@ -980,7 +985,21 @@ export class OfficialRobinhoodMcpClient {
         return res;
       };
 
-      const token = await this.oauthManager.getValidAccessToken();
+      if (this.connectEpoch !== connectEpoch) {
+        throw new AuthRequiredError('MCP connection superseded by newer session');
+      }
+      if (this.transportState === 'AUTH_REQUIRED') {
+        throw new AuthRequiredError(this.transportMessage ?? 'Re-authentication required');
+      }
+      let token: string;
+      try {
+        token = await this.oauthManager.getValidAccessToken();
+      } catch (err) {
+        if (err instanceof AuthRequiredError && this.connectEpoch === connectEpoch) {
+          this.setTransportState('AUTH_REQUIRED', err.message);
+        }
+        throw err;
+      }
       let res = await executeAttempt(token);
 
       if (res.status === 401) {
@@ -992,14 +1011,16 @@ export class OfficialRobinhoodMcpClient {
           });
           res = await executeAttempt(refreshed);
         } catch (err) {
-          if (err instanceof AuthRequiredError) {
+          if (err instanceof AuthRequiredError && this.connectEpoch === connectEpoch) {
             this.setTransportState('AUTH_REQUIRED', err.message);
           }
           throw err;
         }
         if (res.status === 401) {
           void res.body?.cancel().catch(() => {});
-          this.setTransportState('AUTH_REQUIRED', 'Broker rejected refreshed Bearer token (401)');
+          if (this.connectEpoch === connectEpoch) {
+            this.setTransportState('AUTH_REQUIRED', 'Broker rejected refreshed Bearer token (401)');
+          }
           throw new AuthRequiredError('Broker rejected refreshed Bearer token (401)');
         }
       }
@@ -1086,7 +1107,7 @@ export class OfficialRobinhoodMcpClient {
       throw new Error('MCP connection aborted during disconnect');
     }
 
-    const customFetch = this.createAuthenticatedFetch();
+    const customFetch = this.createAuthenticatedFetch(myEpoch);
     const transport = new StreamableHTTPClientTransport(new URL(this.mcpUrl), {
       fetch: customFetch as NonNullable<StreamableHTTPClientTransportOptions['fetch']>,
       reconnectionOptions: {
@@ -1212,8 +1233,8 @@ export class OfficialRobinhoodMcpClient {
 
   async disconnect(): Promise<void> {
     this.clearSessionState();
-    await this.disconnectInternal();
     this.setTransportState('DISCONNECTED', null);
+    await this.disconnectInternal();
   }
 
   private async disconnectInternal(): Promise<void> {
@@ -1625,6 +1646,7 @@ export class OfficialRobinhoodMcpClient {
       maxPages?: number;
       stateGroup?: 'open' | 'closed';
       signal?: AbortSignal;
+      onMeta?: (meta: { hasMore: boolean }) => void;
     },
   ): Promise<BrokerOrder[]> {
     const schemaProps = this.toolSchemasByName.get('get_option_orders');
@@ -1639,6 +1661,7 @@ export class OfficialRobinhoodMcpClient {
     const seenOrderIds = new Set<string>();
     const seenCursors = new Set<string>();
     let cursor: string | null = null;
+    let hasMorePages = false;
 
     for (let page = 0; page < maxPages; page++) {
       if (signal?.aborted) {
@@ -1665,15 +1688,25 @@ export class OfficialRobinhoodMcpClient {
           out.push(ord);
         }
       }
-      if (!supportsCursor) break;
+      if (!supportsCursor) {
+        if (items.length >= 50) {
+          hasMorePages = true;
+        }
+        break;
+      }
       const nextCursor = extractNextCursor(raw);
       if (nextCursor.length > 0 && !seenCursors.has(nextCursor)) {
+        if (page + 1 >= maxPages) {
+          hasMorePages = true;
+          break;
+        }
         seenCursors.add(nextCursor);
         cursor = nextCursor;
       } else {
         break;
       }
     }
+    opts?.onMeta?.({ hasMore: hasMorePages });
     return out;
   }
 
@@ -4657,6 +4690,7 @@ export class OfficialRobinhoodMcpClient {
       status?: 'all' | 'open' | 'filled' | 'cancelled';
       symbol?: string;
       signal?: AbortSignal;
+      onMeta?: (meta: { hasMore: boolean }) => void;
     },
   ): Promise<EquityBrokerOrder[]> {
     const toolName = this.capabilities?.getEquityOrdersToolName;
@@ -4673,6 +4707,7 @@ export class OfficialRobinhoodMcpClient {
     const seenOrderIds = new Set<string>();
     const seenCursors = new Set<string>();
     let cursor: string | null = null;
+    let hasMorePages = false;
 
     for (let page = 0; page < maxPages; page++) {
       if (signal?.aborted) throw new AbortError('getEquityOrders aborted');
@@ -4697,15 +4732,25 @@ export class OfficialRobinhoodMcpClient {
           out.push(ord);
         }
       }
-      if (!supportsCursor) break;
+      if (!supportsCursor) {
+        if (items.length >= 50) {
+          hasMorePages = true;
+        }
+        break;
+      }
       const nextCursor = extractNextCursor(raw);
       if (nextCursor.length > 0 && !seenCursors.has(nextCursor)) {
+        if (page + 1 >= maxPages) {
+          hasMorePages = true;
+          break;
+        }
         seenCursors.add(nextCursor);
         cursor = nextCursor;
       } else {
         break;
       }
     }
+    opts?.onMeta?.({ hasMore: hasMorePages });
     return out;
   }
 

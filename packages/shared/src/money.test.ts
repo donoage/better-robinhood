@@ -31,6 +31,7 @@ import {
   isAllHoursIndexOrderEligible,
   resolveOptionSessionRouting,
   GUARD_CHECK_CODES,
+  getEquityMarketSessionStatus,
   is24HourMarketOpen,
   computeDte,
 } from './index.js';
@@ -705,5 +706,40 @@ describe('money & 3-field min_ticks math', () => {
     expect(getInterdayPeriodStartUtcSec('2026-12-22', 'day')).toBe(Date.UTC(2026, 11, 22) / 1000);
     expect(getInterdayPeriodStartUtcSec('2026-12-22', 'week')).toBe(Date.UTC(2026, 11, 21) / 1000);
     expect(getInterdayPeriodStartUtcSec('2026-12-22', 'month')).toBe(Date.UTC(2026, 11, 1) / 1000);
+  });
+
+  it('P1-S3: is24HourMarketOpen closes 20:00–23:59 ET on eves of Tue–Fri and Mon US market holidays while keeping After-Hours and post-holiday reopens accurate', () => {
+    // Wed 2026-11-25 19:59 EST (After-Hours before Thanksgiving) -> open
+    expect(is24HourMarketOpen(Date.UTC(2026, 10, 26, 0, 59, 0))).toBe(true);
+    // Wed 2026-11-25 20:00 EST (eve of Thu Thanksgiving 2026-11-26) -> closed
+    const thanksgivingEveMs = Date.UTC(2026, 10, 26, 1, 0, 0);
+    expect(is24HourMarketOpen(thanksgivingEveMs)).toBe(false);
+    expect(getEquityMarketSessionStatus(thanksgivingEveMs).state).toBe('CLOSED');
+
+    // Thu 2026-11-26 20:00 EST (Thanksgiving night before Black Friday 2026-11-27 trading day) -> open
+    const thanksgivingNightMs = Date.UTC(2026, 10, 27, 1, 0, 0);
+    expect(is24HourMarketOpen(thanksgivingNightMs)).toBe(true);
+    expect(getEquityMarketSessionStatus(thanksgivingNightMs).state).toBe('OVERNIGHT_24H');
+
+    // Thu 2026-04-02 20:30 EDT (eve of Good Friday 2026-04-03) -> closed
+    const goodFridayEveMs = Date.UTC(2026, 3, 3, 0, 30, 0);
+    expect(is24HourMarketOpen(goodFridayEveMs)).toBe(false);
+    expect(getEquityMarketSessionStatus(goodFridayEveMs).state).toBe('CLOSED');
+
+    // Thu 2026-06-18 20:00 EDT (eve of Fri Juneteenth 2026-06-19) -> closed
+    expect(is24HourMarketOpen(Date.UTC(2026, 5, 19, 0, 0, 0))).toBe(false);
+
+    // Thu 2026-12-24 20:00 EST (Christmas Eve before Fri 2026-12-25) -> closed
+    const christmasEveMs = Date.UTC(2026, 11, 25, 1, 0, 0);
+    expect(is24HourMarketOpen(christmasEveMs)).toBe(false);
+    expect(getEquityMarketSessionStatus(christmasEveMs).state).toBe('CLOSED');
+
+    // Sun 2026-01-18 20:00 EST (Sun eve of Mon MLK Day 2026-01-19) -> closed
+    expect(is24HourMarketOpen(Date.UTC(2026, 0, 19, 1, 0, 0))).toBe(false);
+    // Mon 2026-01-19 20:00 EST (MLK Day night before Tue 2026-01-20) -> open
+    expect(is24HourMarketOpen(Date.UTC(2026, 0, 20, 1, 0, 0))).toBe(true);
+
+    // Mon 2028-07-03 20:00 EDT (eve of Tue Jul 4 2028 holiday) -> closed
+    expect(is24HourMarketOpen(Date.UTC(2028, 6, 4, 0, 0, 0))).toBe(false);
   });
 });

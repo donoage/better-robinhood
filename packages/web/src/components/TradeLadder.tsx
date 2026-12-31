@@ -133,6 +133,29 @@ function isHighRiskLadderAction(resolved: ResolvedLadderClick): boolean {
   return false;
 }
 
+export function isSamePendingLadderConfirmation(
+  prev: ResolvedLadderClick,
+  next: ResolvedLadderClick,
+): boolean {
+  return (
+    prev.kind === next.kind &&
+    prev.side === next.side &&
+    prev.action === next.action &&
+    prev.priceSubCents === next.priceSubCents &&
+    prev.quantity === next.quantity &&
+    prev.optionId === next.optionId &&
+    prev.accountNumber === next.accountNumber &&
+    prev.triggerRole === next.triggerRole &&
+    prev.condition === next.condition &&
+    prev.tpSubCents === next.tpSubCents &&
+    prev.tpCondition === next.tpCondition &&
+    prev.slSubCents === next.slSubCents &&
+    prev.slCondition === next.slCondition &&
+    prev.trailOffsetSubCents === next.trailOffsetSubCents &&
+    prev.trailPercentBps === next.trailPercentBps
+  );
+}
+
 export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
   ({
     snapshot,
@@ -374,6 +397,11 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
       isFrozenQuotes,
       quantity,
       clickMode,
+      ocoTpOffsetSubCents,
+      ocoSlOffsetSubCents,
+      trailUnit,
+      trailDollarSubCents,
+      trailPercentBps,
       position?.optionId,
       position?.positionType,
       position?.quantity,
@@ -1836,22 +1864,13 @@ export const TradeLadder: React.FC<TradeLadderProps> = React.memo(
 
         // SAFE (or keyboard/fallback invocation when hold is required): stage 2-step inline confirm
         const cur = pendingConfirmRef.current;
-        if (
-          cur &&
-          cur.resolved.kind === resolved.kind &&
-          cur.resolved.side === resolved.side &&
-          cur.resolved.action === resolved.action &&
-          cur.resolved.priceSubCents === resolved.priceSubCents &&
-          cur.resolved.quantity === resolved.quantity &&
-          cur.resolved.optionId === resolved.optionId &&
-          cur.resolved.accountNumber === resolved.accountNumber
-        ) {
+        if (cur && isSamePendingLadderConfirmation(cur.resolved, resolved)) {
           if (
             !confirmLockedRef.current &&
             Date.now() - cur.createdAtMs >= LADDER_CONFIRM_ANTIBOUNCE_MS
           ) {
             setPendingConfirm(null);
-            void executeResolvedAction(cur.resolved);
+            void executeResolvedAction(resolved);
           }
           return;
         }

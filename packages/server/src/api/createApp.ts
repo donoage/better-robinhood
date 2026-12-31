@@ -251,8 +251,10 @@ export interface CreateAppOptions {
   allowedDevPorts?: number[];
   /** Optional explicit local reverse-proxy Host:port allowlist (strictly *.localhost only, e.g. cockpit.localhost:8080) */
   allowedHosts?: string[];
-  /** Optional public URL (e.g. http://better-rh.localhost) used for safe OAuth callback messaging */
+  /** Optional public URL (e.g. http://better-rh.localhost or https://app.onrender.com) used for safe OAuth callback messaging */
   publicUrl?: string;
+  /** Optional reusable access token (>=16 chars) for self-hosted remote deployments */
+  accessToken?: string;
   /** When true (Electron desktop shell), preserve local browser session on broker disconnect. */
   isDesktopApp?: boolean;
   /**
@@ -363,11 +365,16 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
   const clock = opts.clock ?? defaultClock;
   const isSimServer = opts.isSimServer ?? false;
   const allowLoopbackAutoSession = opts.allowLoopbackAutoSession ?? false;
+  const configuredAccessToken = (opts.accessToken ?? '').trim();
+  const hasRemoteAccessToken = configuredAccessToken.length >= 16;
   const allowedDevPorts = new Set<number>(opts.allowedDevPorts ?? (isSimServer ? [41974] : []));
+  const allowedHostPattern = hasRemoteAccessToken
+    ? /^[a-z0-9.-]+(?::\d{1,5})?$/
+    : /^[a-z0-9-]+\.localhost(?::\d{1,5})?$/;
   const allowedHostSet = new Set<string>(
     (opts.allowedHosts ?? [])
       .map((h) => h.trim().toLowerCase())
-      .filter((h) => /^[a-z0-9-]+\.localhost(?::\d{1,5})?$/.test(h))
+      .filter((h) => allowedHostPattern.test(h))
       .map((h) => normalizeHttpHost(h)),
   );
 
@@ -382,6 +389,16 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
 
   // Public URL for cross-host OAuth callback messaging (e.g. http://better-rh.localhost)
   const configuredPublicUrl = (opts.publicUrl ?? process.env.RH_PUBLIC_URL ?? '').trim().replace(/\/+$/, '');
+  if (hasRemoteAccessToken && configuredPublicUrl) {
+    try {
+      const parsed = new URL(configuredPublicUrl);
+      if (parsed.host) {
+        allowedHostSet.add(normalizeHttpHost(parsed.host));
+      }
+    } catch {
+      // ignore malformed publicUrl
+    }
+  }
 
   // Session & single-use boot codes (10-minute TTL)
   const launchUrlFilePath =
@@ -407,6 +424,9 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
   function consumeBootCode(code: string): boolean {
     pruneExpiredBootCodes();
     if (!code) return false;
+    if (hasRemoteAccessToken && safeEqual(code, configuredAccessToken)) {
+      return true;
+    }
     const expiresAtMs = validBootCodes.get(code);
     if (expiresAtMs === undefined) return false;
     validBootCodes.delete(code);
@@ -2914,6 +2934,189 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     return 'both';
   }
 
+  function mergeBrokerOrdersById<
+    T extends { brokerOrderId: string; state: string; updatedAtMs: number },
+  >(recentOrders: T[], openOrders: T[]): T[] {
+    if (openOrders.length === 0) return recentOrders;
+    const indexById = new Map<string, number>();
+    const out: T[] = [];
+    for (const ord of recentOrders) {
+      indexById.set(ord.brokerOrderId, out.length);
+      out.push(ord);
+    }
+    for (const ord of openOrders) {
+      const idx = indexById.get(ord.brokerOrderId);
+      if (idx === undefined) {
+        indexById.set(ord.brokerOrderId, out.length);
+        out.push(ord);
+      } else {
+        const existing = out[idx]!;
+        const existingOpen = WORKING_ORDER_STATE_SET.has(existing.state.toLowerCase());
+        const incomingOpen = WORKING_ORDER_STATE_SET.has(ord.state.toLowerCase());
+        // Never regress a terminal order back to working; otherwise keep newer working snapshot
+        if (existingOpen && (!incomingOpen || ord.updatedAtMs > existing.updatedAtMs)) {
+          out[idx] = ord;
+        }
+      }
+    }
+    return out;
+  }
+
+  function supportsOpenOptionOrderFilter(): boolean {
+    if (typeof mcpClient.supportsToolProperty === 'function') {
+      return mcpClient.supportsToolProperty('get_option_orders', 'state_group');
+    }
+    return true;
+  }
+
+  function supportsOpenEquityOrderFilter(): boolean {
+    const eqTool = mcpClient.getCapabilities?.()?.getEquityOrdersToolName;
+    if (!eqTool) return false;
+    if (typeof mcpClient.supportsToolProperty === 'function') {
+      return mcpClient.supportsToolProperty(eqTool, 'status');
+    }
+    return true;
+  }
+
+  async function fetchOptionOrdersWithOpen(
+    acct: string,
+    lane: RequestLane,
+    recentMaxPages?: number,
+    signal?: AbortSignal,
+  ): Promise<{ orders: BrokerOrder[]; openFetchAuthoritative: boolean }> {
+    let recentMeta: { hasMore: boolean } | null = null;
+    const recentOpts = {
+      ...(recentMaxPages !== undefined ? { maxPages: recentMaxPages } : {}),
+      ...(signal ? { signal } : {}),
+      onMeta: (m: { hasMore: boolean }) => {
+        recentMeta = m;
+      },
+    };
+    const recentOrders = await mcpClient.getOptionOrders(acct, lane, recentOpts);
+    // Skip redundant open-orders call only when this exact mixed-state fetch proved no further pages exist
+    if (recentMeta !== null && !(recentMeta as { hasMore: boolean }).hasMore) {
+      return { orders: recentOrders, openFetchAuthoritative: true };
+    }
+    if (!supportsOpenOptionOrderFilter()) {
+      return { orders: recentOrders, openFetchAuthoritative: false };
+    }
+    let openMeta: { hasMore: boolean } | null = null;
+    const openOrders = await mcpClient
+      .getOptionOrders(acct, lane, {
+        stateGroup: 'open',
+        maxPages: 3,
+        ...(signal ? { signal } : {}),
+        onMeta: (m: { hasMore: boolean }) => {
+          openMeta = m;
+        },
+      })
+      .catch((err) => {
+        if (err instanceof AuthRequiredError || err instanceof AbortError) throw err;
+        return null;
+      });
+    return {
+      orders: openOrders ? mergeBrokerOrdersById(recentOrders, openOrders) : recentOrders,
+      openFetchAuthoritative: openMeta !== null && !(openMeta as { hasMore: boolean }).hasMore,
+    };
+  }
+
+  async function fetchEquityOrdersWithOpen(
+    acct: string,
+    lane: RequestLane,
+    recentMaxPages?: number,
+    signal?: AbortSignal,
+  ): Promise<{ orders: EquityBrokerOrder[]; openFetchAuthoritative: boolean } | null> {
+    let recentMeta: { hasMore: boolean } | null = null;
+    const recentOpts = {
+      ...(recentMaxPages !== undefined ? { maxPages: recentMaxPages } : {}),
+      ...(signal ? { signal } : {}),
+      onMeta: (m: { hasMore: boolean }) => {
+        recentMeta = m;
+      },
+    };
+    const recentOrders = await mcpClient.getEquityOrders(acct, lane, recentOpts).catch((err) => {
+      if (err instanceof AuthRequiredError || err instanceof AbortError) throw err;
+      return null;
+    });
+    if (recentOrders !== null && recentMeta !== null && !(recentMeta as { hasMore: boolean }).hasMore) {
+      return { orders: recentOrders, openFetchAuthoritative: true };
+    }
+    if (!supportsOpenEquityOrderFilter()) {
+      return recentOrders !== null ? { orders: recentOrders, openFetchAuthoritative: false } : null;
+    }
+    let openMeta: { hasMore: boolean } | null = null;
+    const openOrders = await mcpClient
+      .getEquityOrders(acct, lane, {
+        status: 'open',
+        maxPages: 3,
+        ...(signal ? { signal } : {}),
+        onMeta: (m: { hasMore: boolean }) => {
+          openMeta = m;
+        },
+      })
+      .catch((err) => {
+        if (err instanceof AuthRequiredError || err instanceof AbortError) throw err;
+        return null;
+      });
+    if (recentOrders === null && openOrders === null) return null;
+    return {
+      orders: mergeBrokerOrdersById(recentOrders ?? [], openOrders ?? []),
+      openFetchAuthoritative: openMeta !== null && !(openMeta as { hasMore: boolean }).hasMore,
+    };
+  }
+
+  function preserveOpenBrokerOrders(
+    fetched: BrokerOrder[],
+    prior: BrokerOrder[],
+    acct: string,
+  ): BrokerOrder[] {
+    const fetchedIds = new Set(fetched.map((o) => o.brokerOrderId));
+    const terminalLocalBrokerIds = new Set<string>();
+    for (const lo of ledger.listRecentOrders(100, acct)) {
+      if (
+        lo.brokerOrderId &&
+        TERMINAL_ORDER_STATES.has(lo.state) &&
+        lo.state !== 'NOT_FOUND_EXPIRED'
+      ) {
+        terminalLocalBrokerIds.add(lo.brokerOrderId);
+      }
+    }
+    const preserved = prior.filter(
+      (o) =>
+        !fetchedIds.has(o.brokerOrderId) &&
+        WORKING_ORDER_STATE_SET.has(o.state.toLowerCase()) &&
+        o.remainingQuantity > 0 &&
+        !terminalLocalBrokerIds.has(o.brokerOrderId),
+    );
+    return preserved.length > 0 ? [...fetched, ...preserved] : fetched;
+  }
+
+  function preserveOpenEquityOrders(
+    fetched: EquityBrokerOrder[],
+    prior: EquityBrokerOrder[],
+    acct: string,
+  ): EquityBrokerOrder[] {
+    const fetchedIds = new Set(fetched.map((o) => o.brokerOrderId));
+    const terminalLocalBrokerIds = new Set<string>();
+    for (const lo of ledger.listRecentOrders(100, acct)) {
+      if (
+        lo.brokerOrderId &&
+        TERMINAL_ORDER_STATES.has(lo.state) &&
+        lo.state !== 'NOT_FOUND_EXPIRED'
+      ) {
+        terminalLocalBrokerIds.add(lo.brokerOrderId);
+      }
+    }
+    const preserved = prior.filter(
+      (o) =>
+        !fetchedIds.has(o.brokerOrderId) &&
+        WORKING_ORDER_STATE_SET.has(o.state.toLowerCase()) &&
+        (o.remainingQuantity > 0 || ((o.notionalCents ?? 0) > 0 && o.processedQuantity === 0)) &&
+        !terminalLocalBrokerIds.has(o.brokerOrderId),
+    );
+    return preserved.length > 0 ? [...fetched, ...preserved] : fetched;
+  }
+
   async function executeRefreshAfterTradeOnce(
     targetAcct?: string,
     scope: RefreshAfterTradeScope = 'both',
@@ -2929,7 +3132,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     const includeOptions = scope === 'option' || scope === 'both';
     const includeEquities = scope === 'equity' || scope === 'both';
     try {
-      const [portRes, rawOptPos, page1Orders, fetchedEqPos, fetchedEqOrders] = await Promise.all([
+      const [portRes, rawOptPos, optOrdersRes, fetchedEqPos, eqOrdersRes] = await Promise.all([
         mcpClient.getPortfolioWithSparkline(acct, RequestLane.INTERACTIVE),
         includeOptions
           ? mcpClient.getOptionPositions(
@@ -2941,10 +3144,12 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
             )
           : Promise.resolve(null),
         includeOptions
-          ? mcpClient.getOptionOrders(acct, RequestLane.INTERACTIVE, {
-              maxPages: 1,
-              signal: shutdownAbortController.signal,
-            })
+          ? fetchOptionOrdersWithOpen(
+              acct,
+              RequestLane.INTERACTIVE,
+              1,
+              shutdownAbortController.signal,
+            )
           : Promise.resolve(null),
         includeEquities
           ? mcpClient
@@ -2952,14 +3157,16 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
               .catch(() => null)
           : Promise.resolve(null),
         includeEquities
-          ? mcpClient
-              .getEquityOrders(acct, RequestLane.INTERACTIVE, {
-                maxPages: 1,
-                signal: shutdownAbortController.signal,
-              })
-              .catch(() => null)
+          ? fetchEquityOrdersWithOpen(
+              acct,
+              RequestLane.INTERACTIVE,
+              1,
+              shutdownAbortController.signal,
+            )
           : Promise.resolve(null),
       ]);
+      const page1Orders = optOrdersRes?.orders ?? null;
+      const fetchedEqOrdersRaw = eqOrdersRes?.orders ?? null;
       if (isClosing) {
         return null;
       }
@@ -2983,40 +3190,27 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       if (page1Orders) {
         executionEngine.syncBrokerOrdersToLedger(page1Orders);
       }
-      if (fetchedEqOrders) {
-        equityExecutionEngine.syncBrokerOrdersToLedger(fetchedEqOrders);
+      if (fetchedEqOrdersRaw) {
+        equityExecutionEngine.syncBrokerOrdersToLedger(fetchedEqOrdersRaw);
       }
       const priorOrdersForAcct =
         acct === activeAccountNumber
           ? brokerOrders
           : (accountDataCache.get(acct)?.brokerOrders ?? []);
-      let orders = priorOrdersForAcct;
-      if (page1Orders) {
-        const page1Ids = new Set(page1Orders.map((o) => o.brokerOrderId));
-        const terminalLocalBrokerIds = new Set<string>();
-        for (const lo of ledger.listRecentOrders(100, acct)) {
-          if (
-            lo.brokerOrderId &&
-            TERMINAL_ORDER_STATES.has(lo.state) &&
-            lo.state !== 'NOT_FOUND_EXPIRED'
-          ) {
-            terminalLocalBrokerIds.add(lo.brokerOrderId);
-          }
-        }
-        const preservedOpenOrders = priorOrdersForAcct.filter(
-          (o) =>
-            !page1Ids.has(o.brokerOrderId) &&
-            WORKING_ORDER_STATE_SET.has(o.state.toLowerCase()) &&
-            o.remainingQuantity > 0 &&
-            !terminalLocalBrokerIds.has(o.brokerOrderId),
-        );
-        orders =
-          preservedOpenOrders.length > 0 ? [...page1Orders, ...preservedOpenOrders] : page1Orders;
-      }
+      const orders = page1Orders
+        ? optOrdersRes?.openFetchAuthoritative
+          ? page1Orders
+          : preserveOpenBrokerOrders(page1Orders, priorOrdersForAcct, acct)
+        : priorOrdersForAcct;
       const priorEqOrdersForAcct =
         acct === activeAccountNumber
           ? equityOrders
           : (accountDataCache.get(acct)?.equityOrders ?? []);
+      const fetchedEqOrders = fetchedEqOrdersRaw
+        ? eqOrdersRes?.openFetchAuthoritative
+          ? fetchedEqOrdersRaw
+          : preserveOpenEquityOrders(fetchedEqOrdersRaw, priorEqOrdersForAcct, acct)
+        : null;
       const effectiveEqOrders = fetchedEqOrders ?? priorEqOrdersForAcct;
       const mergedPositions = rawOptPos
         ? reconcileOptionPositionsWorkingClose(mergeQuotesIntoOptionPositions(rawOptPos), orders)
@@ -3449,7 +3643,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         const startOptMutSeq = optionPositionMutationSeq;
         void (async () => {
           try {
-            const [portRes, rawOptPos, orders] = await Promise.all([
+            const [portRes, rawOptPos, optOrdersRes] = await Promise.all([
               mcpClient.getPortfolioWithSparkline(acct, RequestLane.BACKGROUND),
               mcpClient.getOptionPositions(
                 acct,
@@ -3458,16 +3652,21 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
                 undefined,
                 shutdownAbortController.signal,
               ),
-              mcpClient.getOptionOrders(acct, RequestLane.BACKGROUND, {
-                maxPages: 2,
-                signal: shutdownAbortController.signal,
-              }),
+              fetchOptionOrdersWithOpen(
+                acct,
+                RequestLane.BACKGROUND,
+                2,
+                shutdownAbortController.signal,
+              ),
             ]);
             if (isClosing || startEpoch !== authSessionEpoch) return;
             if (acct === activeAccountNumber) {
               await ensurePositionInstruments(rawOptPos, RequestLane.BACKGROUND);
               if (isClosing || startEpoch !== authSessionEpoch) return;
               if (acct === activeAccountNumber && startOptMutSeq === optionPositionMutationSeq) {
+                const orders = optOrdersRes.openFetchAuthoritative
+                  ? optOrdersRes.orders
+                  : preserveOpenBrokerOrders(optOrdersRes.orders, brokerOrders, acct);
                 portfolio = portRes.portfolio;
                 if (portRes.sparkline.length > 0) portfolioSparkline = portRes.sparkline;
                 brokerOrders = orders;
@@ -3508,21 +3707,26 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
         const startEqMutSeq = equityPositionMutationSeq;
         void (async () => {
           try {
-            const [fetchedEqPos, fetchedEqOrds] = await Promise.all([
+            const [fetchedEqPos, eqOrdersRes] = await Promise.all([
               mcpClient.getEquityPositions(
                 acct,
                 RequestLane.BACKGROUND,
                 shutdownAbortController.signal,
               ),
-              mcpClient
-                .getEquityOrders(acct, RequestLane.BACKGROUND, {
-                  maxPages: 2,
-                  signal: shutdownAbortController.signal,
-                })
-                .catch(() => null),
+              fetchEquityOrdersWithOpen(
+                acct,
+                RequestLane.BACKGROUND,
+                2,
+                shutdownAbortController.signal,
+              ),
             ]);
             if (isClosing || startEpoch !== authSessionEpoch) return;
             if (acct === activeAccountNumber && startEqMutSeq === equityPositionMutationSeq) {
+              const fetchedEqOrds = eqOrdersRes
+                ? eqOrdersRes.openFetchAuthoritative
+                  ? eqOrdersRes.orders
+                  : preserveOpenEquityOrders(eqOrdersRes.orders, equityOrders, acct)
+                : null;
               const nextEqOrders = fetchedEqOrds ?? equityOrders;
               if (fetchedEqOrds) {
                 equityOrders = fetchedEqOrds;
@@ -3583,207 +3787,209 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     ) {
       return;
     }
-    // O(1) memory fast-path when no browser tabs are connected and no triggers are armed
-    if (wsClients.size === 0 && ledger.findArmedPriceTriggers().length === 0) {
-      return;
-    }
-    const polledAcct = activeAccountNumber;
-    const accountLoaded = Boolean(
-      polledAcct &&
-        (loadedPositionsAccountNumber === polledAcct ||
-          loadedEquityPositionsAccountNumber === polledAcct),
-    );
-
-    const armedOptionUnderlyingSymbols = accountLoaded
-      ? triggerEngine.getArmedOptionUnderlyingSymbols(polledAcct)
-      : [];
-    const armedEquitySymbols = accountLoaded
-      ? triggerEngine.getArmedEquitySymbols(polledAcct)
-      : [];
-    const armedEvalOptionIds = accountLoaded
-      ? new Set(triggerEngine.getArmedOptionIds(polledAcct))
-      : new Set<string>();
-    const armedWarmOptionIds = accountLoaded
-      ? triggerEngine.getArmedOptionIdsForWarmth(polledAcct)
-      : [];
-    const hasArmedTriggers =
-      armedOptionUnderlyingSymbols.length > 0 ||
-      armedEquitySymbols.length > 0 ||
-      armedWarmOptionIds.length > 0;
-
-    const ignoreClosed = opts.ignoreMarketClosed ?? isSimServer;
-    const nowMs = clock.now();
-    let posById: Map<string, OptionPosition> | null = null;
-    let chainQuoteById: Map<string, OptionContractQuote> | null = null;
-    const resolveContractMeta = (optId: string) => {
-      const q = quoteCache.get(optId);
-      const inst = instrumentCache.get(optId);
-      let sym = q?.symbol ?? inst?.symbol;
-      let exp = q?.expirationDate ?? inst?.expirationDate;
-      let settle = q?.settleOnOpen ?? inst?.settleOnOpen;
-      if (!sym || !exp || settle === undefined) {
-        if (posById === null) {
-          posById = new Map();
-          for (const x of optionPositions) posById.set(x.optionId, x);
-        }
-        const p = posById.get(optId);
-        sym = sym ?? p?.symbol;
-        exp = exp ?? p?.expirationDate;
-        settle = settle ?? p?.settleOnOpen;
+    let acquiredTick = false;
+    try {
+      // O(1) memory fast-path when no browser tabs are connected and no triggers are armed
+      if (wsClients.size === 0 && ledger.findArmedPriceTriggers().length === 0) {
+        return;
       }
-      if ((!sym || !exp || settle === undefined) && activeChain) {
-        if (chainQuoteById === null) {
-          chainQuoteById = new Map();
-          for (const row of activeChain.strikes) {
-            if (row.call) chainQuoteById.set(row.call.optionId, row.call);
-            if (row.put) chainQuoteById.set(row.put.optionId, row.put);
+      const polledAcct = activeAccountNumber;
+      const accountLoaded = Boolean(
+        polledAcct &&
+          (loadedPositionsAccountNumber === polledAcct ||
+            loadedEquityPositionsAccountNumber === polledAcct),
+      );
+
+      const armedOptionUnderlyingSymbols = accountLoaded
+        ? triggerEngine.getArmedOptionUnderlyingSymbols(polledAcct)
+        : [];
+      const armedEquitySymbols = accountLoaded
+        ? triggerEngine.getArmedEquitySymbols(polledAcct)
+        : [];
+      const armedEvalOptionIds = accountLoaded
+        ? new Set(triggerEngine.getArmedOptionIds(polledAcct))
+        : new Set<string>();
+      const armedWarmOptionIds = accountLoaded
+        ? triggerEngine.getArmedOptionIdsForWarmth(polledAcct)
+        : [];
+      const hasArmedTriggers =
+        armedOptionUnderlyingSymbols.length > 0 ||
+        armedEquitySymbols.length > 0 ||
+        armedWarmOptionIds.length > 0;
+
+      const ignoreClosed = opts.ignoreMarketClosed ?? isSimServer;
+      const nowMs = clock.now();
+      let posById: Map<string, OptionPosition> | null = null;
+      let chainQuoteById: Map<string, OptionContractQuote> | null = null;
+      const resolveContractMeta = (optId: string) => {
+        const q = quoteCache.get(optId);
+        const inst = instrumentCache.get(optId);
+        let sym = q?.symbol ?? inst?.symbol;
+        let exp = q?.expirationDate ?? inst?.expirationDate;
+        let settle = q?.settleOnOpen ?? inst?.settleOnOpen;
+        if (!sym || !exp || settle === undefined) {
+          if (posById === null) {
+            posById = new Map();
+            for (const x of optionPositions) posById.set(x.optionId, x);
+          }
+          const p = posById.get(optId);
+          sym = sym ?? p?.symbol;
+          exp = exp ?? p?.expirationDate;
+          settle = settle ?? p?.settleOnOpen;
+        }
+        if ((!sym || !exp || settle === undefined) && activeChain) {
+          if (chainQuoteById === null) {
+            chainQuoteById = new Map();
+            for (const row of activeChain.strikes) {
+              if (row.call) chainQuoteById.set(row.call.optionId, row.call);
+              if (row.put) chainQuoteById.set(row.put.optionId, row.put);
+            }
+          }
+          const hitQuote = chainQuoteById.get(optId);
+          if (hitQuote) {
+            sym = sym ?? hitQuote.symbol ?? activeChain.symbol;
+            exp = exp ?? hitQuote.expirationDate ?? activeChain.selectedExpiration;
+            settle = settle ?? hitQuote.settleOnOpen;
           }
         }
-        const hitQuote = chainQuoteById.get(optId);
-        if (hitQuote) {
-          sym = sym ?? hitQuote.symbol ?? activeChain.symbol;
-          exp = exp ?? hitQuote.expirationDate ?? activeChain.selectedExpiration;
-          settle = settle ?? hitQuote.settleOnOpen;
-        }
-      }
-      return { q, sym, exp, settle };
-    };
+        return { q, sym, exp, settle };
+      };
 
-    const liveSymbolSet = new Set<string>();
-    if (ignoreClosed) {
-      for (const sym of armedOptionUnderlyingSymbols) liveSymbolSet.add(sym);
-      for (const sym of armedEquitySymbols) liveSymbolSet.add(sym);
-    } else {
-      for (const sym of armedOptionUnderlyingSymbols) {
-        const st = getMarketSessionStatus(nowMs, sym).state;
-        if (st === 'REGULAR_OPEN' || st === 'EARLY_CLOSE_SOON') {
-          liveSymbolSet.add(sym);
-        }
-      }
-      if (armedEquitySymbols.length > 0) {
-        const eqSession = getEquityMarketSessionStatus(nowMs);
-        const policy = ledger.getRiskPolicy();
-        const equitySessionLive =
-          eqSession.state === 'REGULAR_OPEN' ||
-          eqSession.state === 'EARLY_CLOSE_SOON' ||
-          ((eqSession.state === 'PRE_MARKET' || eqSession.state === 'AFTER_HOURS') &&
-            policy.allowEquityExtendedHours) ||
-          (eqSession.state === 'OVERNIGHT_24H' && policy.allow24HourMarket);
-        if (equitySessionLive) {
-          for (const sym of armedEquitySymbols) {
+      const liveSymbolSet = new Set<string>();
+      if (ignoreClosed) {
+        for (const sym of armedOptionUnderlyingSymbols) liveSymbolSet.add(sym);
+        for (const sym of armedEquitySymbols) liveSymbolSet.add(sym);
+      } else {
+        for (const sym of armedOptionUnderlyingSymbols) {
+          const st = getMarketSessionStatus(nowMs, sym).state;
+          if (st === 'REGULAR_OPEN' || st === 'EARLY_CLOSE_SOON') {
             liveSymbolSet.add(sym);
           }
         }
-      }
-    }
-    const rthOptionIdSet = new Set<string>();
-    for (const optId of armedWarmOptionIds) {
-      if (rthOptionIdSet.size >= 50) break;
-      if (ignoreClosed) {
-        rthOptionIdSet.add(optId);
-        continue;
-      }
-      const { sym, exp, settle } = resolveContractMeta(optId);
-      const st = getMarketSessionStatus(nowMs, sym, exp, settle).state;
-      const isRth = st === 'REGULAR_OPEN' || st === 'EARLY_CLOSE_SOON';
-      const isLiveGthCurb =
-        st === 'EXTENDED_CURB' && isGthCurbEligibleSymbol(sym) && armedEvalOptionIds.has(optId);
-      if (isRth || isLiveGthCurb) {
-        rthOptionIdSet.add(optId);
-      }
-    }
-
-    if (
-      wsClients.size > 0 &&
-      !rateGovernor.isUrgentSagaActive() &&
-      rateGovernor.getAvailableTotalTokens() >= 3.5
-    ) {
-      // Pin focused contracts + ALL live held option positions (up to 25 held) into the 500ms
-      // interactive fast tick so Holdings P&L / Market Value & Order Blade update sub-second in RTH
-      // (and every ~1.5s in Cboe GTH) without waiting behind the background chain/account lane.
-      const uiPriorityOptionIds: string[] = [];
-      const seenUiPriority = new Set<string>();
-      for (const fId of focusedOptionIds) {
-        if (!seenUiPriority.has(fId)) {
-          seenUiPriority.add(fId);
-          uiPriorityOptionIds.push(fId);
-        }
-      }
-      let addedHeld = 0;
-      if (accountLoaded) {
-        for (const pos of optionPositions) {
-          if (!pos.optionId || seenUiPriority.has(pos.optionId)) continue;
-          if (addedHeld >= 25) break;
-          seenUiPriority.add(pos.optionId);
-          uiPriorityOptionIds.push(pos.optionId);
-          addedHeld += 1;
-        }
-      }
-
-      for (const optId of uiPriorityOptionIds) {
-        if (rthOptionIdSet.size >= 50) break;
-        const { q, sym, exp, settle } = resolveContractMeta(optId);
-        const st = getMarketSessionStatus(nowMs, sym, exp, settle).state;
-        const isLiveGth = st === 'EXTENDED_CURB' && isGthCurbEligibleSymbol(sym);
-        const minUiAgeMs = st === 'EXTENDED_CURB' || q?.overnightMarkOnly ? 1_500 : 350;
-        const lastFreshOrAttemptMs = Math.max(
-          q?.quoteAsOfMs ?? 0,
-          lastFastUiOptionAttemptMs.get(optId) ?? 0,
-        );
-        if (nowMs - lastFreshOrAttemptMs >= minUiAgeMs) {
-          const isContractLive =
-            ignoreClosed ||
-            st === 'REGULAR_OPEN' ||
-            st === 'EARLY_CLOSE_SOON' ||
-            isLiveGth;
-          if (isContractLive) {
-            rthOptionIdSet.add(optId);
-            lastFastUiOptionAttemptMs.delete(optId);
-            if (lastFastUiOptionAttemptMs.size >= 128) {
-              const oldest = lastFastUiOptionAttemptMs.keys().next().value;
-              if (oldest !== undefined) lastFastUiOptionAttemptMs.delete(oldest);
+        if (armedEquitySymbols.length > 0) {
+          const eqSession = getEquityMarketSessionStatus(nowMs);
+          const policy = ledger.getRiskPolicy();
+          const equitySessionLive =
+            eqSession.state === 'REGULAR_OPEN' ||
+            eqSession.state === 'EARLY_CLOSE_SOON' ||
+            ((eqSession.state === 'PRE_MARKET' || eqSession.state === 'AFTER_HOURS') &&
+              policy.allowEquityExtendedHours) ||
+            (eqSession.state === 'OVERNIGHT_24H' && policy.allow24HourMarket);
+          if (equitySessionLive) {
+            for (const sym of armedEquitySymbols) {
+              liveSymbolSet.add(sym);
             }
-            lastFastUiOptionAttemptMs.set(optId, nowMs);
           }
         }
       }
-    }
-
-    const rthSymbols = [...liveSymbolSet];
-    const rthOptionIds = [...rthOptionIdSet];
-    if (rthSymbols.length === 0 && rthOptionIds.length === 0) return;
-
-    // Fast 1-RTT GTH path: contracts already confirmed as live `overnightMarkOnly` during EXTENDED_CURB
-    // refresh straight from `get_option_historicals` without wasting a frozen `get_option_quotes` RTT.
-    // Standard background ticks continue polling `get_option_quotes` to pick up live NBBO at 09:30 ET open.
-    const directOvernightQuotes: OptionContractQuote[] = [];
-    const standardOptionIds: string[] = [];
-    const canDirectOvernight =
-      !ignoreClosed &&
-      typeof mcpClient.hasTool === 'function' &&
-      mcpClient.hasTool('get_option_historicals') &&
-      typeof mcpClient.refreshOvernightIndexOptionMarks === 'function';
-    for (const optId of rthOptionIds.slice(0, 50)) {
-      const { q, sym, exp, settle } = resolveContractMeta(optId);
-      const st = getMarketSessionStatus(nowMs, sym, exp, settle).state;
-      if (
-        canDirectOvernight &&
-        q &&
-        q.overnightMarkOnly === true &&
-        !q.overnightStaleRth &&
-        (q.quoteUpdatedAtMs ?? 0) > 0 &&
-        st === 'EXTENDED_CURB' &&
-        isGthCurbEligibleSymbol(sym)
-      ) {
-        directOvernightQuotes.push(q);
-      } else {
-        standardOptionIds.push(optId);
+      const rthOptionIdSet = new Set<string>();
+      for (const optId of armedWarmOptionIds) {
+        if (rthOptionIdSet.size >= 50) break;
+        if (ignoreClosed) {
+          rthOptionIdSet.add(optId);
+          continue;
+        }
+        const { sym, exp, settle } = resolveContractMeta(optId);
+        const st = getMarketSessionStatus(nowMs, sym, exp, settle).state;
+        const isRth = st === 'REGULAR_OPEN' || st === 'EARLY_CLOSE_SOON';
+        const isLiveGthCurb =
+          st === 'EXTENDED_CURB' && isGthCurbEligibleSymbol(sym) && armedEvalOptionIds.has(optId);
+        if (isRth || isLiveGthCurb) {
+          rthOptionIdSet.add(optId);
+        }
       }
-    }
 
-    triggerTickInFlight = true;
-    const startEpoch = authSessionEpoch;
-    try {
+      if (
+        wsClients.size > 0 &&
+        !rateGovernor.isUrgentSagaActive() &&
+        rateGovernor.getAvailableTotalTokens() >= 3.5
+      ) {
+        // Pin focused contracts + ALL live held option positions (up to 25 held) into the 500ms
+        // interactive fast tick so Holdings P&L / Market Value & Order Blade update sub-second in RTH
+        // (and every ~1.5s in Cboe GTH) without waiting behind the background chain/account lane.
+        const uiPriorityOptionIds: string[] = [];
+        const seenUiPriority = new Set<string>();
+        for (const fId of focusedOptionIds) {
+          if (!seenUiPriority.has(fId)) {
+            seenUiPriority.add(fId);
+            uiPriorityOptionIds.push(fId);
+          }
+        }
+        let addedHeld = 0;
+        if (accountLoaded) {
+          for (const pos of optionPositions) {
+            if (!pos.optionId || seenUiPriority.has(pos.optionId)) continue;
+            if (addedHeld >= 25) break;
+            seenUiPriority.add(pos.optionId);
+            uiPriorityOptionIds.push(pos.optionId);
+            addedHeld += 1;
+          }
+        }
+
+        for (const optId of uiPriorityOptionIds) {
+          if (rthOptionIdSet.size >= 50) break;
+          const { q, sym, exp, settle } = resolveContractMeta(optId);
+          const st = getMarketSessionStatus(nowMs, sym, exp, settle).state;
+          const isLiveGth = st === 'EXTENDED_CURB' && isGthCurbEligibleSymbol(sym);
+          const minUiAgeMs = st === 'EXTENDED_CURB' || q?.overnightMarkOnly ? 1_500 : 350;
+          const lastFreshOrAttemptMs = Math.max(
+            q?.quoteAsOfMs ?? 0,
+            lastFastUiOptionAttemptMs.get(optId) ?? 0,
+          );
+          if (nowMs - lastFreshOrAttemptMs >= minUiAgeMs) {
+            const isContractLive =
+              ignoreClosed ||
+              st === 'REGULAR_OPEN' ||
+              st === 'EARLY_CLOSE_SOON' ||
+              isLiveGth;
+            if (isContractLive) {
+              rthOptionIdSet.add(optId);
+              lastFastUiOptionAttemptMs.delete(optId);
+              if (lastFastUiOptionAttemptMs.size >= 128) {
+                const oldest = lastFastUiOptionAttemptMs.keys().next().value;
+                if (oldest !== undefined) lastFastUiOptionAttemptMs.delete(oldest);
+              }
+              lastFastUiOptionAttemptMs.set(optId, nowMs);
+            }
+          }
+        }
+      }
+
+      const rthSymbols = [...liveSymbolSet];
+      const rthOptionIds = [...rthOptionIdSet];
+      if (rthSymbols.length === 0 && rthOptionIds.length === 0) return;
+
+      // Fast 1-RTT GTH path: contracts already confirmed as live `overnightMarkOnly` during EXTENDED_CURB
+      // refresh straight from `get_option_historicals` without wasting a frozen `get_option_quotes` RTT.
+      // Standard background ticks continue polling `get_option_quotes` to pick up live NBBO at 09:30 ET open.
+      const directOvernightQuotes: OptionContractQuote[] = [];
+      const standardOptionIds: string[] = [];
+      const canDirectOvernight =
+        !ignoreClosed &&
+        typeof mcpClient.hasTool === 'function' &&
+        mcpClient.hasTool('get_option_historicals') &&
+        typeof mcpClient.refreshOvernightIndexOptionMarks === 'function';
+      for (const optId of rthOptionIds.slice(0, 50)) {
+        const { q, sym, exp, settle } = resolveContractMeta(optId);
+        const st = getMarketSessionStatus(nowMs, sym, exp, settle).state;
+        if (
+          canDirectOvernight &&
+          q &&
+          q.overnightMarkOnly === true &&
+          !q.overnightStaleRth &&
+          (q.quoteUpdatedAtMs ?? 0) > 0 &&
+          st === 'EXTENDED_CURB' &&
+          isGthCurbEligibleSymbol(sym)
+        ) {
+          directOvernightQuotes.push(q);
+        } else {
+          standardOptionIds.push(optId);
+        }
+      }
+
+      triggerTickInFlight = true;
+      acquiredTick = true;
+      const startEpoch = authSessionEpoch;
       const [eqQuotesRes, stdOptQuotesRes, directOvernightRes] = await Promise.allSettled([
         rthSymbols.length > 0
           ? mcpClient.getEquityQuotes(
@@ -3899,10 +4105,17 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
           });
         }
       }
-    } catch {
-      // Non-fatal; standard poll / next 750ms tick retries
+    } catch (err) {
+      if (!isClosing) {
+        app.log.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          'Fast trigger quote tick failed',
+        );
+      }
     } finally {
-      triggerTickInFlight = false;
+      if (acquiredTick) {
+        triggerTickInFlight = false;
+      }
     }
   }
 
@@ -3941,13 +4154,15 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
 
         let acct = activeAccountNumber;
         if (acct) {
-          let [portRes, eqPos, rawOptPos, orders, eqOrders] = await Promise.all([
+          let [portRes, eqPos, rawOptPos, optOrdersRes, eqOrdersRes] = await Promise.all([
             mcpClient.getPortfolioWithSparkline(acct, lane),
             mcpClient.getEquityPositions(acct, lane),
             mcpClient.getOptionPositions(acct, lane, quoteCache),
-            mcpClient.getOptionOrders(acct, lane),
-            mcpClient.getEquityOrders(acct, lane).catch(() => [] as EquityBrokerOrder[]),
+            fetchOptionOrdersWithOpen(acct, lane),
+            fetchEquityOrdersWithOpen(acct, lane),
           ]);
+          let orders = optOrdersRes.orders;
+          let eqOrders = eqOrdersRes?.orders ?? ([] as EquityBrokerOrder[]);
           if (startEpoch !== authSessionEpoch || acct !== activeAccountNumber) {
             return buildSnapshot();
           }
@@ -3971,13 +4186,15 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
             const prevAcct = acct;
             const fbAcct = fallbackPrimary.accountNumber;
             try {
-              const [fbPortRes, fbEqPos, fbOptPos, fbOrders, fbEqOrders] = await Promise.all([
+              const [fbPortRes, fbEqPos, fbOptPos, fbOptOrdersRes, fbEqOrdersRes] = await Promise.all([
                 mcpClient.getPortfolioWithSparkline(fbAcct, lane),
                 mcpClient.getEquityPositions(fbAcct, lane),
                 mcpClient.getOptionPositions(fbAcct, lane, quoteCache),
-                mcpClient.getOptionOrders(fbAcct, lane),
-                mcpClient.getEquityOrders(fbAcct, lane).catch(() => [] as EquityBrokerOrder[]),
+                fetchOptionOrdersWithOpen(fbAcct, lane),
+                fetchEquityOrdersWithOpen(fbAcct, lane),
               ]);
+              const fbOrders = fbOptOrdersRes.orders;
+              const fbEqOrders = fbEqOrdersRes?.orders ?? ([] as EquityBrokerOrder[]);
               if (startEpoch !== authSessionEpoch) {
                 return buildSnapshot();
               }
@@ -4178,13 +4395,15 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
     const isStale = () =>
       startEpoch !== authSessionEpoch || switchSeq !== accountSwitchSeq || targetAcct !== activeAccountNumber;
 
-    const [portRes, eqPos, rawOptPos, orders, eqOrders] = await Promise.all([
+    const [portRes, eqPos, rawOptPos, optOrdersRes, eqOrdersRes] = await Promise.all([
       mcpClient.getPortfolioWithSparkline(targetAcct, lane),
       mcpClient.getEquityPositions(targetAcct, lane),
       mcpClient.getOptionPositions(targetAcct, lane, quoteCache),
-      mcpClient.getOptionOrders(targetAcct, lane),
-      mcpClient.getEquityOrders(targetAcct, lane).catch(() => [] as EquityBrokerOrder[]),
+      fetchOptionOrdersWithOpen(targetAcct, lane),
+      fetchEquityOrdersWithOpen(targetAcct, lane),
     ]);
+    const orders = optOrdersRes.orders;
+    const eqOrders = eqOrdersRes?.orders ?? ([] as EquityBrokerOrder[]);
     if (isStale()) {
       return buildSnapshot();
     }
@@ -4553,7 +4772,7 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       sameSite: 'strict',
       path: '/',
       maxAge: Math.floor(SESSION_TTL_MS / 1000),
-      secure: false, // Local 127.0.0.1 HTTP loopback
+      secure: configuredPublicUrl.startsWith('https://'),
     });
     return record;
   }
@@ -4599,6 +4818,11 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
       isExemptCrossSite: isExempt,
       isWebSocket: isWs || isWsPath,
       isApiPath,
+      skipHostCheck:
+        hasRemoteAccessToken &&
+        path === '/healthz' &&
+        (!routeUrl || routeUrl === '/healthz') &&
+        (req.method === 'GET' || req.method === 'HEAD'),
     });
     if (!sec.ok) {
       return reply.code(403).send({ error: sec.reason, code: 'FORBIDDEN_ORIGIN' });
@@ -5215,12 +5439,29 @@ export function createApp(opts: CreateAppOptions = {}): CockpitAppContext {
           });
         }
       } else if (state === 'DEGRADED' && !reconnectInFlight && clock.now() >= nextDegradedReconnectMs) {
-        void initializeConnection();
+        void initializeConnection().catch((err) => {
+          if (!isClosing) {
+            degradedReconnectAttempts += 1;
+            const delayMs = Math.min(30_000, 5_000 * 2 ** Math.min(3, degradedReconnectAttempts - 1));
+            nextDegradedReconnectMs = clock.now() + delayMs;
+            app.log.warn(
+              { err: err instanceof Error ? err.message : String(err) },
+              'Background DEGRADED reconnect failed; backing off',
+            );
+          }
+        });
       }
     }, pollMs);
 
     triggerTimer = clock.setInterval(() => {
-      void runFastTriggerQuoteTick();
+      void runFastTriggerQuoteTick().catch((err) => {
+        if (!isClosing) {
+          app.log.warn(
+            { err: err instanceof Error ? err.message : String(err) },
+            'Unhandled error in fast trigger quote tick',
+          );
+        }
+      });
     }, 500);
 
     heartbeatTimer = clock.setInterval(() => {

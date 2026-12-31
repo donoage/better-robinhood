@@ -5,15 +5,24 @@ import {
   SUBCENTS_PER_DOLLAR,
   WORKING_ORDER_STATE_SET,
   type BrokerOrder,
+  type CreatePriceTriggerRequest,
+  type EquityBrokerOrder,
+  type EquityMarketSessionState,
+  type EquityOrderIntentInput,
+  type EquityPosition,
   type IndexQuotePulse,
   type OptionContractQuote,
   type OptionPosition,
   type PriceTrigger,
+  type SingleLegOrderIntent,
   type TransportState,
 } from '@better-robinhood/shared';
+import type { ExecutionSafetyMode } from '../hooks/useHoldAction';
+import type { ChartTradeContext } from './ChartOrderOverlay';
 import { Briefcase, Link2, PanelRight, RefreshCw, Unlink2 } from 'lucide-react';
 import { cockpitApi } from '../api/client';
 import { decideRateLimitRecoveryAction } from '../lib/chainSyncHelpers';
+import { CASH_INDEX_SYMBOLS } from '../lib/chartUtils';
 import { PRIVACY_MASK_QTY, usePrivacyMode } from '../state/privacyMode';
 import type {
   CandleBar,
@@ -76,6 +85,32 @@ export interface MultiChartGridProps {
   onPersistPreference?: (patch: Record<string, unknown>) => void;
   /** Called once after the initial non-aborted candle batch settles (success or error) */
   onInitialReady?: () => void;
+  accountNumber?: string | null;
+  isAccountTradable?: boolean;
+  safetyMode?: ExecutionSafetyMode;
+  isLiveMode?: boolean;
+  isFrozenQuotes?: boolean;
+  equityMarketSession?: EquityMarketSessionState | null;
+  equityPositions?: readonly EquityPosition[];
+  equityOrders?: readonly EquityBrokerOrder[];
+  onSubmitOrder?: (refId: string, intent: SingleLegOrderIntent) => Promise<boolean>;
+  onWalkOrder?: (
+    order: BrokerOrder,
+    newLimitPriceSubCents: number,
+    ackCollarOverride?: boolean,
+  ) => Promise<void>;
+  onCancelOrder?: (brokerOrderId: string) => Promise<void>;
+  onSubmitEquityOrder?: (refId: string, intent: EquityOrderIntentInput) => Promise<boolean>;
+  onWalkEquityOrder?: (
+    brokerOrderId: string,
+    newLimitPriceSubCents: number,
+    ackCollarOverride?: boolean,
+  ) => Promise<void>;
+  onCancelEquityOrder?: (brokerOrderId: string) => Promise<void>;
+  onCreatePriceTrigger?: (req: CreatePriceTriggerRequest) => Promise<void>;
+  onMovePriceTrigger?: (triggerId: string, newTargetSubCents: number) => Promise<void>;
+  onCancelPriceTrigger?: (triggerId: string, cancelGroup?: boolean) => Promise<void>;
+  onToggleTradingMode?: (mode: 'READ_ONLY' | 'LIVE') => Promise<void>;
 }
 
 const WALL_STORAGE_KEY = 'rh_cockpit_multichart_prefs_v1';
@@ -187,17 +222,6 @@ function parseSlotsPref(raw: unknown): string[] | null {
   }
   return validCount > 0 ? slots : null;
 }
-const CASH_INDEX_SYMBOLS = new Set<string>([
-  'SPX',
-  'XSP',
-  'NDX',
-  'RUT',
-  'VIX',
-  'DJX',
-  'OEX',
-  'XEO',
-  'MRUT',
-]);
 
 function loadPersistedPrefs(): PersistedPrefs {
   const fallback: PersistedPrefs = {
@@ -339,7 +363,28 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
     serverPreferences,
     onPersistPreference,
     onInitialReady,
+    accountNumber = null,
+    isAccountTradable = false,
+    safetyMode = 'SAFE',
+    isLiveMode = false,
+    isFrozenQuotes = false,
+    equityMarketSession = null,
+    equityPositions = [],
+    equityOrders = [],
+    onSubmitOrder,
+    onWalkOrder,
+    onCancelOrder,
+    onSubmitEquityOrder,
+    onWalkEquityOrder,
+    onCancelEquityOrder,
+    onCreatePriceTrigger,
+    onMovePriceTrigger,
+    onCancelPriceTrigger,
+    onToggleTradingMode,
   }) => {
+    const hasInteractiveChartTrading = Boolean(
+      onSubmitEquityOrder || onSubmitOrder || onCreatePriceTrigger,
+    );
     const initialReadyFiredRef = useRef<boolean>(false);
     const onInitialReadyRef = useRef(onInitialReady);
     onInitialReadyRef.current = onInitialReady;
@@ -1177,9 +1222,9 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
       fetchContractCandles,
     ]);
 
-    // Build live price lines for the selected option contract chart (AVG Cost, OPTION_MARK triggers, working limits)
+    // Build live price lines for the selected option contract chart (skipped when ChartOrderOverlay renders interactive pills)
     const contractOverlay = useMemo(() => {
-      if (!selectedQuote) {
+      if (!selectedQuote || hasInteractiveChartTrading) {
         return { sig: '', lines: EMPTY_PRICE_LINES };
       }
       const oid = selectedQuote.optionId;
@@ -1404,8 +1449,9 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
       for (const sym of allSyms) {
         const lines: TilePriceLineSpec[] = [];
 
-        // Armed underlying triggers on this symbol
-        for (const tr of triggersBySym.get(sym) ?? []) {
+        // Armed underlying triggers on this symbol (skipped when ChartOrderOverlay renders interactive pills)
+        if (!hasInteractiveChartTrading) {
+          for (const tr of triggersBySym.get(sym) ?? []) {
           if (tr.priceBasis === 'OPTION_MARK') continue;
           const price = tr.targetUnderlyingSubCents / SUBCENTS_PER_DOLLAR;
           if (!Number.isFinite(price) || price <= 0) continue;
@@ -1448,6 +1494,7 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
             lineStyle: 'dashed',
             lineWidth: 1,
           });
+          }
         }
 
         // Open option position breakeven / strike references
@@ -1529,7 +1576,143 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
       }
 
       return { tradableSymbols: tradable, overlaysBySymbol: overlays };
-    }, [optionPositions, priceTriggers, activeUpper, selectedContractLevels, isPaper, privacyMode]);
+    }, [
+      optionPositions,
+      priceTriggers,
+      activeUpper,
+      selectedContractLevels,
+      isPaper,
+      privacyMode,
+      hasInteractiveChartTrading,
+    ]);
+
+    // Memoized interactive chart trading contexts for visible underlying tiles & side-by-side contract chart
+    const tradeContextBySymbol = useMemo(() => {
+      if (!hasInteractiveChartTrading) return new Map<string, ChartTradeContext>();
+      const map = new Map<string, ChartTradeContext>();
+      const eqBySym = new Map<string, EquityPosition>();
+      for (const ep of equityPositions) {
+        eqBySym.set(resolveIndexQuoteSymbol(ep.symbol), ep);
+      }
+      const optBySym = new Map<string, OptionPosition>();
+      for (const op of optionPositions) {
+        const canon = resolveIndexQuoteSymbol(op.symbol);
+        if (!optBySym.has(canon) && op.tradable && op.quantity > 0) {
+          optBySym.set(canon, op);
+        }
+      }
+      const visibleSyms = new Set<string>();
+      for (const slotIdx of visibleSlotIndices) {
+        const sym = resolveIndexQuoteSymbol(slots[slotIdx] ?? 'SPY') || 'SPY';
+        visibleSyms.add(sym);
+      }
+      for (const sym of visibleSyms) {
+        map.set(sym, {
+          chartKind: 'underlying',
+          symbol: sym,
+          accountNumber,
+          isAccountTradable,
+          safetyMode,
+          isLiveMode,
+          isFrozenQuotes,
+          equityMarketSession,
+          equityPosition: eqBySym.get(sym) ?? null,
+          optionPosition: optBySym.get(sym) ?? null,
+          allOptionPositions: optionPositions,
+          workingEquityOrders: equityOrders,
+          priceTriggers,
+          onSubmitOrder,
+          onWalkOrder,
+          onCancelOrder,
+          onSubmitEquityOrder,
+          onWalkEquityOrder,
+          onCancelEquityOrder,
+          onCreatePriceTrigger,
+          onMovePriceTrigger,
+          onCancelPriceTrigger,
+          onToggleTradingMode,
+        });
+      }
+      return map;
+    }, [
+      hasInteractiveChartTrading,
+      visibleSlotIndices,
+      slots,
+      accountNumber,
+      isAccountTradable,
+      safetyMode,
+      isLiveMode,
+      isFrozenQuotes,
+      equityMarketSession,
+      equityPositions,
+      optionPositions,
+      equityOrders,
+      priceTriggers,
+      onSubmitOrder,
+      onWalkOrder,
+      onCancelOrder,
+      onSubmitEquityOrder,
+      onWalkEquityOrder,
+      onCancelEquityOrder,
+      onCreatePriceTrigger,
+      onMovePriceTrigger,
+      onCancelPriceTrigger,
+      onToggleTradingMode,
+    ]);
+
+    const contractTradeContext = useMemo<ChartTradeContext | null>(() => {
+      if (!hasInteractiveChartTrading || !selectedQuote) return null;
+      const matchedOptPos =
+        optionPositions.find((p) => p.optionId === selectedQuote.optionId && p.quantity > 0) ??
+        null;
+      return {
+        chartKind: 'option_contract',
+        symbol: selectedQuote.symbol,
+        optionId: selectedQuote.optionId,
+        accountNumber,
+        isAccountTradable,
+        safetyMode,
+        isLiveMode,
+        isFrozenQuotes,
+        preferredTarget: 'option',
+        optionPosition: matchedOptPos,
+        allOptionPositions: optionPositions,
+        optionQuote: selectedQuote,
+        workingOptionOrders: workingOrders,
+        priceTriggers,
+        onSubmitOrder,
+        onWalkOrder,
+        onCancelOrder,
+        onSubmitEquityOrder,
+        onWalkEquityOrder,
+        onCancelEquityOrder,
+        onCreatePriceTrigger,
+        onMovePriceTrigger,
+        onCancelPriceTrigger,
+        onToggleTradingMode,
+      };
+    }, [
+      hasInteractiveChartTrading,
+      selectedQuote,
+      optionPositions,
+      accountNumber,
+      isAccountTradable,
+      safetyMode,
+      isLiveMode,
+      isFrozenQuotes,
+      workingOrders,
+      priceTriggers,
+      onSubmitOrder,
+      onWalkOrder,
+      onCancelOrder,
+      onSubmitEquityOrder,
+      onWalkEquityOrder,
+      onCancelEquityOrder,
+      onCreatePriceTrigger,
+      onMovePriceTrigger,
+      onCancelPriceTrigger,
+      onToggleTradingMode,
+    ]);
 
     const optionPositionsRef = useRef(optionPositions);
     optionPositionsRef.current = optionPositions;
@@ -2063,6 +2246,7 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
                     onLinkToChain={onLinkToChain}
                     onPickChartTrigger={handlePickChartTrigger}
                     onToggleMaximize={handleToggleMaximize}
+                    chartTradeContext={tradeContextBySymbol.get(sym) ?? null}
                   />
                 </div>
               );
@@ -2102,6 +2286,7 @@ export const MultiChartGrid: React.FC<MultiChartGridProps> = React.memo(
               onLinkToChain={onLinkToChain}
               onPickChartTrigger={handlePickChartTrigger}
               onToggleMaximize={handleToggleMaximize}
+              chartTradeContext={contractTradeContext}
             />
           );
 

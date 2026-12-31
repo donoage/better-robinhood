@@ -68,11 +68,31 @@ export function isEquityBrokerOrderOpen(order: EquityBrokerOrder): boolean {
   );
 }
 
+function estimateOpenEquityBrokerOrderQty(
+  ord: EquityBrokerOrder,
+  referencePriceSubCents?: number,
+): number {
+  if (ord.remainingQuantity > 0) return ord.remainingQuantity;
+  if (ord.quantity === 0 && (ord.notionalCents ?? 0) > 0 && ord.processedQuantity === 0) {
+    const refPx =
+      referencePriceSubCents && referencePriceSubCents > 0
+        ? referencePriceSubCents
+        : ord.limitPriceSubCents && ord.limitPriceSubCents > 0
+          ? ord.limitPriceSubCents
+          : 0;
+    if (refPx > 0) {
+      return (ord.notionalCents! * 100) / refPx;
+    }
+  }
+  return 0;
+}
+
 export function sumOpenWorkingEquitySellQty(
   equityOrders: EquityBrokerOrder[],
   symbol: string,
   excludeBrokerOrderId?: string,
   accountNumber?: string,
+  referencePriceSubCents?: number,
 ): number {
   const sym = symbol.trim().toUpperCase();
   let total = 0;
@@ -81,7 +101,7 @@ export function sumOpenWorkingEquitySellQty(
     if (excludeBrokerOrderId && ord.brokerOrderId === excludeBrokerOrderId) continue;
     if (ord.symbol.trim().toUpperCase() !== sym || ord.side !== 'sell') continue;
     if (!isEquityBrokerOrderOpen(ord)) continue;
-    total += ord.remainingQuantity;
+    total += estimateOpenEquityBrokerOrderQty(ord, referencePriceSubCents);
   }
   return Number(total.toFixed(6));
 }
@@ -93,11 +113,14 @@ export function reconcileEquityPositionsWorkingClose(
   if (positions.length === 0) return positions;
   let anyChanged = false;
   const next = positions.map((p) => {
+    const refPriceSubCents =
+      p.bidSubCents && p.bidSubCents > 0 ? p.bidSubCents : p.lastPriceSubCents;
     const openWorkingSells = sumOpenWorkingEquitySellQty(
       equityOrders,
       p.symbol,
       undefined,
       p.accountNumber,
+      refPriceSubCents,
     );
     const workingCloseQty = Number(
       Math.max(Math.max(0, p.workingCloseQty ?? 0), openWorkingSells).toFixed(6),
@@ -132,12 +155,24 @@ export function sumUnmatchedLocalEquitySellQty(
   symbol: string,
   excludeBrokerOrderId?: string,
   accountNumber?: string,
+  referencePriceSubCents?: number,
 ): number {
   if (localOrders.length === 0) return 0;
   const brokerIds = new Set<string>();
   const brokerRefIds = new Set<string>();
   for (const bo of equityOrders) {
     if (accountNumber && bo.accountNumber !== accountNumber) continue;
+    // If an open dollar-notional broker sell could not be estimated from broker data alone
+    // (remainingQuantity === 0 and no reference price), do not suppress the matching local
+    // order's share reservation.
+    if (
+      isEquityBrokerOrderOpen(bo) &&
+      bo.remainingQuantity === 0 &&
+      (bo.notionalCents ?? 0) > 0 &&
+      estimateOpenEquityBrokerOrderQty(bo, referencePriceSubCents) <= 0
+    ) {
+      continue;
+    }
     brokerIds.add(bo.brokerOrderId);
     if (bo.refId) brokerRefIds.add(bo.refId);
   }
@@ -153,7 +188,17 @@ export function sumUnmatchedLocalEquitySellQty(
     if (excludeBrokerOrderId && lo.brokerOrderId === excludeBrokerOrderId) continue;
     if (lo.brokerOrderId && brokerIds.has(lo.brokerOrderId)) continue;
     if (brokerRefIds.has(lo.refId)) continue;
-    total += Math.max(0, lo.quantity - lo.filledQuantity);
+    const remQty = Math.max(0, lo.quantity - lo.filledQuantity);
+    if (remQty > 0) {
+      total += remQty;
+    } else if (
+      lo.filledQuantity === 0 &&
+      (lo.notionalCents ?? 0) > 0 &&
+      referencePriceSubCents &&
+      referencePriceSubCents > 0
+    ) {
+      total += (lo.notionalCents! * 100) / referencePriceSubCents;
+    }
   }
   return Number(total.toFixed(6));
 }
@@ -471,11 +516,20 @@ export function evaluateEquityOrderGuards(input: EvaluateEquityOrderGuardsInput)
         message: `No held ${symbol} share position to sell (Robinhood Agentic equities are long-only).`,
       });
     } else {
+      const sellRefPriceSubCents =
+        quote?.bidSubCents && quote.bidSubCents > 0
+          ? quote.bidSubCents
+          : quote?.lastPriceSubCents && quote.lastPriceSubCents > 0
+            ? quote.lastPriceSubCents
+            : position.bidSubCents && position.bidSubCents > 0
+              ? position.bidSubCents
+              : position.lastPriceSubCents;
       const openBrokerSells = sumOpenWorkingEquitySellQty(
         equityOrders,
         symbol,
         replacingBrokerOrderId,
         intent.accountNumber,
+        sellRefPriceSubCents,
       );
       const combinedLocalClosingOrders: LocalOrderRecord[] = [
         ...localClosingOrders,
@@ -487,6 +541,7 @@ export function evaluateEquityOrderGuards(input: EvaluateEquityOrderGuardsInput)
         symbol,
         replacingBrokerOrderId,
         intent.accountNumber,
+        sellRefPriceSubCents,
       );
       const collateralHeld = Math.max(0, position.collateralHeldQty ?? 0);
       const adjustedPosWorkingClose = Math.max(0, (position.workingCloseQty ?? 0) - replacingSellQty);

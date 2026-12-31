@@ -2366,3 +2366,142 @@ html[data-theme="paper"] :is(
     outline-offset: 2px !important;
   }
 }
+
+/* ==========================================================================
+   On-Chart Interactive Stops & Limits Overlay (Desk View + ToS Grid)
+   ========================================================================== */
+
+.chart-order-pill {
+  background: color-mix(in oklab, var(--arc-surface-2) 92%, transparent);
+  color: var(--om-text);
+  border: 1px solid var(--om-border-strong);
+  box-shadow: var(--bevel-top), var(--shadow-resting);
+  backdrop-filter: blur(var(--backdrop-blur-sm));
+  -webkit-backdrop-filter: blur(var(--backdrop-blur-sm));
+  transition:
+    background-color var(--duration-instant) var(--ease-standard),
+    border-color var(--duration-instant) var(--ease-standard),
+    box-shadow var(--duration-instant) var(--ease-standard);
+}
+
+.chart-order-pill[data-tone="bull"] {
+  background: color-mix(in oklab, #143632 90%, var(--arc-surface-2));
+  border-color: var(--tone-bull-border);
+  color: var(--tone-bull-text);
+}
+
+.chart-order-pill[data-tone="bear"] {
+  background: color-mix(in oklab, #3a1d1b 90%, var(--arc-surface-2));
+  border-color: var(--tone-bear-border);
+  color: var(--tone-bear-text);
+}
+
+.chart-order-pill[data-tone="warn"] {
+  background: color-mix(in oklab, #332713 90%, var(--arc-surface-2));
+  border-color: var(--tone-warn-border);
+  color: var(--tone-warn-text);
+}
+
+.chart-order-pill:hover {
+  box-shadow: var(--bevel-top), var(--shadow-raised);
+}
+
+html[data-theme="paper"] .chart-order-pill[data-tone="bull"] {
+  background: color-mix(in oklab, #e1f3f0 94%, var(--arc-surface-1));
+  color: #125c54;
+}
+
+html[data-theme="paper"] .chart-order-pill[data-tone="bear"] {
+  background: color-mix(in oklab, #fae7e5 94%, var(--arc-surface-1));
+  color: #93322a;
+}
+
+html[data-theme="paper"] .chart-order-pill[data-tone="warn"] {
+  background: color-mix(in oklab, #f9f0dc 94%, var(--arc-surface-1));
+  color: #7c5612;
+}
+
+.chart-quick-plus {
+  background: color-mix(in oklab, var(--arc-surface-2) 94%, transparent);
+  color: var(--om-text);
+  border: 1px solid var(--om-border-strong);
+  box-shadow: var(--bevel-top), var(--shadow-raised);
+  backdrop-filter: blur(var(--backdrop-blur-sm));
+  -webkit-backdrop-filter: blur(var(--backdrop-blur-sm));
+}
+
+.chart-quick-plus:hover {
+  background: var(--om-text);
+  color: var(--arc-surface-0);
+  border-color: var(--om-text);
+}
+
+.chart-drag-ghost {
+  box-shadow: var(--bevel-top), var(--shadow-floating);
+  backdrop-filter: blur(var(--backdrop-blur-sm));
+  -webkit-backdrop-filter: blur(var(--backdrop-blur-sm));
+}
+
+.chart-drag-ghost-valid {
+  background: color-mix(in oklab, #143834 94%, var(--arc-surface-2));
+  border: 1px solid var(--om-bull-bright);
+  color: #d6f7f3;
+}
+
+.chart-drag-ghost-invalid {
+  background: color-mix(in oklab, #421d1a 94%, var(--arc-surface-2));
+  border: 1px solid var(--om-bear-bright);
+  color: #fce2df;
+}
+
+html[data-theme="paper"] .chart-drag-ghost-valid {
+  background: #14655c;
+  color: #f6f3eb;
+}
+
+html[data-theme="paper"] .chart-drag-ghost-invalid {
+  background: #b64036;
+  color: #faf7f2;
+}
+
+.chart-order-popover {
+  background: color-mix(in oklab, var(--arc-surface-2) 98%, var(--arc-surface-1));
+  border: 1px solid var(--om-border-strong);
+  box-shadow: var(--bevel-top), var(--shadow-floating);
+  backdrop-filter: blur(var(--backdrop-blur));
+  -webkit-backdrop-filter: blur(var(--backdrop-blur));
+  animation: chart-popover-in var(--duration-fast) var(--ease-spring);
+}
+
+@keyframes chart-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.chart-oco-zone-tp {
+  background: linear-gradient(
+    to bottom,
+    rgba(38, 166, 154, 0.16),
+    rgba(38, 166, 154, 0.05)
+  );
+}
+
+.chart-oco-zone-sl {
+  background: linear-gradient(
+    to top,
+    rgba(209, 89, 77, 0.16),
+    rgba(209, 89, 77, 0.05)
+  );
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chart-order-popover {
+    animation: none !important;
+  }
+}

@@ -2717,4 +2717,366 @@ describe('EquityExecutionEngine Round-2 P1 fixes', () => {
     engine.close();
     ledger.close();
   });
+
+  it('P0-2: walkEquityOrder rejects stop_limit, stop, and market orders with ORDER_NOT_WALKABLE (422) before any cancel or replace call', async () => {
+    const clock = new FakeClock(Date.UTC(2026, 5, 10, 15, 0, 0));
+    const ledger = createLiveLedger(clock.now());
+    const aaplQuote: EquityQuoteSnapshot = {
+      symbol: 'AAPL',
+      lastPriceSubCents: 2_000_000,
+      bidSubCents: 1_999_500,
+      askSubCents: 2_000_500,
+      quoteAsOfMs: clock.now(),
+    };
+    const nonLimitOrders: EquityBrokerOrder[] = [
+      makeBrokerOrder({
+        brokerOrderId: 'eq-stop-limit-1',
+        symbol: 'AAPL',
+        side: 'sell',
+        orderType: 'stop_limit',
+        quantity: 10,
+        processedQuantity: 0,
+        remainingQuantity: 10,
+        stopPriceSubCents: 1_930_000,
+        limitPriceSubCents: 1_925_000,
+        state: 'confirmed',
+        isReplaceable: false,
+      }),
+      makeBrokerOrder({
+        brokerOrderId: 'eq-stop-1',
+        symbol: 'AAPL',
+        side: 'sell',
+        orderType: 'stop',
+        quantity: 10,
+        processedQuantity: 0,
+        remainingQuantity: 10,
+        stopPriceSubCents: 1_930_000,
+        limitPriceSubCents: null,
+        state: 'confirmed',
+        isReplaceable: false,
+      }),
+      makeBrokerOrder({
+        brokerOrderId: 'eq-market-1',
+        symbol: 'AAPL',
+        side: 'buy',
+        orderType: 'market',
+        quantity: 10,
+        processedQuantity: 0,
+        remainingQuantity: 10,
+        limitPriceSubCents: null,
+        state: 'queued',
+        isReplaceable: false,
+      }),
+    ];
+
+    const cancelEquityOrder = vi.fn();
+    const replaceEquityOrder = vi.fn();
+    const placeEquityOrder = vi.fn();
+    const mcpClient = {
+      getTransportState: () => 'READY',
+      getCapabilities: () => ({
+        hasPlaceEquityOrder: true,
+        hasCancelEquityOrder: true,
+        hasReplaceEquityOrder: true,
+        hasGetEquityOrders: true,
+      }),
+      cancelEquityOrder,
+      replaceEquityOrder,
+      placeEquityOrder,
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const engine = new EquityExecutionEngine({
+      mcpClient,
+      ledger,
+      clock,
+      ignoreMarketClosed: true,
+      getAccount: () => TEST_ACCOUNT,
+      getPortfolio: () => TEST_PORTFOLIO,
+      getEquityQuote: () => aaplQuote,
+      fetchFreshEquityQuote: async () => aaplQuote,
+      getEquityPositions: () => [makeEquityPos({ symbol: 'AAPL', quantity: 10, availableQty: 0, workingCloseQty: 10 })],
+      getEquityOrders: () => nonLimitOrders,
+      setEquityOrders: () => {},
+      setEquityPositions: () => {},
+    });
+
+    for (const ord of nonLimitOrders) {
+      await expect(
+        engine.walkEquityOrder({
+          brokerOrderId: ord.brokerOrderId,
+          newLimitPriceSubCents: 1_925_500,
+          ackWideSpread: false,
+          ackCollarOverride: false,
+        }),
+      ).rejects.toMatchObject({
+        code: 'ORDER_NOT_WALKABLE',
+        statusCode: 422,
+      });
+    }
+
+    expect(cancelEquityOrder).not.toHaveBeenCalled();
+    expect(replaceEquityOrder).not.toHaveBeenCalled();
+    expect(placeEquityOrder).not.toHaveBeenCalled();
+    expect(ledger.listActiveSagasForOption('eq:AAPL', TEST_ACCOUNT.accountNumber)).toHaveLength(0);
+
+    engine.close();
+    ledger.close();
+  });
+
+  it('P1-S4: submitEquityOrder blocks concurrent submits with CONTRACT_LOCKED (409) while an equity REPLACE saga is active', async () => {
+    const clock = new FakeClock(Date.UTC(2026, 5, 10, 15, 0, 0));
+    const ledger = createLiveLedger(clock.now());
+    const aaplQuote: EquityQuoteSnapshot = {
+      symbol: 'AAPL',
+      lastPriceSubCents: 2_000_000,
+      bidSubCents: 1_999_500,
+      askSubCents: 2_000_500,
+      quoteAsOfMs: clock.now(),
+    };
+
+    // Case A: externally placed resting limit sell (no local orders row) paused mid-walk on fetchFreshEquityQuote
+    const extOrder = makeBrokerOrder({
+      brokerOrderId: 'brk-ext-walk-1',
+      symbol: 'AAPL',
+      side: 'sell',
+      orderType: 'limit',
+      quantity: 10,
+      processedQuantity: 0,
+      remainingQuantity: 10,
+      limitPriceSubCents: 2_010_000,
+      state: 'confirmed',
+      isReplaceable: true,
+    });
+    let orders: EquityBrokerOrder[] = [extOrder];
+    const quoteGate = createDeferred<EquityQuoteSnapshot>();
+    const quoteRequested = createDeferred<void>();
+
+    const placeEquityOrder = vi.fn();
+    const replaceEquityOrder = vi.fn(async (req: { brokerOrderId: string; limitPriceDecimal: string }) => ({
+      ...extOrder,
+      brokerOrderId: 'brk-ext-walk-2',
+      limitPriceSubCents: Math.round(Number(req.limitPriceDecimal) * 10_000),
+      updatedAtMs: clock.now(),
+    }));
+
+    const mcpClient = {
+      getTransportState: () => 'READY',
+      getCapabilities: () => ({
+        hasPlaceEquityOrder: true,
+        hasCancelEquityOrder: true,
+        hasReplaceEquityOrder: true,
+        hasGetEquityOrders: true,
+      }),
+      placeEquityOrder,
+      replaceEquityOrder,
+      getEquityOrders: vi.fn(async () => orders),
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    let fetchCallCount = 0;
+    const engine = new EquityExecutionEngine({
+      mcpClient,
+      ledger,
+      clock,
+      ignoreMarketClosed: true,
+      getAccount: () => TEST_ACCOUNT,
+      getPortfolio: () => TEST_PORTFOLIO,
+      // Return a stale quote initially so walkEquityOrder invokes fetchFreshEquityQuote and pauses
+      // inside the active REPLACE saga before any order row transitions to REPLACING.
+      getEquityQuote: () => ({ ...aaplQuote, quoteAsOfMs: clock.now() - 60_000 }),
+      fetchFreshEquityQuote: async () => {
+        fetchCallCount += 1;
+        if (fetchCallCount === 1) {
+          quoteRequested.resolve();
+          return quoteGate.promise;
+        }
+        return aaplQuote;
+      },
+      getEquityPositions: () => [makeEquityPos({ symbol: 'AAPL', quantity: 20, availableQty: 10, workingCloseQty: 10 })],
+      getEquityOrders: () => orders,
+      setEquityOrders: (next) => {
+        orders = next;
+      },
+      setEquityPositions: () => {},
+    });
+
+    const walkPromise = engine.walkEquityOrder({
+      brokerOrderId: 'brk-ext-walk-1',
+      newLimitPriceSubCents: 2_005_000,
+      ackWideSpread: false,
+      ackCollarOverride: false,
+    });
+    await quoteRequested.promise;
+
+    // While walk's REPLACE saga is RUNNING, concurrent submitEquityOrder MUST reject with CONTRACT_LOCKED (409)
+    await expect(
+      engine.submitEquityOrder({
+        refId: '66666666-6666-4666-8666-666666666601',
+        intent: {
+          accountNumber: TEST_ACCOUNT.accountNumber,
+          symbol: 'AAPL',
+          side: 'sell',
+          orderType: 'limit',
+          quantity: 5,
+          limitPriceSubCents: 2_000_000,
+          timeInForce: 'gfd',
+          marketHours: 'regular_hours',
+          skipBrokerReview: true,
+          ackWideSpread: false,
+          ackCollarOverride: false,
+        },
+      }),
+    ).rejects.toMatchObject({
+      code: 'CONTRACT_LOCKED',
+      statusCode: 409,
+    });
+    expect(placeEquityOrder).not.toHaveBeenCalled();
+
+    // Release walk and verify it completes cleanly
+    quoteGate.resolve(aaplQuote);
+    const walkRes = await walkPromise;
+    expect(walkRes.aborted).toBe(false);
+    expect(walkRes.order.brokerOrderId).toBe('brk-ext-walk-2');
+
+    engine.close();
+    ledger.close();
+  });
+
+  it('P1-S7: reconcileEquityOrder tuple fallback rejects contradicting broker refId and mismatched stopPriceSubCents', async () => {
+    const clock = new FakeClock(Date.UTC(2026, 5, 10, 15, 0, 0));
+    const ledger = createLiveLedger(clock.now());
+
+    // 1. Contradicting non-null refId must NEVER match (nor be cancelled on CancelEpoch bump)
+    const localLimitId = 'loc-reconcile-ref-mismatch';
+    ledger.insertOrder({
+      id: localLimitId,
+      refId: '11111111-1111-4111-8111-111111111111',
+      payloadHash: 'h-limit-1',
+      brokerOrderId: null,
+      parentOrderId: null,
+      sagaId: null,
+      accountNumber: TEST_ACCOUNT.accountNumber,
+      assetClass: 'equity',
+      symbol: 'AAPL',
+      optionId: 'eq:AAPL',
+      contractLabel: 'AAPL 10sh',
+      action: 'BTO',
+      orderType: 'limit',
+      side: 'buy',
+      positionEffect: 'open',
+      quantity: 10,
+      filledQuantity: 0,
+      limitPriceSubCents: 2_000_000,
+      stopPriceSubCents: null,
+      timeInForce: 'gfd',
+      multiplier: 1,
+      state: 'RECONCILING',
+      rejectReason: 'Timeout',
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    });
+
+    // 2. Stop order with stopPrice=$185 must NOT match unbound broker stop order with refId=null and stopPrice=$195
+    const localStopId = 'loc-reconcile-stop-mismatch';
+    ledger.insertOrder({
+      id: localStopId,
+      refId: '11111111-1111-4111-8111-111111111112',
+      payloadHash: 'h-stop-1',
+      brokerOrderId: null,
+      parentOrderId: null,
+      sagaId: null,
+      accountNumber: TEST_ACCOUNT.accountNumber,
+      assetClass: 'equity',
+      symbol: 'MSFT',
+      optionId: 'eq:MSFT',
+      contractLabel: 'MSFT 10sh',
+      action: 'STC',
+      orderType: 'stop',
+      side: 'sell',
+      positionEffect: 'close',
+      quantity: 10,
+      filledQuantity: 0,
+      limitPriceSubCents: 0,
+      stopPriceSubCents: 1_850_000,
+      timeInForce: 'gfd',
+      multiplier: 1,
+      state: 'RECONCILING',
+      rejectReason: 'Timeout',
+      createdAtMs: clock.now(),
+      updatedAtMs: clock.now(),
+    });
+
+    const mobileLimitOrder = makeBrokerOrder({
+      brokerOrderId: 'brk-mobile-aapl-1',
+      refId: '22222222-2222-4222-8222-222222222222', // contradicts local refId!
+      symbol: 'AAPL',
+      side: 'buy',
+      orderType: 'limit',
+      quantity: 10,
+      processedQuantity: 0,
+      remainingQuantity: 10,
+      limitPriceSubCents: 2_000_000,
+      state: 'confirmed',
+      createdAtMs: clock.now() - 5_000,
+      updatedAtMs: clock.now() - 5_000,
+    });
+    const wrongStopOrder = makeBrokerOrder({
+      brokerOrderId: 'brk-msft-stop-195',
+      refId: undefined,
+      symbol: 'MSFT',
+      side: 'sell',
+      orderType: 'stop',
+      quantity: 10,
+      processedQuantity: 0,
+      remainingQuantity: 10,
+      limitPriceSubCents: null,
+      stopPriceSubCents: 1_950_000, // $195 != $185!
+      state: 'confirmed',
+      createdAtMs: clock.now() - 5_000,
+      updatedAtMs: clock.now() - 5_000,
+    });
+
+    const cancelEquityOrder = vi.fn();
+    const mcpClient = {
+      getTransportState: () => 'READY',
+      getCapabilities: () => ({ hasGetEquityOrders: true, hasCancelEquityOrder: true }),
+      getServerClockOffsetMs: () => 0,
+      getEquityOrders: vi.fn(async (_acct: string, _lane: unknown, opts?: { symbol?: string }) => {
+        if (opts?.symbol === 'AAPL') return [mobileLimitOrder];
+        if (opts?.symbol === 'MSFT') return [wrongStopOrder];
+        return [mobileLimitOrder, wrongStopOrder];
+      }),
+      cancelEquityOrder,
+    } as unknown as OfficialRobinhoodMcpClient;
+
+    const engine = new EquityExecutionEngine({
+      mcpClient,
+      ledger,
+      clock,
+      ignoreMarketClosed: true,
+      getAccount: () => TEST_ACCOUNT,
+      getPortfolio: () => TEST_PORTFOLIO,
+      getEquityQuote: () => null,
+      fetchFreshEquityQuote: async () => null,
+      getEquityPositions: () => [],
+      getEquityOrders: () => [],
+      setEquityOrders: () => {},
+      setEquityPositions: () => {},
+    });
+
+    // Advance 5s (still within 15s grace window) and bump cancel epoch
+    await clock.advance(5_000);
+    engine.bumpSymbolCancelEpoch('AAPL');
+
+    const resLimit = await engine.reconcileEquityOrder(localLimitId, { maxAttempts: 1 });
+    expect(resLimit?.state).toBe('RECONCILING');
+    expect(resLimit?.brokerOrderId).toBeNull();
+    expect(cancelEquityOrder).not.toHaveBeenCalled();
+
+    const resStop = await engine.reconcileEquityOrder(localStopId, { maxAttempts: 1 });
+    expect(resStop?.state).toBe('RECONCILING');
+    expect(resStop?.brokerOrderId).toBeNull();
+
+    engine.close();
+    ledger.close();
+  });
 });

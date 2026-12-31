@@ -58,6 +58,7 @@
 
 <p>
   <a href="#download--install-no-terminal-required"><strong>Download &amp; Install</strong></a> &nbsp;·&nbsp;
+  <a href="#247-self-hosting-one-click-deploy"><strong>24/7 Self-Hosting</strong></a> &nbsp;·&nbsp;
   <a href="#interface-showcase"><strong>Live Demo &amp; Screenshots</strong></a> &nbsp;·&nbsp;
   <a href="#key-features"><strong>Features</strong></a> &nbsp;·&nbsp;
   <a href="#keyboard-shortcuts"><strong>Shortcuts</strong></a> &nbsp;·&nbsp;
@@ -89,6 +90,7 @@ Robinhood's official MCP OAuth 2.1 flow is built for local user-run clients (`12
 
 | Capability | Robinhood Web / Mobile | Third-Party Cloud Bots | **Better Robinhood (Local-First)** |
 | :--- | :---: | :---: | :---: |
+| **On-Chart Stops, Limits & OCO Drag-to-Modify** | No | Rarely | **Built-in (Desk & ToS Grid)** |
 | **161-Rung Active Trader DOM & 40-Level L2 Book** | No | Rarely | **Built-in** |
 | **Multi-Pod Flexible Grid (`2×1` / `2×2` / `2×3`)** | No | No | **Built-in (`Alt+2`)** |
 | **Midpoint-Seeking SMART Order Chase** | Manual | Varies | **Adaptive wire-aware dwell** |
@@ -163,19 +165,17 @@ Monitor and trade `2` (`2×1`), `4` (`2×2`), or `6` (`2×3`) paired chart + Act
 - **3-Lane Rate Governor:** Prioritizes `URGENT_TRADING` (orders/cancels) ahead of `INTERACTIVE` (chain switches/quote warming) and `BACKGROUND` polling within Robinhood MCP's ~4 req/s rate budget.
 - **Pre-Click & Hover Quote Warming:** Focus-pins active contracts and warms quotes on hover/press-down so broker submits execute against fresh NBBO data.
 
-### Workspaces, Ladders & Analytics
-- **Desk (`Alt+1`) & ToS Flexible Grid (`Alt+2`):** Switch instantaneously between a deep 3-column single-symbol workstation and a `2`, `4`, or `6` pod multi-contract grid.
+### Workspaces, On-Chart Trading & Ladders
+- **On-Chart Stops, Limits & OCO Brackets (Desk & ToS Grid):** Hover the right price axis (`+`), right-click, `Shift+Click`, or click `+ Order` on any underlying or option contract chart to place resting Limits, Stops, Stop-Limits, and OCO Brackets with live projected P&L and shaded Risk/Reward bands. Drag working limit and trigger pills vertically to move/walk them, or cancel in 1 click.
+- **Desk (`Alt+1`), ToS Flexible Grid (`Alt+2`) & Charts (`Alt+3`):** Switch instantaneously between a 3-column workstation, a `1`/`2`/`4`/`6`-pod paired `[Chart | Active Trader]` grid, and a full-screen charting workspace.
 - **Active Trader DOM & L2 Book:** Centered `±80` tick (`161`-rung) Active Trader DOM ladder in Grid pods, `201`-rung expandable Desk ladder, and `40`-level equity L2 book.
-- **Payoff Curve, Greeks & Holdings Exit Bar:** Interactive payoff curve/heat view, live portfolio Net Delta & Theta/Day footer, and inline `TP/SL`, partial scale-out, `Flatten`, and **1-Click Roll** modal directly on every open option position.
+- **Payoff Curve, Greeks & Holdings Exit Bar:** Interactive payoff curve/heat view, live portfolio Net Delta & Theta/Day footer, and inline `TP/SL`, partial scale-out, `Flatten`, and **1-Click Roll** modal on every open option position.
 
-### Automation & Local Risk Guardrails
-- **Local Price Triggers, Trailing Stops & OCO Brackets:** Evaluated inside the local Fastify BFF (never throttled by background browser tabs) with atomic SQLite single-fire locks.
-- **Defense-in-Depth Safety:** Always launches in `READ-ONLY` mode; enforces explicit press-and-hold confirmations on high-risk actions (`STO`, opening `MKT`, Snap BID/ASK, short `Flat`, `Flatten All`), contract collars, and single-owner cancel epochs (`Shift+X` Cancel All).
-- **OS-Native Credential Encryption:** Robinhood OAuth tokens stay strictly on your machine via Electron `safeStorage` / OS Keychain (macOS Keychain & Windows Credential Manager, with AES-256-GCM fallback).
-- **Desktop Fill Alerts & Audit CSV Export:** Native OS notifications on fills/rejections, expandable desk feed telemetry, one-click **Audit Trail CSV** export, and zero-PII **Copy Redacted Diagnostics**.
-
-> [!IMPORTANT]
-> **Local OCO Brackets & Triggers Are Not Resting at Robinhood:** Robinhood does not expose native broker-hosted OCO brackets through the API, so both legs of a local OCO bracket, price trigger, or trailing stop live **only inside your local server's SQLite database** until a level is hit. **If your computer sleeps, shuts down, or loses internet through a gap down, there is NO stop order resting at Robinhood** unless you also place a separate plain native stop order directly with the broker. Keep the machine awake while local brackets are armed; if you close a position manually on your phone while offline, the bracket disarms automatically on reconnect.
+### Automation & Risk Guardrails
+- **Price Triggers, Trailing Stops & OCO Brackets:** Evaluated inside the Fastify BFF (never throttled by browser tabs) with atomic SQLite single-fire locks. Plain equity `limit`/`stop`/`stop_limit` and option `limit` `GTC` orders rest natively at Robinhood; for 24/7 always-on triggers and OCO brackets while your laptop is closed, deploy your own private container via [24/7 Self-Hosting](#247-self-hosting-one-click-deploy).
+- **Defense-in-Depth Safety:** Always launches in `READ-ONLY` mode; disarms safety & Direct Fire on account switches; blocks walking equity stop/stop-limit orders (`ORDER_NOT_WALKABLE`); and enforces explicit press-and-hold confirmations on high-risk actions (`STO`, opening `MKT`, Snap BID/ASK, short `Flat`, `Flatten All`), contract collars, and single-owner cancel epochs (`Shift+X` Cancel All).
+- **Encrypted Credential Storage:** Robinhood OAuth tokens stay strictly on your own machine via Electron `safeStorage` / OS Keychain, or AES-256-GCM encrypted (`0600`) on your own self-hosted `/data` volume.
+- **Desktop Fill Alerts & Audit CSV Export:** Native OS notifications on fills/rejections, one-click **Audit Trail CSV** export, and zero-PII **Copy Redacted Diagnostics**.
 
 ---
 
@@ -271,7 +271,9 @@ Every critical action in Better Robinhood is reachable from the keyboard (suppre
 | Shortcut | Action |
 | :--- | :--- |
 | `Cmd/Ctrl + K` | Open Command Palette (jump tickers, workspaces, tools) |
-| `Alt + 1` / `Alt + 2` | Switch between **Desk** and **ToS Flexible Grid** |
+| `Alt + 1` / `Alt + 2` / `Alt + 3` | Switch between **Desk**, **ToS Flexible Grid**, and **Charts** |
+| `E` | Toggle Order Blade between **Options** and **Shares** |
+| `Right-Click` / `Shift+Click` on Chart | Place Stop, Limit, Stop-Limit, or OCO Bracket at that exact price |
 | `Shift + P` | Toggle **Privacy Mode** (mask balances, P&L, account IDs & sizes) |
 | `Shift + X` | **Cancel All** working orders immediately |
 | `/` | Focus ticker search |
@@ -329,9 +331,9 @@ Deep-dive technical references:
 
 ## Security & Trust Model
 
-- **Zero third-party broker custody:** OAuth tokens are negotiated locally on `127.0.0.1` and stored encrypted via Electron `safeStorage` / OS Keychain. There is no third-party server in the loop.
-- **Strict loopback binding:** The BFF listens exclusively on `127.0.0.1` with a one-time `#code=...` bootstrap session handshake, `Host`/`Origin`/`Sec-Fetch-Site` enforcement, and `X-CSRF-Token` validation on mutations.
-- **Defense-in-depth execution guardrails:** Launches in `READ-ONLY` mode by default and enforces explicit hold confirmations on high-risk actions (`STO`, opening `MKT`, Snap BID/ASK, short `Flat`, `Flatten All`).
+- **Zero third-party broker custody:** OAuth tokens are negotiated directly between your computer (or your own self-hosted container) and Robinhood MCP, stored encrypted via Electron `safeStorage` / OS Keychain or AES-256-GCM (`0600`) on your `/data` volume.
+- **Fail-closed binding & session auth:** Binds strictly to `127.0.0.1` by default with one-time `#code=...` bootstrap handshakes, `Host`/`Origin`/`Sec-Fetch-Site` enforcement, and `X-CSRF-Token` validation. Non-loopback container binds refuse to start unless `RH_ACCESS_TOKEN` is configured.
+- **Defense-in-depth execution guardrails:** Launches in `READ-ONLY` mode by default, disarms safety/Direct Fire on account switch, blocks walking equity stops into plain limits, and enforces explicit hold confirmations on high-risk actions (`STO`, opening `MKT`, Snap BID/ASK, short `Flat`, `Flatten All`).
 
 Read the full policy and vulnerability reporting process in **[SECURITY.md](SECURITY.md)**.
 
@@ -371,7 +373,7 @@ Instead of immediately crossing the spread with a market order, SMART Chase post
 
 <br />
 
-**No — and there is no resting stop sitting at Robinhood.** Neither leg of a local OCO bracket, price trigger, or trailing stop rests on Robinhood's books ahead of time; both live locally inside your computer's Fastify BFF and SQLite database (with atomic `BEGIN IMMEDIATE` single-fire locks so sibling legs cannot double-fill). **If your laptop sleeps or loses internet through a gap down, nothing fires while offline** unless you separately place a plain native stop order at Robinhood. Keep the app running and awake while local triggers are armed; if you close the position manually on your phone in the meantime, the bracket disarms automatically on wake.
+**Not on a sleeping laptop — unless you self-host the BFF 24/7.** Plain broker-native `GTC` orders (equity `limit`, `stop`, `stop_limit`, and option `limit`) already live on Robinhood's servers and survive shutdown. Local Price Triggers, OCO Brackets, and Trailing Stops run inside your BFF process; if you want them active 24/7 when your computer is off, spin up your own private container in 2 minutes using the **[24/7 Self-Hosting (One-Click Deploy)](#247-self-hosting-one-click-deploy)** guide below (Render, Fly.io, Railway, DigitalOcean, or Docker + Tailscale).
 
 </details>
 
@@ -383,6 +385,33 @@ Instead of immediately crossing the spread with a market order, SMART Chase post
 Yes — run `npm run dev:sim` and open `http://127.0.0.1:41974`. Simulation Mode uses the in-process `FakeRobinhoodMcpServer` with seeded options positions, live ticking chains, and zero real broker requests.
 
 </details>
+
+---
+
+## 24/7 Self-Hosting (One-Click Deploy)
+
+Want your **Price Triggers, OCO Brackets, and Trailing Stops** to keep watching the market and firing even when your laptop is closed — without ever trusting a third-party cloud bot? Spin up your own private always-on Better Robinhood container in ~2 minutes:
+
+<p>
+  <a href="https://render.com/deploy?repo=https://github.com/donoage/better-robinhood">
+    <img src="https://render.com/images/deploy-to-render-button.svg" alt="Deploy to Render" height="36" />
+  </a>
+  &nbsp;
+  <a href="https://fly.io/deploy?source=https://github.com/donoage/better-robinhood">
+    <img src="https://fly.io/app/pass-button.svg" alt="Deploy to Fly.io" height="36" />
+  </a>
+  &nbsp;
+  <a href="https://cloud.digitalocean.com/apps/new?repo=https://github.com/donoage/better-robinhood/tree/main">
+    <img src="https://www.deploytodo.com/do-btn-blue.svg" alt="Deploy to DigitalOcean" height="36" />
+  </a>
+</p>
+
+- **Render (`render.yaml`)** — Easiest 1-click setup (~$7/mo): auto-provisions an always-on Docker container, mounts a 1 GB persistent disk at `/data`, and auto-generates your `RH_ACCESS_TOKEN`.
+- **Fly.io (`fly.toml`)** — Cheapest always-on VM (~$3–5/mo): 512 MB VM with `auto_stop_machines = "off"` and a 1 GB persistent `/data` volume.
+- **Railway (`deploy/railway.toml`)** — Import this repo, attach a Volume at `/data`, and set `RH_ACCESS_TOKEN`.
+- **Docker Compose + Tailscale (`deploy/docker-compose.yml` + `deploy/docker-compose.tailscale.yml`)** — Free on your own Mac Mini, Raspberry Pi, NAS, Coolify, or VPS with zero public ports exposed (`docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.tailscale.yml up -d --build`).
+
+See the full 3-step setup and OAuth hookup walkthrough in **[docs/SELF-HOSTING.md](docs/SELF-HOSTING.md)**.
 
 ---
 
@@ -398,6 +427,8 @@ Yes — run `npm run dev:sim` and open `http://127.0.0.1:41974`. Simulation Mode
 - [x] Native multi-leg spread order builder & combo payoff analytics
 - [x] Linux desktop packaging (`.AppImage` / `.deb`)
 - [x] Customizable hotkey remapping & exportable workspace layout presets
+- [x] Interactive **On-Chart Stops, Limits, Drag-to-Modify & OCO Brackets** in Desk View (underlying + contract charts) & ToS Grid
+- [x] Optional **24/7 One-Click Self-Hosting** kit (Docker, Render, Fly.io, Railway, DigitalOcean, and Tailscale)
 
 Have an idea or want to vote on priorities? Join **[GitHub Discussions](https://github.com/donoage/better-robinhood/discussions)** or see **[CHANGELOG.md](CHANGELOG.md)** for full release history.
 

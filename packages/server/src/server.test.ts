@@ -9196,4 +9196,689 @@ describe('TokenStore, OAuthManager, RateGovernor, Ledger, MCP Client, and Fastif
       }),
     );
   });
+
+  it('P0-3: proactive getValidAccessToken() AuthRequiredError transitions transportState to AUTH_REQUIRED and stops pollTimer auth-spam', async () => {
+    const startMs = Date.UTC(2026, 11, 18, 15, 0, 0);
+    const sim = new FakeRobinhoodMcpServer({ port: 0, nowMs: startMs, devBypassToken: 'p03-unused' });
+    const addr = await sim.start();
+    stopCallbacks.push(() => sim.stop());
+
+    const clock = new FakeClock(startMs);
+    let tokenEndpointCalls = 0;
+    const baseFetch = globalThis.fetch.bind(globalThis);
+    const customFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/oauth2/token')) {
+        tokenEndpointCalls += 1;
+        return new Response(
+          JSON.stringify({ error: 'invalid_grant', error_description: 'Refresh token revoked' }),
+          { status: 400, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return baseFetch(input, init);
+    };
+
+    // Token initially valid (expires in 125s, just outside 120s proactive refresh window) so connect() succeeds without refreshing
+    const tokenStore = new InMemoryTokenStore({
+      accessToken: 'p03-unused',
+      refreshToken: 'p03-refresh-token',
+      expiresAtMs: startMs + 125_000,
+      clientId: 'p03-client',
+      redirectUri: 'http://127.0.0.1:41973/oauth/callback',
+      issuer: addr.baseUrl,
+    });
+
+    const ctx = createApp({
+      port: 0,
+      mcpUrl: addr.mcpUrl,
+      isSimServer: true,
+      dbPath: ':memory:',
+      tokenStore,
+      clock,
+      fetchFn: customFetch,
+      staticDir: null,
+      disableBackgroundPolling: false,
+      pollIntervalMs: 1_500,
+      ignoreMarketClosed: true,
+      logLevel: 'silent',
+    });
+    stopCallbacks.push(() => ctx.close());
+
+    await settleWithFakeClock(clock, ctx.initializeConnection());
+    expect(ctx.mcpClient.getTransportState()).toBe('READY');
+    expect(tokenEndpointCalls).toBe(0);
+
+    // Advance into the 120s proactive refresh window (10s elapsed -> 115s remaining)
+    await clock.advance(10_000);
+    await expect(ctx.mcpClient.getAccounts(RequestLane.URGENT_TRADING)).rejects.toBeInstanceOf(
+      AuthRequiredError,
+    );
+    expect(ctx.mcpClient.getTransportState()).toBe('AUTH_REQUIRED');
+    const callsAfterTransition = tokenEndpointCalls;
+    expect(callsAfterTransition).toBeGreaterThanOrEqual(1);
+
+    // Subsequent pollTimer ticks MUST NOT retry getValidAccessToken() or spam auth errors
+    const getValidSpy = vi.spyOn(ctx.oauthManager, 'getValidAccessToken');
+    for (let i = 0; i < 6; i += 1) {
+      await clock.advance(1_500);
+      await new Promise<void>((r) => setImmediate(r));
+    }
+    expect(getValidSpy).not.toHaveBeenCalled();
+    expect(tokenEndpointCalls).toBe(callsAfterTransition);
+    expect(ctx.mcpClient.getTransportState()).toBe('AUTH_REQUIRED');
+  });
+
+  it('P1-S8: periodic poll and executeRefreshAfterTradeOnce fetch open orders and preserve page-3+ GTC option & equity orders and workingCloseQty', async () => {
+    const startMs = Date.UTC(2026, 11, 18, 15, 0, 0);
+    const sim = new FakeRobinhoodMcpServer({ port: 0, nowMs: startMs, devBypassToken: 'p1s8-tok' });
+    const addr = await sim.start();
+    stopCallbacks.push(() => sim.stop());
+
+    const clock = new FakeClock(startMs);
+    const tokenStore = new InMemoryTokenStore({
+      accessToken: 'p1s8-tok',
+      refreshToken: null,
+      expiresAtMs: startMs + 3_600_000,
+      clientId: 'p1s8-client',
+      redirectUri: 'http://127.0.0.1:41973/oauth/callback',
+      issuer: addr.baseUrl,
+    });
+
+    const ctx = createApp({
+      port: 0,
+      mcpUrl: addr.mcpUrl,
+      isSimServer: true,
+      dbPath: ':memory:',
+      tokenStore,
+      clock,
+      staticDir: null,
+      disableBackgroundPolling: false,
+      pollIntervalMs: 1_500,
+      ignoreMarketClosed: true,
+      logLevel: 'silent',
+    });
+    stopCallbacks.push(() => ctx.close());
+
+    await settleWithFakeClock(clock, ctx.initializeConnection());
+    const initSnap = ctx.buildSnapshot();
+    const acct = initSnap.activeAccountNumber!;
+    const heldOptPos = initSnap.optionPositions[0]!;
+    expect(heldOptPos).toBeDefined();
+
+    const gtcOptOrder = {
+      brokerOrderId: 'opt-gtc-page3',
+      refId: '11111111-1111-4111-8111-111111111101',
+      accountNumber: acct,
+      optionId: heldOptPos.optionId,
+      symbol: heldOptPos.symbol,
+      strikeSubCents: heldOptPos.strikeSubCents,
+      expirationDate: heldOptPos.expirationDate,
+      optionType: heldOptPos.optionType,
+      side: 'sell' as const,
+      positionEffect: 'close' as const,
+      orderType: 'limit' as const,
+      quantity: 2,
+      processedQuantity: 0,
+      remainingQuantity: 2,
+      limitPriceSubCents: 35_000,
+      timeInForce: 'gtc' as const,
+      marketHours: 'regular_hours' as const,
+      state: 'confirmed',
+      isReplaceable: true,
+      createdAtMs: startMs - 86_400_000,
+      updatedAtMs: startMs - 86_400_000,
+      legs: [
+        {
+          optionId: heldOptPos.optionId,
+          symbol: heldOptPos.symbol,
+          strikeSubCents: heldOptPos.strikeSubCents,
+          expirationDate: heldOptPos.expirationDate,
+          optionType: heldOptPos.optionType,
+          side: 'sell' as const,
+          positionEffect: 'close' as const,
+          ratioQuantity: 1,
+        },
+      ],
+    };
+    const closedOptOrder = {
+      ...gtcOptOrder,
+      brokerOrderId: 'opt-closed-page1',
+      refId: '11111111-1111-4111-8111-111111111102',
+      remainingQuantity: 0,
+      state: 'cancelled',
+      createdAtMs: startMs,
+      updatedAtMs: startMs,
+    };
+
+    const gtcEqOrder = {
+      brokerOrderId: 'eq-gtc-page3',
+      refId: '22222222-2222-4222-8222-222222222201',
+      accountNumber: acct,
+      symbol: 'AAPL',
+      side: 'sell' as const,
+      orderType: 'limit' as const,
+      quantity: 4,
+      processedQuantity: 0,
+      remainingQuantity: 4,
+      limitPriceSubCents: 2_500_000,
+      timeInForce: 'gtc' as const,
+      marketHours: 'regular_hours' as const,
+      state: 'confirmed',
+      isReplaceable: true,
+      createdAtMs: startMs - 86_400_000,
+      updatedAtMs: startMs - 86_400_000,
+    };
+    const closedEqOrder = {
+      ...gtcEqOrder,
+      brokerOrderId: 'eq-closed-page1',
+      refId: '22222222-2222-4222-8222-222222222202',
+      remainingQuantity: 0,
+      state: 'cancelled',
+      createdAtMs: startMs,
+      updatedAtMs: startMs,
+    };
+
+    // Simulate broker position payloads omitting pending_sell_quantity / shares_held_for_sells
+    vi.spyOn(ctx.mcpClient, 'getOptionPositions').mockImplementation(async () => [
+      { ...heldOptPos, quantity: 5, workingCloseQty: 0, availableQty: 5 },
+    ]);
+    vi.spyOn(ctx.mcpClient, 'getEquityPositions').mockImplementation(async () => [
+      {
+        accountNumber: acct,
+        symbol: 'AAPL',
+        quantity: 10,
+        availableQty: 10,
+        workingCloseQty: 0,
+        collateralHeldQty: 0,
+        pendingOptionsEventsQty: 0,
+        averageCostSubCents: 2_000_000,
+        lastPriceSubCents: 2_100_000,
+        bidSubCents: 2_099_500,
+        askSubCents: 2_100_500,
+        dayPnlCents: 0,
+        totalPnlCents: 100_000,
+        totalPnlPct: 5,
+        marketValueCents: 210_000,
+        tradable: true,
+      },
+    ]);
+
+    // Mixed-state pages 1-2 only contain closed orders; stateGroup:'open' / status:'open' returns page-3 GTC order
+    const seenOptOpts: Array<{ stateGroup?: string; maxPages?: number } | undefined> = [];
+    vi.spyOn(ctx.mcpClient, 'getOptionOrders').mockImplementation(async (_a, _lane, o) => {
+      seenOptOpts.push(o);
+      if (o?.stateGroup === 'open') return [gtcOptOrder];
+      return [closedOptOrder];
+    });
+    const seenEqOpts: Array<{ status?: string; maxPages?: number } | undefined> = [];
+    vi.spyOn(ctx.mcpClient, 'getEquityOrders').mockImplementation(async (_a, _lane, o) => {
+      seenEqOpts.push(o);
+      if (o?.status === 'open') return [gtcEqOrder];
+      return [closedEqOrder];
+    });
+
+    // 1. refreshAll preserves both page-3 GTC orders and reconciles workingCloseQty/availableQty
+    await settleWithFakeClock(clock, ctx.refreshAll(RequestLane.INTERACTIVE));
+    const snapAfterRefresh = ctx.buildSnapshot();
+    expect(snapAfterRefresh.brokerOrders.map((o) => o.brokerOrderId)).toEqual(
+      expect.arrayContaining(['opt-closed-page1', 'opt-gtc-page3']),
+    );
+    expect(snapAfterRefresh.equityOrders.map((o) => o.brokerOrderId)).toEqual(
+      expect.arrayContaining(['eq-closed-page1', 'eq-gtc-page3']),
+    );
+    expect(snapAfterRefresh.optionPositions[0]?.workingCloseQty).toBe(2);
+    expect(snapAfterRefresh.optionPositions[0]?.availableQty).toBe(3);
+    expect(snapAfterRefresh.equityPositions.find((p) => p.symbol === 'AAPL')?.workingCloseQty).toBe(4);
+    expect(snapAfterRefresh.equityPositions.find((p) => p.symbol === 'AAPL')?.availableQty).toBe(6);
+
+    // 2. Periodic runFastBackgroundTick (>15s cadence) keeps both page-3 GTC orders without dropping them
+    seenOptOpts.length = 0;
+    seenEqOpts.length = 0;
+    await clock.advance(16_000);
+    for (let i = 0; i < 40; i += 1) {
+      await new Promise<void>((r) => setImmediate(r));
+      await clock.advance(50);
+    }
+    expect(seenOptOpts.some((o) => o?.stateGroup === 'open')).toBe(true);
+    expect(seenEqOpts.some((o) => o?.status === 'open')).toBe(true);
+    const snapAfterPoll = ctx.buildSnapshot();
+    expect(snapAfterPoll.brokerOrders.filter((o) => o.brokerOrderId === 'opt-gtc-page3')).toHaveLength(1);
+    expect(snapAfterPoll.equityOrders.filter((o) => o.brokerOrderId === 'eq-gtc-page3')).toHaveLength(1);
+    expect(snapAfterPoll.optionPositions[0]?.workingCloseQty).toBe(2);
+    expect(snapAfterPoll.optionPositions[0]?.availableQty).toBe(3);
+    expect(snapAfterPoll.equityPositions.find((p) => p.symbol === 'AAPL')?.workingCloseQty).toBe(4);
+    expect(snapAfterPoll.equityPositions.find((p) => p.symbol === 'AAPL')?.availableQty).toBe(6);
+
+    // 3. executeRefreshAfterTradeOnce for equities also fetches status:'open' and preserves page-3 GTC equity order
+    seenEqOpts.length = 0;
+    const eqMutHook = (ctx.equityExecutionEngine as unknown as { onStateMutated?: () => void })
+      .onStateMutated;
+    eqMutHook?.();
+    for (let i = 0; i < 40 && !seenEqOpts.some((o) => o?.status === 'open'); i += 1) {
+      await new Promise<void>((r) => setImmediate(r));
+      await clock.advance(50);
+    }
+    expect(seenEqOpts.some((o) => o?.status === 'open')).toBe(true);
+    const snapAfterEqTrade = ctx.buildSnapshot();
+    expect(snapAfterEqTrade.equityOrders.some((o) => o.brokerOrderId === 'eq-gtc-page3')).toBe(true);
+    expect(snapAfterEqTrade.equityPositions.find((p) => p.symbol === 'AAPL')?.workingCloseQty).toBe(4);
+    expect(snapAfterEqTrade.equityPositions.find((p) => p.symbol === 'AAPL')?.availableQty).toBe(6);
+  });
+
+  it('P1-S9: handleAuthLogout tears down MCP, caches, WS, and local session immediately before slow remote revocation and never clobbers a concurrent re-login', async () => {
+    const startMs = Date.UTC(2026, 11, 18, 15, 0, 0);
+    const sim = new FakeRobinhoodMcpServer({ port: 0, nowMs: startMs, devBypassToken: 'p1s9-tok' });
+    const addr = await sim.start();
+    stopCallbacks.push(() => sim.stop());
+
+    // --- Part A: Web mode (isDesktopApp: false) ---
+    {
+      const clock = new FakeClock(startMs);
+      let revokeEntered!: () => void;
+      const revokeEnteredP = new Promise<void>((r) => {
+        revokeEntered = r;
+      });
+      let releaseRevoke!: () => void;
+      const revokeGateP = new Promise<void>((r) => {
+        releaseRevoke = r;
+      });
+      const baseFetch = globalThis.fetch.bind(globalThis);
+      const deferredRevokeFetch: typeof fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes('/.well-known/oauth-authorization-server')) {
+          const res = await baseFetch(input, init);
+          const meta = (await res.json()) as Record<string, unknown>;
+          return new Response(
+            JSON.stringify({ ...meta, revocation_endpoint: `${addr.baseUrl}/oauth2/revoke` }),
+            { status: res.status, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.includes('/oauth2/revoke')) {
+          revokeEntered();
+          await revokeGateP;
+          return new Response('', { status: 200 });
+        }
+        return baseFetch(input, init);
+      };
+
+      const tokenStore = new InMemoryTokenStore({
+        accessToken: 'p1s9-tok',
+        refreshToken: 'p1s9-refresh',
+        expiresAtMs: startMs + 3_600_000,
+        clientId: 'p1s9-client',
+        redirectUri: 'http://127.0.0.1:41973/oauth/callback',
+        issuer: addr.baseUrl,
+      });
+
+      const ctx = createApp({
+        port: 0,
+        mcpUrl: addr.mcpUrl,
+        isSimServer: true,
+        isDesktopApp: false,
+        dbPath: ':memory:',
+        tokenStore,
+        clock,
+        fetchFn: deferredRevokeFetch,
+        staticDir: null,
+        disableBackgroundPolling: true,
+        ignoreMarketClosed: true,
+        logLevel: 'silent',
+      });
+      stopCallbacks.push(() => ctx.close());
+
+      await settleWithFakeClock(clock, ctx.initializeConnection());
+      const listenInfo = await ctx.listen(0);
+      const bootRes = await fetch(`${listenInfo.url}/api/v1/bootstrap`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ code: ctx.getInitialBootCode() }),
+      });
+      const bootJson = (await bootRes.json()) as { csrfToken: string };
+      const cookiePair = bootRes.headers.get('set-cookie')!.split(';')[0]!;
+
+      const { WebSocket } = await import('ws');
+      const ws = new WebSocket(`ws://127.0.0.1:${listenInfo.port}/ws`, {
+        headers: {
+          origin: listenInfo.url,
+          cookie: cookiePair,
+          'sec-fetch-site': 'same-origin',
+        },
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      const wsCloseCodeP = new Promise<number>((resolve) => {
+        ws.once('close', (code) => resolve(code));
+      });
+
+      // Start logout; revocation stays pending
+      const logoutPromise = fetch(`${listenInfo.url}/api/v1/auth/logout`, {
+        method: 'POST',
+        headers: {
+          origin: listenInfo.url,
+          cookie: cookiePair,
+          'x-csrf-token': bootJson.csrfToken,
+          'sec-fetch-site': 'same-origin',
+        },
+      });
+      await revokeEnteredP;
+
+      // BEFORE revocation resolves: transport is DISCONNECTED, WS got 4001, and /api/v1/snapshot is 401!
+      expect(ctx.mcpClient.getTransportState()).toBe('DISCONNECTED');
+      expect(await wsCloseCodeP).toBe(4001);
+      const snapWhileRevoking = await fetch(`${listenInfo.url}/api/v1/snapshot`, {
+        headers: { cookie: cookiePair, 'sec-fetch-site': 'same-origin' },
+      });
+      expect(snapWhileRevoking.status).toBe(401);
+
+      releaseRevoke();
+      const logoutRes = await logoutPromise;
+      expect(logoutRes.status).toBe(200);
+    }
+
+    // --- Part B: Desktop mode (isDesktopApp: true) concurrent re-login during slow revocation ---
+    {
+      const clock = new FakeClock(startMs);
+      let revokeEntered!: () => void;
+      const revokeEnteredP = new Promise<void>((r) => {
+        revokeEntered = r;
+      });
+      let releaseRevoke!: () => void;
+      const revokeGateP = new Promise<void>((r) => {
+        releaseRevoke = r;
+      });
+      const baseFetch = globalThis.fetch.bind(globalThis);
+      const deferredRevokeFetch: typeof fetch = async (input, init) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes('/.well-known/oauth-authorization-server')) {
+          const res = await baseFetch(input, init);
+          const meta = (await res.json()) as Record<string, unknown>;
+          return new Response(
+            JSON.stringify({ ...meta, revocation_endpoint: `${addr.baseUrl}/oauth2/revoke` }),
+            { status: res.status, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.includes('/oauth2/revoke')) {
+          revokeEntered();
+          await revokeGateP;
+          return new Response('', { status: 200 });
+        }
+        return baseFetch(input, init);
+      };
+
+      const tokenStore = new InMemoryTokenStore({
+        accessToken: 'p1s9-tok',
+        refreshToken: 'p1s9-refresh',
+        expiresAtMs: startMs + 3_600_000,
+        clientId: 'p1s9-client',
+        redirectUri: 'http://127.0.0.1:41973/oauth/callback',
+        issuer: addr.baseUrl,
+      });
+
+      const ctx = createApp({
+        port: 0,
+        mcpUrl: addr.mcpUrl,
+        isSimServer: true,
+        isDesktopApp: true,
+        dbPath: ':memory:',
+        tokenStore,
+        clock,
+        fetchFn: deferredRevokeFetch,
+        staticDir: null,
+        disableBackgroundPolling: true,
+        ignoreMarketClosed: true,
+        logLevel: 'silent',
+      });
+      stopCallbacks.push(() => ctx.close());
+
+      await settleWithFakeClock(clock, ctx.initializeConnection());
+      const listenInfo = await ctx.listen(0);
+      const bootRes = await fetch(`${listenInfo.url}/api/v1/bootstrap`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ code: ctx.getInitialBootCode() }),
+      });
+      const bootJson = (await bootRes.json()) as { csrfToken: string };
+      const cookiePair = bootRes.headers.get('set-cookie')!.split(';')[0]!;
+
+      const logoutPromise = fetch(`${listenInfo.url}/api/v1/auth/logout`, {
+        method: 'POST',
+        headers: {
+          origin: listenInfo.url,
+          cookie: cookiePair,
+          'x-csrf-token': bootJson.csrfToken,
+          'sec-fetch-site': 'same-origin',
+        },
+      });
+      await revokeEnteredP;
+
+      // Immediately cleared while revocation is still pending
+      expect(ctx.mcpClient.getTransportState()).toBe('DISCONNECTED');
+      const snapCleared = await fetch(`${listenInfo.url}/api/v1/snapshot`, {
+        headers: { cookie: cookiePair, 'sec-fetch-site': 'same-origin' },
+      });
+      expect(snapCleared.status).toBe(200);
+      const snapClearedJson = (await snapCleared.json()) as {
+        accounts: unknown[];
+        optionPositions: unknown[];
+        brokerOrders: unknown[];
+      };
+      expect(snapClearedJson.accounts).toEqual([]);
+      expect(snapClearedJson.optionPositions).toEqual([]);
+      expect(snapClearedJson.brokerOrders).toEqual([]);
+
+      // Complete a fresh OAuth login WHILE old revocation is still in flight
+      const startRes = await ctx.oauthManager.startAuth();
+      const authRedirect = await fetch(startRes.authorizeUrl, { redirect: 'manual' });
+      const cbUrl = new URL(authRedirect.headers.get('location')!);
+      const code = cbUrl.searchParams.get('code')!;
+      const state = cbUrl.searchParams.get('state')!;
+      await ctx.oauthManager.handleCallback(code, state);
+      await settleWithFakeClock(clock, ctx.mcpClient.connect());
+      await settleWithFakeClock(clock, ctx.refreshAll(RequestLane.INTERACTIVE));
+      expect(ctx.mcpClient.getTransportState()).toBe('READY');
+      expect(ctx.buildSnapshot().accounts.length).toBeGreaterThan(0);
+
+      // Now let the old slow revocation finish -> MUST NOT disconnect or wipe the new login!
+      releaseRevoke();
+      const logoutRes = await logoutPromise;
+      expect(logoutRes.status).toBe(200);
+      expect(ctx.mcpClient.getTransportState()).toBe('READY');
+      expect(ctx.buildSnapshot().accounts.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('P1-S10: pollTimer initializeConnection() and triggerTimer runFastTriggerQuoteTick() catch non-TemporaryTokenStoreError and SQLite errors without unhandledRejection', async () => {
+    const startMs = Date.UTC(2026, 11, 18, 15, 0, 0);
+    const sim = new FakeRobinhoodMcpServer({ port: 0, nowMs: startMs, devBypassToken: 'p1s10-tok' });
+    const addr = await sim.start();
+    stopCallbacks.push(() => sim.stop());
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+
+    try {
+      // 1. pollTimer DEGRADED reconnect hitting non-TemporaryTokenStoreError
+      const clock1 = new FakeClock(startMs);
+      const loadSpy = vi.fn(async () => {
+        throw new Error('EACCES: permission denied');
+      });
+      const failingStore: TokenStore = {
+        backendName: 'failing-test-store',
+        load: loadSpy,
+        save: async () => undefined,
+        clear: async () => undefined,
+      };
+      const ctx1 = createApp({
+        port: 0,
+        mcpUrl: addr.mcpUrl,
+        isSimServer: true,
+        dbPath: ':memory:',
+        tokenStore: failingStore,
+        clock: clock1,
+        staticDir: null,
+        disableBackgroundPolling: false,
+        pollIntervalMs: 1_500,
+        ignoreMarketClosed: true,
+        logLevel: 'silent',
+      });
+      stopCallbacks.push(() => ctx1.close());
+      ctx1.mcpClient.setTransportState('DEGRADED', 'test degraded');
+      await clock1.advance(1_500);
+      for (let i = 0; i < 10; i += 1) {
+        await new Promise<void>((r) => setImmediate(r));
+      }
+      expect(loadSpy).toHaveBeenCalledTimes(1);
+      expect(unhandled).toEqual([]);
+
+      // 2. triggerTimer hitting SQLite throw inside runFastTriggerQuoteTick() before inner fetch
+      const clock2 = new FakeClock(startMs);
+      const okStore = new InMemoryTokenStore({
+        accessToken: 'p1s10-tok',
+        refreshToken: null,
+        expiresAtMs: startMs + 3_600_000,
+        clientId: 'p1s10-client',
+        redirectUri: 'http://127.0.0.1:41973/oauth/callback',
+        issuer: addr.baseUrl,
+      });
+      const ctx2 = createApp({
+        port: 0,
+        mcpUrl: addr.mcpUrl,
+        isSimServer: true,
+        dbPath: ':memory:',
+        tokenStore: okStore,
+        clock: clock2,
+        staticDir: null,
+        disableBackgroundPolling: false,
+        pollIntervalMs: 30_000,
+        ignoreMarketClosed: true,
+        logLevel: 'silent',
+      });
+      stopCallbacks.push(() => ctx2.close());
+      await settleWithFakeClock(clock2, ctx2.initializeConnection());
+      expect(ctx2.mcpClient.getTransportState()).toBe('READY');
+
+      const findSpy = vi.spyOn(ctx2.ledger, 'findArmedPriceTriggers').mockImplementation(() => {
+        throw new Error('SQLITE_BUSY: database is locked');
+      });
+      await clock2.advance(500);
+      for (let i = 0; i < 10; i += 1) {
+        await new Promise<void>((r) => setImmediate(r));
+      }
+      expect(findSpy).toHaveBeenCalled();
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('P1-D1: server index.ts shuts down cleanly on parent IPC disconnect (PARENT_DISCONNECT)', async () => {
+    const { spawn } = await import('node:child_process');
+    const dir = mkdtempSync(join(tmpdir(), 'rh-p1d1-ipc-'));
+    tempDirs.push(dir);
+    const indexTsPath = join(process.cwd(), 'packages/server/src/index.ts');
+
+    const child = spawn(process.execPath, ['--import', 'tsx', indexTsPath], {
+      env: {
+        ...process.env,
+        RH_START_SERVER: '1',
+        RH_DESKTOP_IPC: '1',
+        RH_SIM_MODE: '0',
+        RH_PG_DISABLED: '1',
+        RH_HOST: '127.0.0.1',
+        RH_PORT: '0',
+        RH_DATA_DIR: dir,
+        RH_DB_PATH: join(dir, 'ipc.sqlite'),
+      },
+      stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+    });
+    child.stdin?.end();
+
+    let stdoutAll = '';
+    const readyPromise = new Promise<void>((resolve, reject) => {
+      let readySettled = false;
+      child.stdout?.on('data', (chunk: Buffer) => {
+        stdoutAll += chunk.toString('utf8');
+        if (!readySettled && stdoutAll.includes('"type":"BETTER_ROBINHOOD_READY"')) {
+          readySettled = true;
+          resolve();
+        }
+      });
+      child.once('exit', (code, signal) => {
+        if (!readySettled) {
+          readySettled = true;
+          reject(new Error(`Child exited before ready (code=${code}, signal=${signal}): ${stdoutAll}`));
+        }
+      });
+    });
+
+    const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+      (resolve) => {
+        child.once('exit', (code, signal) => resolve({ code, signal }));
+      },
+    );
+
+    try {
+      await readyPromise;
+      // Simulate parent Electron crash / force-quit closing the IPC pipe
+      child.disconnect();
+      const exitInfo = await exitPromise;
+      expect(exitInfo.code).toBe(0);
+      expect(stdoutAll).toContain('PARENT_DISCONNECT');
+    } finally {
+      if (child.exitCode === null) {
+        child.kill('SIGKILL');
+      }
+    }
+  });
+
+  it('P1-F1: OfficialRobinhoodMcpClient.getOptionInstrumentsByIds() hydrates real instruments from FakeRobinhoodMcpServer without monkey-patching', async () => {
+    const startMs = Date.UTC(2026, 11, 18, 15, 0, 0);
+    const sim = new FakeRobinhoodMcpServer({ port: 0, nowMs: startMs, devBypassToken: 'p1f1-tok' });
+    const addr = await sim.start();
+    stopCallbacks.push(() => sim.stop());
+
+    const clock = new FakeClock(startMs);
+    const tokenStore = new InMemoryTokenStore({
+      accessToken: 'p1f1-tok',
+      refreshToken: null,
+      expiresAtMs: startMs + 3_600_000,
+      clientId: 'p1f1-client',
+      redirectUri: 'http://127.0.0.1:41973/oauth/callback',
+      issuer: addr.baseUrl,
+    });
+    const oauthManager = new OAuthManager({
+      mcpUrl: addr.mcpUrl,
+      redirectUri: 'http://127.0.0.1:41973/oauth/callback',
+      tokenStore,
+      clock,
+    });
+    const rateGovernor = new RateGovernor({ clock });
+    const client = new OfficialRobinhoodMcpClient({
+      mcpUrl: addr.mcpUrl,
+      oauthManager,
+      rateGovernor,
+      clock,
+    });
+    stopCallbacks.push(() => client.disconnect());
+
+    const schema = await client.connect();
+    expect(schema.valid).toBe(true);
+
+    const seedInsts = [...sim.getSeedBrokerState().instruments.values()].slice(0, 2);
+    expect(seedInsts).toHaveLength(2);
+    const targetIds = seedInsts.map((i) => i.optionId);
+
+    const hydrated = await client.getOptionInstrumentsByIds(targetIds, RequestLane.INTERACTIVE);
+    expect(hydrated).toHaveLength(2);
+    expect(hydrated.map((i) => i.optionId).sort()).toEqual([...targetIds].sort());
+    for (const inst of hydrated) {
+      expect(inst.symbol).not.toBe('UNKNOWN');
+      expect(inst.strikeSubCents).toBeGreaterThan(0);
+    }
+  });
 });

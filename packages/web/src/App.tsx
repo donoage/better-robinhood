@@ -3,6 +3,7 @@ import {
   computeSideFavorableMidSubCents,
   CONTRACT_LOCKING_STATES,
   DEFAULT_RISK_POLICY,
+  EQUITY_MIN_TICKS,
   isTightOneTickSpread,
   resolveIndexQuoteSymbol,
   roundToTick,
@@ -11,6 +12,9 @@ import {
   type BrokerOrder,
   type ChainSnapshot,
   type CockpitSnapshot,
+  type EquityBrokerOrder,
+  type EquityOrderIntentInput,
+  type EquityPosition,
   type LocalOrderRecord,
   type OptionAction,
   type OptionContractQuote,
@@ -119,6 +123,233 @@ const createLazyTradeLadder = () =>
 const EquityTicket = React.lazy(() =>
   import('./components/EquityTicket').then((m) => ({ default: m.EquityTicket })),
 );
+
+export function formatStagedEquityLimitPrice(limitPriceDollars: number): string | null {
+  if (!Number.isFinite(limitPriceDollars) || limitPriceDollars <= 0) return null;
+  const rawSubCents = Math.round(limitPriceDollars * SUBCENTS_PER_DOLLAR);
+  if (rawSubCents <= 0) return null;
+  const roundedSub = roundToTick(rawSubCents, EQUITY_MIN_TICKS, 'nearest');
+  if (roundedSub <= 0) return null;
+  return (roundedSub / SUBCENTS_PER_DOLLAR).toFixed(
+    roundedSub < SUBCENTS_PER_DOLLAR ? 4 : 2,
+  );
+}
+
+export function resolvePrimarySubmitTicketHandle<
+  T extends { triggerPrimarySubmit: () => void },
+>(params: {
+  deskTicketMode: 'option' | 'equity';
+  optionTicket: T | null;
+  equityTicket: T | null;
+}): T | null {
+  if (params.deskTicketMode === 'equity') {
+    return params.equityTicket ?? params.optionTicket;
+  }
+  return params.optionTicket ?? params.equityTicket;
+}
+
+export interface StagedEquityTicketProgress {
+  sideAndSizingTriggered: boolean;
+  limitClicked: boolean;
+}
+
+export function applyStagedLimitToEquityTicketHost(
+  host: ParentNode,
+  opts: {
+    symbol: string;
+    limitPriceDollars: number;
+    side?: 'buy' | 'sell';
+    progress?: StagedEquityTicketProgress;
+  },
+): boolean {
+  const ticketRoot = host.querySelector<HTMLElement>('[data-equity-ticket="true"]');
+  if (!ticketRoot) return false;
+
+  const targetPriceText = formatStagedEquityLimitPrice(opts.limitPriceDollars);
+  if (!targetPriceText) return true;
+
+  const progress = opts.progress ?? { sideAndSizingTriggered: false, limitClicked: false };
+  const buttons = Array.from(ticketRoot.querySelectorAll<HTMLButtonElement>('button'));
+  const findButton = (label: string) =>
+    buttons.find((btn) => btn.textContent?.trim() === label);
+
+  if (!progress.sideAndSizingTriggered) {
+    const symUpper = opts.symbol.trim().toUpperCase();
+    if (opts.side) {
+      const sideLabel = opts.side === 'buy' ? `Buy ${symUpper}` : `Sell ${symUpper}`;
+      findButton(sideLabel)?.click();
+    }
+    findButton('Shares')?.click();
+    progress.sideAndSizingTriggered = true;
+  }
+
+  if (!progress.limitClicked) {
+    const limitBtn = findButton('Limit');
+    if (!limitBtn || limitBtn.disabled) {
+      // Wait for React to commit sizingMode='shares' and enable the Limit button
+      return false;
+    }
+    limitBtn.click();
+    progress.limitClicked = true;
+  }
+
+  const limitInput = ticketRoot.querySelector<HTMLInputElement>(
+    'input[aria-label="Equity limit price"]',
+  );
+  if (!limitInput) return false;
+
+  if (limitInput.value !== targetPriceText) {
+    const nativeSetter =
+      typeof HTMLInputElement !== 'undefined'
+        ? Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
+        : undefined;
+    if (nativeSetter) {
+      nativeSetter.call(limitInput, targetPriceText);
+    } else {
+      limitInput.value = targetPriceText;
+    }
+    limitInput.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  return true;
+}
+
+interface ChartDrawerEquityTicketProps {
+  ticketRef: React.RefObject<EquityTicketHandle | null>;
+  snapshot: CockpitSnapshot | null;
+  symbol: string;
+  spotSubCents: number;
+  position: EquityPosition | null;
+  safetyMode: ExecutionSafetyMode;
+  isFrozenQuotes: boolean;
+  isLiveMode: boolean;
+  limitPriceDollars?: number;
+  side?: 'buy' | 'sell';
+  requestSeq?: number;
+  onSubmitEquityOrder: (refId: string, intent: EquityOrderIntentInput) => Promise<boolean>;
+  onToggleTradingMode: (nextMode: 'READ_ONLY' | 'LIVE') => Promise<void>;
+}
+
+const ChartDrawerEquityTicket: React.FC<ChartDrawerEquityTicketProps> = ({
+  ticketRef,
+  snapshot,
+  symbol,
+  spotSubCents,
+  position,
+  safetyMode,
+  isFrozenQuotes,
+  isLiveMode,
+  limitPriceDollars,
+  side,
+  requestSeq,
+  onSubmitEquityOrder,
+  onToggleTradingMode,
+}) => {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const lastAppliedRef = useRef<{ seqKey: string; appliedWithSpot: boolean } | null>(null);
+  const hasSpot = spotSubCents > 0;
+
+  useEffect(() => {
+    if (limitPriceDollars == null || !Number.isFinite(limitPriceDollars) || limitPriceDollars <= 0) {
+      return;
+    }
+    const host = hostRef.current;
+    if (!host) return;
+    const seqKey = `${symbol.trim().toUpperCase()}:${requestSeq ?? 0}:${limitPriceDollars}:${side ?? ''}`;
+    if (
+      lastAppliedRef.current?.seqKey === seqKey &&
+      (lastAppliedRef.current.appliedWithSpot || !hasSpot)
+    ) {
+      return;
+    }
+
+    const isLateSpotReseed =
+      lastAppliedRef.current?.seqKey === seqKey &&
+      !lastAppliedRef.current.appliedWithSpot &&
+      hasSpot;
+
+    const progress: StagedEquityTicketProgress = {
+      sideAndSizingTriggered: false,
+      limitClicked: false,
+    };
+    let observer: MutationObserver | null = null;
+    let rafId: number | null = null;
+    let disposed = false;
+
+    const tryApply = () => {
+      if (disposed) return true;
+      const done = applyStagedLimitToEquityTicketHost(host, {
+        symbol,
+        limitPriceDollars,
+        side,
+        progress,
+      });
+      if (done) {
+        lastAppliedRef.current = { seqKey, appliedWithSpot: hasSpot };
+      }
+      return done;
+    };
+
+    const startApply = () => {
+      if (disposed || tryApply()) return;
+      if (typeof MutationObserver === 'undefined') return;
+      observer = new MutationObserver(() => {
+        if (tryApply()) {
+          observer?.disconnect();
+          observer = null;
+        }
+      });
+      observer.observe(host, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['disabled'],
+      });
+    };
+
+    if (isLateSpotReseed && typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      // Child EquityTicket's spot-seed useEffect queues setState in this flush; wait until after React commits it
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        startApply();
+      });
+    } else {
+      startApply();
+    }
+
+    return () => {
+      disposed = true;
+      if (rafId !== null && typeof window !== 'undefined' && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(rafId);
+      }
+      observer?.disconnect();
+    };
+  }, [symbol, limitPriceDollars, side, requestSeq, hasSpot]);
+
+  return (
+    <div ref={hostRef} className="h-full">
+      <Suspense
+        fallback={
+          <div className="h-full flex items-center justify-center text-xs font-mono-num text-[#9BA1AE]">
+            Loading Shares Ticket…
+          </div>
+        }
+      >
+        <EquityTicket
+          ref={ticketRef}
+          snapshot={snapshot}
+          symbol={symbol}
+          spotSubCents={spotSubCents}
+          position={position}
+          safetyMode={safetyMode}
+          isFrozenQuotes={isFrozenQuotes}
+          isLiveMode={isLiveMode}
+          onSubmitEquityOrder={onSubmitEquityOrder}
+          onToggleTradingMode={onToggleTradingMode}
+        />
+      </Suspense>
+    </div>
+  );
+};
 const FlattenAllModal = React.lazy(() =>
   import('./components/FlattenAllModal').then((m) => ({ default: m.FlattenAllModal })),
 );
@@ -181,6 +412,8 @@ class LazyBladeErrorBoundary extends React.Component<
 
 const THEME_STORAGE_KEY = 'rh_cockpit_theme_v1';
 const EMPTY_OPTION_POSITIONS: readonly OptionPosition[] = [];
+const EMPTY_EQUITY_POSITIONS: readonly EquityPosition[] = [];
+const EMPTY_EQUITY_ORDERS: readonly EquityBrokerOrder[] = [];
 const EMPTY_PRICE_TRIGGERS: readonly PriceTrigger[] = [];
 const EMPTY_BROKER_ORDERS: readonly BrokerOrder[] = [];
 
@@ -286,6 +519,8 @@ function useDeadlineActive(untilMs: number | null | undefined): boolean {
 export const App: React.FC = () => {
   const [authState, setAuthState] = useState<'loading' | 'authenticated' | 'unauthorized'>('loading');
   const [authError, setAuthError] = useState<string | null>(null);
+  const [accessTokenDraft, setAccessTokenDraft] = useState<string>('');
+  const [unlockingToken, setUnlockingToken] = useState<boolean>(false);
   const [snapshot, setSnapshot] = useState<CockpitSnapshot | null>(null);
   const [initialChartReady, setInitialChartReady] = useState(false);
   const handleInitialChartReady = useCallback(() => setInitialChartReady(true), []);
@@ -1393,6 +1628,33 @@ export const App: React.FC = () => {
     return filtered.length === 0 ? EMPTY_OPTION_POSITIONS : filtered;
   }, [snapshot?.optionPositions, snapshot?.activeAccountNumber]);
 
+  const activeAccountEquityPositions = useMemo(() => {
+    const list = snapshot?.equityPositions;
+    if (!list || list.length === 0) return EMPTY_EQUITY_POSITIONS;
+    const acct = snapshot?.activeAccountNumber;
+    if (!acct) return list;
+    const filtered = list.filter((p) => p.accountNumber === acct);
+    return filtered.length === 0 ? EMPTY_EQUITY_POSITIONS : filtered;
+  }, [snapshot?.equityPositions, snapshot?.activeAccountNumber]);
+
+  const activeAccountBrokerOrders = useMemo(() => {
+    const list = snapshot?.brokerOrders;
+    if (!list || list.length === 0) return EMPTY_BROKER_ORDERS;
+    const acct = snapshot?.activeAccountNumber;
+    if (!acct) return list;
+    const filtered = list.filter((o) => o.accountNumber === acct);
+    return filtered.length === 0 ? EMPTY_BROKER_ORDERS : filtered;
+  }, [snapshot?.brokerOrders, snapshot?.activeAccountNumber]);
+
+  const activeAccountEquityOrders = useMemo(() => {
+    const list = snapshot?.equityOrders;
+    if (!list || list.length === 0) return EMPTY_EQUITY_ORDERS;
+    const acct = snapshot?.activeAccountNumber;
+    if (!acct) return list;
+    const filtered = list.filter((o) => o.accountNumber === acct);
+    return filtered.length === 0 ? EMPTY_EQUITY_ORDERS : filtered;
+  }, [snapshot?.equityOrders, snapshot?.activeAccountNumber]);
+
   const activeAccountPriceTriggers = useMemo(() => {
     const list = snapshot?.priceTriggers;
     if (!list || list.length === 0) return EMPTY_PRICE_TRIGGERS;
@@ -1692,6 +1954,13 @@ export const App: React.FC = () => {
       if (prevAccount === accountNumber) return;
       const reqSeq = ++accountSelectSeqRef.current;
       soundEngine.playGlassyTick();
+      safetyModeRef.current = 'SAFE';
+      setSafetyMode('SAFE');
+      armedExpiresAtMsRef.current = 0;
+      setArmedExpiresAtMs(0);
+      directFireEnabledRef.current = false;
+      setDirectFireEnabled(false);
+      flushSafetyDisarm();
       setFlattenAllModalOpen(false);
       setSpreadBuilderOpen(false);
       setChartTriggerTarget(null);
@@ -1739,7 +2008,7 @@ export const App: React.FC = () => {
         pushToast('error', 'Account switch failed', err instanceof Error ? err.message : undefined);
       }
     },
-    [applyIncomingSnapshot, pushToast],
+    [applyIncomingSnapshot, flushSafetyDisarm, pushToast],
   );
 
   const handleToggleTradingMode = useCallback(
@@ -2905,11 +3174,11 @@ export const App: React.FC = () => {
     onStepTick: (delta) => ticketRef.current?.stepTick(delta),
     onAdjustQty: (delta) => ticketRef.current?.adjustQty(delta),
     onTicketPrimarySubmit: () => {
-      if (deskTicketModeRef.current === 'equity') {
-        equityTicketRef.current?.triggerPrimarySubmit();
-      } else {
-        ticketRef.current?.triggerPrimarySubmit();
-      }
+      resolvePrimarySubmitTicketHandle({
+        deskTicketMode: deskTicketModeRef.current,
+        optionTicket: ticketRef.current,
+        equityTicket: equityTicketRef.current,
+      })?.triggerPrimarySubmit();
     },
     onCancelAll: () => void handleCancelAll(),
     onRefresh: () => void handleRefresh(),
@@ -3220,9 +3489,53 @@ export const App: React.FC = () => {
               </p>
             ) : (
               <p className="text-xs text-[var(--text-secondary)] mt-1.5 leading-relaxed">
-                Your session expired or requires re-authentication. Reload the page to sign in again,
-                or retry the session check.
+                Enter your self-hosted <code className="font-mono-num text-[var(--tone-bull-text)]">RH_ACCESS_TOKEN</code>{' '}
+                to unlock this dashboard, or reload / retry the session check.
               </p>
+            )}
+            {!isLoopbackHost && (
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  const trimmed = accessTokenDraft.trim();
+                  if (!trimmed || unlockingToken) return;
+                  setUnlockingToken(true);
+                  setAuthError(null);
+                  try {
+                    const res = await cockpitApi.unlockWithAccessToken(trimmed);
+                    setAccessTokenDraft('');
+                    if (res.snapshot) {
+                      setSnapshot(res.snapshot);
+                      setAuthState('authenticated');
+                    } else {
+                      void bootstrapSession();
+                    }
+                  } catch (err) {
+                    setAuthError(
+                      err instanceof Error ? err.message : 'Invalid access token',
+                    );
+                  } finally {
+                    setUnlockingToken(false);
+                  }
+                }}
+                className="mt-3 flex items-center gap-1.5"
+              >
+                <input
+                  type="password"
+                  value={accessTokenDraft}
+                  onChange={(e) => setAccessTokenDraft(e.target.value)}
+                  placeholder="Enter RH_ACCESS_TOKEN…"
+                  aria-label="Self-hosted access token"
+                  className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-[var(--bg-void)] border border-[var(--border-elevated)] font-mono-num text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--om-bull)]"
+                />
+                <button
+                  type="submit"
+                  disabled={unlockingToken || accessTokenDraft.trim().length === 0}
+                  className="arc-pressable h-8 px-3.5 rounded-lg bg-[var(--cta-bull-bg)] text-[var(--accent-foreground)] hover:bg-[var(--cta-bull-hover)] text-xs font-display font-bold shrink-0 disabled:opacity-50"
+                >
+                  {unlockingToken ? 'Unlocking…' : 'Unlock'}
+                </button>
+              </form>
             )}
             {authError && (
               <div className="mt-2.5 text-data font-mono-num text-[var(--tone-warn-text)] bg-[var(--tone-warn-bg)] border border-[var(--tone-warn-border)] rounded-lg px-2.5 py-1.5">
@@ -3649,7 +3962,7 @@ export const App: React.FC = () => {
                         priceTriggers={activeAccountPriceTriggers}
                         selectedContractLevels={selectedContractLevels}
                         selectedQuote={liveSelectedQuote}
-                        workingOrders={snapshot?.brokerOrders ?? EMPTY_BROKER_ORDERS}
+                        workingOrders={activeAccountBrokerOrders}
                         focusSymbolRequest={chartFocusRequest}
                         onConsumeFocusRequest={handleConsumeChartFocusRequest}
                         timeframeRequest={
@@ -3664,6 +3977,28 @@ export const App: React.FC = () => {
                         serverPreferences={serverPreferences}
                         onPersistPreference={persistPreferences}
                         onInitialReady={handleInitialChartReady}
+                        accountNumber={snapshot?.activeAccountNumber ?? null}
+                        isAccountTradable={Boolean(
+                          snapshot?.accounts.find(
+                            (a) => a.accountNumber === snapshot.activeAccountNumber,
+                          )?.agenticAllowed,
+                        )}
+                        safetyMode={safetyMode}
+                        isLiveMode={isLiveMode}
+                        isFrozenQuotes={isFrozenQuotes}
+                        equityMarketSession={snapshot?.equityMarketSession ?? null}
+                        equityPositions={activeAccountEquityPositions}
+                        equityOrders={activeAccountEquityOrders}
+                        onSubmitOrder={handleSubmitOrder}
+                        onWalkOrder={handleWalkOrder}
+                        onCancelOrder={handleCancelOrder}
+                        onSubmitEquityOrder={handleSubmitEquityOrder}
+                        onWalkEquityOrder={handleWalkEquityOrder}
+                        onCancelEquityOrder={handleCancelEquityOrder}
+                        onCreatePriceTrigger={handleCreatePriceTrigger}
+                        onMovePriceTrigger={handleMovePriceTrigger}
+                        onCancelPriceTrigger={handleCancelPriceTrigger}
+                        onToggleTradingMode={handleToggleTradingMode}
                       />
                     </Suspense>
                   </LazyBladeErrorBoundary>
@@ -3959,7 +4294,14 @@ export const App: React.FC = () => {
                     );
                   }
                 }}
-                renderTradeDrawer={({ symbol: drawerSym, assetClass, onClose }) => {
+                renderTradeDrawer={({
+                  symbol: drawerSym,
+                  assetClass,
+                  limitPriceDollars,
+                  side: drawerSide,
+                  requestSeq,
+                  onClose,
+                }) => {
                   const drawerUpper = drawerSym.toUpperCase();
                   const drawerNorm = normalizeIndexSymbol(drawerUpper);
                   const drawerSpot =
@@ -4034,26 +4376,21 @@ export const App: React.FC = () => {
                             onToggleTradingMode={handleToggleTradingMode}
                           />
                         ) : (
-                          <Suspense
-                            fallback={
-                              <div className="h-full flex items-center justify-center text-xs font-mono-num text-[#9BA1AE]">
-                                Loading Shares Ticket…
-                              </div>
-                            }
-                          >
-                            <EquityTicket
-                              ref={equityTicketRef}
-                              snapshot={snapshot}
-                              symbol={drawerSym}
-                              spotSubCents={drawerSpot}
-                              position={drawerEqPos}
-                              safetyMode={safetyMode}
-                              isFrozenQuotes={isFrozenQuotes}
-                              isLiveMode={isLiveMode}
-                              onSubmitEquityOrder={handleSubmitEquityOrder}
-                              onToggleTradingMode={handleToggleTradingMode}
-                            />
-                          </Suspense>
+                          <ChartDrawerEquityTicket
+                            ticketRef={equityTicketRef}
+                            snapshot={snapshot}
+                            symbol={drawerSym}
+                            spotSubCents={drawerSpot}
+                            position={drawerEqPos}
+                            safetyMode={safetyMode}
+                            isFrozenQuotes={isFrozenQuotes}
+                            isLiveMode={isLiveMode}
+                            limitPriceDollars={limitPriceDollars}
+                            side={drawerSide}
+                            requestSeq={requestSeq}
+                            onSubmitEquityOrder={handleSubmitEquityOrder}
+                            onToggleTradingMode={handleToggleTradingMode}
+                          />
                         )}
                       </div>
                     </div>
@@ -4095,12 +4432,17 @@ export const App: React.FC = () => {
                 onPersistPreference={persistPreferences}
                 onSelectSymbol={handleSelectSymbol}
                 onSubmitOrder={handleSubmitOrder}
+                onWalkOrder={handleWalkOrder}
                 onCancelOrder={handleCancelOrder}
                 onFlattenPosition={handleFlattenPosition}
                 onSubmitEquityOrder={handleSubmitEquityOrder}
+                onWalkEquityOrder={handleWalkEquityOrder}
                 onCancelEquityOrder={handleCancelEquityOrder}
                 onFlattenEquityPosition={handleFlattenEquityPosition}
                 onCreatePriceTrigger={handleCreatePriceTrigger}
+                onMovePriceTrigger={handleMovePriceTrigger}
+                onCancelPriceTrigger={handleCancelPriceTrigger}
+                onToggleTradingMode={handleToggleTradingMode}
                 onVisibleOptionIdsChange={handleTosVisibleOptionIdsChange}
                 timeframeRequest={
                   workspaceView === 'tos' && timeframeHotkeyRequest?.targetView === 'tos'

@@ -56,9 +56,34 @@ export interface ChartRightDockProps {
   flowBuckets: ReadonlyArray<FlowHeatmapBucket>;
   liveTapePrints: ReadonlyArray<LiveTapePrint>;
   onSelectContract?: (quote: OptionContractQuote, side: 'buy' | 'sell') => void;
-  onOpenTradeDrawer?: (assetClass: 'option' | 'equity', limitPriceDollars?: number) => void;
+  onOpenTradeDrawer?: (
+    assetClass: 'option' | 'equity',
+    limitPriceDollars?: number,
+    side?: 'buy' | 'sell',
+  ) => void;
   onClose?: () => void;
   onLoadChain?: (symbol: string) => void;
+}
+
+export function resolveChartDockTradeTarget(
+  symbol: string,
+  priceDollars?: number,
+  side?: 'buy' | 'sell',
+): {
+  assetClass: 'option' | 'equity';
+  limitPriceDollars?: number;
+  side?: 'buy' | 'sell';
+} {
+  if (isCashIndexSymbol(symbol)) {
+    return { assetClass: 'option' };
+  }
+  return {
+    assetClass: 'equity',
+    ...(priceDollars !== undefined && Number.isFinite(priceDollars) && priceDollars > 0
+      ? { limitPriceDollars: priceDollars }
+      : {}),
+    ...(side ? { side } : {}),
+  };
 }
 
 type OrderbookTab = 'book' | 'delta' | 'dom';
@@ -583,7 +608,7 @@ export const ChartRightDock: React.FC<ChartRightDockProps> = React.memo(
                         <button
                           key={`ask-${row.priceSubCents}`}
                           type="button"
-                          onClick={() => onOpenTradeDrawer?.('equity', row.priceDollars)}
+                          onClick={() => onOpenTradeDrawer?.('equity', row.priceDollars, 'sell')}
                           title={`Buy/Sell ${normalizedSymbol} @ ${formatPriceDollars(row.priceDollars)}`}
                           className="relative grid grid-cols-3 items-center px-2.5 py-[2.5px] text-[10px] font-mono-num hover:bg-white/[0.05] transition-colors text-left"
                         >
@@ -627,7 +652,7 @@ export const ChartRightDock: React.FC<ChartRightDockProps> = React.memo(
                         <button
                           key={`bid-${row.priceSubCents}`}
                           type="button"
-                          onClick={() => onOpenTradeDrawer?.('equity', row.priceDollars)}
+                          onClick={() => onOpenTradeDrawer?.('equity', row.priceDollars, 'buy')}
                           title={`Buy/Sell ${normalizedSymbol} @ ${formatPriceDollars(row.priceDollars)}`}
                           className="relative grid grid-cols-3 items-center px-2.5 py-[2.5px] text-[10px] font-mono-num hover:bg-white/[0.05] transition-colors text-left"
                         >
@@ -767,7 +792,7 @@ export const ChartRightDock: React.FC<ChartRightDockProps> = React.memo(
                           disabled={!bookData.bidWall}
                           onClick={() => {
                             if (bookData.bidWall) {
-                              onOpenTradeDrawer?.('equity', bookData.bidWall.priceDollars);
+                              onOpenTradeDrawer?.('equity', bookData.bidWall.priceDollars, 'buy');
                             }
                           }}
                           className="rounded-[5px] bg-[#181A1E] border border-white/[0.075] hover:border-white/[0.16] px-2 py-1.5 text-left transition-colors disabled:opacity-50"
@@ -788,7 +813,7 @@ export const ChartRightDock: React.FC<ChartRightDockProps> = React.memo(
                           disabled={!bookData.askWall}
                           onClick={() => {
                             if (bookData.askWall) {
-                              onOpenTradeDrawer?.('equity', bookData.askWall.priceDollars);
+                              onOpenTradeDrawer?.('equity', bookData.askWall.priceDollars, 'sell');
                             }
                           }}
                           className="rounded-[5px] bg-[#181A1E] border border-white/[0.075] hover:border-white/[0.16] px-2 py-1.5 text-left transition-colors disabled:opacity-50"
@@ -893,7 +918,7 @@ export const ChartRightDock: React.FC<ChartRightDockProps> = React.memo(
                         >
                           <button
                             type="button"
-                            onClick={() => onOpenTradeDrawer?.('equity', lvl.priceDollars)}
+                            onClick={() => onOpenTradeDrawer?.('equity', lvl.priceDollars, 'buy')}
                             title={`Bid / Limit @ ${formatPriceDollars(lvl.priceDollars)}`}
                             className="relative px-2 py-[3px] text-right text-[#26A69A] hover:bg-[#26A69A]/20 transition-colors"
                           >
@@ -924,7 +949,7 @@ export const ChartRightDock: React.FC<ChartRightDockProps> = React.memo(
 
                           <button
                             type="button"
-                            onClick={() => onOpenTradeDrawer?.('equity', lvl.priceDollars)}
+                            onClick={() => onOpenTradeDrawer?.('equity', lvl.priceDollars, 'sell')}
                             title={`Ask / Limit @ ${formatPriceDollars(lvl.priceDollars)}`}
                             className="relative px-2 py-[3px] text-left text-[#D1594D] hover:bg-[#D1594D]/20 transition-colors"
                           >
@@ -1090,7 +1115,17 @@ export const ChartRightDock: React.FC<ChartRightDockProps> = React.memo(
                       <button
                         key={`hm-${bucket.priceDollars.toFixed(4)}`}
                         type="button"
-                        onClick={() => onOpenTradeDrawer?.('equity', bucket.priceDollars)}
+                        onClick={() => {
+                          const target = resolveChartDockTradeTarget(
+                            normalizedSymbol,
+                            bucket.priceDollars,
+                          );
+                          onOpenTradeDrawer?.(
+                            target.assetClass,
+                            target.limitPriceDollars,
+                            target.side,
+                          );
+                        }}
                         title={`${formatPriceDollars(bucket.priceDollars)} · Net Est: ${formatSignedFlowDollars(net)} · Buy Vol: ${formatCompactQty(bucket.buyVolume)} · Sell Vol: ${formatCompactQty(bucket.sellVolume)}`}
                         className={`w-full grid grid-cols-[68px_1fr] items-center gap-1.5 px-2.5 py-[3.5px] text-[10px] font-mono-num transition-colors text-left ${
                           isActiveBucket
@@ -1181,7 +1216,17 @@ export const ChartRightDock: React.FC<ChartRightDockProps> = React.memo(
                       <button
                         key={print.id}
                         type="button"
-                        onClick={() => onOpenTradeDrawer?.('equity', print.priceDollars)}
+                        onClick={() => {
+                          const target = resolveChartDockTradeTarget(
+                            normalizedSymbol,
+                            print.priceDollars,
+                          );
+                          onOpenTradeDrawer?.(
+                            target.assetClass,
+                            target.limitPriceDollars,
+                            target.side,
+                          );
+                        }}
                         className={`w-full grid grid-cols-[78px_1fr_60px] items-center px-2.5 py-[3px] text-[10px] font-mono-num text-left transition-colors hover:bg-white/[0.05] ${
                           isUp
                             ? isNewest

@@ -1029,4 +1029,243 @@ describe('FakeRobinhoodMcpServer', () => {
     expect(list.some((o) => o['id'] === workingRes.data?.['id'] && o['state'] === 'confirmed')).toBe(true);
     expect(list.some((o) => o['id'] === filledRes.data?.['id'] && o['state'] === 'filled')).toBe(true);
   });
+
+  it('P1-F1: get_option_instruments accepts ids/option_ids, multi-leg enforces min_ticks/working close-qty/conflicting direction, and equity tools enforce guards & safe decimal parsing', async () => {
+    const fixedNow = Date.UTC(2026, 2, 23, 15, 30, 0);
+    const srv = await createServer({ nowMs: fixedNow });
+    const client = await performFullOAuthAndInit(srv);
+
+    const [, , expWeekly] = buildExpirations(fixedNow);
+    const spy600c = buildOptionId('SPY', expWeekly, 600, 'call');
+    const spy602c = buildOptionId('SPY', expWeekly, 602, 'call');
+    const spy598c = buildOptionId('SPY', expWeekly, 598, 'call');
+    const tsla350c = buildOptionId('TSLA', expWeekly, 350, 'call');
+    const tsla365c = buildOptionId('TSLA', expWeekly, 365, 'call');
+
+    // 1. get_option_instruments exposes `ids` and `option_ids` and filters by CSV `ids` and array `option_ids`
+    const listed = await client.listTools();
+    const instTool = listed.tools.find((t) => t.name === 'get_option_instruments');
+    expect(instTool).toBeDefined();
+    expect(instTool?.inputSchema.properties).toHaveProperty('ids');
+    expect(instTool?.inputSchema.properties).toHaveProperty('option_ids');
+
+    const byCsvIds = await client.callTool('get_option_instruments', {
+      ids: `${spy600c},${spy602c}`,
+    });
+    expect(byCsvIds.isError).toBe(false);
+    const csvResults = (byCsvIds.data?.['results'] as Array<Record<string, unknown>>) ?? [];
+    expect(csvResults.map((r) => r['id']).sort()).toEqual([spy600c, spy602c].sort());
+
+    const byOptionIdsArr = await client.callTool('get_option_instruments', {
+      option_ids: [spy600c, spy598c],
+    });
+    expect(byOptionIdsArr.isError).toBe(false);
+    const arrResults = (byOptionIdsArr.data?.['results'] as Array<Record<string, unknown>>) ?? [];
+    expect(arrResults.map((r) => r['id']).sort()).toEqual([spy598c, spy600c].sort());
+
+    // 2a. Multi-leg conflicting direction: STO on seeded LONG 5x SPY 600C must reject without corrupting position
+    const conflictingMl = await client.callTool('place_multi_leg_option_order', {
+      account_number: 'RH-AG-4821',
+      ref_id: 'f1-conflict-sto-spy600c',
+      direction: 'debit',
+      price: '50.00',
+      quantity: 1,
+      legs: [
+        { option_id: spy598c, side: 'buy', position_effect: 'open', ratio_quantity: 1 },
+        { option_id: spy600c, side: 'sell', position_effect: 'open', ratio_quantity: 1 },
+      ],
+    });
+    expect(conflictingMl.isError).toBe(true);
+    expect(conflictingMl.data?.['error']).toBe('CONFLICTING_POSITION_DIRECTION');
+
+    const posAfterConflict = await client.callTool('get_option_positions', {
+      account_number: 'RH-AG-4821',
+      option_ids: spy600c,
+    });
+    const spyPos = ((posAfterConflict.data?.['results'] as Array<Record<string, unknown>>) ?? [])[0];
+    expect(spyPos?.['quantity']).toBe('5.0000');
+    expect(spyPos?.['type']).toBe('long');
+
+    // 2b. Multi-leg min_ticks enforcement: TSLA >= $3.00 requires $0.10 increment ($3.05 is illegal)
+    const offTickMl = await client.callTool('place_multi_leg_option_order', {
+      account_number: 'RH-AG-4821',
+      ref_id: 'f1-offtick-tsla',
+      direction: 'debit',
+      price: '3.05',
+      quantity: 1,
+      legs: [
+        { option_id: tsla350c, side: 'buy', position_effect: 'open', ratio_quantity: 1 },
+        { option_id: tsla365c, side: 'sell', position_effect: 'open', ratio_quantity: 1 },
+      ],
+    });
+    expect(offTickMl.isError).toBe(true);
+    expect(offTickMl.data?.['error']).toBe('INVALID_TICK_INCREMENT');
+
+    // 2c. Multi-leg working close-qty locking:
+    // Seeded LONG 5x SPY 600C already has working STC 2x (`ord-sim-0001`), so available is 3.
+    // Closing 4x via multi-leg must reject with INSUFFICIENT_POSITION.
+    const overCloseMl = await client.callTool('place_multi_leg_option_order', {
+      account_number: 'RH-AG-4821',
+      ref_id: 'f1-overclose-ml',
+      direction: 'credit',
+      price: '9.00',
+      quantity: 4,
+      legs: [
+        { option_id: spy600c, side: 'sell', position_effect: 'close', ratio_quantity: 1 },
+        { option_id: spy602c, side: 'buy', position_effect: 'open', ratio_quantity: 1 },
+      ],
+    });
+    expect(overCloseMl.isError).toBe(true);
+    expect(overCloseMl.data?.['error']).toBe('INSUFFICIENT_POSITION');
+
+    // Resting multi-leg close of 2x SPY 600C succeeds (leaves 1 available) and counts toward computeWorkingCloseQty
+    const restingCloseMl = await client.callTool('place_multi_leg_option_order', {
+      account_number: 'RH-AG-4821',
+      ref_id: 'f1-resting-close-ml',
+      direction: 'credit',
+      price: '99.00',
+      quantity: 2,
+      legs: [
+        { option_id: spy600c, side: 'sell', position_effect: 'close', ratio_quantity: 1 },
+        { option_id: spy602c, side: 'buy', position_effect: 'open', ratio_quantity: 1 },
+      ],
+    });
+    expect(restingCloseMl.isError).toBe(false);
+    expect(restingCloseMl.data?.['state']).toBe('confirmed');
+
+    // Now single-leg STC 2x SPY 600C must reject (only 1 contract remains unlocked!)
+    const overCloseSingle = await client.callTool('place_option_order', {
+      account_number: 'RH-AG-4821',
+      ref_id: 'f1-overclose-single-after-ml',
+      option_id: spy600c,
+      side: 'sell',
+      position_effect: 'close',
+      order_type: 'limit',
+      quantity: 2,
+      price: '99.00',
+    });
+    expect(overCloseSingle.isError).toBe(true);
+    expect(overCloseSingle.data?.['error']).toBe('INSUFFICIENT_POSITION');
+
+    // 3a. Equity place_equity_order: ref_id idempotency vs DUPLICATE_REF_ID_CONFLICT & safe decimal parsing
+    const eqPlaceRes = await client.callTool('place_equity_order', {
+      account_number: 'RH-AG-4821',
+      ref_id: 'f1-eq-ref-1',
+      symbol: 'AAPL',
+      side: 'buy',
+      order_type: 'limit',
+      quantity: 2,
+      price: '50.00',
+      time_in_force: 'gfd',
+    });
+    expect(eqPlaceRes.httpStatus).toBe(200);
+    expect(eqPlaceRes.isError).toBe(false);
+    const placedEqOrder = eqPlaceRes.data?.['order'] as Record<string, unknown>;
+    expect(placedEqOrder['state']).toBe('confirmed');
+    const eqOrderId = String(placedEqOrder['id']);
+
+    // Exact replay returns the same order
+    const eqReplay = await client.callTool('place_equity_order', {
+      account_number: 'RH-AG-4821',
+      ref_id: 'f1-eq-ref-1',
+      symbol: 'AAPL',
+      side: 'buy',
+      order_type: 'limit',
+      quantity: 2,
+      price: '50.00',
+      time_in_force: 'gfd',
+    });
+    expect(eqReplay.isError).toBe(false);
+    expect((eqReplay.data?.['order'] as Record<string, unknown> | undefined)?.['id']).toBe(eqOrderId);
+
+    // Different payload with same ref_id returns DUPLICATE_REF_ID_CONFLICT
+    const eqConflict = await client.callTool('place_equity_order', {
+      account_number: 'RH-AG-4821',
+      ref_id: 'f1-eq-ref-1',
+      symbol: 'MSFT',
+      side: 'buy',
+      order_type: 'limit',
+      quantity: 5,
+      price: '50.00',
+    });
+    expect(eqConflict.isError).toBe(true);
+    expect(eqConflict.data?.['error']).toBe('DUPLICATE_REF_ID_CONFLICT');
+
+    // Malformed price returns structured MCP error (HTTP 200, isError: true), NOT HTTP 500
+    const eqBadPrice = await client.callTool('place_equity_order', {
+      account_number: 'RH-AG-4821',
+      ref_id: 'f1-eq-bad-price',
+      symbol: 'AAPL',
+      side: 'buy',
+      order_type: 'limit',
+      quantity: 1,
+      price: 'not-a-decimal',
+    });
+    expect(eqBadPrice.httpStatus).toBe(200);
+    expect(eqBadPrice.isError).toBe(true);
+    expect(eqBadPrice.data?.['error']).toBe('INVALID_PRICE');
+
+    // 3b. Equity replace_equity_order: updates quantity + time_in_force, enforces guards & safe decimal parsing
+    const eqReplaceBadPrice = await client.callTool('replace_equity_order', {
+      account_number: 'RH-AG-4821',
+      order_id: eqOrderId,
+      price: 'abc',
+    });
+    expect(eqReplaceBadPrice.httpStatus).toBe(200);
+    expect(eqReplaceBadPrice.isError).toBe(true);
+    expect(eqReplaceBadPrice.data?.['error']).toBe('INVALID_PRICE');
+
+    const eqReplaceWrongAcct = await client.callTool('replace_equity_order', {
+      account_number: 'RH-PR-9104',
+      order_id: eqOrderId,
+      price: '51.00',
+    });
+    expect(eqReplaceWrongAcct.isError).toBe(true);
+    expect(eqReplaceWrongAcct.data?.['error']).toBe('ACCOUNT_MISMATCH');
+
+    const eqReplaceTooExpensive = await client.callTool('replace_equity_order', {
+      account_number: 'RH-AG-4821',
+      order_id: eqOrderId,
+      price: '50.00',
+      quantity: 100_000,
+    });
+    expect(eqReplaceTooExpensive.isError).toBe(true);
+    expect(eqReplaceTooExpensive.data?.['error']).toBe('INSUFFICIENT_BUYING_POWER');
+
+    const eqReplaceOk = await client.callTool('replace_equity_order', {
+      account_number: 'RH-AG-4821',
+      order_id: eqOrderId,
+      price: '51.25',
+      quantity: 3,
+      time_in_force: 'gtc',
+    });
+    expect(eqReplaceOk.isError).toBe(false);
+    const replacedOrd = eqReplaceOk.data?.['order'] as Record<string, unknown>;
+    expect(replacedOrd['price']).toBe('51.25');
+    expect(replacedOrd['quantity']).toBe('3');
+    expect(replacedOrd['remaining_quantity']).toBe('3');
+    expect(replacedOrd['time_in_force']).toBe('gtc');
+
+    // 3c. Equity cancel_equity_order: rejects account mismatch and already-terminal orders
+    const eqCancelWrongAcct = await client.callTool('cancel_equity_order', {
+      account_number: 'RH-PR-9104',
+      order_id: eqOrderId,
+    });
+    expect(eqCancelWrongAcct.isError).toBe(true);
+    expect(eqCancelWrongAcct.data?.['error']).toBe('ACCOUNT_MISMATCH');
+
+    const eqCancelOk = await client.callTool('cancel_equity_order', {
+      account_number: 'RH-AG-4821',
+      order_id: eqOrderId,
+    });
+    expect(eqCancelOk.isError).toBe(false);
+    expect((eqCancelOk.data?.['order'] as Record<string, unknown> | undefined)?.['state']).toBe('cancelled');
+
+    const eqCancelTerminal = await client.callTool('cancel_equity_order', {
+      account_number: 'RH-AG-4821',
+      order_id: eqOrderId,
+    });
+    expect(eqCancelTerminal.isError).toBe(true);
+    expect(eqCancelTerminal.data?.['error']).toBe('ORDER_NOT_CANCELLABLE');
+  });
 });

@@ -107,6 +107,12 @@ export const OAuthModal: React.FC<OAuthModalProps> = ({
   const [starting, setStarting] = useState(false);
   const [switchingAcct, setSwitchingAcct] = useState(false);
   const [enablingLive, setEnablingLive] = useState(false);
+  const [callbackUrlInput, setCallbackUrlInput] = useState('');
+  const [completingCallback, setCompletingCallback] = useState(false);
+  const [callbackStatusMsg, setCallbackStatusMsg] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
 
   useModalDialogBehavior(open, onClose, dialogRef);
@@ -153,6 +159,25 @@ export const OAuthModal: React.FC<OAuthModalProps> = ({
       // Caller handles toast
     } finally {
       setEnablingLive(false);
+    }
+  };
+
+  const handleCompleteCallback = async () => {
+    const trimmed = callbackUrlInput.trim();
+    if (!trimmed || completingCallback) return;
+    setCompletingCallback(true);
+    setCallbackStatusMsg(null);
+    try {
+      await cockpitApi.completeOAuthCallback(trimmed);
+      setCallbackUrlInput('');
+      setCallbackStatusMsg({ ok: true, text: 'Robinhood OAuth connected.' });
+    } catch (err) {
+      setCallbackStatusMsg({
+        ok: false,
+        text: err instanceof Error ? err.message : 'Failed to complete OAuth callback',
+      });
+    } finally {
+      setCompletingCallback(false);
     }
   };
 
@@ -315,6 +340,55 @@ export const OAuthModal: React.FC<OAuthModalProps> = ({
               </li>
             </ol>
           </div>
+
+          {/* Collapsible Self-Hosted / Remote Server OAuth Callback Paste */}
+          {!isSimServer && (
+            <details className="group rounded-[6px] bg-[#181A1E]/70 border border-white/[0.075] px-3.5 py-2.5 text-data text-[#9BA1AE]">
+              <summary className="cursor-pointer list-none [&::-webkit-details-marker]:hidden flex items-center gap-1.5 font-display font-semibold text-[#C4C9D4] hover:text-[#E8EAEE] select-none">
+                <ChevronRight
+                  className="w-3.5 h-3.5 text-[#8F95A0] shrink-0 transition-transform duration-150 group-open:rotate-90"
+                  strokeWidth={2}
+                  aria-hidden="true"
+                />
+                <span>Self-hosted / remote server? Paste OAuth redirect URL</span>
+              </summary>
+              <div className="mt-2 space-y-2">
+                <p className="text-compact text-[#8F95A0]">
+                  After approving on Robinhood, copy the full{' '}
+                  <code>http://127.0.0.1:41973/oauth/callback?code=...&amp;state=...</code> URL
+                  from your browser bar and paste it here to finish signing in on your remote
+                  server.
+                </p>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={callbackUrlInput}
+                    onChange={(e) => setCallbackUrlInput(e.target.value)}
+                    placeholder="http://127.0.0.1:41973/oauth/callback?code=...&state=..."
+                    aria-label="OAuth callback URL"
+                    className="flex-1 min-w-0 h-7 px-2 rounded-[4px] bg-[#141517] border border-white/[0.12] font-mono-num text-compact text-[#E8EAEE] placeholder:text-[#646A75] focus:outline-none focus:border-[#26A69A]"
+                  />
+                  <button
+                    type="button"
+                    disabled={completingCallback || callbackUrlInput.trim().length === 0}
+                    onClick={() => void handleCompleteCallback()}
+                    className="h-7 px-2.5 rounded-[4px] bg-[#26A69A] text-[#111214] hover:bg-[#33B8AB] font-display font-bold text-compact shrink-0 disabled:opacity-50"
+                  >
+                    {completingCallback ? 'Connecting…' : 'Complete Sign-In'}
+                  </button>
+                </div>
+                {callbackStatusMsg && (
+                  <div
+                    className={`text-compact font-mono-num ${
+                      callbackStatusMsg.ok ? 'text-[#26A69A]' : 'text-[#D1594D]'
+                    }`}
+                  >
+                    {callbackStatusMsg.text}
+                  </div>
+                )}
+              </div>
+            </details>
+          )}
 
           {/* Collapsible Day-1 Troubleshooting */}
           <details className="group rounded-[6px] bg-[#181A1E]/70 border border-white/[0.075] px-3.5 py-2.5 text-data text-[#9BA1AE]">

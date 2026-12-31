@@ -111,6 +111,41 @@ export function getFlattenFailureReason(res: {
   return null;
 }
 
+export type EquityWalkOutcome =
+  | { kind: 'replaced'; title: string }
+  | { kind: 'already_filled' }
+  | { kind: 'aborted'; title: string; detail: string };
+
+export function evaluateEquityWalkOutcome(
+  res: { ok?: boolean; aborted?: boolean; reason?: string; order?: { state?: string | null } } | null | undefined,
+  newLimitPriceSubCents: number,
+): EquityWalkOutcome {
+  if (res?.ok === false || res?.aborted) {
+    const orderState = res.order?.state?.trim() ?? '';
+    const rawReason = res.reason?.trim() ?? '';
+    if (
+      orderState.toLowerCase() === 'filled' ||
+      (res.aborted && /already filled/i.test(rawReason))
+    ) {
+      return { kind: 'already_filled' };
+    }
+    const detail =
+      rawReason ||
+      (orderState
+        ? `Order state: ${orderState}`
+        : 'Equity walk aborted before replacement');
+    return {
+      kind: 'aborted',
+      title: 'Equity Walk Aborted',
+      detail,
+    };
+  }
+  return {
+    kind: 'replaced',
+    title: `Replaced Equity Limit @ $${(newLimitPriceSubCents / 10_000).toFixed(2)}`,
+  };
+}
+
 export interface UseOrderActionsOptions {
   isFrozenQuotes: boolean;
   isChainLoadingRef?: MutableRefObject<boolean>;
@@ -1401,13 +1436,26 @@ export function useOrderActions(opts: UseOrderActionsOptions) {
       });
       try {
         soundEngine.playGlassyTick();
-        await cockpitApi.walkEquityOrder({
+        const res = await cockpitApi.walkEquityOrder({
           brokerOrderId,
           newLimitPriceSubCents,
           ackWideSpread: false,
           ackCollarOverride,
         });
-        pushToast('info', `Replaced Equity Limit @ $${(newLimitPriceSubCents / 10_000).toFixed(2)}`);
+        const outcome = evaluateEquityWalkOutcome(res, newLimitPriceSubCents);
+        if (outcome.kind === 'already_filled') {
+          return;
+        }
+        if (outcome.kind === 'aborted') {
+          soundEngine.playReject();
+          pushToast(
+            'warning',
+            outcome.title,
+            privacyModeRef.current ? redactSensitiveMessage(outcome.detail) : outcome.detail,
+          );
+          return;
+        }
+        pushToast('info', outcome.title);
       } catch (err) {
         soundEngine.playReject();
         pushToast('error', 'Walk Equity Order Failed', formatErrorDetail(err));

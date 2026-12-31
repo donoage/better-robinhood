@@ -154,6 +154,69 @@ export function registerAuthRoutes(
   app.post('/api/v1/auth/start', handleAuthStart);
   app.post('/api/v1/oauth/start', handleAuthStart);
 
+  const completeOAuthExchange = async (code: string, state: string) => {
+    await oauthManager.handleCallback(code, state);
+    const schemaRes = await mcpClient.connect();
+    if (schemaRes.valid) {
+      await executionEngine.reconcileOnStartup();
+      await equityExecutionEngine?.reconcileOnStartup();
+      triggerEngine.reconcileOnStartup();
+      await refreshAll(RequestLane.INTERACTIVE);
+    }
+    broadcastToast({
+      id: randomUUID(),
+      level: 'success',
+      title: 'Robinhood Connected',
+      detail: schemaRes.valid
+        ? 'OAuth 2.1 authenticated and MCP schema verified.'
+        : `Connected with schema warning: ${schemaRes.reason ?? 'unknown'}`,
+      tsMs: clock.now(),
+    });
+    return schemaRes;
+  };
+
+  app.post('/api/v1/oauth/complete', async (req, reply) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    let code = typeof body.code === 'string' ? body.code.trim() : '';
+    let state = typeof body.state === 'string' ? body.state.trim() : '';
+    const callbackUrl = typeof body.callbackUrl === 'string' ? body.callbackUrl.trim() : '';
+
+    if (callbackUrl) {
+      try {
+        const parsed = new URL(callbackUrl);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          return reply.code(400).send({ error: 'Invalid callback URL protocol', code: 'INVALID_CALLBACK_URL' });
+        }
+        const urlErr = parsed.searchParams.get('error');
+        if (urlErr) {
+          const desc = parsed.searchParams.get('error_description') ?? urlErr;
+          return reply.code(400).send({ error: `Robinhood OAuth Denied: ${desc}`, code: 'OAUTH_DENIED' });
+        }
+        code = parsed.searchParams.get('code')?.trim() ?? code;
+        state = parsed.searchParams.get('state')?.trim() ?? state;
+      } catch {
+        return reply.code(400).send({ error: 'Malformed OAuth callback URL', code: 'INVALID_CALLBACK_URL' });
+      }
+    }
+
+    if (!code || !state) {
+      return reply.code(400).send({
+        error: 'Both code and state are required (paste the full OAuth redirect URL).',
+        code: 'MISSING_OAUTH_PARAMS',
+      });
+    }
+
+    try {
+      await completeOAuthExchange(code, state);
+      return reply.code(200).send({
+        ok: true,
+        transportState: mcpClient.getTransportState(),
+      });
+    } catch (err) {
+      return sendDomainError(reply, err);
+    }
+  });
+
   app.get('/oauth/callback', async (req, reply) => {
     const query = req.query as Record<string, unknown>;
     const error = typeof query.error === 'string' ? query.error : null;
@@ -170,23 +233,7 @@ export function registerAuthRoutes(
     }
 
     try {
-      await oauthManager.handleCallback(code, state);
-      const schemaRes = await mcpClient.connect();
-      if (schemaRes.valid) {
-        await executionEngine.reconcileOnStartup();
-        await equityExecutionEngine?.reconcileOnStartup();
-        triggerEngine.reconcileOnStartup();
-        await refreshAll(RequestLane.INTERACTIVE);
-      }
-      broadcastToast({
-        id: randomUUID(),
-        level: 'success',
-        title: 'Robinhood Connected',
-        detail: schemaRes.valid
-          ? 'OAuth 2.1 authenticated and MCP schema verified.'
-          : `Connected with schema warning: ${schemaRes.reason ?? 'unknown'}`,
-        tsMs: clock.now(),
-      });
+      await completeOAuthExchange(code, state);
 
       const accept = String(req.headers.accept ?? '');
       if (accept.includes('application/json') && !accept.includes('text/html')) {
@@ -240,14 +287,9 @@ export function registerAuthRoutes(
     try {
       // Immediately invalidate all in-flight polls, account switches, and active chases before awaiting network I/O
       invalidateInFlightForLogout();
-      const logoutResult = await oauthManager.logout();
-      oauthManager.clearCachedClient();
-      if (logoutResult.warning) {
-        app.log.warn({ warning: logoutResult.warning }, 'Logout completed with Keychain warning');
-      }
-      await mcpClient.disconnect();
 
-      // In Electron desktop mode, preserve the local browser window session on broker disconnect so the UI doesn't strand on a CLI bootstrap screen
+      // Tear down local session, WebSockets, caches, and MCP transport BEFORE awaiting remote revocation so
+      // slow/offline revocation never leaks stale account state or clobbers a concurrent re-login.
       if (!keepLocalSessionOnBrokerLogout) {
         clearSessionsOnLogout();
         reply.clearCookie(sessionCookieName, {
@@ -256,9 +298,15 @@ export function registerAuthRoutes(
           sameSite: 'strict',
         });
       }
-
-      // Close and clear all WebSocket clients (unless keeping desktop window live) and clear ALL broker caches
       closeWsClientsAndClearCachesOnLogout();
+      await mcpClient.disconnect();
+
+      // oauthManager.logout() clears local tokens atomically before remote revocation and guards
+      // post-revocation cleanup with authGeneration so a newer login is never clobbered.
+      const logoutResult = await oauthManager.logout();
+      if (logoutResult.warning) {
+        app.log.warn({ warning: logoutResult.warning }, 'Logout completed with Keychain warning');
+      }
 
       return reply.code(200).send(
         logoutResult.warning ? { ok: true, warning: logoutResult.warning } : { ok: true },

@@ -203,14 +203,32 @@ describe('Desktop release & packaging configuration', () => {
     expect(publishJob['runs-on']).toEqual(['self-hosted', 'better-robinhood']);
     expect(publishJob.needs).toEqual(['verify-ci', 'package-mac', 'package-win', 'package-linux']);
 
-    const publishStep = (publishJob.steps ?? []).find((s) => s.run?.includes('SHA256SUMS.txt'));
+    const publishSteps = publishJob.steps ?? [];
+    const publishCheckout = publishSteps.find((s) => s.uses?.startsWith('actions/checkout@'));
+    expect(publishCheckout?.with?.['path']).toBe('release-meta');
+    expect(String(publishCheckout?.with?.['sparse-checkout'] ?? '')).toContain('build-release-notes.mjs');
+    expect(publishCheckout?.with?.['sparse-checkout-cone-mode']).toBe(false);
+
+    const downloadIdx = publishSteps.findIndex((s) => s.uses?.startsWith('actions/download-artifact@'));
+    const cleanAssetsIdx = publishSteps.findIndex((s) => s.run?.includes('rm -rf release-assets'));
+    expect(downloadIdx).toBeGreaterThan(0);
+    expect(cleanAssetsIdx).toBeGreaterThanOrEqual(0);
+    expect(cleanAssetsIdx).toBeLessThan(downloadIdx);
+
+    const publishStep = publishSteps.find((s) => s.run?.includes('SHA256SUMS.txt'));
+    expect(publishStep?.env?.['GH_REPO']).toBe('${{ github.repository }}');
     expect(publishStep?.run).toContain('Better-Robinhood-Linux-x64.AppImage');
     expect(publishStep?.run).toContain('Better-Robinhood-Linux-x64.deb');
     expect(publishStep?.run).toContain('*.AppImage *.deb');
     expect(publishStep?.run).toContain('latest-linux.yml');
     expect(publishStep?.run).toContain('build-release-notes.mjs');
-    expect(publishStep?.run).toContain('--changelog ../CHANGELOG.md');
+    expect(publishStep?.run).toContain('--changelog ../release-meta/CHANGELOG.md');
     expect(publishStep?.run).toContain('--notes-file "$NOTES_FILE"');
+    expect(publishStep?.run).toContain('ln -f "$f" Better-Robinhood-mac-Apple-Silicon.dmg');
+    expect(publishStep?.run).toContain('--draft');
+    expect(publishStep?.run).toContain('xargs -0 -n 1 -P 4');
+    expect(publishStep?.run).toContain('gh release upload "$tag" --clobber -- "$file"');
+    expect(publishStep?.run).toContain('--draft=false');
     const releaseNotesSrc = readFileSync(
       resolve(desktopDir, 'scripts', 'build-release-notes.mjs'),
       'utf8',
@@ -257,10 +275,28 @@ describe('Desktop release & packaging configuration', () => {
 
     const macJob = workflow.jobs['package-mac'];
     expect(macJob['runs-on']).toEqual(['self-hosted', 'macOS', 'arm64', 'better-robinhood-release']);
-    expect(macJob.strategy?.['max-parallel']).toBe(1);
+    expect(macJob.strategy?.['max-parallel']).toBeUndefined();
     expect(macJob.strategy?.matrix?.arch).toEqual(['arm64', 'x64']);
     const macStageStep = (macJob.steps ?? []).find((s) => s.name === 'Stage desktop runtime');
     expect(macStageStep?.run).toContain('stage-runtime.mjs --os=darwin --cpu=${{ matrix.arch }}');
+    const macBuildStep = (macJob.steps ?? []).find((s) =>
+      s.name?.startsWith('Build macOS installers'),
+    );
+    expect(macBuildStep?.run).toContain('/tmp/brh-mac-sign.lock');
+    expect(macBuildStep?.run).toContain('mkdir "$LOCK_DIR"');
+    expect(macBuildStep?.run).toContain('trap release_sign_lock EXIT');
+    expect(macBuildStep?.run).toContain("trap 'release_sign_lock; exit 143' TERM");
+    expect(macBuildStep?.run).toContain('printf \'%s\\n\' "$$" > "$LOCK_DIR/.pid.$$" && mv -f "$LOCK_DIR/.pid.$$" "$LOCK_DIR/pid"');
+    expect(macBuildStep?.run).toContain('if [[ "$holder_pid" =~ ^[1-9][0-9]*$ ]]; then');
+    expect(macBuildStep?.run).toContain('elif is_dir_older_than "$LOCK_DIR" 30; then');
+    expect(macBuildStep?.run).toContain('RECOVER_OWNED=0');
+    expect(macBuildStep?.run).toContain('RECOVER_OWNED=1');
+    expect(macBuildStep?.run).toContain('if [ "$RECOVER_OWNED" -eq 1 ]; then');
+    expect(macBuildStep?.run).toContain('elif is_dir_older_than "${LOCK_DIR}.recover" 60; then');
+    expect(macBuildStep?.run).toContain('electron-builder --mac dir');
+    expect(macBuildStep?.run).toContain('-c.mac.notarize=false');
+    expect(macBuildStep?.run).toContain('@electron/notarize');
+    expect(macBuildStep?.run).toContain('--prepackaged "$APP_PATH"');
     expect(workflow.jobs['package-win']['runs-on']).toEqual([
       'self-hosted',
       'macOS',
@@ -309,6 +345,7 @@ describe('Desktop release & packaging configuration', () => {
     expect(ensureDepsSrc).toContain("git clean -ffdx -e '/node_modules/' -e '/packages/*/node_modules/'");
     expect(ensureDepsSrc).toContain('rm -f "$STAMP_FILE"\n  git clean -ffdx');
     expect(ensureDepsSrc).toContain('node_modules/.vite-temp');
+    expect(ensureDepsSrc).toContain('delete parsed.version');
 
     const ciParsed = yaml.load(readFileSync(resolve(workflowsDir, 'ci.yml'), 'utf8')) as ReleaseWorkflow;
     expect(ciParsed.jobs['build-and-test']?.name).toBe('Build & Vitest (Linux)');

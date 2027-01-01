@@ -20,7 +20,21 @@ LOCK_KEY=$(node -e '
   ];
   for (const f of files) {
     hash.update(f + "\0");
-    hash.update(fs.readFileSync(f));
+    const parsed = JSON.parse(fs.readFileSync(f, "utf8"));
+    // Strip only root/workspace "version" fields so release version bumps do not bust node_modules.
+    delete parsed.version;
+    if (f === "package-lock.json" && parsed.packages && typeof parsed.packages === "object") {
+      for (const [k, pkg] of Object.entries(parsed.packages)) {
+        if (
+          (k === "" || (k.startsWith("packages/") && !k.includes("/node_modules/"))) &&
+          pkg &&
+          typeof pkg === "object"
+        ) {
+          delete pkg.version;
+        }
+      }
+    }
+    hash.update(JSON.stringify(parsed));
     hash.update("\0");
   }
   process.stdout.write(hash.digest("hex"));

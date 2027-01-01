@@ -37,14 +37,42 @@ jobs:
       - name: Build all workspaces
         run: npm run build
 
-      - name: Typecheck web workspace (Node workspaces already ran tsc in build)
-        run: npm run typecheck -w @better-robinhood/web
+      - name: Typecheck web, lint, and run unit/integration tests (parallel)
+        run: |
+          set -euo pipefail
+          LOG_DIR="$(mktemp -d)"
+          trap 'rm -rf "$LOG_DIR"' EXIT
 
-      - name: Lint workspaces
-        run: npm run lint
+          run_track() {
+            local name="$1"
+            shift
+            local t0=$SECONDS rc=0
+            "$@" >"$LOG_DIR/$name.log" 2>&1 || rc=$?
+            printf '%s\n' "$((SECONDS - t0))" >"$LOG_DIR/$name.sec"
+            return "$rc"
+          }
 
-      - name: Run unit and integration tests
-        run: npm test
+          run_track typecheck-web npm run typecheck -w @better-robinhood/web &
+          PID_TYPECHECK=$!
+          run_track lint npm run lint &
+          PID_LINT=$!
+          run_track vitest npm test &
+          PID_VITEST=$!
+
+          RC=0
+          for entry in "typecheck-web:$PID_TYPECHECK" "lint:$PID_LINT" "vitest:$PID_VITEST"; do
+            name="${entry%%:*}"
+            pid="${entry#*:}"
+            t_rc=0
+            wait "$pid" || t_rc=$?
+            elapsed="$(cat "$LOG_DIR/$name.sec" 2>/dev/null || echo '?')"
+            echo "=== $name (exit $t_rc, ${elapsed}s) ==="
+            cat "$LOG_DIR/$name.log"
+            if [ "$t_rc" -ne 0 ]; then
+              RC=1
+            fi
+          done
+          exit "$RC"
 
   e2e:
     name: Playwright Browser E2E (Sim Mode)

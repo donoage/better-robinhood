@@ -34,12 +34,10 @@ jobs:
     timeout-minutes: 45
     strategy:
       fail-fast: false
-      # Keep macOS arm64/x64 serialized when runners share a macOS user account:
-      # electron-builder's createKeychain() performs a non-atomic read-modify-write on
-      # the user-domain keychain search list (`security list-keychains -d user -s`),
-      # which cannot be isolated via TMPDIR and causes concurrent signing jobs to clobber
-      # each other's temporary keychain.
-      max-parallel: 1
+      # Run macOS arm64/x64 in parallel while serializing only the short keychain-mutating
+      # codesign phase via host mutex /tmp/brh-mac-sign.lock (electron-builder's createKeychain()
+      # performs a non-atomic read-modify-write on the user-domain keychain search list).
+      # Slow Apple notarization (~169s) and DMG/ZIP packaging run unlocked in parallel.
       matrix:
         arch: [arm64, x64]
     steps:
@@ -102,15 +100,131 @@ jobs:
           GH_OWNER: ${{ github.repository_owner }}
           GH_REPO: ${{ github.event.repository.name }}
         run: |
+          set -euo pipefail
           rm -rf release
+          SIGNED=1
           if [ -z "${CSC_LINK:-}" ]; then
+            SIGNED=0
             unset CSC_LINK CSC_KEY_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID
           fi
-          npx electron-builder --mac --${{ matrix.arch }} --publish never \
+
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            APP_PATH="release/mac-arm64/Better Robinhood.app"
+          else
+            APP_PATH="release/mac/Better Robinhood.app"
+          fi
+
+          LOCK_DIR="/tmp/brh-mac-sign.lock"
+          LOCK_HELD=0
+          RECOVER_OWNED=0
+          is_dir_older_than() {
+            python3 -c 'import os, sys, time; sys.exit(0 if (time.time() - os.stat(sys.argv[1]).st_mtime) > int(sys.argv[2]) else 1)' "$1" "$2" 2>/dev/null
+          }
+          release_sign_lock() {
+            if [ "$RECOVER_OWNED" -eq 1 ]; then
+              rmdir "${LOCK_DIR}.recover" 2>/dev/null || true
+              RECOVER_OWNED=0
+            fi
+            if [ "$LOCK_HELD" -eq 1 ]; then
+              local cur_pid
+              cur_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+              if [ -z "$cur_pid" ] || [ "$cur_pid" = "$$" ]; then
+                rm -rf "$LOCK_DIR"
+              fi
+              LOCK_HELD=0
+            fi
+          }
+          trap release_sign_lock EXIT
+          trap 'release_sign_lock; exit 130' INT
+          trap 'release_sign_lock; exit 143' TERM
+
+          acquire_sign_lock() {
+            local deadline=$((SECONDS + 600))
+            while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+              if mkdir "${LOCK_DIR}.recover" 2>/dev/null; then
+                RECOVER_OWNED=1
+                if [ -d "$LOCK_DIR" ]; then
+                  local holder_pid=""
+                  if [ -f "$LOCK_DIR/pid" ]; then
+                    holder_pid="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+                  fi
+                  if [[ "$holder_pid" =~ ^[1-9][0-9]*$ ]]; then
+                    if ! kill -0 "$holder_pid" 2>/dev/null; then
+                      echo "Removing stale macOS signing lock held by dead PID $holder_pid"
+                      rm -rf "$LOCK_DIR"
+                    fi
+                  elif is_dir_older_than "$LOCK_DIR" 30; then
+                    echo "Removing orphaned macOS signing lock dir without valid PID (>30s old)"
+                    rm -rf "$LOCK_DIR"
+                  fi
+                fi
+                rmdir "${LOCK_DIR}.recover" 2>/dev/null || true
+                RECOVER_OWNED=0
+              elif is_dir_older_than "${LOCK_DIR}.recover" 60; then
+                echo "Removing stale macOS signing recovery lock (>60s old)"
+                rm -rf "${LOCK_DIR}.recover" 2>/dev/null || true
+              fi
+              if (( SECONDS >= deadline )); then
+                echo "Timed out waiting for $LOCK_DIR" >&2
+                exit 1
+              fi
+              sleep 0.5
+            done
+            LOCK_HELD=1
+            printf '%s\n' "$$" > "$LOCK_DIR/.pid.$$" && mv -f "$LOCK_DIR/.pid.$$" "$LOCK_DIR/pid"
+          }
+
+          # Phase 1 (under short host mutex): pack .app and codesign only (notarize disabled)
+          if [ "$SIGNED" -eq 1 ]; then
+            acquire_sign_lock
+          fi
+          npx electron-builder --mac dir --${{ matrix.arch }} --publish never \
             --config ./electron-builder.yml \
+            -c.mac.notarize=false \
             -c.publish.provider=github \
             -c.publish.owner="$GH_OWNER" \
             -c.publish.repo="$GH_REPO"
+          release_sign_lock
+
+          test -d "$APP_PATH" || { echo "Expected prepackaged app bundle not found at $APP_PATH" >&2; exit 1; }
+
+          # Phase 2 (parallel, unlocked): notarize signed .app bundle with @electron/notarize
+          if [ "$SIGNED" -eq 1 ] && { [ -n "${APPLE_ID:-}" ] || [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]; }; then
+            if [ -z "${APPLE_ID:-}" ] || [ -z "${APPLE_APP_SPECIFIC_PASSWORD:-}" ] || [ -z "${APPLE_TEAM_ID:-}" ]; then
+              echo "APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, and APPLE_TEAM_ID must all be set for macOS notarization" >&2
+              exit 1
+            fi
+            APP_PATH="$APP_PATH" node --input-type=module -e '
+              import { createRequire } from "node:module";
+              import { resolve } from "node:path";
+              const rootReq = createRequire(resolve("package.json"));
+              const abReq = createRequire(rootReq.resolve("app-builder-lib/package.json"));
+              const { notarize } = abReq("@electron/notarize");
+              const appPath = resolve(process.env.APP_PATH);
+              console.log(`Notarizing ${appPath}...`);
+              await notarize({
+                tool: "notarytool",
+                appPath,
+                appleId: process.env.APPLE_ID,
+                appleIdPassword: process.env.APPLE_APP_SPECIFIC_PASSWORD,
+                teamId: process.env.APPLE_TEAM_ID,
+              });
+              console.log(`Notarization succeeded for ${appPath}`);
+            '
+          else
+            echo "Skipping macOS notarization (unsigned build or Apple notarization credentials not configured)."
+          fi
+
+          # Phase 3 (parallel, unlocked): package prepackaged .app into DMG/ZIP + blockmaps + latest-mac.yml
+          env -u CSC_LINK -u CSC_KEY_PASSWORD -u APPLE_ID -u APPLE_APP_SPECIFIC_PASSWORD -u APPLE_TEAM_ID \
+            CSC_IDENTITY_AUTO_DISCOVERY=false \
+            npx electron-builder --mac dmg zip --${{ matrix.arch }} --publish never \
+              --prepackaged "$APP_PATH" \
+              --config ./electron-builder.yml \
+              -c.mac.notarize=false \
+              -c.publish.provider=github \
+              -c.publish.owner="$GH_OWNER" \
+              -c.publish.repo="$GH_REPO"
           if [ -f release/latest-mac.yml ]; then
             cp release/latest-mac.yml "release/latest-mac-${{ matrix.arch }}.yml"
           fi
@@ -545,7 +659,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Isolate sparse checkout in a subdir so persistent self-hosted runners keep
+          # their root .git config and warm node_modules untouched.
+          path: release-meta
           persist-credentials: false
+          sparse-checkout: |
+            package.json
+            CHANGELOG.md
+            packages/desktop/package.json
+            packages/desktop/scripts/build-release-notes.mjs
+          sparse-checkout-cone-mode: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -557,8 +680,8 @@ jobs:
         run: |
           python3 - <<'PY'
           import json, os, sys
-          root_ver = json.load(open("package.json", encoding="utf-8"))["version"]
-          desktop_ver = json.load(open("packages/desktop/package.json", encoding="utf-8"))["version"]
+          root_ver = json.load(open("release-meta/package.json", encoding="utf-8"))["version"]
+          desktop_ver = json.load(open("release-meta/packages/desktop/package.json", encoding="utf-8"))["version"]
           tag = os.environ.get("TAG", "").strip()
           expected = tag[1:] if tag.startswith("v") else tag
           if root_ver != desktop_ver:
@@ -568,6 +691,9 @@ jobs:
           print(f"Version parity OK: v{desktop_ver} (tag {tag})")
           PY
 
+      - name: Clean stale release-assets directory
+        run: rm -rf release-assets
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: release-assets
@@ -576,6 +702,7 @@ jobs:
       - name: Merge macOS update manifests, generate SHA-256 checksums, and publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
           IS_TAG_PUSH: ${{ startsWith(github.ref, 'refs/tags/v') && 'true' || 'false' }}
           MACOS_SIGNED: ${{ secrets.APPLE_CSC_LINK != '' && 'true' || 'false' }}
@@ -638,11 +765,11 @@ jobs:
           PY
 
           shopt -s nullglob
-          for f in Better-Robinhood-*-mac-arm64.dmg; do cp -f "$f" Better-Robinhood-mac-Apple-Silicon.dmg; done
-          for f in Better-Robinhood-*-mac-x64.dmg; do cp -f "$f" Better-Robinhood-mac-Intel.dmg; done
-          for f in Better-Robinhood-*-win-x64.exe; do cp -f "$f" Better-Robinhood-Windows.exe; done
-          for f in Better-Robinhood-*-linux-*.AppImage; do cp -f "$f" Better-Robinhood-Linux-x64.AppImage; done
-          for f in Better-Robinhood-*-linux-*.deb; do cp -f "$f" Better-Robinhood-Linux-x64.deb; done
+          for f in Better-Robinhood-*-mac-arm64.dmg; do ln -f "$f" Better-Robinhood-mac-Apple-Silicon.dmg; done
+          for f in Better-Robinhood-*-mac-x64.dmg; do ln -f "$f" Better-Robinhood-mac-Intel.dmg; done
+          for f in Better-Robinhood-*-win-x64.exe; do ln -f "$f" Better-Robinhood-Windows.exe; done
+          for f in Better-Robinhood-*-linux-*.AppImage; do ln -f "$f" Better-Robinhood-Linux-x64.AppImage; done
+          for f in Better-Robinhood-*-linux-*.deb; do ln -f "$f" Better-Robinhood-Linux-x64.deb; done
           shopt -u nullglob
           for alias_file in \
             Better-Robinhood-mac-Apple-Silicon.dmg \
@@ -664,26 +791,55 @@ jobs:
           cat SHA256SUMS.txt
           NOTES_FILE="${RUNNER_TEMP:-/tmp}/better-robinhood-release-notes-${TAG}.md"
           trap 'rm -f "$NOTES_FILE"' EXIT
-          node ../packages/desktop/scripts/build-release-notes.mjs \
+          node ../release-meta/packages/desktop/scripts/build-release-notes.mjs \
             --tag "$TAG" \
             --repo "${GITHUB_REPOSITORY:-donoage/better-robinhood}" \
-            --changelog ../CHANGELOG.md \
+            --changelog ../release-meta/CHANGELOG.md \
             --mac-signed "$MACOS_SIGNED" \
             --win-signed "$WIN_SIGNED" \
             --out "$NOTES_FILE"
+
+          RELEASE_CREATED=0
           if gh release view "$TAG" >/dev/null 2>&1; then
-            if [ "$IS_TAG_PUSH" != "true" ]; then
-              echo "Refusing to overwrite existing release $TAG from non-tag workflow_dispatch" >&2
+            IS_DRAFT="$(gh release view "$TAG" --json isDraft --jq .isDraft)"
+            if [ "$IS_DRAFT" != "true" ] && [ "$IS_TAG_PUSH" != "true" ]; then
+              echo "Refusing to overwrite existing published release $TAG from non-tag workflow_dispatch" >&2
               exit 1
             fi
-            gh release upload "$TAG" --clobber -- *
-            gh release edit "$TAG" \
-              --title "Better Robinhood $TAG" \
-              --notes-file "$NOTES_FILE"
           else
             gh release create "$TAG" \
+              --draft \
               --target "$TARGET_SHA" \
               --title "Better Robinhood $TAG" \
-              --notes-file "$NOTES_FILE" \
-              -- *
+              --notes-file "$NOTES_FILE"
+            RELEASE_CREATED=1
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+              if gh release view "$TAG" >/dev/null 2>&1; then
+                break
+              fi
+              sleep 1
+            done
           fi
+
+          shopt -s nullglob
+          UPLOAD_FILES=(*)
+          shopt -u nullglob
+          if [ "${#UPLOAD_FILES[@]}" -eq 0 ]; then
+            echo "No release assets found to upload" >&2
+            exit 1
+          fi
+          printf '%s\0' "${UPLOAD_FILES[@]}" | xargs -0 -n 1 -P 4 \
+            bash -c 'tag="$1"; file="$2"; for attempt in 1 2 3; do gh release upload "$tag" --clobber -- "$file" && exit 0; echo "Retry $attempt/3 uploading $file..." >&2; sleep $((attempt * 2)); done; exit 1' _ "$TAG"
+
+          if [ "$RELEASE_CREATED" -eq 1 ]; then
+            gh release edit "$TAG" --draft=false
+          else
+            gh release edit "$TAG" \
+              --draft=false \
+              --title "Better Robinhood $TAG" \
+              --notes-file "$NOTES_FILE"
+          fi
+
+      - name: Clean temporary publish directories
+        if: always()
+        run: rm -rf release-meta release-assets

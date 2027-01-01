@@ -316,7 +316,9 @@ test.describe("Better Robinhood E2E Suite — Workspaces, ToS Grid & Charts", ()
     await pod0At.getByRole('button', { name: 'Ladder', exact: true }).click();
     await pod0At.getByRole('button', { name: 'Tape', exact: true }).click();
     await expect(page.getByTestId('tos-at-split-pod-0')).toBeVisible();
-    await pod0At.getByRole('button', { name: /Buy MKT/i }).click();
+    const buyMktBtn = pod0At.getByRole('button', { name: /Buy MKT/i });
+    await expect(buyMktBtn).toBeEnabled();
+    await buyMktBtn.click();
     const cancelStageBtn = pod0At.getByRole('button', { name: /^Cancel staged order$/i });
     await expect(cancelStageBtn).toBeVisible();
     await cancelStageBtn.click();
